@@ -840,6 +840,19 @@ def _make_mode_a_profile(profile_id: int) -> tuple[Strategy, dict[str, CryptoPer
             .session_flatten("16:00", tz="UTC"),
             {"BTCUSDT": btc},
         ),
+        6: (
+            Strategy("sm_a_dynamic_sl")
+            .long(enter=close > 102.0, exit=close < 92.0, reenter="on_reset")
+            .short(enter=close < 96.0, exit=close > 110.0, reenter="on_reset")
+            .size(pct_equity=0.5, max_gross=1.0)
+            .stop_loss(
+                long_at=nt.when(close > 104.0, close - 3.0).otherwise(math.nan),
+                short_at=nt.when(close < 94.0, close + 3.0).otherwise(math.nan),
+                dynamic=True,
+            )
+            .take_profit(pct=0.06),
+            {"BTCUSDT": btc},
+        ),
     }
     return profiles[profile_id]
 
@@ -851,7 +864,7 @@ class ModeAOmsStateMachine(_BaseOmsStateMachine):
         super().__init__()
         self.max_slots: int | None = None
 
-    @initialize(profile_id=st.integers(min_value=0, max_value=5))
+    @initialize(profile_id=st.integers(min_value=0, max_value=6))
     def init_strategy(self, profile_id: int) -> None:
         self.spec, self.insts = _make_mode_a_profile(profile_id)
         self.max_slots = self.spec.size_spec.max_slots if self.spec.size_spec is not None else None

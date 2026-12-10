@@ -37,6 +37,7 @@ from naughty.compiler._primitives import (
     _meets_min_limits,
     _OmsHostBase,
     _quantize_qty_down,
+    _resolve_stop_price_unrestricted,
     _resolve_target_price_unrestricted,
     _safe_cancel_order,
     _to_qty_decimal,
@@ -171,7 +172,7 @@ class _ModeAExecutor:
         "_canceling_oco_siblings",
         "_canceling_partial_entries",
         "_diagnostics",
-        "_has_dynamic_tp_or_scaleout",
+        "_has_dynamic_risk",
         "_host",
         "_inst_id_to_tradable_idx",
         "_lifecycles",
@@ -232,8 +233,11 @@ class _ModeAExecutor:
         self._tp_dynamic: bool = spec.take_profit_dynamic
         self._scale_out_spec: ScaleOutSpec | None = spec.scale_out_spec
         has_any_tp = self._long_risk.tp_rule is not None or self._short_risk.tp_rule is not None
-        self._has_dynamic_tp_or_scaleout = bool(
-            (self._tp_dynamic and has_any_tp) or self._scale_out_spec is not None
+        has_dynamic_sl = any(
+            r.sl_spec is not None and r.sl_spec.dynamic for r in (self._long_risk, self._short_risk)
+        )
+        self._has_dynamic_risk = bool(
+            (self._tp_dynamic and has_any_tp) or has_dynamic_sl or self._scale_out_spec is not None
         )
 
     def reset(self) -> None:
@@ -566,10 +570,7 @@ class _ModeAExecutor:
             self._diagnostics["conflict_skips"] += 1
         match decision.action:
             case LifecycleActionKind.NONE:
-                if (
-                    self._has_dynamic_tp_or_scaleout
-                    and lfsm.ctx.state is LifecycleState.OPEN_PROTECTED
-                ):
+                if self._has_dynamic_risk and lfsm.ctx.state is LifecycleState.OPEN_PROTECTED:
                     self.check_dynamic_targets_and_scale_out(
                         idx, ts_event, precomp=precomp, is_live=is_live
                     )
@@ -778,7 +779,7 @@ class _ModeAExecutor:
         precomp: PrecomputedTapeState,
         is_live: bool,
     ) -> None:
-        """Evaluate dynamic ``take_profit(..., dynamic=True)`` and optional 2-leg ``scale_out``."""
+        """Evaluate dynamic ``stop_loss``/``take_profit(..., dynamic=True)`` and ``scale_out``."""
         ctx = self._lifecycles[idx].ctx
         if ctx.side is None or not _isfinite(ctx.avg_entry_px):
             return
@@ -795,7 +796,17 @@ class _ModeAExecutor:
         is_long = ctx.side is OrderSide.BUY
         risk = self._long_risk if is_long else self._short_risk
 
-        # 1. Dynamic take_profit(..., dynamic=True)
+        # 1. Dynamic stop_loss(..., dynamic=True): adverse side first
+        if (
+            risk.sl_spec is not None
+            and risk.sl_spec.dynamic
+            and self._move_dynamic_stop(idx, ctx, risk.sl_spec, risk.sl_slot, close_px, precomp)
+        ):
+            self._diagnostics["stop_hits"] += 1
+            self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+            return
+
+        # 2. Dynamic take_profit(..., dynamic=True)
         if self._tp_dynamic and risk.tp_rule is not None:
             hit_tp, tp_px, tp_raw = self._eval_target_hit(
                 risk.tp_rule, risk.tp_slot, idx, ctx.side, ctx.avg_entry_px, close_px, precomp
@@ -809,7 +820,7 @@ class _ModeAExecutor:
                 if self._is_open(ctx.tp_order_id):
                     self.safe_modify_order(ctx.tp_order_id, price=inst.make_price(tp_px))
 
-        # 2. Optional 2-leg scale_out
+        # 3. Optional 2-leg scale_out
         so: ScaleOutSpec | None = self._scale_out_spec
         if so is None:
             return
@@ -922,6 +933,41 @@ class _ModeAExecutor:
             if hit_runner:
                 self._diagnostics["tp_hits"] += 1
                 self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+
+    def _move_dynamic_stop(
+        self,
+        idx: int,
+        ctx: LifecycleContext,
+        sl_spec: StopLossSpec,
+        sl_slot: int | None,
+        close_px: float,
+        precomp: PrecomputedTapeState,
+    ) -> bool:
+        """Rest/move the dynamic stop at this bar's level; ``True`` if close already breached it."""
+        assert ctx.side is not None
+        raw = self._read_float(precomp, sl_slot, idx)
+        sl_f = _resolve_stop_price_unrestricted(sl_spec.rule.kind, raw, ctx.side, ctx.avg_entry_px)
+        if not _isfinite(sl_f):
+            return False
+        if (close_px <= sl_f) if ctx.side is OrderSide.BUY else (close_px >= sl_f):
+            return True
+        ctx.frozen_risk.sl_val = raw
+        meta = self._valuation.get_inst_meta(idx, self._host.cache)
+        if meta is None:
+            return False
+        sl_px = meta.inst.make_price(sl_f)
+        if self._is_open(ctx.sl_order_id):
+            self.safe_modify_order(ctx.sl_order_id, trigger_price=sl_px)
+        elif ctx.sl_order_id is None:
+            iid = self._tradable_inst_ids[idx]
+            net_abs_dec = _to_qty_decimal(abs(self._host.portfolio.net_position(iid)))
+            if net_abs_dec is None or float(net_abs_dec) <= _QTY_EPS:
+                return False
+            qty_f, qty_obj = _quantize_qty_down(meta, net_abs_dec)
+            if qty_obj is not None:
+                exit_side = OrderSide.SELL if ctx.side is OrderSide.BUY else OrderSide.BUY
+                self._submit_stop_loss_order(idx, ctx, iid, exit_side, qty_obj, qty_f, sl_px)
+        return False
 
     # --- Entry / Exit / Protection Submission ---
 
@@ -1132,7 +1178,10 @@ class _ModeAExecutor:
             else _NAN
         )
         if frozen.sl_kind is not None and not _isfinite(sl_f):
-            return None, False
+            # A dynamic stop with no level yet enters unprotected; any other bad level skips.
+            sl_spec = (self._long_risk if side is OrderSide.BUY else self._short_risk).sl_spec
+            if not (sl_spec is not None and sl_spec.dynamic and not _isfinite(frozen.sl_val)):
+                return None, False
         tp_f = (
             _compute_tp_price(frozen.tp_kind, frozen.tp_val, side, entry_ref_px)
             if frozen.tp_kind is not None
@@ -1670,10 +1719,18 @@ class _ModeAExecutor:
                 )
                 else anchor_px
             )
+            side_sl = (self._long_risk if ctx.side is OrderSide.BUY else self._short_risk).sl_spec
+            sl_dynamic = side_sl is not None and side_sl.dynamic
             sl_px: Price | None = be_px_obj
             tp_px: Price | None = None
             if not ctx.be_moved and frozen.sl_kind is not None:
-                sl_f = _compute_sl_price(frozen.sl_kind, frozen.sl_val, ctx.side, prot_anchor_px)
+                sl_f = (
+                    _resolve_stop_price_unrestricted(
+                        frozen.sl_kind, frozen.sl_val, ctx.side, prot_anchor_px
+                    )
+                    if sl_dynamic
+                    else _compute_sl_price(frozen.sl_kind, frozen.sl_val, ctx.side, prot_anchor_px)
+                )
                 if _isfinite(sl_f):
                     sl_px = inst.make_price(sl_f)
             if frozen.tp_kind is not None:
@@ -1687,7 +1744,11 @@ class _ModeAExecutor:
                 if _isfinite(tp_f):
                     tp_px = inst.make_price(tp_f)
 
-            sl_chk = float(sl_px.as_double()) if (sl_px is not None and not ctx.be_moved) else _NAN
+            sl_chk = (
+                float(sl_px.as_double())
+                if (sl_px is not None and not ctx.be_moved and not sl_dynamic)
+                else _NAN
+            )
             tp_chk = (
                 float(tp_px.as_double()) if (tp_px is not None and not self._tp_dynamic) else _NAN
             )

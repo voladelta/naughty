@@ -311,6 +311,16 @@ def _resolve_target_price_unrestricted(
     return _resolve_price_rule(rule_kind, val, side, anchor_px, favorable=True, strict_side=False)
 
 
+def _resolve_stop_price_unrestricted(
+    rule_kind: PriceRuleKind,
+    val: float,
+    side: OrderSide,
+    anchor_px: float,
+) -> float:
+    """Resolve stop price allowing dynamic AT prices that have crossed entry (ratchets)."""
+    return _resolve_price_rule(rule_kind, val, side, anchor_px, favorable=False, strict_side=False)
+
+
 def _compute_sl_price(
     rule_kind: PriceRuleKind,
     frozen_val: float,

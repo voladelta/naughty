@@ -325,6 +325,118 @@ def test_single_asset_mode_a_backtest_outcomes_and_reports(tmp_path: Path) -> No
     assert "plotly" in html_text.lower()
 
 
+@pytest.mark.parametrize(
+    ("is_long", "ohlc", "exit_px", "exit_bar"),
+    [
+        # Armed at bar 2 (stop 103); bar 3 dips through it then rebounds -> fills at 103.
+        (
+            True,
+            [
+                (100, 100.5, 99.5, 100),
+                (100, 101.5, 99.8, 101),
+                (101, 105.5, 100.8, 105),
+                (104.5, 106, 102, 108),
+                (108, 109, 107, 108.5),
+            ],
+            103.0,
+            3,
+        ),
+        # Bar 3 gaps below the resting stop -> fills at the 102.5 open.
+        (
+            True,
+            [
+                (100, 100.5, 99.5, 100),
+                (100, 101.5, 99.8, 101),
+                (101, 105.5, 100.8, 105),
+                (102.5, 106, 102, 108),
+                (108, 109, 107, 108.5),
+            ],
+            102.5,
+            3,
+        ),
+        # Stop re-rests at close - 2 each armed bar: 103 -> 106, filled on bar 4.
+        (
+            True,
+            [
+                (100, 100.5, 99.5, 100),
+                (100, 101.5, 99.8, 101),
+                (101, 105.5, 100.8, 105),
+                (105, 109, 104, 108),
+                (108, 108.5, 105, 107),
+            ],
+            106.0,
+            4,
+        ),
+        # Short mirror: armed at bar 2 (stop 97); bar 3 spikes through it -> fills at 97.
+        (
+            False,
+            [
+                (100, 100.5, 99.5, 100),
+                (100, 100.2, 98.5, 99),
+                (99, 99.2, 94.5, 95),
+                (95.5, 98, 94, 92),
+                (92, 93, 91, 91.5),
+            ],
+            97.0,
+            3,
+        ),
+    ],
+)
+def test_mode_a_dynamic_stop_loss_rests_and_fills_intrabar(
+    is_long: bool, ohlc: list[tuple[float, float, float, float]], exit_px: float, exit_bar: int
+) -> None:
+    """stop_loss(dynamic=True) rests a stop order that fills at its level (or a gap open)."""
+    opens, highs, lows, closes = (list(col) for col in zip(*ohlc, strict=True))
+    df = make_ohlcv_df(closes, opens=opens, highs=highs, lows=lows, start_dt=_T0_DT)
+    move = close - 2.0 if exit_bar == 4 else 103.0
+    if is_long:
+        strat = (
+            nt.Strategy("dyn_sl_long")
+            .long(enter=close.crosses_above(100.5))
+            .stop_loss(at=nt.when(close >= 104.0, move).otherwise(math.nan), dynamic=True)
+        )
+    else:
+        strat = (
+            nt.Strategy("dyn_sl_short")
+            .short(enter=close.crosses_below(99.5))
+            .stop_loss(at=nt.when(close <= 96.0, 97.0).otherwise(math.nan), dynamic=True)
+        )
+    res = nt.run(
+        strat.size(pct_equity=0.5),
+        data=df,
+        timeframe="1h",
+        capital=100_000.0,
+        fees=Fees(0.0, 0.0),
+    )
+
+    trades = res.trades()
+    assert trades.height == 1
+    trade = trades.row(0, named=True)
+    assert trade["is_closed"]
+    assert trade["avg_px_close"] == pytest.approx(exit_px, abs=0.01)
+    assert trade["ts_closed"] == _T0_NS + (exit_bar + 1) * HOUR_NS
+    assert res.diagnose()["stop_hits"] == 1
+
+
+def test_mode_a_dynamic_stop_loss_unset_level_enters_unprotected() -> None:
+    """A non-finite dynamic level at entry neither blocks the entry nor rests a stop."""
+    df = make_ohlcv_df([100.0, 101.0, 99.0, 97.0, 98.0], start_dt=_T0_DT)
+    res = nt.run(
+        nt.Strategy("dyn_sl_unset")
+        .long(enter=close.crosses_above(100.5))
+        .size(pct_equity=0.5)
+        .stop_loss(at=nt.when(close >= 104.0, 103.0).otherwise(math.nan), dynamic=True),
+        data=df,
+        timeframe="1h",
+        capital=100_000.0,
+        fees=Fees(0.0, 0.0),
+    )
+    trades = res.trades()
+    assert trades.height == 1
+    assert not trades.row(0, named=True)["is_closed"]
+    assert res.diagnose()["stop_hits"] == 0
+
+
 def test_venues_cash_mtm_rth_annualization_and_presets(tmp_path: Path) -> None:
     """Verify CASH vs MARGIN venues, RTH equity annualization, presets, and instrument builders."""
     # 1. BINANCE_SPOT (CASH): buy 1 BTC @ 50_000 (0.1% fee = 50), mark @ 52_000 -> 101_950
