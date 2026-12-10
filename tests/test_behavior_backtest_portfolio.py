@@ -419,8 +419,9 @@ def test_mode_a_dynamic_stop_loss_rests_and_fills_intrabar(
 
 
 def test_mode_a_dynamic_stop_loss_unset_level_enters_unprotected() -> None:
-    """A non-finite dynamic level at entry neither blocks the entry nor rests a stop."""
+    """Dynamic SL: NaN enters unprotected; wrong-side skips; close-breach and offset= work."""
     df = make_ohlcv_df([100.0, 101.0, 99.0, 97.0, 98.0], start_dt=_T0_DT)
+    # 1. Non-finite at entry enters without a stop
     res = nt.run(
         nt.Strategy("dyn_sl_unset")
         .long(enter=close.crosses_above(100.5))
@@ -435,6 +436,67 @@ def test_mode_a_dynamic_stop_loss_unset_level_enters_unprotected() -> None:
     assert trades.height == 1
     assert not trades.row(0, named=True)["is_closed"]
     assert res.diagnose()["stop_hits"] == 0
+
+    # 2. Finite wrong-side level at entry skips the trade
+    res_skip = nt.run(
+        nt.Strategy("dyn_sl_wrong_side")
+        .long(enter=close.crosses_above(100.5))
+        .size(pct_equity=0.5)
+        .stop_loss(at=105.0, dynamic=True),
+        data=df,
+        timeframe="1h",
+        capital=100_000.0,
+        fees=Fees(0.0, 0.0),
+    )
+    assert res_skip.trades().height == 0
+
+    # 3. Close already through the dynamic stop -> immediate market close (stop_hits == 1)
+    ohlc_breach = [
+        (100.0, 100.5, 99.5, 100.0),
+        (100.0, 101.5, 99.8, 101.0),
+        (101.0, 105.0, 100.8, 104.0),  # close=104 <= stop=105 -> market close on bar 2
+        (104.0, 104.5, 103.5, 104.2),
+    ]
+    o_b, h_b, l_b, c_b = (list(col) for col in zip(*ohlc_breach, strict=True))
+    res_breach = nt.run(
+        nt.Strategy("dyn_sl_breach")
+        .long(enter=close.crosses_above(100.5))
+        .size(pct_equity=0.5)
+        .stop_loss(at=nt.when(close >= 103.0, 105.0).otherwise(math.nan), dynamic=True),
+        data=make_ohlcv_df(c_b, opens=o_b, highs=h_b, lows=l_b, start_dt=_T0_DT),
+        timeframe="1h",
+        capital=100_000.0,
+        fees=Fees(0.0, 0.0),
+    )
+    trades_b = res_breach.trades()
+    assert trades_b.height == 1
+    assert trades_b.row(0, named=True)["is_closed"]
+    assert trades_b.row(0, named=True)["avg_px_close"] == pytest.approx(104.0, abs=0.01)
+    assert res_breach.diagnose()["stop_hits"] == 1
+
+    # 4. Dynamic offset= tightens on adverse side of entry (101 - 5 = 96 -> 101 - 2 = 99)
+    ohlc_off = [
+        (100.0, 100.5, 99.5, 100.0),
+        (100.0, 101.5, 99.8, 101.0),  # enter @ 101, initial stop = 96
+        (101.0, 104.5, 100.5, 104.0),  # tighten offset to 2 -> stop = 99
+        (103.0, 103.5, 98.5, 102.0),  # dips through 99 & rebounds -> fills at 99
+    ]
+    o_o, h_o, l_o, c_o = (list(col) for col in zip(*ohlc_off, strict=True))
+    res_off = nt.run(
+        nt.Strategy("dyn_sl_offset")
+        .long(enter=close.crosses_above(100.5))
+        .size(pct_equity=0.5)
+        .stop_loss(offset=nt.when(close >= 103.0, 2.0).otherwise(5.0), dynamic=True),
+        data=make_ohlcv_df(c_o, opens=o_o, highs=h_o, lows=l_o, start_dt=_T0_DT),
+        timeframe="1h",
+        capital=100_000.0,
+        fees=Fees(0.0, 0.0),
+    )
+    trades_o = res_off.trades()
+    assert trades_o.height == 1
+    assert trades_o.row(0, named=True)["is_closed"]
+    assert trades_o.row(0, named=True)["avg_px_close"] == pytest.approx(99.0, abs=0.01)
+    assert res_off.diagnose()["stop_hits"] == 1
 
 
 def test_venues_cash_mtm_rth_annualization_and_presets(tmp_path: Path) -> None:

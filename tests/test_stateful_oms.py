@@ -2115,8 +2115,8 @@ def test_mode_a_trailing_stop_pct_and_offset_runtime_e2e(
     assert res["net_positions"]["BTCUSDT.BINANCE"] == 0.0
 
 
-def test_mode_a_dynamic_stop_loss_latches_across_restart_and_partial_expiry() -> None:
-    """The latched dynamic stop level survives restarts and partial-entry expiry re-protection."""
+def test_mode_a_dynamic_stop_loss_restart_partial_expiry_and_edge_cases() -> None:
+    """Dynamic SL: immediate restart recovery, partial expiry + TP, co-occurring TP, and ticks."""
     btc = make_linear_perp("BTCUSDT")
     insts = {"BTCUSDT": btc}
     lock = nt.when(close >= 104.0, 103.0).otherwise(math.nan)
@@ -2128,7 +2128,8 @@ def test_mode_a_dynamic_stop_loss_latches_across_restart_and_partial_expiry() ->
             if ex.orders[c].order_type is OrderType.STOP_MARKET
         ]
 
-    # 1. Armed stop vanished offline -> re-rested at the latched 103 while the level is unset
+    # 1. Armed stop vanished offline -> immediately re-rested on restart (zero unprotected bar);
+    #    and if that order is later rejected, the next bar still re-rests it even when lock is NaN.
     spec = (
         Strategy("dyn_sl_restart")
         .long(enter=close.crosses_above(100.5))
@@ -2146,16 +2147,22 @@ def test_mode_a_dynamic_stop_loss_latches_across_restart_and_partial_expiry() ->
     for rec in ex.orders.values():
         rec.is_open = False
     fresh = ex.reload(spec, insts, blob=blob)
-    assert fresh.lifecycle_fsms[0].ctx.sl_order_id is None
+    restored_sl_cid = fresh.lifecycle_fsms[0].ctx.sl_order_id
+    assert restored_sl_cid is not None
+    assert _open_stops(ex) == [pytest.approx(103.0)]
+    # If that restored stop is rejected, bar 4 (lock=NaN) re-rests from the stored level
+    ex.deliver_terminal_nonfill(fresh, restored_sl_cid, kind="reject")
+    assert _open_stops(ex) == []
     ex.push_bar(fresh, 4, [(btc, 103.5)])
     assert _open_stops(ex) == [pytest.approx(103.0)]
 
-    # 2. Level arms on the expiry bar of a partial entry -> cancel re-protects at 103
+    # 2. Partial-entry expiry WITH open TP: SL spawns immediately on the expiry bar and stays open
     spec2 = (
-        Strategy("dyn_sl_partial")
+        Strategy("dyn_sl_partial_with_tp")
         .long(enter=close.crosses_above(100.5), order=Order.limit(pct=0.001, expire="1b"))
         .size(qty=4.0)
         .stop_loss(at=lock, dynamic=True)
+        .take_profit(pct=0.10)
     )
     ex2, strat2 = _build_sim_strategy(spec2, insts)
     ex2.push_bar(strat2, 1, [(btc, 100.0)])
@@ -2163,7 +2170,95 @@ def test_mode_a_dynamic_stop_loss_latches_across_restart_and_partial_expiry() ->
     entry_cid = ex2.open_cids()[0]
     ex2.deliver_fill(strat2, entry_cid, fraction=0.5)
     assert _open_stops(ex2) == []
+    assert strat2.lifecycle_fsms[0].ctx.tp_order_id is not None
     ex2.push_bar(strat2, 3, [(btc, 105.0)])
     assert ex2.orders[entry_cid].pending_cancel
+    assert _open_stops(ex2) == [pytest.approx(103.0)]
     ex2.deliver_terminal_nonfill(strat2, entry_cid, kind="cancel")
     assert _open_stops(ex2) == [pytest.approx(103.0)]
+    assert strat2.lifecycle_fsms[0].ctx.tp_order_id is not None
+
+    # 3. Partial-entry expiry when dynamic SL is already breached -> closes immediately at market
+    spec3 = (
+        Strategy("dyn_sl_partial_breach")
+        .long(enter=close.crosses_above(100.5), order=Order.limit(pct=0.001, expire="1b"))
+        .size(qty=4.0)
+        .stop_loss(at=nt.when(close >= 102.0, 103.0).otherwise(math.nan), dynamic=True)
+    )
+    ex3, strat3 = _build_sim_strategy(spec3, insts)
+    ex3.push_bar(strat3, 1, [(btc, 100.0)])
+    ex3.push_bar(strat3, 2, [(btc, 101.0)])
+    entry_cid3 = ex3.open_cids()[0]
+    ex3.deliver_fill(strat3, entry_cid3, fraction=0.5)
+    ex3.push_bar(strat3, 3, [(btc, 102.0)])
+    assert strat3.lifecycle_fsms[0].ctx.state is LifecycleState.EXITING
+    assert strat3.naughty_diagnostics()["stop_hits"] == 1
+    assert _open_stops(ex3) == []
+
+    # 4. Dynamic SL + dynamic TP on the same bar: TP hit closes without submitting a throwaway SL
+    spec4 = (
+        Strategy("dyn_sl_and_dyn_tp")
+        .long(enter=close.crosses_above(100.5))
+        .size(qty=1.0)
+        .stop_loss(at=nt.when(close >= 104.0, 103.0).otherwise(math.nan), dynamic=True)
+        .take_profit(at=105.0, dynamic=True)
+    )
+    ex4, strat4 = _build_sim_strategy(spec4, insts)
+    ex4.push_bar(strat4, 1, [(btc, 100.0)])
+    ex4.push_bar(strat4, 2, [(btc, 101.0)])
+    ex4.fill_all(strat4)
+    ex4.push_bar(strat4, 3, [(btc, 106.0)])
+    assert strat4.lifecycle_fsms[0].ctx.state is LifecycleState.EXITING
+    assert strat4.naughty_diagnostics()["tp_hits"] == 1
+    assert strat4.naughty_diagnostics()["stop_hits"] == 0
+    assert not any(o.order_type is OrderType.STOP_MARKET for o in ex4.orders.values())
+
+    # 5. Breached SL close rejected -> recovery restores the prior restable stop (103), not 106
+    spec5 = (
+        Strategy("dyn_sl_breach_reject")
+        .long(enter=close.crosses_above(100.5))
+        .size(qty=1.0)
+        .stop_loss(
+            at=nt.when(close >= 105.0, 106.0).when(close >= 104.0, 103.0).otherwise(math.nan),
+            dynamic=True,
+        )
+    )
+    ex5, strat5 = _build_sim_strategy(spec5, insts)
+    ex5.push_bar(strat5, 1, [(btc, 100.0)])
+    ex5.push_bar(strat5, 2, [(btc, 101.0)])
+    ex5.fill_all(strat5)
+    ex5.push_bar(strat5, 3, [(btc, 104.5)])
+    old_sl_cid5 = strat5.lifecycle_fsms[0].ctx.sl_order_id
+    assert old_sl_cid5 is not None
+    assert _open_stops(ex5) == [pytest.approx(103.0)]
+    ex5.push_bar(strat5, 4, [(btc, 105.0)])
+    assert strat5.lifecycle_fsms[0].ctx.state is LifecycleState.EXITING
+    assert ex5.orders[old_sl_cid5].pending_cancel
+    ex5.deliver_terminal_nonfill(strat5, old_sl_cid5, kind="cancel")
+    exit_cid5 = strat5.lifecycle_fsms[0].ctx.exit_order_id
+    assert exit_cid5 is not None
+    ex5.deliver_terminal_nonfill(strat5, exit_cid5, kind="reject")
+    assert strat5.lifecycle_fsms[0].ctx.state is LifecycleState.OPEN_PROTECTED
+    assert _open_stops(ex5) == [pytest.approx(103.0)]
+
+    # 6. Tick quantization: tiny stop rounding to 0.0 is ignored; rounding to close triggers breach
+    spec6 = (
+        Strategy("dyn_sl_tick_quant")
+        .long(enter=close.crosses_above(100.5))
+        .size(qty=1.0)
+        .stop_loss(
+            at=nt.when(close >= 104.0, 103.996).when(close >= 102.0, 0.001).otherwise(math.nan),
+            dynamic=True,
+        )
+    )
+    ex6, strat6 = _build_sim_strategy(spec6, insts)
+    ex6.push_bar(strat6, 1, [(btc, 100.0)])
+    ex6.push_bar(strat6, 2, [(btc, 101.0)])
+    ex6.fill_all(strat6)
+    ex6.push_bar(strat6, 3, [(btc, 102.0)])  # 0.001 rounds to 0.00 -> safely ignored
+    assert strat6.lifecycle_fsms[0].ctx.state is LifecycleState.OPEN_PROTECTED
+    assert _open_stops(ex6) == []
+    ex6.push_bar(strat6, 4, [(btc, 104.0)])  # 103.996 rounds to 104.00 == close -> breach close
+    assert strat6.lifecycle_fsms[0].ctx.state is LifecycleState.EXITING
+    assert strat6.naughty_diagnostics()["stop_hits"] == 1
+    assert _open_stops(ex6) == []
