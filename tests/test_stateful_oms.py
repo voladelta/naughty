@@ -2113,3 +2113,57 @@ def test_mode_a_trailing_stop_pct_and_offset_runtime_e2e(
     _, res = _run_compiled(spec, {"BTCUSDT": btc}, _hourly_bars(btc, ohlc_rows))
     assert res["diagnostics"]["trail_hits"] == 1
     assert res["net_positions"]["BTCUSDT.BINANCE"] == 0.0
+
+
+def test_mode_a_dynamic_stop_loss_latches_across_restart_and_partial_expiry() -> None:
+    """The latched dynamic stop level survives restarts and partial-entry expiry re-protection."""
+    btc = make_linear_perp("BTCUSDT")
+    insts = {"BTCUSDT": btc}
+    lock = nt.when(close >= 104.0, 103.0).otherwise(math.nan)
+
+    def _open_stops(ex: _SimExchange) -> list[float | None]:
+        return [
+            ex.orders[c].trigger_price
+            for c in ex.open_cids()
+            if ex.orders[c].order_type is OrderType.STOP_MARKET
+        ]
+
+    # 1. Armed stop vanished offline -> re-rested at the latched 103 while the level is unset
+    spec = (
+        Strategy("dyn_sl_restart")
+        .long(enter=close.crosses_above(100.5))
+        .size(qty=1.0)
+        .stop_loss(at=lock, dynamic=True)
+    )
+    ex, strat = _build_sim_strategy(spec, insts)
+    ex.push_bar(strat, 1, [(btc, 100.0)])
+    ex.push_bar(strat, 2, [(btc, 101.0)])
+    ex.fill_all(strat)
+    assert _open_stops(ex) == []
+    ex.push_bar(strat, 3, [(btc, 105.0)])
+    assert _open_stops(ex) == [pytest.approx(103.0)]
+    blob = strat.on_save()
+    for rec in ex.orders.values():
+        rec.is_open = False
+    fresh = ex.reload(spec, insts, blob=blob)
+    assert fresh.lifecycle_fsms[0].ctx.sl_order_id is None
+    ex.push_bar(fresh, 4, [(btc, 103.5)])
+    assert _open_stops(ex) == [pytest.approx(103.0)]
+
+    # 2. Level arms on the expiry bar of a partial entry -> cancel re-protects at 103
+    spec2 = (
+        Strategy("dyn_sl_partial")
+        .long(enter=close.crosses_above(100.5), order=Order.limit(pct=0.001, expire="1b"))
+        .size(qty=4.0)
+        .stop_loss(at=lock, dynamic=True)
+    )
+    ex2, strat2 = _build_sim_strategy(spec2, insts)
+    ex2.push_bar(strat2, 1, [(btc, 100.0)])
+    ex2.push_bar(strat2, 2, [(btc, 101.0)])
+    entry_cid = ex2.open_cids()[0]
+    ex2.deliver_fill(strat2, entry_cid, fraction=0.5)
+    assert _open_stops(ex2) == []
+    ex2.push_bar(strat2, 3, [(btc, 105.0)])
+    assert ex2.orders[entry_cid].pending_cancel
+    ex2.deliver_terminal_nonfill(strat2, entry_cid, kind="cancel")
+    assert _open_stops(ex2) == [pytest.approx(103.0)]

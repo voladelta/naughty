@@ -575,6 +575,8 @@ class _ModeAExecutor:
                         idx, ts_event, precomp=precomp, is_live=is_live
                     )
             case LifecycleActionKind.CANCEL_EXPIRED_ENTRY:
+                # A partially filled position re-protects from the latched level on cancel.
+                self._latch_dynamic_stop(idx, lfsm.ctx, precomp)
                 self.safe_cancel_order(lfsm.ctx.entry_order_id)
                 self.safe_cancel_order(lfsm.ctx.oco_entry_order_id)
             case (
@@ -797,11 +799,7 @@ class _ModeAExecutor:
         risk = self._long_risk if is_long else self._short_risk
 
         # 1. Dynamic stop_loss(..., dynamic=True): adverse side first
-        if (
-            risk.sl_spec is not None
-            and risk.sl_spec.dynamic
-            and self._move_dynamic_stop(idx, ctx, risk.sl_spec, risk.sl_slot, close_px, precomp)
-        ):
+        if self._move_dynamic_stop(idx, ctx, close_px, precomp):
             self._diagnostics["stop_hits"] += 1
             self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
             return
@@ -934,24 +932,36 @@ class _ModeAExecutor:
                 self._diagnostics["tp_hits"] += 1
                 self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
 
+    def _latch_dynamic_stop(
+        self, idx: int, ctx: LifecycleContext, precomp: PrecomputedTapeState
+    ) -> float:
+        """Latch this bar's valid dynamic stop level (the last one persists); return its price."""
+        if ctx.side is None:
+            return _NAN
+        risk = self._long_risk if ctx.side is OrderSide.BUY else self._short_risk
+        if risk.sl_spec is None or not risk.sl_spec.dynamic:
+            return _NAN
+        kind = risk.sl_spec.rule.kind
+        raw = self._read_float(precomp, risk.sl_slot, idx)
+        if _isfinite(_resolve_stop_price_unrestricted(kind, raw, ctx.side, ctx.avg_entry_px)):
+            ctx.frozen_risk.sl_val = raw
+        return _resolve_stop_price_unrestricted(
+            kind, ctx.frozen_risk.sl_val, ctx.side, ctx.avg_entry_px
+        )
+
     def _move_dynamic_stop(
         self,
         idx: int,
         ctx: LifecycleContext,
-        sl_spec: StopLossSpec,
-        sl_slot: int | None,
         close_px: float,
         precomp: PrecomputedTapeState,
     ) -> bool:
-        """Rest/move the dynamic stop at this bar's level; ``True`` if close already breached it."""
-        assert ctx.side is not None
-        raw = self._read_float(precomp, sl_slot, idx)
-        sl_f = _resolve_stop_price_unrestricted(sl_spec.rule.kind, raw, ctx.side, ctx.avg_entry_px)
+        """Rest/move the dynamic stop at its latched level; ``True`` if close breached it."""
+        sl_f = self._latch_dynamic_stop(idx, ctx, precomp)
         if not _isfinite(sl_f):
             return False
         if (close_px <= sl_f) if ctx.side is OrderSide.BUY else (close_px >= sl_f):
             return True
-        ctx.frozen_risk.sl_val = raw
         meta = self._valuation.get_inst_meta(idx, self._host.cache)
         if meta is None:
             return False
