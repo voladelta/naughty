@@ -558,7 +558,20 @@ class WebhookSink:
                 try:
                     self._send_one(event, suppressed)
                 except Exception as exc:
-                    logger.warning("WebhookSink delivery failed for %s: %s", event.event, exc)
+                    status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                    if status_code is not None:
+                        logger.warning(
+                            "WebhookSink delivery failed for %s: HTTP %s (%s)",
+                            event.event,
+                            status_code,
+                            type(exc).__name__,
+                        )
+                    else:
+                        logger.warning(
+                            "WebhookSink delivery failed for %s: %s",
+                            event.event,
+                            type(exc).__name__,
+                        )
                 finally:
                     self._queue.task_done()
         finally:
