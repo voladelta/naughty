@@ -678,7 +678,7 @@ class _ModeBExecutor:
                     qty_obj=next_qty,
                     force_market=False,
                     cancel_old=False,
-                    discard_old_pending=True,
+                    discard_old_pending=not self._host.cache.is_order_open(cid),
                 )
             case _ExecTimerAction.CHASE_REPRICE:
                 self._request_cancel_and_replace(cid, task, force_market=False)
