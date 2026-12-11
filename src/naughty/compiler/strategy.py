@@ -517,6 +517,39 @@ class NaughtyStrategy(NautilusStrategy):
             return False
         return True
 
+    def _cancel_open_entry_orders(self, *, reason: str) -> None:
+        """Cancel working non-reduce-only entry orders while leaving reduce-only exits intact."""
+        if self._plan.mode is StrategyMode.MODE_A:
+            for idx, lfsm in enumerate(self._lifecycles):
+                lctx = lfsm.ctx
+                if lctx.state is LifecycleState.ENTRY_WORKING:
+                    self._mode_a.cancel_lifecycle_orders(lctx, track_canceling_entry_idx=idx)
+                else:
+                    if lctx.entry_order_id is not None:
+                        self._mode_a.cancel_order_if_open(lctx.entry_order_id)
+                        lctx.entry_order_id = None
+                    if lctx.oco_entry_order_id is not None:
+                        self._mode_a.cancel_order_if_open(lctx.oco_entry_order_id)
+                        lctx.oco_entry_order_id = None
+        elif self._rebalancer.ctx.phase is RebalancePhase.PHASE2_INCREASING:
+            self._mode_b._abort_active_rebalance()
+
+        try:
+            open_orders = self.cache.orders_open(strategy_id=self.id)
+        except Exception:
+            return
+        for order in open_orders:
+            if not bool(getattr(order, "is_reduce_only", False)):
+                try:
+                    self.cancel_order(order)
+                except Exception as exc:
+                    self._emit_risk_event(
+                        "risk_halt_cancel_warning",
+                        reason=reason,
+                        client_order_id=str(getattr(order, "client_order_id", "")),
+                        error=str(exc),
+                    )
+
     def _handle_risk_trip(self, trip: RiskTripRecord) -> None:
         self._diagnostics["risk_trips"] += 1
         rg = self._risk_guard
@@ -534,6 +567,8 @@ class NaughtyStrategy(NautilusStrategy):
         )
         if on_trip == RiskOnTrip.FLATTEN_AND_HALT:
             self.naughty_emergency_flatten(reason=f"risk_trip:{trip.reason}")
+        else:
+            self._cancel_open_entry_orders(reason=f"risk_trip:{trip.reason}")
         if rg is not None and rg.limits.stop_on_trip and self._stop_callback is not None:
             self._stop_callback()
 
