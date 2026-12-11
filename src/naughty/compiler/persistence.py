@@ -328,7 +328,11 @@ def load_strategy_state(
 
     # --- 1. Strict header & plan compatibility validation (before ANY mutation) ---
     raw_ver = payload.get("version")
-    if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != STRATEGY_STATE_VERSION:
+    if (
+        isinstance(raw_ver, bool)
+        or not isinstance(raw_ver, int)
+        or raw_ver != STRATEGY_STATE_VERSION
+    ):
         raise CheckpointCompatibilityError(
             f"Unsupported strategy checkpoint version {raw_ver!r}; "
             f"expected {STRATEGY_STATE_VERSION}."

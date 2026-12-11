@@ -505,8 +505,10 @@ class _LiveAuxBridgeActor(DataActor):
             self._logger.log(event, **fields)
 
     def _current_open_quantities(self) -> dict[str, float] | None:
-        """Read current strategy-owned open positions from cache; return ``None`` on cache failure."""
-        strat_id = getattr(self._compiled, "strategy_id", None) if self._compiled is not None else None
+        """Read current strategy-owned open positions from cache; return ``None`` on failure."""
+        strat_id = (
+            getattr(self._compiled, "strategy_id", None) if self._compiled is not None else None
+        )
         try:
             if strat_id is not None:
                 try:
@@ -527,7 +529,7 @@ class _LiveAuxBridgeActor(DataActor):
         }
 
     def _audit_startup_account_state(self, ts_event: int) -> None:
-        """Eagerly seed initial capital in live mode and warn on foreign shared-account positions."""
+        """Eagerly seed live initial capital and warn on foreign shared-account positions."""
         compiled = self._compiled
         if compiled is None:
             return

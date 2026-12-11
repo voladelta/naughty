@@ -14,6 +14,7 @@ lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
 lazy from naughty.adapters._http import atomic_write_json as _atomic_write_json
+lazy from naughty.compiler.persistence import CheckpointCompatibilityError
 lazy from naughty.funding import FundingLedgerFSM
 
 if sys.platform == "win32":  # pragma: no cover - Windows fallback
@@ -185,9 +186,7 @@ def load_strategy_state(
     expected_timeframe: str | None = None,
     expected_plan_hash: str | None = None,
 ) -> tuple[dict[str, bytes] | None, FundingLedgerFSM | None]:
-    """Load and validate ``(strategy_state_bytes, FundingLedgerFSM)`` from ``strategy_state.json``."""
-    from naughty.compiler.persistence import CheckpointCompatibilityError
-
+    """Load and validate ``(strategy_state_bytes, FundingLedgerFSM)`` from checkpoint JSON."""
     if not path.is_file():
         return None, None
     try:

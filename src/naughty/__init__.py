@@ -15,6 +15,7 @@ lazy from naughty.adapters import (
     TradFi,
     YahooTradFi,
 )
+lazy from naughty.compiler import CheckpointCompatibilityError, RiskLimits
 lazy from naughty.expr import (
     CompilationError,
     Expr,
@@ -144,6 +145,7 @@ __all__ = [
     "Binance",
     "BinanceVision",
     "CausalBarRollup",
+    "CheckpointCompatibilityError",
     "Choice",
     "CompilationError",
     "CompositePortfolioModel",
@@ -164,6 +166,7 @@ __all__ = [
     "PortfolioModel",
     "PriceRule",
     "Range",
+    "RiskLimits",
     "SleeveSpec",
     "Strategy",
     "StrategyPlan",

@@ -465,7 +465,7 @@ class NaughtyStrategy(NautilusStrategy):
                 log.warning("risk_callback failed for %s: %s", event, exc)
 
     def naughty_can_open_positions(self) -> bool:
-        """Return ``True`` when neither emergency flatten nor a tripped risk breaker blocks entry."""
+        """Return ``True`` when neither flatten nor a tripped risk breaker blocks entry."""
         if self._flatten_halted:
             return False
         return self._risk_guard is None or not self._risk_guard.is_tripped
@@ -560,7 +560,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._valuation.set_strategy_funding_pnl(cumulative_funding)
 
     def naughty_emergency_flatten(self, reason: str = "emergency_flatten") -> dict[str, Any]:
-        """Cancel all open strategy orders and submit ``reduce_only`` market closes for all positions."""
+        """Cancel open strategy orders and submit ``reduce_only`` market closes for positions."""
         self._flatten_halted = True
         self._diagnostics["emergency_flattens"] += 1
         canceled_symbols: list[str] = []
@@ -1281,7 +1281,7 @@ class NaughtyStrategy(NautilusStrategy):
             if self._flatten_request_checker is not None
             else None
         )
-        if self._cfg.flatten_on_stop or req is not None:
+        if (self._cfg.flatten_on_stop and not self._flatten_halted) or req is not None:
             reason = (
                 str(req.get("reason", "flatten_request"))
                 if isinstance(req, Mapping)
