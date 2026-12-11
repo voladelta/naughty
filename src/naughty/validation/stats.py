@@ -1277,7 +1277,7 @@ def parameter_plateau(
     best_params = dict(param_rows[best_idx])
     best_val = score_vals[best_idx]
 
-    keys = sorted({k for row in param_rows for k in row})
+    keys = sorted({*row for row in param_rows})
     axis_maps: dict[str, dict[tuple[bool, object], int]] = {}
     for k in keys:
         uniq = sorted(
