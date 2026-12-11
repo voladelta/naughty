@@ -1817,7 +1817,11 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
         else None
     )
     raw_watchdog = args.watchdog_secs
-    if isinstance(raw_watchdog, bool) or not math.isfinite(float(raw_watchdog)) or float(raw_watchdog) < 0.0:
+    if (
+        isinstance(raw_watchdog, bool)
+        or not math.isfinite(float(raw_watchdog))
+        or float(raw_watchdog) < 0.0
+    ):
         raise CliError(
             f"--watchdog-secs must be a non-negative finite number, got {raw_watchdog!r}.",
             exit_code=2,
@@ -1825,7 +1829,11 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
     watchdog_sec: float | None = float(raw_watchdog) if float(raw_watchdog) > 0.0 else None
 
     raw_events_mb = args.events_max_mb
-    if isinstance(raw_events_mb, bool) or not math.isfinite(float(raw_events_mb)) or float(raw_events_mb) < 0.0:
+    if (
+        isinstance(raw_events_mb, bool)
+        or not math.isfinite(float(raw_events_mb))
+        or float(raw_events_mb) < 0.0
+    ):
         raise CliError(
             f"--events-max-mb must be a non-negative finite number, got {raw_events_mb!r}.",
             exit_code=2,
@@ -1935,7 +1943,9 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
                 if equity_snapshot_interval_secs != DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS
                 else None
             ),
-            events_max_mb=float(raw_events_mb) if float(raw_events_mb) != default_events_mb else None,
+            events_max_mb=(
+                float(raw_events_mb) if float(raw_events_mb) != default_events_mb else None
+            ),
             events_backups=(
                 events_backup_count if events_backup_count != DEFAULT_EVENTS_BACKUP_COUNT else None
             ),

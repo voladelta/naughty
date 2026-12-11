@@ -1136,6 +1136,7 @@ def follow_events_log(
     since_ns: int | None = None,
     poll_interval: float = 0.2,
     stop_event: threading.Event | None = None,
+    include_rotated: bool = True,
 ) -> int:
     """Emit trailing lines from ``events.jsonl`` and follow newly appended lines until stopped."""
     if lines < 0:
@@ -1143,10 +1144,24 @@ def follow_events_log(
     if not events_path.is_file():
         raise FileNotFoundError(f"Events log file not found: {events_path}")
     allowed_events = frozenset(events) if events else None
-    initial_lines, offset, file_id = _read_new_complete_lines(events_path, 0, None)
     window: collections.deque[tuple[str, dict[str, Any] | None]] = collections.deque(
         maxlen=lines if lines > 0 else None
     )
+    if include_rotated:
+        for rot_path in _iter_events_log_paths(events_path, include_rotated=True)[:-1]:
+            try:
+                fh = rot_path.open("r", encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                continue
+            with fh:
+                for line in fh:
+                    raw = line.rstrip("\r\n")
+                    if not raw:
+                        continue
+                    parsed = _parse_event_json_line(raw)
+                    if _event_record_matches(parsed, events=allowed_events, since_ns=since_ns):
+                        window.append((raw, parsed))
+    initial_lines, offset, file_id = _read_new_complete_lines(events_path, 0, None)
     for raw in initial_lines:
         parsed = _parse_event_json_line(raw)
         if _event_record_matches(parsed, events=allowed_events, since_ns=since_ns):

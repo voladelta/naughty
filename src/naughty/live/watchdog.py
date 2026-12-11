@@ -121,8 +121,6 @@ def resolve_stale_feed_timeout_secs(
 
 def resolve_equity_snapshot_interval_secs(
     interval: EquitySnapshotIntervalInput,
-    *,
-    default_secs: float = 60.0,
 ) -> float | None:
     """Resolve ``equity_snapshot_interval_secs`` into positive seconds or ``None`` (every bar).
 
@@ -130,7 +128,6 @@ def resolve_equity_snapshot_interval_secs(
       bar-flush equity snapshots to at most once per interval.
     - ``None`` / ``0`` / ``"off"``: disable throttling (record on every bar flush).
     """
-    del default_secs  # Reserved for caller documentation; callers pass explicit default.
     if interval is None:
         return None
     return _parse_positive_duration_secs(
@@ -153,7 +150,12 @@ def _normalize_notify_socket(raw: str | None) -> str | None:
     return None
 
 
-def _parse_watchdog_usec(raw_usec: str | None, raw_pid: str | None, *, current_pid: int) -> int | None:
+def _parse_watchdog_usec(
+    raw_usec: str | None,
+    raw_pid: str | None,
+    *,
+    current_pid: int,
+) -> int | None:
     if not raw_usec:
         return None
     try:

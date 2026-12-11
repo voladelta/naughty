@@ -607,7 +607,9 @@ def _run_node(
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
     stale_stream_recovery: bool | None = None,
     stale_feed_timeout: StaleFeedTimeoutInput = "auto",
-    equity_snapshot_interval_secs: EquitySnapshotIntervalInput = DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    equity_snapshot_interval_secs: EquitySnapshotIntervalInput = (
+        DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS
+    ),
     equity_raw_retention_secs: float | None = float(DEFAULT_EQUITY_RAW_RETENTION_SECS),
     equity_downsample_bucket_secs: float = float(DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS),
     events_max_bytes: int | None = DEFAULT_EVENTS_MAX_BYTES,
@@ -1041,7 +1043,7 @@ def _run_node(
             watcher_done.set()
             if stop_watcher is not None and stop_watcher.is_alive():
                 stop_watcher.join(timeout=1.0)
-            bridge.shutdown(reason="shutdown")
+            bridge.shutdown(reason="stale_feed" if bridge.stale_feed_tripped else "shutdown")
             if ledger is not None:
                 try:
                     ledger.record_session_stop(stopped_at_ns=time.time_ns())
@@ -1131,7 +1133,9 @@ def paper(
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
     stale_stream_recovery: bool | None = None,
     stale_feed_timeout: StaleFeedTimeoutInput = "auto",
-    equity_snapshot_interval_secs: EquitySnapshotIntervalInput = DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    equity_snapshot_interval_secs: EquitySnapshotIntervalInput = (
+        DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS
+    ),
     equity_raw_retention_secs: float | None = float(DEFAULT_EQUITY_RAW_RETENTION_SECS),
     equity_downsample_bucket_secs: float = float(DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS),
     events_max_bytes: int | None = DEFAULT_EVENTS_MAX_BYTES,
@@ -1263,7 +1267,9 @@ def live(
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
     stale_stream_recovery: bool | None = None,
     stale_feed_timeout: StaleFeedTimeoutInput = "auto",
-    equity_snapshot_interval_secs: EquitySnapshotIntervalInput = DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    equity_snapshot_interval_secs: EquitySnapshotIntervalInput = (
+        DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS
+    ),
     equity_raw_retention_secs: float | None = float(DEFAULT_EQUITY_RAW_RETENTION_SECS),
     equity_downsample_bucket_secs: float = float(DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS),
     events_max_bytes: int | None = DEFAULT_EVENTS_MAX_BYTES,

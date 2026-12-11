@@ -990,14 +990,16 @@ class LiveLedger:
             deleted = 0
             if max_age is not None:
                 age_cutoff = anchor_ns - max_age
-                cur = self._conn.execute(
+                before = self._conn.total_changes
+                self._conn.execute(
                     "DELETE FROM equity_snapshots WHERE ts_event < ?",
                     (age_cutoff,),
                 )
-                deleted += max(0, int(cur.rowcount))
+                deleted += self._conn.total_changes - before
 
             cutoff_ns = anchor_ns - raw_ret
-            cur = self._conn.execute(
+            before = self._conn.total_changes
+            self._conn.execute(
                 """
                 WITH older AS (
                     SELECT ts_event, equity, (ts_event / ?) AS bucket_id
@@ -1032,7 +1034,7 @@ class LiveLedger:
                 """,
                 (bucket, cutoff_ns, cutoff_ns),
             )
-            deleted += max(0, int(cur.rowcount))
+            deleted += self._conn.total_changes - before
             if deleted > 0:
                 self._conn.commit()
                 if wal_checkpoint:

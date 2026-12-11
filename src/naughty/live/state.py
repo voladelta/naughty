@@ -170,7 +170,9 @@ class _JsonlEventLogger:
     ) -> None:
         if max_bytes is not None:
             if isinstance(max_bytes, bool) or int(max_bytes) < 0:
-                raise ValueError(f"max_bytes must be a non-negative integer or None, got {max_bytes!r}.")
+                raise ValueError(
+                    f"max_bytes must be a non-negative integer or None, got {max_bytes!r}."
+                )
             eff_max = int(max_bytes) or None
         else:
             eff_max = None

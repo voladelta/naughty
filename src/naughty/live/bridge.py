@@ -1566,7 +1566,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._checkpoint_state(reason=reason)
 
     def on_stop(self) -> None:
-        self.shutdown(reason="session_stop")
+        self.shutdown(reason="stale_feed" if self.stale_feed_tripped else "session_stop")
         ledger = self._funding_ledger
         self._logger.log(
             "session_stop",
