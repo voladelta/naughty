@@ -521,6 +521,38 @@ class NaughtyStrategy(NautilusStrategy):
             "order_context": str(order_context),
         }
 
+    def submit_order(self, order: Any, *args: Any, **kwargs: Any) -> None:
+        """Auto-record submission-time TCA metadata for every live/paper order."""
+        if self._observer is not None:
+            cid = getattr(order, "client_order_id", None)
+            if cid is not None and cid not in self._order_tca:
+                reduce_only = bool(getattr(order, "is_reduce_only", False))
+                trigger_px = getattr(order, "trigger_price", None)
+                if trigger_px is not None:
+                    ctx = "stop"
+                elif reduce_only:
+                    ctx = "exit"
+                else:
+                    ctx = "entry"
+                decision_px: float | None = None
+                if trigger_px is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        decision_px = float(trigger_px)
+                if decision_px is None:
+                    iid = getattr(order, "instrument_id", None)
+                    idx = self._inst_id_to_tradable_idx.get(iid) if iid is not None else None
+                    if idx is not None:
+                        decision_px = self._valuation.latest_mark_price(
+                            idx, tape=self._tape, precomp=self._precomp, cache=self.cache
+                        )
+                self.naughty_track_order_tca(
+                    cid,
+                    decision_px=decision_px,
+                    reduce_only=reduce_only,
+                    order_context=ctx,
+                )
+        super().submit_order(order, *args, **kwargs)
+
     def naughty_pop_order_tca(self, cid: ClientOrderId) -> dict[str, Any] | None:
         """Read submission-time TCA metadata for ``cid`` (retained across partial fills)."""
         return self._order_tca.get(cid)
