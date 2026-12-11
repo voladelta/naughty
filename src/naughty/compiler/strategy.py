@@ -117,11 +117,13 @@ class StrategyLifecycleObserver(Protocol):
     def on_position_closed(self, event: PositionClosed, *, strategy: NaughtyStrategy) -> None: ...
 
 
-class _FlattenPhase(StrEnum):
-    """Explicit emergency-flatten lifecycle phase of ``NaughtyStrategy``."""
+class _RunPhase(StrEnum):
+    """Explicit execution, halt, and emergency-flatten FSM state of ``NaughtyStrategy``."""
 
     ACTIVE = "active"
+    HALTED = "halted"
     FLATTENED = "flattened"
+    FLATTENED_HALTED = "flattened_halted"
     STOPPED_FLATTENED = "stopped_flattened"
 
 
@@ -327,8 +329,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._risk_guard: RiskGuard | None = (
             RiskGuard(config.risk_limits) if config.risk_limits is not None else None
         )
-        self._flatten_phase: _FlattenPhase = _FlattenPhase.ACTIVE
-        self._halted: bool = False
+        self._run_phase: _RunPhase = _RunPhase.ACTIVE
         self._halt_reason: str | None = None
         self._order_tca: dict[ClientOrderId, dict[str, Any]] = {}
         self._risk_callback: Callable[[str, dict[str, Any]], None] | None = None
@@ -463,7 +464,7 @@ class NaughtyStrategy(NautilusStrategy):
     @property
     def flattened_on_stop(self) -> bool:
         """Return ``True`` if ``on_stop()`` executed an emergency flatten."""
-        return self._flatten_phase is _FlattenPhase.STOPPED_FLATTENED
+        return self._run_phase is _RunPhase.STOPPED_FLATTENED
 
     def naughty_set_risk_callback(
         self, callback: Callable[[str, dict[str, Any]], None] | None
@@ -484,7 +485,7 @@ class NaughtyStrategy(NautilusStrategy):
     @property
     def is_halted(self) -> bool:
         """Return ``True`` when manually/disconnect halted (reduce-only mode)."""
-        return self._halted
+        return self._run_phase in (_RunPhase.HALTED, _RunPhase.FLATTENED_HALTED)
 
     @property
     def halt_reason(self) -> str | None:
@@ -563,8 +564,11 @@ class NaughtyStrategy(NautilusStrategy):
 
     def naughty_halt(self, reason: str = "manual_halt") -> dict[str, Any]:
         """Enter reduce-only halt mode: cancel open entry orders, keep stops/exits active."""
-        self._halted = True
         self._halt_reason = str(reason)
+        if self._run_phase is _RunPhase.FLATTENED:
+            self._run_phase = _RunPhase.FLATTENED_HALTED
+        elif self._run_phase is not _RunPhase.STOPPED_FLATTENED:
+            self._run_phase = _RunPhase.HALTED
         self._cancel_open_entry_orders(reason=self._halt_reason)
         summary = {"halted": True, "reason": self._halt_reason}
         self._emit_risk_event("run_halted", **summary)
@@ -572,12 +576,14 @@ class NaughtyStrategy(NautilusStrategy):
 
     def naughty_resume(self, reason: str = "manual_resume") -> bool:
         """Clear manual/disconnect halt state so new entries may resume."""
-        was_halted = self._halted or self._flatten_phase is _FlattenPhase.FLATTENED
-        self._halted = False
+        was_halted = self._run_phase in (
+            _RunPhase.HALTED,
+            _RunPhase.FLATTENED,
+            _RunPhase.FLATTENED_HALTED,
+        )
         self._halt_reason = None
-        if self._flatten_phase is _FlattenPhase.FLATTENED:
-            self._flatten_phase = _FlattenPhase.ACTIVE
         if was_halted:
+            self._run_phase = _RunPhase.ACTIVE
             self._emit_risk_event("run_resumed", reason=str(reason))
         return was_halted
 
@@ -600,7 +606,7 @@ class NaughtyStrategy(NautilusStrategy):
 
     def naughty_can_open_positions(self) -> bool:
         """Return ``True`` when neither halt, flatten, nor a tripped risk breaker blocks entry."""
-        if self._halted or self._flatten_phase is not _FlattenPhase.ACTIVE:
+        if self._run_phase is not _RunPhase.ACTIVE:
             return False
         return self._risk_guard is None or not self._risk_guard.is_tripped
 
@@ -621,9 +627,9 @@ class NaughtyStrategy(NautilusStrategy):
         if is_reduce_only:
             return True
         block_reason: str | None = None
-        if self._halted:
+        if self.is_halted:
             block_reason = f"halted:{self._halt_reason or 'manual'}"
-        elif self._flatten_phase is not _FlattenPhase.ACTIVE:
+        elif self._run_phase is not _RunPhase.ACTIVE:
             block_reason = "flatten_halted"
         elif self._risk_guard is not None:
             block_reason = self._risk_guard.check_new_order(
@@ -791,9 +797,12 @@ class NaughtyStrategy(NautilusStrategy):
         self, reason: str = "emergency_flatten", *, from_stop: bool = False
     ) -> dict[str, Any]:
         """Cancel open strategy orders and submit ``reduce_only`` market closes for positions."""
-        self._flatten_phase = (
-            _FlattenPhase.STOPPED_FLATTENED if from_stop else _FlattenPhase.FLATTENED
-        )
+        if from_stop:
+            self._run_phase = _RunPhase.STOPPED_FLATTENED
+        elif self.is_halted:
+            self._run_phase = _RunPhase.FLATTENED_HALTED
+        else:
+            self._run_phase = _RunPhase.FLATTENED
         self._diagnostics["emergency_flattens"] += 1
         canceled_symbols: list[str] = []
         submitted_closes: list[dict[str, Any]] = []
@@ -1376,7 +1385,7 @@ class NaughtyStrategy(NautilusStrategy):
         if (
             allow_orders
             and self._risk_guard is None
-            and self._flatten_phase is _FlattenPhase.ACTIVE
+            and self._run_phase is _RunPhase.ACTIVE
             and precomp.active
             and self._plan.mode is StrategyMode.MODE_A
             and len(self._lifecycles) == 1
@@ -1575,7 +1584,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._mode_b.cancel_all_timers()
         req = self._flatten_request_checker() if self._flatten_request_checker is not None else None
         if (
-            self._cfg.flatten_on_stop and self._flatten_phase is _FlattenPhase.ACTIVE
+            self._cfg.flatten_on_stop and self._run_phase in (_RunPhase.ACTIVE, _RunPhase.HALTED)
         ) or req is not None:
             reason = (
                 str(req.get("reason", "flatten_request"))
@@ -1595,8 +1604,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._rebalancer.reset()
         if self._risk_guard is not None:
             self._risk_guard.reset()
-        self._flatten_phase = _FlattenPhase.ACTIVE
-        self._halted = False
+        self._run_phase = _RunPhase.ACTIVE
         self._halt_reason = None
         self._order_tca.clear()
         self._pos_realized_pnl_seen.clear()
@@ -1640,7 +1648,7 @@ class NaughtyStrategy(NautilusStrategy):
             risk_guard=self._risk_guard,
             valuation=self._valuation,
             spec=self._spec,
-            halted=self._halted,
+            halted=self.is_halted,
             halt_reason=self._halt_reason,
         )
 
@@ -1664,8 +1672,8 @@ class NaughtyStrategy(NautilusStrategy):
             return
         self._loaded_last_flushed_ts = last_ts
         self._mode_b.next_flatten_ns = mb_flat_ns
-        self._halted = halted
-        self._halt_reason = halt_reason
+        self._run_phase = _RunPhase.HALTED if halted else _RunPhase.ACTIVE
+        self._halt_reason = halt_reason if halted else None
         self._precomp.disable()
         self._valuation.invalidate_equity()
         self._loaded_from_state = True

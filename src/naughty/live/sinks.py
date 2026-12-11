@@ -317,13 +317,20 @@ def _build_webhook_payload(
     return {**event.to_dict(), "suppressed": suppressed}
 
 
+class _SinkState(StrEnum):
+    """Explicit lifecycle FSM state of ``WebhookSink``."""
+
+    RUNNING = "running"
+    DRAINING = "draining"
+    CLOSED = "closed"
+
+
 class WebhookSink:
     """Non-blocking background webhook alerter with per-``(event, symbol)`` cooldown coalescing."""
 
     __slots__ = (
         "_chat_id",
         "_client",
-        "_closed",
         "_cooldown_lock",
         "_cooldown_secs",
         "_cooldown_state",
@@ -336,6 +343,7 @@ class WebhookSink:
         "_queue",
         "_sender",
         "_sent_count",
+        "_state",
         "_thread",
         "_timeout_secs",
         "_url",
@@ -381,7 +389,7 @@ class WebhookSink:
         self._queue: queue.Queue[_QueueItem] = queue.Queue(maxsize=max_queue)
         self._cooldown_lock = threading.Lock()
         self._cooldown_state: dict[tuple[str, str | None], list[Any]] = {}
-        self._closed: bool = False
+        self._state: _SinkState = _SinkState.RUNNING
         self._sent_count = 0
         self._dropped_count = 0
         self._client: Any = None
@@ -405,7 +413,7 @@ class WebhookSink:
 
     @property
     def closed(self) -> bool:
-        return self._closed
+        return self._state is not _SinkState.RUNNING
 
     def emit(self, event: LiveEvent) -> None:
         """Enqueue an alert in O(1) without blocking the caller."""
@@ -415,7 +423,7 @@ class WebhookSink:
         key = (event.event, event.symbol)
         suppressed = 0
         with self._cooldown_lock:
-            if self._closed:
+            if self._state is not _SinkState.RUNNING:
                 return
             entry = self._cooldown_state.get(key)
             if (
@@ -484,9 +492,9 @@ class WebhookSink:
         """Flush trailing coalesced summaries and drain pending alerts within a bounded timeout."""
         trailing: list[tuple[LiveEvent, int]] = []
         with self._cooldown_lock:
-            if self._closed:
+            if self._state is not _SinkState.RUNNING:
                 return
-            self._closed = True
+            self._state = _SinkState.DRAINING
             for entry in self._cooldown_state.values():
                 if entry[1] > 0 and entry[2] is not None:
                     trailing.append((entry[2], int(entry[1])))
@@ -499,6 +507,8 @@ class WebhookSink:
             self._thread.join(
                 timeout=self._drain_timeout_secs if timeout is None else float(timeout)
             )
+        with self._cooldown_lock:
+            self._state = _SinkState.CLOSED
 
     def __enter__(self) -> Self:
         return self

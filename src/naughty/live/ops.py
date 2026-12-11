@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -390,6 +391,14 @@ class _FleetWatcher:
         self._thread = None
 
 
+class _ServerState(StrEnum):
+    """Explicit lifecycle FSM state of ``OpsServer``."""
+
+    STOPPED = "stopped"
+    RUNNING = "running"
+    STOPPING = "stopping"
+
+
 class OpsServer:
     """Thread-safe HTTP operations daemon for a fleet of naughty live/paper runs."""
 
@@ -398,6 +407,7 @@ class OpsServer:
         self._runs_dir = (config.runs_dir or default_runs_root()).resolve()
         self._watcher = _FleetWatcher(config)
         self._started_mono: float = time.monotonic()
+        self._state: _ServerState = _ServerState.STOPPED
         self._httpd: ThreadingHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -850,9 +860,11 @@ class OpsServer:
     def start(self) -> tuple[str, int]:
         """Start HTTP server and watcher in daemon threads; return ``(host, port)``."""
         with self._lock:
-            if self._httpd is not None:
+            if self._state is _ServerState.RUNNING:
                 assert self.server_address is not None
                 return self.server_address
+            if self._state is _ServerState.STOPPING:
+                raise RuntimeError("OpsServer cannot start while stopping.")
             self._started_mono = time.monotonic()
             self._watcher.start()
             httpd = _BoundedOpsHTTPServer(
@@ -866,6 +878,7 @@ class OpsServer:
                 name=f"naughty-ops-http-{httpd.server_address[1]}",
                 daemon=True,
             )
+            self._state = _ServerState.RUNNING
             self._server_thread.start()
             return (str(httpd.server_address[0]), int(httpd.server_address[1]))
 
@@ -886,20 +899,27 @@ class OpsServer:
     def stop(self) -> None:
         """Stop the HTTP server, background watcher, and flush any attached event sink."""
         with self._lock:
+            if self._state is not _ServerState.RUNNING:
+                return
+            self._state = _ServerState.STOPPING
             httpd, thread = self._httpd, self._server_thread
             self._httpd = None
             self._server_thread = None
-        if httpd is not None:
-            with contextlib.suppress(Exception):
-                httpd.shutdown()
-            with contextlib.suppress(Exception):
-                httpd.server_close()
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
-        self._watcher.stop()
-        if self._cfg.event_sink is not None:
-            with contextlib.suppress(Exception):
-                self._cfg.event_sink.close()
+        try:
+            if httpd is not None:
+                with contextlib.suppress(Exception):
+                    httpd.shutdown()
+                with contextlib.suppress(Exception):
+                    httpd.server_close()
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2.0)
+            self._watcher.stop()
+            if self._cfg.event_sink is not None:
+                with contextlib.suppress(Exception):
+                    self._cfg.event_sink.close()
+        finally:
+            with self._lock:
+                self._state = _ServerState.STOPPED
 
     def __enter__(self) -> Self:
         self.start()

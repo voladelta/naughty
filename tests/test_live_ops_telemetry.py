@@ -20,6 +20,7 @@ from naughty.cli import main as cli_main
 from naughty.compiler import compile_strategy
 from naughty.compiler.persistence import compute_plan_fingerprint
 from naughty.compiler.rebalancer import RebalancePhase
+from naughty.compiler.strategy import _RunPhase
 from naughty.funding import FundingSettlementRecord
 from naughty.live.feed import TradeGwSignalFeed
 from naughty.live.ledger import (
@@ -633,7 +634,7 @@ def test_strategy_checkpoint_roundtrips_halted_state() -> None:
     compiled = compile_strategy(
         strat, instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}, timeframe="1h"
     )
-    compiled._halted = True
+    compiled._run_phase = _RunPhase.HALTED
     compiled._halt_reason = "stale_feed_disconnect"
     assert compiled.is_halted is True
     assert compiled.naughty_can_open_positions() is False
@@ -647,6 +648,9 @@ def test_strategy_checkpoint_roundtrips_halted_state() -> None:
     assert compiled2.is_halted is True
     assert compiled2.halt_reason == "stale_feed_disconnect"
     assert compiled2.naughty_can_open_positions() is False
+    assert compiled2.naughty_resume("operator_clear") is True
+    assert compiled2.is_halted is False
+    assert compiled2.naughty_can_open_positions() is True
 
 
 # ---------------------------------------------------------------------------
