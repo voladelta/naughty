@@ -61,8 +61,10 @@ lazy from naughty.live.ledger import (
 lazy from naughty.live.sinks import EventBus
 lazy from naughty.live.state import (
     _JsonlEventLogger,
-    consume_halt_request,
-    consume_resume_request,
+    clear_halt_request,
+    clear_resume_request,
+    peek_halt_request,
+    peek_resume_request,
     save_strategy_state,
 )
 lazy from naughty.live.watchdog import LivenessMonitor, SystemdNotifier, require_finite_secs
@@ -1446,21 +1448,43 @@ class _LiveAuxBridgeActor(DataActor):
         return False
 
     def poll_control_files(self) -> None:
-        """Consume ``.halt_request`` / ``.resume_request`` control files if present."""
+        """Apply ``.halt_request`` / ``.resume_request`` in chronological order, checkpointing first."""
         if self._state_root is None or self._compiled is None:
             return
-        if (halt_req := consume_halt_request(self._state_root)) is not None:
+        halt_req = peek_halt_request(self._state_root)
+        resume_req = peek_resume_request(self._state_root)
+        if halt_req is None and resume_req is None:
+            return
+
+        # Decide which action is newer; on tie or missing timestamp, halt wins for safety.
+        apply_halt = False
+        if halt_req is not None and resume_req is not None:
+            halt_ts = str(halt_req.get("requested_at_utc") or "")
+            resume_ts = str(resume_req.get("requested_at_utc") or "")
+            apply_halt = halt_ts >= resume_ts
+        elif halt_req is not None:
+            apply_halt = True
+
+        if apply_halt:
+            assert halt_req is not None
             reason = str(halt_req.get("reason") or "remote_halt")
             halt_fn = getattr(self._compiled, "naughty_halt", None)
             if callable(halt_fn):
                 halt_fn(reason=reason)
                 self._checkpoint_state(reason="remote_halt")
-        if (resume_req := consume_resume_request(self._state_root)) is not None:
+        else:
+            assert resume_req is not None
             reason = str(resume_req.get("reason") or "remote_resume")
             resume_fn = getattr(self._compiled, "naughty_resume", None)
             if callable(resume_fn):
                 resume_fn(reason=reason)
                 self._checkpoint_state(reason="remote_resume")
+
+        # Unlink only after state has been durably checkpointed.
+        if halt_req is not None:
+            clear_halt_request(self._state_root)
+        if resume_req is not None:
+            clear_resume_request(self._state_root)
 
     def _on_control_file_timer(self, _event: Any) -> None:
         self.poll_control_files()

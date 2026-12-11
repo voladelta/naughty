@@ -126,7 +126,7 @@ def _write_control_request(state_dir: str | Path, filename: str, *, reason: str)
     return req_path
 
 
-def _consume_control_request(
+def _peek_control_request(
     state_dir: str | Path, filename: str, *, default_reason: str
 ) -> dict[str, Any] | None:
     req_path = Path(state_dir) / filename
@@ -139,8 +139,21 @@ def _consume_control_request(
         )
     except OSError, json.JSONDecodeError:
         payload = {"reason": default_reason}
+    return payload
+
+
+def _clear_control_request(state_dir: str | Path, filename: str) -> None:
     with contextlib.suppress(OSError):
-        req_path.unlink()
+        (Path(state_dir) / filename).unlink()
+
+
+def _consume_control_request(
+    state_dir: str | Path, filename: str, *, default_reason: str
+) -> dict[str, Any] | None:
+    payload = _peek_control_request(state_dir, filename, default_reason=default_reason)
+    if payload is None:
+        return None
+    _clear_control_request(state_dir, filename)
     return payload
 
 
@@ -164,6 +177,16 @@ def write_halt_request(state_dir: str | Path, *, reason: str = "cli_halt") -> Pa
     return _write_control_request(state_dir, HALT_REQUEST_FILENAME, reason=reason)
 
 
+def peek_halt_request(state_dir: str | Path) -> dict[str, Any] | None:
+    """Read ``<state_dir>/.halt_request`` without removing it."""
+    return _peek_control_request(state_dir, HALT_REQUEST_FILENAME, default_reason="halt")
+
+
+def clear_halt_request(state_dir: str | Path) -> None:
+    """Remove ``<state_dir>/.halt_request`` if present."""
+    _clear_control_request(state_dir, HALT_REQUEST_FILENAME)
+
+
 def consume_halt_request(state_dir: str | Path) -> dict[str, Any] | None:
     """Atomically read and remove ``<state_dir>/.halt_request`` if present."""
     return _consume_control_request(state_dir, HALT_REQUEST_FILENAME, default_reason="halt")
@@ -172,6 +195,16 @@ def consume_halt_request(state_dir: str | Path) -> dict[str, Any] | None:
 def write_resume_request(state_dir: str | Path, *, reason: str = "cli_resume") -> Path:
     """Atomically write ``<state_dir>/.resume_request`` signaling a halted node to resume."""
     return _write_control_request(state_dir, RESUME_REQUEST_FILENAME, reason=reason)
+
+
+def peek_resume_request(state_dir: str | Path) -> dict[str, Any] | None:
+    """Read ``<state_dir>/.resume_request`` without removing it."""
+    return _peek_control_request(state_dir, RESUME_REQUEST_FILENAME, default_reason="resume")
+
+
+def clear_resume_request(state_dir: str | Path) -> None:
+    """Remove ``<state_dir>/.resume_request`` if present."""
+    _clear_control_request(state_dir, RESUME_REQUEST_FILENAME)
 
 
 def consume_resume_request(state_dir: str | Path) -> dict[str, Any] | None:
