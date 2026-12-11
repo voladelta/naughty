@@ -691,6 +691,11 @@ def _run_node(
         raise ValueError(
             f"on_disconnect must be 'restart' or 'flatten_and_halt', got {on_disconnect!r}."
         )
+    if on_disconnect == "flatten_and_halt" and state_dir is None:
+        raise ValueError(
+            "on_disconnect='flatten_and_halt' requires state_dir so halted state persists "
+            "across process restarts."
+        )
     if signal_feed is not None:
         if mode != "paper":
             raise ValueError(
