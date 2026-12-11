@@ -586,6 +586,14 @@ def reconcile_open_state(
             ):
                 leg.stop_close_order_id = None
                 changed_stops = True
+            if leg.resting_stop_order_id is not None and not cache.is_order_open(
+                leg.resting_stop_order_id
+            ):
+                leg.resting_stop_order_id = None
+                leg.resting_stop_px = math.nan
+                leg.resting_stop_qty = 0.0
+                leg.resting_stop_side = 0
+                changed_stops = True
         if changed_stops:
             rebalancer.rebuild_stop_index()
         check_mode_b_rebalancer_invariant(ctx)
