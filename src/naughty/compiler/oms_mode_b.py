@@ -616,7 +616,16 @@ class _ModeBExecutor:
         cancel_old: bool,
         discard_old_pending: bool = False,
     ) -> None:
-        if not self._host.naughty_can_open_positions():
+        ctx = self._rebalancer.ctx
+        leg_ctx = ctx.legs[task.leg_idx]
+        if (
+            not self._host.naughty_can_open_positions()
+            or leg_ctx.stop_close_order_id is not None
+            or (
+                task.phase is RebalancePhase.PHASE2_INCREASING
+                and leg_ctx.state is not StopCooldownState.ACTIVE
+            )
+        ):
             task.state = ExecTaskState.COMPLETED
             if discard_old_pending:
                 self._phase_pending_set(task.phase).discard(old_cid)
@@ -624,7 +633,6 @@ class _ModeBExecutor:
                 task.phase, precomp=self._last_precomp, is_live=task.is_live
             )
             return
-        ctx = self._rebalancer.ctx
         px = self._fresh_mark_price(task.leg_idx, task.mark_px)
         new_ord = self._build_policy_order(
             leg_idx=task.leg_idx,
