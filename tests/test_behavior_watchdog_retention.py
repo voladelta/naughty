@@ -25,10 +25,13 @@ from naughty.live.ledger import (
 )
 from naughty.live.service import (
     CommandResult,
+    ServiceError,
     build_service_exec_start,
     follow_events_log,
+    install_and_start_service,
     read_events_log,
     render_systemd_unit,
+    stop_run,
 )
 from naughty.live.state import _JsonlEventLogger
 from naughty.live.watchdog import (
@@ -285,6 +288,45 @@ def test_render_systemd_unit_watchdog_and_fallback(tmp_path: Path) -> None:
                 working_dir=tmp_path,
                 watchdog_sec=bad,
             )
+
+
+def test_failed_notify_startup_keeps_unit_linked_for_stop_clean(tmp_path: Path) -> None:
+    """Regression: failed `enable --now` still links unit in run.json so stop --clean removes it."""
+    state_dir = tmp_path / "run"
+    sd_dir = tmp_path / "systemd"
+    seen: list[list[str]] = []
+
+    def _runner(cmd: Any) -> CommandResult:
+        c = [str(x) for x in cmd]
+        seen.append(c)
+        if c[2:4] == ["enable", "--now"]:
+            return CommandResult(1, stderr="Job for naughty-fail-bot.service failed.")
+        if c[2:3] == ["is-active"]:
+            return CommandResult(3, stdout="failed\n")
+        return CommandResult(0)
+
+    with pytest.raises(ServiceError, match="enable --now"):
+        install_and_start_service(
+            name="fail-bot",
+            mode="paper",
+            strategy_name="demo",
+            target="strategies/demo.py",
+            timeframe="1m",
+            symbols=("BTC",),
+            state_dir=state_dir,
+            exec_start="/usr/bin/python3 -m naughty.cli run paper strategies/demo.py",
+            working_dir=tmp_path,
+            systemd_dir=sd_dir,
+            command_runner=_runner,
+        )
+
+    unit_path = sd_dir / "naughty-fail-bot.service"
+    assert unit_path.is_file()
+    stop_res = stop_run(state_dir, clean=True, systemd_dir=sd_dir, command_runner=_runner)
+    assert stop_res.cleaned is True
+    assert stop_res.removed_unit_path == unit_path
+    assert not unit_path.exists()
+    assert any(c[2:3] == ["disable"] for c in seen)
 
 
 # ---------------------------------------------------------------------------

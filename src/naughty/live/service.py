@@ -819,8 +819,7 @@ def install_and_start_service(
 
     runner = command_runner or default_command_runner
     _run_systemctl(runner, ["daemon-reload"], action="daemon-reload")
-    _run_systemctl(runner, ["enable", "--now", unit_name], action=f"enable --now {unit_name}")
-
+    # Persist unit_name before `enable --now` so failed Type=notify starts remain stoppable/cleanable.
     mark_manifest_started(
         state_dir=resolved_state,
         name=slug,
@@ -833,6 +832,7 @@ def install_and_start_service(
         unit_name=unit_name,
         _default_current_pid=False,
     )
+    _run_systemctl(runner, ["enable", "--now", unit_name], action=f"enable --now {unit_name}")
     manifest_path = resolved_state / RUN_MANIFEST_FILENAME
 
     return ServiceInstallResult(
