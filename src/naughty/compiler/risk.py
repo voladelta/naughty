@@ -11,6 +11,7 @@ from enum import StrEnum
 from typing import Any, Final, Literal
 lazy from collections.abc import Mapping
 
+from naughty.compiler._primitives import _decode_opt_float, _encode_opt_float, _parse_opt_int
 from naughty.expr import InvalidExprError
 
 _DAY_NS: Final[int] = 86_400 * 1_000_000_000
@@ -33,25 +34,18 @@ class RiskBreakerState(StrEnum):
     TRIPPED = "tripped"
 
 
-def _validate_opt_ratio(val: float | None, name: str) -> float | None:
+def _validate_opt_float(
+    val: float | None, name: str, *, max_val: float | None = None
+) -> float | None:
     if val is None:
         return None
     if isinstance(val, bool) or not isinstance(val, int | float):
-        raise InvalidExprError(f"RiskLimits.{name} must be a float in (0.0, 1.0], got {val!r}.")
+        bound = f"in (0.0, {max_val}]" if max_val is not None else "positive finite float"
+        raise InvalidExprError(f"RiskLimits.{name} must be a {bound}, got {val!r}.")
     fv = float(val)
-    if not math.isfinite(fv) or not (0.0 < fv <= 1.0):
-        raise InvalidExprError(f"RiskLimits.{name} must be finite and in (0.0, 1.0], got {val!r}.")
-    return fv
-
-
-def _validate_opt_pos_float(val: float | None, name: str) -> float | None:
-    if val is None:
-        return None
-    if isinstance(val, bool) or not isinstance(val, int | float):
-        raise InvalidExprError(f"RiskLimits.{name} must be a positive finite float, got {val!r}.")
-    fv = float(val)
-    if not math.isfinite(fv) or fv <= 0.0:
-        raise InvalidExprError(f"RiskLimits.{name} must be finite and > 0.0, got {val!r}.")
+    if not math.isfinite(fv) or fv <= 0.0 or (max_val is not None and fv > max_val):
+        bound = f"in (0.0, {max_val}]" if max_val is not None else "> 0.0"
+        raise InvalidExprError(f"RiskLimits.{name} must be finite and {bound}, got {val!r}.")
     return fv
 
 
@@ -81,31 +75,18 @@ class RiskLimits:
     stop_on_trip: bool = False
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "max_drawdown_pct",
-            _validate_opt_ratio(self.max_drawdown_pct, "max_drawdown_pct"),
-        )
-        object.__setattr__(
-            self,
-            "max_daily_loss_pct",
-            _validate_opt_ratio(self.max_daily_loss_pct, "max_daily_loss_pct"),
-        )
-        object.__setattr__(
-            self,
-            "max_daily_loss_usd",
-            _validate_opt_pos_float(self.max_daily_loss_usd, "max_daily_loss_usd"),
-        )
-        object.__setattr__(
-            self,
-            "max_order_notional_usd",
-            _validate_opt_pos_float(self.max_order_notional_usd, "max_order_notional_usd"),
-        )
-        object.__setattr__(
-            self,
-            "max_gross_leverage",
-            _validate_opt_pos_float(self.max_gross_leverage, "max_gross_leverage"),
-        )
+        for field_name, max_val in (
+            ("max_drawdown_pct", 1.0),
+            ("max_daily_loss_pct", 1.0),
+            ("max_daily_loss_usd", None),
+            ("max_order_notional_usd", None),
+            ("max_gross_leverage", None),
+        ):
+            object.__setattr__(
+                self,
+                field_name,
+                _validate_opt_float(getattr(self, field_name), field_name, max_val=max_val),
+            )
         object.__setattr__(
             self,
             "max_consecutive_rejections",
@@ -128,28 +109,21 @@ class RiskLimits:
     def has_any_limit(self) -> bool:
         """Return ``True`` if at least one numeric risk gate is configured."""
         return any(
-            val is not None
-            for val in (
-                self.max_drawdown_pct,
-                self.max_daily_loss_pct,
-                self.max_daily_loss_usd,
-                self.max_order_notional_usd,
-                self.max_gross_leverage,
-                self.max_consecutive_rejections,
+            getattr(self, f) is not None
+            for f in (
+                "max_drawdown_pct",
+                "max_daily_loss_pct",
+                "max_daily_loss_usd",
+                "max_order_notional_usd",
+                "max_gross_leverage",
+                "max_consecutive_rejections",
             )
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "max_drawdown_pct": self.max_drawdown_pct,
-            "max_daily_loss_pct": self.max_daily_loss_pct,
-            "max_daily_loss_usd": self.max_daily_loss_usd,
-            "max_order_notional_usd": self.max_order_notional_usd,
-            "max_gross_leverage": self.max_gross_leverage,
-            "max_consecutive_rejections": self.max_consecutive_rejections,
-            "on_trip": self.on_trip.value if isinstance(self.on_trip, RiskOnTrip) else self.on_trip,
-            "stop_on_trip": self.stop_on_trip,
-        }
+        out = asdict(self)
+        out["on_trip"] = str(self.on_trip)
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,24 +146,12 @@ class RiskTripRecord:
         return cls(
             reason=str(data.get("reason", "")),
             detail=str(data.get("detail", "")),
-            ts_event=int(data.get("ts_event", 0)),
-            equity=float(data.get("equity", math.nan)),
-            high_water_mark=float(data.get("high_water_mark", math.nan)),
-            daily_anchor_equity=float(data.get("daily_anchor_equity", math.nan)),
-            consecutive_rejections=int(data.get("consecutive_rejections", 0)),
+            ts_event=_parse_opt_int(data.get("ts_event")) or 0,
+            equity=_decode_opt_float(data.get("equity")),
+            high_water_mark=_decode_opt_float(data.get("high_water_mark")),
+            daily_anchor_equity=_decode_opt_float(data.get("daily_anchor_equity")),
+            consecutive_rejections=_parse_opt_int(data.get("consecutive_rejections")) or 0,
         )
-
-
-def _opt_float_enc(val: float) -> float | None:
-    return val if math.isfinite(val) else None
-
-
-def _opt_float_dec(raw: object) -> float:
-    if isinstance(raw, int | float) and not isinstance(raw, bool):
-        fv = float(raw)
-        if math.isfinite(fv):
-            return fv
-    return math.nan
 
 
 class RiskGuard:
@@ -209,14 +171,7 @@ class RiskGuard:
 
     def __init__(self, limits: RiskLimits) -> None:
         self._limits = limits
-        self.state: RiskBreakerState = RiskBreakerState.ARMED
-        self.high_water_mark: float = math.nan
-        self.daily_anchor_day: int = -1
-        self.daily_anchor_equity: float = math.nan
-        self.last_equity: float = math.nan
-        self.consecutive_rejections: int = 0
-        self.blocked_orders: int = 0
-        self.trip_record: RiskTripRecord | None = None
+        self.reset()
 
     @property
     def limits(self) -> RiskLimits:
@@ -227,14 +182,14 @@ class RiskGuard:
         return self.state is RiskBreakerState.TRIPPED
 
     def reset(self) -> None:
-        self.state = RiskBreakerState.ARMED
-        self.high_water_mark = math.nan
-        self.daily_anchor_day = -1
-        self.daily_anchor_equity = math.nan
-        self.last_equity = math.nan
-        self.consecutive_rejections = 0
-        self.blocked_orders = 0
-        self.trip_record = None
+        self.state: RiskBreakerState = RiskBreakerState.ARMED
+        self.high_water_mark: float = math.nan
+        self.daily_anchor_day: int = -1
+        self.daily_anchor_equity: float = math.nan
+        self.last_equity: float = math.nan
+        self.consecutive_rejections: int = 0
+        self.blocked_orders: int = 0
+        self.trip_record: RiskTripRecord | None = None
 
     def reset_trip(self) -> None:
         """Explicitly re-arm a tripped breaker while resetting rejection streak."""
@@ -243,12 +198,7 @@ class RiskGuard:
         self.trip_record = None
 
     def _trip(
-        self,
-        *,
-        reason: str,
-        detail: str,
-        ts_event: int,
-        equity: float,
+        self, *, reason: str, detail: str, ts_event: int, equity: float
     ) -> RiskTripRecord:
         record = RiskTripRecord(
             reason=reason,
@@ -263,18 +213,14 @@ class RiskGuard:
         self.trip_record = record
         return record
 
-    def adjust_for_capital_flow(
-        self,
-        amount: float,
-        *,
-        equity_before: float | None = None,
-    ) -> None:
-        """Adjust HWM & daily anchor for an external deposit/withdrawal without false trips.
+    def _block(self, reason: str) -> str:
+        self.blocked_orders += 1
+        return reason
 
-        Preserves exact fractional drawdown ``(hwm - eq) / hwm`` via time-weighted scaling of
-        ``high_water_mark`` and exact daily dollar PnL ``eq - daily_anchor`` via additive shift
-        of ``daily_anchor_equity``.
-        """
+    def adjust_for_capital_flow(
+        self, amount: float, *, equity_before: float | None = None
+    ) -> None:
+        """Adjust HWM & daily anchor for an external deposit/withdrawal without false trips."""
         flow = float(amount)
         if not math.isfinite(flow) or flow == 0.0:
             return
@@ -294,11 +240,7 @@ class RiskGuard:
             self.last_equity = max(0.0, self.last_equity + flow)
 
     def evaluate_equity(self, equity: float, ts_event: int) -> RiskTripRecord | None:
-        """Update equity watermarks and check drawdown / daily-loss kill-switches.
-
-        Returns a ``RiskTripRecord`` on the transition ``ARMED -> TRIPPED``; returns ``None``
-        when already tripped or within limits.
-        """
+        """Update equity watermarks and check drawdown / daily-loss kill-switches."""
         eq = float(equity)
         if not math.isfinite(eq):
             return None
@@ -314,8 +256,11 @@ class RiskGuard:
         elif not math.isfinite(self.daily_anchor_equity) and eq > 0.0:
             self.daily_anchor_equity = eq
 
-        if self.state is RiskBreakerState.TRIPPED:
-            return None
+        match self.state:
+            case RiskBreakerState.TRIPPED:
+                return None
+            case RiskBreakerState.ARMED:
+                pass
 
         lim = self._limits
         if (
@@ -371,27 +316,23 @@ class RiskGuard:
         equity: float,
         is_reduce_only: bool = False,
     ) -> str | None:
-        """Validate a prospective order against pre-trade risk gates.
-
-        Returns ``None`` if permitted, or a concise block reason string. Reduce-only orders
-        are ALWAYS allowed so exits and emergency flattens can never be blocked.
-        """
+        """Validate a prospective order; reduce-only exits are never blocked."""
         if is_reduce_only:
             return None
-        if self.state is RiskBreakerState.TRIPPED:
-            self.blocked_orders += 1
-            reason = self.trip_record.reason if self.trip_record is not None else "tripped"
-            return f"risk_breaker_tripped:{reason}"
+        match self.state:
+            case RiskBreakerState.TRIPPED:
+                reason = self.trip_record.reason if self.trip_record is not None else "tripped"
+                return self._block(f"risk_breaker_tripped:{reason}")
+            case RiskBreakerState.ARMED:
+                pass
 
         notional = float(order_notional)
         if not math.isfinite(notional) or notional < 0.0:
-            self.blocked_orders += 1
-            return "invalid_order_notional"
+            return self._block("invalid_order_notional")
 
         lim = self._limits
         if lim.max_order_notional_usd is not None and notional > lim.max_order_notional_usd:
-            self.blocked_orders += 1
-            return (
+            return self._block(
                 f"max_order_notional_usd:order={notional:.2f}>cap={lim.max_order_notional_usd:.2f}"
             )
 
@@ -399,13 +340,11 @@ class RiskGuard:
             eq = float(equity)
             gross_now = max(0.0, float(current_gross_notional))
             if not math.isfinite(eq) or eq <= 0.0:
-                self.blocked_orders += 1
-                return "max_gross_leverage:non_positive_equity"
+                return self._block("max_gross_leverage:non_positive_equity")
             max_gross_usd = eq * lim.max_gross_leverage
             tol = max(1e-6, _GROSS_EPS_REL * max_gross_usd)
             if (gross_now + notional) > (max_gross_usd + tol):
-                self.blocked_orders += 1
-                return (
+                return self._block(
                     f"max_gross_leverage:projected={gross_now + notional:.2f}>"
                     f"cap={max_gross_usd:.2f}"
                 )
@@ -417,36 +356,34 @@ class RiskGuard:
         self.consecutive_rejections = 0
 
     def on_order_rejected(
-        self,
-        *,
-        ts_event: int,
-        client_order_id: str = "",
-        reason: str = "",
+        self, *, ts_event: int, client_order_id: str = "", reason: str = ""
     ) -> RiskTripRecord | None:
         """Record an order rejection/denial and trip if ``max_consecutive_rejections`` is hit."""
         self.consecutive_rejections += 1
-        if self.state is RiskBreakerState.TRIPPED:
-            return None
-        cap = self._limits.max_consecutive_rejections
-        if cap is not None and self.consecutive_rejections >= cap:
-            return self._trip(
-                reason="max_consecutive_rejections",
-                detail=(
-                    f"{self.consecutive_rejections} consecutive order rejections >= limit {cap} "
-                    f"(last_order={client_order_id}, reason={reason!r})"
-                ),
-                ts_event=ts_event,
-                equity=self.last_equity,
-            )
-        return None
+        match self.state:
+            case RiskBreakerState.TRIPPED:
+                return None
+            case RiskBreakerState.ARMED:
+                cap = self._limits.max_consecutive_rejections
+                if cap is not None and self.consecutive_rejections >= cap:
+                    return self._trip(
+                        reason="max_consecutive_rejections",
+                        detail=(
+                            f"{self.consecutive_rejections} consecutive order rejections >= "
+                            f"limit {cap} (last_order={client_order_id}, reason={reason!r})"
+                        ),
+                        ts_event=ts_event,
+                        equity=self.last_equity,
+                    )
+                return None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "state": self.state.value,
-            "high_water_mark": _opt_float_enc(self.high_water_mark),
+            "high_water_mark": _encode_opt_float(self.high_water_mark),
             "daily_anchor_day": int(self.daily_anchor_day),
-            "daily_anchor_equity": _opt_float_enc(self.daily_anchor_equity),
-            "last_equity": _opt_float_enc(self.last_equity),
+            "daily_anchor_equity": _encode_opt_float(self.daily_anchor_equity),
+            "last_equity": _encode_opt_float(self.last_equity),
             "consecutive_rejections": int(self.consecutive_rejections),
             "blocked_orders": int(self.blocked_orders),
             "trip_record": self.trip_record.to_dict() if self.trip_record is not None else None,
@@ -454,28 +391,21 @@ class RiskGuard:
 
     def load_from_dict(self, data: Mapping[str, Any]) -> None:
         raw_state = data.get("state")
-        if isinstance(raw_state, str):
-            try:
-                self.state = RiskBreakerState(raw_state)
-            except ValueError:
-                self.state = RiskBreakerState.ARMED
-        else:
+        try:
+            self.state = (
+                RiskBreakerState(raw_state)
+                if isinstance(raw_state, str)
+                else RiskBreakerState.ARMED
+            )
+        except ValueError:
             self.state = RiskBreakerState.ARMED
-        self.high_water_mark = _opt_float_dec(data.get("high_water_mark"))
-        raw_day = data.get("daily_anchor_day", -1)
-        self.daily_anchor_day = (
-            int(raw_day) if isinstance(raw_day, int) and not isinstance(raw_day, bool) else -1
-        )
-        self.daily_anchor_equity = _opt_float_dec(data.get("daily_anchor_equity"))
-        self.last_equity = _opt_float_dec(data.get("last_equity"))
-        raw_rej = data.get("consecutive_rejections", 0)
-        self.consecutive_rejections = (
-            int(raw_rej) if isinstance(raw_rej, int) and not isinstance(raw_rej, bool) else 0
-        )
-        raw_blk = data.get("blocked_orders", 0)
-        self.blocked_orders = (
-            int(raw_blk) if isinstance(raw_blk, int) and not isinstance(raw_blk, bool) else 0
-        )
+        self.high_water_mark = _decode_opt_float(data.get("high_water_mark"))
+        day = _parse_opt_int(data.get("daily_anchor_day"))
+        self.daily_anchor_day = day if day is not None else -1
+        self.daily_anchor_equity = _decode_opt_float(data.get("daily_anchor_equity"))
+        self.last_equity = _decode_opt_float(data.get("last_equity"))
+        self.consecutive_rejections = _parse_opt_int(data.get("consecutive_rejections")) or 0
+        self.blocked_orders = _parse_opt_int(data.get("blocked_orders")) or 0
         raw_trip = data.get("trip_record")
         self.trip_record = (
             RiskTripRecord.from_dict(raw_trip) if isinstance(raw_trip, Mapping) else None

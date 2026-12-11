@@ -26,7 +26,7 @@ from naughty.compiler.risk import RiskGuard, RiskLimits, RiskOnTrip
 from naughty.compiler.valuation import _PortfolioValuation
 from naughty.expr import InvalidExprError
 from naughty.funding import FundingLedgerFSM
-from naughty.live.bridge import _LiveAuxBridgeActor
+from naughty.live.bridge import _CapitalFlowTracker, _LiveAuxBridgeActor
 from naughty.live.ledger import (
     LEDGER_FILENAME,
     LEDGER_SCHEMA_VERSION,
@@ -320,7 +320,7 @@ class TestStrategyRiskIntegration:
             mp.setattr(type(compiled), "clock", property(lambda _self: None))
             compiled.on_stop()
         assert not has_flatten_request(tmp_path)
-        assert compiled._flattened_on_stop is True
+        assert compiled.flattened_on_stop is True
         assert compiled.naughty_diagnostics()["emergency_flattens"] == 1
         flatten_ev = [f for ev, f in events if ev == "emergency_flatten"]
         assert flatten_ev and flatten_ev[0]["reason"] == "operator_emergency"
@@ -984,9 +984,7 @@ class TestReviewHardeningRegressions:
             start_ledger_session(ledger, "cf-fund", 10_000.0, t0, mode="live")
             actor_stub: Any = SimpleNamespace(
                 _mode="live",
-                _last_observed_cash=None,
-                _last_observed_realized=0.0,
-                _last_observed_funding=0.0,
+                _capital_flow=_CapitalFlowTracker(),
                 _record_event=lambda *_a, **_kw: None,
             )
             fake_val = SimpleNamespace(

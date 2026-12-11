@@ -293,6 +293,55 @@ class _EquityRetention:
     compaction_interval_ns: int = round(DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS * 1_000_000_000)
 
 
+class _CapitalFlowPhase(StrEnum):
+    UNSEEDED = "unseeded"
+    TRACKING = "tracking"
+
+
+class _CapitalFlowTracker:
+    """Explicit ``UNSEEDED`` -> ``TRACKING`` detector for external live balance transfers."""
+
+    __slots__ = ("_cash", "_funding", "_phase", "_realized")
+
+    def __init__(self) -> None:
+        self._phase: _CapitalFlowPhase = _CapitalFlowPhase.UNSEEDED
+        self._cash: float = 0.0
+        self._realized: float = 0.0
+        self._funding: float = 0.0
+
+    def reset(self) -> None:
+        self._phase = _CapitalFlowPhase.UNSEEDED
+        self._cash = 0.0
+        self._realized = 0.0
+        self._funding = 0.0
+
+    def observe(
+        self, *, cash: float, realized_pnl: float, funding_pnl: float
+    ) -> tuple[float, float] | None:
+        """Return ``(inferred_flow, prev_cash)`` when an external deposit/withdrawal occurred."""
+        match self._phase:
+            case _CapitalFlowPhase.UNSEEDED:
+                self._cash = cash
+                self._realized = realized_pnl
+                self._funding = funding_pnl
+                self._phase = _CapitalFlowPhase.TRACKING
+                return None
+            case _CapitalFlowPhase.TRACKING:
+                prev_cash = self._cash
+                delta_cash = cash - prev_cash
+                tol = max(1.0, 1e-4 * max(abs(prev_cash), abs(cash)))
+                if abs(delta_cash) <= tol:
+                    # Exchange cash balance has not moved; do not infer a capital flow from
+                    # funding/realized-PnL attribution arriving ahead of the venue balance update.
+                    return None
+                expected_delta = (realized_pnl - self._realized) + (funding_pnl - self._funding)
+                inferred_flow = delta_cash - expected_delta
+                self._cash = cash
+                self._realized = realized_pnl
+                self._funding = funding_pnl
+                return (inferred_flow, prev_cash) if abs(inferred_flow) > tol else None
+
+
 class _LiveAuxBridgeActor(DataActor):
     """Lightweight Nautilus v2 ``DataActor`` bridging live HL/TradFi aux feeds into NaughtyStrategy.
 
@@ -334,9 +383,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._last_mark_sync_mono: float = 0.0
         self._latest_marks: dict[str, float] = {}
         self._dirty_marks: dict[str, float] = {}
-        self._last_observed_cash: float | None = None
-        self._last_observed_realized: float = 0.0
-        self._last_observed_funding: float = 0.0
+        self._capital_flow = _CapitalFlowTracker()
         self._equity_retention = _EquityRetention()
         self._last_equity_snapshot_ts_ns: int | None = None
         self._last_compaction_ts_ns: int | None = None
@@ -456,9 +503,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._last_mark_sync_mono = 0.0
         self._latest_marks.clear()
         self._dirty_marks.clear()
-        self._last_observed_cash = None
-        self._last_observed_realized = 0.0
-        self._last_observed_funding = 0.0
+        self._capital_flow.reset()
         snap_s = require_finite_secs(
             equity_snapshot_interval_secs,
             "equity_snapshot_interval_secs",
@@ -635,9 +680,9 @@ class _LiveAuxBridgeActor(DataActor):
             )
             if math.isfinite(cash) and cash > 0.0:
                 cur_rpnl, _, cur_fund, _ = self._ledger.current_pnl_totals()
-                self._last_observed_cash = cash
-                self._last_observed_realized = cur_rpnl
-                self._last_observed_funding = cur_fund
+                self._capital_flow.observe(
+                    cash=cash, realized_pnl=cur_rpnl, funding_pnl=cur_fund
+                )
         except Exception:
             pass
 
@@ -664,45 +709,31 @@ class _LiveAuxBridgeActor(DataActor):
         if not math.isfinite(cash):
             return
         cur_rpnl, _, cur_fund, _ = ledger.current_pnl_totals()
-        prev_cash = self._last_observed_cash
-        if prev_cash is None:
-            self._last_observed_cash = cash
-            self._last_observed_realized = cur_rpnl
-            self._last_observed_funding = cur_fund
-            return
-        delta_cash = cash - prev_cash
-        tol = max(1.0, 1e-4 * max(abs(prev_cash), abs(cash)))
-        if abs(delta_cash) <= tol:
-            # Exchange cash balance has not moved; do not infer a capital flow from
-            # funding/realized-PnL attribution arriving ahead of the venue balance update.
-            return
-        expected_delta = (cur_rpnl - self._last_observed_realized) + (
-            cur_fund - self._last_observed_funding
+        detected = self._capital_flow.observe(
+            cash=cash, realized_pnl=cur_rpnl, funding_pnl=cur_fund
         )
-        inferred_flow = delta_cash - expected_delta
-        self._last_observed_cash = cash
-        self._last_observed_realized = cur_rpnl
-        self._last_observed_funding = cur_fund
-        if abs(inferred_flow) > tol:
-            try:
-                ledger.record_capital_flow(
-                    ts_event=ts_event,
-                    amount=inferred_flow,
-                    source="detected_balance_delta",
-                    note=f"cash {prev_cash:.2f} -> {cash:.2f}",
-                )
-            except Exception as exc:
-                self._logger.log("ledger_capital_flow_warning", error=str(exc))
-            self._logger.log(
-                "capital_flow_detected",
+        if detected is None:
+            return
+        inferred_flow, prev_cash = detected
+        try:
+            ledger.record_capital_flow(
                 ts_event=ts_event,
                 amount=inferred_flow,
-                prev_cash=prev_cash,
-                new_cash=cash,
+                source="detected_balance_delta",
+                note=f"cash {prev_cash:.2f} -> {cash:.2f}",
             )
-            notify_fn = getattr(compiled, "naughty_notify_capital_flow", None)
-            if callable(notify_fn):
-                notify_fn(inferred_flow, equity_before=eff_eq - inferred_flow)
+        except Exception as exc:
+            self._logger.log("ledger_capital_flow_warning", error=str(exc))
+        self._logger.log(
+            "capital_flow_detected",
+            ts_event=ts_event,
+            amount=inferred_flow,
+            prev_cash=prev_cash,
+            new_cash=cash,
+        )
+        notify_fn = getattr(compiled, "naughty_notify_capital_flow", None)
+        if callable(notify_fn):
+            notify_fn(inferred_flow, equity_before=eff_eq - inferred_flow)
 
     def _maybe_compact_ledger(self, ts_event: int) -> None:
         ledger = self._ledger

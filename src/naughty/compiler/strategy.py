@@ -1,5 +1,6 @@
 """PyO3 ``NaughtyStrategyConfig``, thin ``NaughtyStrategy`` facade, and ``compile_strategy``."""
 
+from enum import StrEnum
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any, Protocol, Self, runtime_checkable
@@ -114,6 +115,14 @@ class StrategyLifecycleObserver(Protocol):
     def on_position_changed(self, event: PositionChanged, *, strategy: NaughtyStrategy) -> None: ...
 
     def on_position_closed(self, event: PositionClosed, *, strategy: NaughtyStrategy) -> None: ...
+
+
+class _FlattenPhase(StrEnum):
+    """Explicit emergency-flatten lifecycle phase of ``NaughtyStrategy``."""
+
+    ACTIVE = "active"
+    FLATTENED = "flattened"
+    STOPPED_FLATTENED = "stopped_flattened"
 
 
 class NaughtyStrategyConfig(StrategyConfig):
@@ -364,8 +373,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._risk_guard: RiskGuard | None = (
             RiskGuard(config.risk_limits) if config.risk_limits is not None else None
         )
-        self._flatten_halted: bool = False
-        self._flattened_on_stop: bool = False
+        self._flatten_phase: _FlattenPhase = _FlattenPhase.ACTIVE
         self._risk_callback: Callable[[str, dict[str, Any]], None] | None = None
         self._flatten_request_checker: Callable[[], dict[str, Any] | None] | None = None
         self._stop_callback: Callable[[], None] | None = None
@@ -438,7 +446,7 @@ class NaughtyStrategy(NautilusStrategy):
     @property
     def flattened_on_stop(self) -> bool:
         """Return ``True`` if ``on_stop()`` executed an emergency flatten."""
-        return self._flattened_on_stop
+        return self._flatten_phase is _FlattenPhase.STOPPED_FLATTENED
 
     def naughty_set_risk_callback(
         self, callback: Callable[[str, dict[str, Any]], None] | None
@@ -470,7 +478,7 @@ class NaughtyStrategy(NautilusStrategy):
 
     def naughty_can_open_positions(self) -> bool:
         """Return ``True`` when neither flatten nor a tripped risk breaker blocks entry."""
-        if self._flatten_halted:
+        if self._flatten_phase is not _FlattenPhase.ACTIVE:
             return False
         return self._risk_guard is None or not self._risk_guard.is_tripped
 
@@ -490,36 +498,39 @@ class NaughtyStrategy(NautilusStrategy):
         """Run pre-trade risk gates for a prospective order; reduce-only orders always pass."""
         if is_reduce_only:
             return True
-        if self._flatten_halted:
-            self._diagnostics["risk_blocks"] += 1
-            self._emit_risk_event(
-                "risk_order_blocked",
-                symbol=symbol,
-                reason="flatten_halted",
-                order_notional=order_notional,
-            )
-            return False
-        rg = self._risk_guard
-        if rg is None:
-            return True
-        block_reason = rg.check_new_order(
-            order_notional=order_notional,
-            current_gross_notional=current_gross_notional,
-            equity=equity,
-            is_reduce_only=False,
-        )
-        if block_reason is not None:
-            self._diagnostics["risk_blocks"] += 1
-            self._emit_risk_event(
-                "risk_order_blocked",
-                symbol=symbol,
-                reason=block_reason,
+        block_reason: str | None = None
+        if self._flatten_phase is not _FlattenPhase.ACTIVE:
+            block_reason = "flatten_halted"
+        elif self._risk_guard is not None:
+            block_reason = self._risk_guard.check_new_order(
                 order_notional=order_notional,
                 current_gross_notional=current_gross_notional,
                 equity=equity,
+                is_reduce_only=False,
             )
-            return False
-        return True
+        if block_reason is None:
+            return True
+        self._diagnostics["risk_blocks"] += 1
+        self._emit_risk_event(
+            "risk_order_blocked",
+            symbol=symbol,
+            reason=block_reason,
+            order_notional=order_notional,
+            current_gross_notional=current_gross_notional,
+            equity=equity,
+        )
+        return False
+
+    def _cancel_order_safe(self, order: Any, *, reason: str) -> None:
+        try:
+            self.cancel_order(order)
+        except Exception as exc:
+            self._emit_risk_event(
+                "risk_halt_cancel_warning",
+                reason=reason,
+                client_order_id=str(getattr(order, "client_order_id", "")),
+                error=str(exc),
+            )
 
     def _cancel_open_entry_orders(self, *, reason: str) -> None:
         """Cancel working non-reduce-only entry orders while leaving reduce-only exits intact."""
@@ -528,26 +539,18 @@ class NaughtyStrategy(NautilusStrategy):
                 lctx = lfsm.ctx
                 if lctx.state is LifecycleState.ENTRY_WORKING:
                     self._mode_a.cancel_lifecycle_orders(lctx, track_canceling_entry_idx=idx)
-                else:
-                    for cid in (lctx.entry_order_id, lctx.oco_entry_order_id):
-                        if cid is None:
-                            continue
-                        try:
-                            order = self.cache.order(cid)
-                        except Exception:
-                            order = None
-                        if order is not None and not order.is_closed:
-                            try:
-                                self.cancel_order(order)
-                            except Exception as exc:
-                                self._emit_risk_event(
-                                    "risk_halt_cancel_warning",
-                                    reason=reason,
-                                    client_order_id=str(cid),
-                                    error=str(exc),
-                                )
-                    lctx.entry_order_id = None
-                    lctx.oco_entry_order_id = None
+                    continue
+                for cid in (lctx.entry_order_id, lctx.oco_entry_order_id):
+                    if cid is None:
+                        continue
+                    try:
+                        order = self.cache.order(cid)
+                    except Exception:
+                        order = None
+                    if order is not None and not order.is_closed:
+                        self._cancel_order_safe(order, reason=reason)
+                lctx.entry_order_id = None
+                lctx.oco_entry_order_id = None
         elif self._rebalancer.ctx.phase is RebalancePhase.PHASE2_INCREASING:
             self._mode_b._abort_active_rebalance()
 
@@ -557,15 +560,7 @@ class NaughtyStrategy(NautilusStrategy):
             return
         for order in open_orders:
             if not bool(getattr(order, "is_reduce_only", False)):
-                try:
-                    self.cancel_order(order)
-                except Exception as exc:
-                    self._emit_risk_event(
-                        "risk_halt_cancel_warning",
-                        reason=reason,
-                        client_order_id=str(getattr(order, "client_order_id", "")),
-                        error=str(exc),
-                    )
+                self._cancel_order_safe(order, reason=reason)
 
     def _handle_risk_trip(self, trip: RiskTripRecord) -> None:
         self._diagnostics["risk_trips"] += 1
@@ -582,10 +577,11 @@ class NaughtyStrategy(NautilusStrategy):
             consecutive_rejections=trip.consecutive_rejections,
             on_trip=str(on_trip),
         )
-        if on_trip == RiskOnTrip.FLATTEN_AND_HALT:
-            self.naughty_emergency_flatten(reason=f"risk_trip:{trip.reason}")
-        else:
-            self._cancel_open_entry_orders(reason=f"risk_trip:{trip.reason}")
+        match on_trip:
+            case RiskOnTrip.FLATTEN_AND_HALT:
+                self.naughty_emergency_flatten(reason=f"risk_trip:{trip.reason}")
+            case RiskOnTrip.HALT:
+                self._cancel_open_entry_orders(reason=f"risk_trip:{trip.reason}")
         if rg is not None and rg.limits.stop_on_trip and self._stop_callback is not None:
             self._stop_callback()
 
@@ -611,13 +607,61 @@ class NaughtyStrategy(NautilusStrategy):
         """Sync cumulative strategy funding PnL into isolated valuation."""
         self._valuation.set_strategy_funding_pnl(cumulative_funding)
 
-    def naughty_emergency_flatten(self, reason: str = "emergency_flatten") -> dict[str, Any]:
+    def _submit_emergency_close(
+        self, *, idx: int, sym: str, iid: InstrumentId, net_pos: Any, net_f: float, reason: str
+    ) -> dict[str, Any] | None:
+        is_mode_a = self._plan.mode is StrategyMode.MODE_A
+        close_order = (
+            self._mode_a._build_checked_reduce_only_market(idx, iid, net_pos, detail=reason)
+            if is_mode_a
+            else self._mode_b._build_reduce_only_flatten(idx, net_pos, detail=reason)
+        )
+        cid_str: str | None = None
+        if close_order is not None:
+            self._valuation.invalidate_step_equity()
+            cid = close_order.client_order_id
+            cid_str = str(cid)
+            if is_mode_a:
+                self._order_to_tradable_idx[cid] = idx
+                lfsm = self._lifecycles[idx]
+                if lfsm.ctx.state is LifecycleState.OPEN_PROTECTED:
+                    lfsm.begin_exit(exit_order_id=cid, reverse_to=None)
+                else:
+                    self._mode_a._stray_flatten_cids[cid] = idx
+            else:
+                self._mode_b._stale_flatten_cids[idx] = cid
+            self.submit_order(close_order)
+        else:
+            try:
+                self.close_all_positions(iid, reduce_only=True)
+            except Exception as exc:
+                self._emit_risk_event(
+                    "emergency_flatten_close_warning",
+                    symbol=sym,
+                    reason=reason,
+                    is_live=self._barrier.is_live,
+                    error=str(exc),
+                )
+                return None
+        return {
+            "symbol": sym,
+            "instrument_id": str(iid),
+            "side": "SELL" if net_f > 0.0 else "BUY",
+            "qty": abs(net_f),
+            "client_order_id": cid_str,
+            "reduce_only": True,
+        }
+
+    def naughty_emergency_flatten(
+        self, reason: str = "emergency_flatten", *, from_stop: bool = False
+    ) -> dict[str, Any]:
         """Cancel open strategy orders and submit ``reduce_only`` market closes for positions."""
-        self._flatten_halted = True
+        self._flatten_phase = (
+            _FlattenPhase.STOPPED_FLATTENED if from_stop else _FlattenPhase.FLATTENED
+        )
         self._diagnostics["emergency_flattens"] += 1
         canceled_symbols: list[str] = []
         submitted_closes: list[dict[str, Any]] = []
-        is_live = self._barrier.is_live
 
         if self._plan.mode is StrategyMode.MODE_B:
             self._mode_b._abort_active_rebalance()
@@ -645,71 +689,11 @@ class NaughtyStrategy(NautilusStrategy):
             if not _isfinite(net_f) or abs(net_f) <= _QTY_EPS:
                 continue
 
-            if self._plan.mode is StrategyMode.MODE_A:
-                close_order = self._mode_a._build_checked_reduce_only_market(
-                    idx, iid, net_pos, detail=reason
-                )
-                if close_order is not None:
-                    self._valuation.invalidate_step_equity()
-                    cid = close_order.client_order_id
-                    self._order_to_tradable_idx[cid] = idx
-                    lfsm = self._lifecycles[idx]
-                    if lfsm.ctx.state is LifecycleState.OPEN_PROTECTED:
-                        lfsm.begin_exit(exit_order_id=cid, reverse_to=None)
-                    else:
-                        self._mode_a._stray_flatten_cids[cid] = idx
-                    self.submit_order(close_order)
-                    submitted_closes.append(
-                        {
-                            "symbol": sym,
-                            "instrument_id": str(iid),
-                            "side": "SELL" if net_f > 0.0 else "BUY",
-                            "qty": abs(net_f),
-                            "client_order_id": str(cid),
-                            "reduce_only": True,
-                        }
-                    )
-                    continue
-            else:
-                close_order = self._mode_b._build_reduce_only_flatten(idx, net_pos, detail=reason)
-                if close_order is not None:
-                    self._valuation.invalidate_step_equity()
-                    cid = close_order.client_order_id
-                    self._mode_b._stale_flatten_cids[idx] = cid
-                    self.submit_order(close_order)
-                    submitted_closes.append(
-                        {
-                            "symbol": sym,
-                            "instrument_id": str(iid),
-                            "side": "SELL" if net_f > 0.0 else "BUY",
-                            "qty": abs(net_f),
-                            "client_order_id": str(cid),
-                            "reduce_only": True,
-                        }
-                    )
-                    continue
-
-            # Fallback when instrument metadata is absent in cache
-            try:
-                self.close_all_positions(iid, reduce_only=True)
-                submitted_closes.append(
-                    {
-                        "symbol": sym,
-                        "instrument_id": str(iid),
-                        "side": "SELL" if net_f > 0.0 else "BUY",
-                        "qty": abs(net_f),
-                        "client_order_id": None,
-                        "reduce_only": True,
-                    }
-                )
-            except Exception as exc:
-                self._emit_risk_event(
-                    "emergency_flatten_close_warning",
-                    symbol=sym,
-                    reason=reason,
-                    is_live=is_live,
-                    error=str(exc),
-                )
+            closed = self._submit_emergency_close(
+                idx=idx, sym=sym, iid=iid, net_pos=net_pos, net_f=net_f, reason=reason
+            )
+            if closed is not None:
+                submitted_closes.append(closed)
 
         summary = {
             "reason": reason,
@@ -1112,7 +1096,7 @@ class NaughtyStrategy(NautilusStrategy):
         if (
             allow_orders
             and self._risk_guard is None
-            and not self._flatten_halted
+            and self._flatten_phase is _FlattenPhase.ACTIVE
             and precomp.active
             and self._plan.mode is StrategyMode.MODE_A
             and len(self._lifecycles) == 1
@@ -1333,14 +1317,15 @@ class NaughtyStrategy(NautilusStrategy):
             if self._flatten_request_checker is not None
             else None
         )
-        if (self._cfg.flatten_on_stop and not self._flatten_halted) or req is not None:
+        if (
+            self._cfg.flatten_on_stop and self._flatten_phase is _FlattenPhase.ACTIVE
+        ) or req is not None:
             reason = (
                 str(req.get("reason", "flatten_request"))
                 if isinstance(req, Mapping)
                 else "flatten_on_stop"
             )
-            self.naughty_emergency_flatten(reason=reason)
-            self._flattened_on_stop = True
+            self.naughty_emergency_flatten(reason=reason, from_stop=True)
 
     def on_reset(self) -> None:
         self._tape.reset()
@@ -1353,8 +1338,8 @@ class NaughtyStrategy(NautilusStrategy):
         self._rebalancer.reset()
         if self._risk_guard is not None:
             self._risk_guard.reset()
-        self._flatten_halted = False
-        self._flattened_on_stop = False
+        self._flatten_phase = _FlattenPhase.ACTIVE
+        self._pos_realized_pnl_seen.clear()
         for k in (*_DIAGNOSTIC_KEYS, "universe_drop_exits"):
             self._diagnostics[k] = 0
         for col in self._watched_cols.values():
