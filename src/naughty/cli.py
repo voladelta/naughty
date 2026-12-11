@@ -34,7 +34,10 @@ lazy import naughty as nt
 lazy from naughty.adapters.hyperliquid import resolve_hl_instrument_id
 lazy from naughty.compiler.risk import RiskLimits
 lazy from naughty.expr import InvalidExprError, NaughtyError, parse_wall_duration_ns
-lazy from naughty.live.ledger import LEDGER_FILENAME
+lazy from naughty.live.ledger import (
+    DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    LEDGER_FILENAME,
+)
 lazy from naughty.live.report import (
     CellAlign,
     ReportSection,
@@ -67,6 +70,13 @@ lazy from naughty.live.service import (
     stop_run,
     stream_journal_logs,
     unit_name_for_run,
+)
+lazy from naughty.live.state import DEFAULT_EVENTS_BACKUP_COUNT, DEFAULT_EVENTS_MAX_BYTES
+lazy from naughty.live.watchdog import (
+    DEFAULT_WATCHDOG_SECS,
+    require_finite_secs,
+    resolve_equity_snapshot_interval_secs,
+    resolve_stale_feed_timeout_secs,
 )
 lazy from naughty.runner.data import _DATA_FILE_SUFFIXES
 lazy from naughty.strategy import Strategy, StrategyTemplate
@@ -1841,7 +1851,28 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             )
         except InvalidExprError as exc:
             raise CliError(str(exc), exit_code=2) from exc
+    try:
+        wd_val = require_finite_secs(args.watchdog_secs, "--watchdog-secs", allow_zero=True)
+        ev_mb = require_finite_secs(args.events_max_mb, "--events-max-mb", allow_zero=True)
+        equity_snapshot_interval_secs = resolve_equity_snapshot_interval_secs(
+            args.equity_snapshot_interval
+        )
+    except ValueError as exc:
+        raise CliError(str(exc), exit_code=2) from exc
+    watchdog_sec: float | None = wd_val if wd_val else None
+    events_max_bytes: int | None = max(1, round(ev_mb * 1024 * 1024)) if ev_mb else None
+    events_backup_count = _validate_nonneg_int(args.events_backups, "--events-backups")
+
+    stale_feed_spec = str(args.stale_feed_timeout).strip()
     loaded, timeframe, symbol, symbols = _load_command_target(args, fallback_timeframe="1m")
+    try:
+        resolve_stale_feed_timeout_secs(
+            stale_feed_spec,
+            timeframe=timeframe,
+            has_continuous_feed=False,
+        )
+    except ValueError as exc:
+        raise CliError(str(exc), exit_code=2) from exc
 
     if args.env_file is not None and not args.service:
         raise CliError(
@@ -1902,6 +1933,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             if is_signal_feed
             else {}
         )
+        default_events_mb = DEFAULT_EVENTS_MAX_BYTES / (1024 * 1024)
         exec_start = build_service_exec_start(
             mode=args.mode,
             target=service_target,
@@ -1918,6 +1950,18 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             warmup_bars=warmup_bars,
             trader_id=args.trader_id,
             no_settle_funding=bool(args.no_settle_funding),
+            stale_feed_timeout=stale_feed_spec if stale_feed_spec.lower() != "auto" else None,
+            equity_snapshot_interval=(
+                str(args.equity_snapshot_interval).strip()
+                if equity_snapshot_interval_secs != DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS
+                else None
+            ),
+            events_max_mb=(
+                ev_mb if ev_mb is not None and ev_mb != default_events_mb else None
+            ),
+            events_backups=(
+                events_backup_count if events_backup_count != DEFAULT_EVENTS_BACKUP_COUNT else None
+            ),
             account_address=getattr(args, "account_address", None),
             vault_address=getattr(args, "vault_address", None),
             confirm_live=bool(getattr(args, "confirm_live", False)),
@@ -1937,6 +1981,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             state_dir=resolved_state_dir,
             exec_start=exec_start,
             env_file=env_file_path,
+            watchdog_sec=watchdog_sec,
             command_runner=_SERVICE_COMMAND_RUNNER,
         )
         if args.json:
@@ -1991,6 +2036,10 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
         "flatten_on_stop": flatten_on_stop,
         "allocated_capital": allocated_capital,
         "isolate_positions": isolate_positions,
+        "stale_feed_timeout": stale_feed_spec,
+        "equity_snapshot_interval_secs": equity_snapshot_interval_secs,
+        "events_max_bytes": events_max_bytes,
+        "events_backup_count": events_backup_count,
     }
     if resolved_state_dir is not None:
         common_kwargs["run_name"] = run_name
@@ -2660,6 +2709,52 @@ def _add_live_session_flags(
         "--isolate-positions",
         action="store_true",
         help="Restrict equity/gross valuation to this strategy's tradable instruments.",
+    )
+    parser.add_argument(
+        "--watchdog-secs",
+        type=float,
+        default=float(DEFAULT_WATCHDOG_SECS),
+        metavar="SEC",
+        help=(
+            f"Systemd `WatchdogSec=` timeout for `--service` units in seconds "
+            f"(default: `{DEFAULT_WATCHDOG_SECS}`; `0` disables watchdog and uses `Type=simple`)."
+        ),
+    )
+    parser.add_argument(
+        "--stale-feed-timeout",
+        default="auto",
+        metavar="SPEC",
+        help=(
+            "Stale market-data liveness tripwire timeout (seconds or duration like `3m`, "
+            "`auto` to scale from subscriptions/timeframe, or `off`/`0` to disable; "
+            "default: `auto`)."
+        ),
+    )
+    parser.add_argument(
+        "--equity-snapshot-interval",
+        default=f"{int(DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS)}s",
+        metavar="SPEC",
+        help=(
+            "Minimum interval between bar-flush `equity_snapshots` rows in `ledger.db` "
+            "(seconds or duration like `60s`/`5m`, or `0`/`off` for every bar; default: `60s`)."
+        ),
+    )
+    parser.add_argument(
+        "--events-max-mb",
+        type=float,
+        default=DEFAULT_EVENTS_MAX_BYTES / (1024 * 1024),
+        metavar="MB",
+        help="Rotate `events.jsonl` after this size in MiB (default: `10`; `0` disables rotation).",
+    )
+    parser.add_argument(
+        "--events-backups",
+        type=int,
+        default=DEFAULT_EVENTS_BACKUP_COUNT,
+        metavar="N",
+        help=(
+            "Rotated `events.jsonl.<N>` backups to retain "
+            f"(default: `{DEFAULT_EVENTS_BACKUP_COUNT}`)."
+        ),
     )
 
 
