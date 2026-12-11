@@ -2131,7 +2131,7 @@ def _cmd_flatten(args: argparse.Namespace) -> int:
                 "ledger_open_positions": res.ledger_open_positions,
             }
         )
-        return 1 if (res.stopped_via == "not_running" and res.ledger_open_positions > 0) else 0
+        return 1 if res.ledger_open_positions > 0 else 0
     if not args.quiet:
         if res.stopped_via == "not_running":
             label = _style("Not running:", f"{_ANSI_BOLD}{_ANSI_YELLOW}")
@@ -2150,11 +2150,14 @@ def _cmd_flatten(args: argparse.Namespace) -> int:
             print(f"{label} {res.name} (via {res.stopped_via}, reason={res.reason})")
         else:
             label = _style("Stopped (flatten unconfirmed):", f"{_ANSI_BOLD}{_ANSI_YELLOW}")
-            print(f"{label} {res.name} (via {res.stopped_via})")
+            print(
+                f"{label} {res.name} "
+                f"(via {res.stopped_via}, ledger_open_positions={res.ledger_open_positions})"
+            )
         if res.removed_unit_path is not None:
             print(f"  removed unit: {res.removed_unit_path}")
         print(f"  state_dir:    {res.state_dir} (preserved for `naughty report`)")
-    return 1 if (res.stopped_via == "not_running" and res.ledger_open_positions > 0) else 0
+    return 1 if res.ledger_open_positions > 0 else 0
 
 
 def _cmd_report(args: argparse.Namespace) -> int:

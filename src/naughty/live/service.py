@@ -1053,10 +1053,12 @@ def flatten_run(
     still_pending = has_flatten_request(resolved_dir)
     if still_pending:
         consume_flatten_request(resolved_dir)
+    open_positions = _count_ledger_open_positions(resolved_dir)
     flattened = bool(
         stop_res.flatten_requested
         and not still_pending
         and stop_res.stopped_via not in ("already_stopped", "sigkill")
+        and open_positions == 0
     )
     return FlattenResult(
         name=stop_res.name,
@@ -1070,7 +1072,7 @@ def flatten_run(
         unit_name=stop_res.unit_name,
         cleaned=stop_res.cleaned,
         removed_unit_path=stop_res.removed_unit_path,
-        ledger_open_positions=_count_ledger_open_positions(resolved_dir),
+        ledger_open_positions=open_positions,
     )
 
 
