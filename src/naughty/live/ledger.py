@@ -1882,6 +1882,8 @@ class LiveLedgerReader:
 
         conn = _connect_readonly(self.path)
         try:
+            if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+                conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_048_576)
             conn.set_authorizer(_authorizer)
             conn.set_progress_handler(_progress, 1_000)
             try:
