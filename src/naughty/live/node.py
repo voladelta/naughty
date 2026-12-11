@@ -856,6 +856,7 @@ def _run_node(
     with contextlib.ExitStack() as stack:
         ledger: LiveLedger | None = None
         eff_run_name = run_name or (state_root.name if state_root is not None else strategy.name)
+        eff_manifest_mode = "signal-feed" if signal_feed is not None else mode
         manifest_started = False
         unhandled_crash = False
 
@@ -883,7 +884,7 @@ def _run_node(
                 mark_manifest_started(
                     state_dir=state_root,
                     name=eff_run_name,
-                    mode=mode,
+                    mode=eff_manifest_mode,
                     strategy_name=strategy.name,
                     target=eff_target,
                     timeframe=timeframe,
@@ -953,7 +954,7 @@ def _run_node(
             )
             ledger.record_session_start(
                 run_name=eff_run_name,
-                mode=mode,
+                mode=eff_manifest_mode,
                 strategy_name=strategy.name,
                 trader_id=trader_id,
                 timeframe=timeframe,
