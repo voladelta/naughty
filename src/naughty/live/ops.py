@@ -832,8 +832,26 @@ class OpsServer:
                     if not isinstance(sql, str) or not sql.strip():
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing_sql"})
                         return
-                    max_rows = int(body.get("max_rows", ops._cfg.default_sql_max_rows))
-                    timeout_ms = int(body.get("timeout_ms", ops._cfg.default_sql_timeout_ms))
+                    raw_max_rows = body.get("max_rows", ops._cfg.default_sql_max_rows)
+                    raw_timeout_ms = body.get("timeout_ms", ops._cfg.default_sql_timeout_ms)
+                    if (
+                        isinstance(raw_max_rows, bool)
+                        or isinstance(raw_timeout_ms, bool)
+                        or not isinstance(raw_max_rows, int)
+                        or not isinstance(raw_timeout_ms, int)
+                        or raw_max_rows <= 0
+                        or raw_timeout_ms <= 0
+                    ):
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {
+                                "error": "invalid_sql_options",
+                                "detail": "max_rows and timeout_ms must be positive integers.",
+                            },
+                        )
+                        return
+                    max_rows = raw_max_rows
+                    timeout_ms = raw_timeout_ms
                     db_path = run_dir / LEDGER_FILENAME
                     if not db_path.is_file():
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "ledger_not_found"})
