@@ -424,7 +424,10 @@ class NaughtyStrategy(NautilusStrategy):
     def naughty_plan_fingerprint(self) -> str:
         """Return the deterministic SHA-256 fingerprint of this strategy's AST/slot plan."""
         return compute_plan_fingerprint(
-            self._plan, self._tape, portfolio_model=self._portfolio_model
+            self._plan,
+            self._tape,
+            portfolio_model=self._portfolio_model,
+            spec=self._spec,
         )
 
     @property
@@ -1378,6 +1381,7 @@ class NaughtyStrategy(NautilusStrategy):
             portfolio_model=self._portfolio_model,
             risk_guard=self._risk_guard,
             valuation=self._valuation,
+            spec=self._spec,
         )
 
     def on_load(self, state: dict[str, bytes]) -> None:
@@ -1394,6 +1398,7 @@ class NaughtyStrategy(NautilusStrategy):
             portfolio_model=self._portfolio_model,
             risk_guard=self._risk_guard,
             valuation=self._valuation,
+            spec=self._spec,
         )
         if not loaded_ok:
             return

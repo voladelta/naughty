@@ -109,18 +109,55 @@ def _canonicalize_expr_shallow(expr: Expr[Any]) -> dict[str, Any]:
     }
 
 
+def _canonicalize_spec_value(val: Any) -> Any:
+    """Deterministically serialize Strategy rule metadata (non-Expr fields) for fingerprinting."""
+    if val is None or isinstance(val, bool | int | str):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val):
+            return "__nan__"
+        if math.isinf(val):
+            return "__inf__" if val > 0 else "__-inf__"
+        return val
+    if isinstance(val, Expr):
+        return "__expr__"
+    if isinstance(val, Enum):
+        return val.value
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        return {
+            "__type__": type(val).__qualname__,
+            **{
+                f.name: _canonicalize_spec_value(getattr(val, f.name))
+                for f in dataclasses.fields(val)
+                if f.name != "portfolio_model"
+            },
+        }
+    if isinstance(val, Mapping):
+        return {
+            str(k): _canonicalize_spec_value(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(val, tuple | list):
+        return [_canonicalize_spec_value(v) for v in val]
+    if isinstance(val, set | frozenset):
+        items = [_canonicalize_spec_value(v) for v in val]
+        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True))
+    return f"{type(val).__module__}.{type(val).__qualname__}"
+
+
 def compute_plan_fingerprint(
     plan: StrategyPlan,
     tape: CompiledTape,
     *,
     portfolio_model: PortfolioModel | None = None,
+    spec: Any = None,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint of the compiled AST/slot plan layout.
 
     The fingerprint is invariant across process restarts (independent of ``PYTHONHASHSEED``)
     and across dynamic universe symbol additions/removals, while changing whenever strategy
     name, mode, timeframes, aux streams, slot indices/expressions, root slot bindings,
-    universe selection rules, or portfolio model structure change.
+    rule semantics (stop/order/sizing/rebalance/session specs), or portfolio model change.
     """
     slots_payload = [
         [
@@ -172,6 +209,7 @@ def compute_plan_fingerprint(
         "slots": slots_payload,
         "roots": roots_payload,
         "portfolio_model": model_sig,
+        "rule_spec": _canonicalize_spec_value(spec) if spec is not None else None,
     }
     blob = json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     return hashlib.sha256(blob).hexdigest()
@@ -243,9 +281,12 @@ def save_strategy_state(
     portfolio_model: PortfolioModel | None,
     risk_guard: RiskGuard | None = None,
     valuation: _PortfolioValuation | None = None,
+    spec: Any = None,
 ) -> dict[str, bytes]:
     sync_precomp_final_state_to_tape(precomp, tape)
-    plan_hash = compute_plan_fingerprint(plan, tape, portfolio_model=portfolio_model)
+    plan_hash = compute_plan_fingerprint(
+        plan, tape, portfolio_model=portfolio_model, spec=spec
+    )
     payload: dict[str, Any] = {
         "version": STRATEGY_STATE_VERSION,
         "strategy_name": strategy_name,
@@ -305,6 +346,7 @@ def load_strategy_state(
     portfolio_model: PortfolioModel | None,
     risk_guard: RiskGuard | None = None,
     valuation: _PortfolioValuation | None = None,
+    spec: Any = None,
 ) -> tuple[bool, int, int | None]:
     """Validate and atomically restore persisted strategy state.
 
@@ -360,7 +402,9 @@ def load_strategy_state(
             f"current strategy uses {expected_tfs!r}."
         )
 
-    expected_hash = compute_plan_fingerprint(plan, tape, portfolio_model=portfolio_model)
+    expected_hash = compute_plan_fingerprint(
+        plan, tape, portfolio_model=portfolio_model, spec=spec
+    )
     saved_hash = payload.get("plan_hash")
     if saved_hash is not None and saved_hash != expected_hash:
         raise CheckpointCompatibilityError(
