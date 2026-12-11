@@ -1006,9 +1006,23 @@ class LiveLedger:
                     FROM equity_snapshots
                     WHERE ts_event < ?
                 ),
+                with_peak AS (
+                    SELECT
+                        ts_event,
+                        equity,
+                        bucket_id,
+                        MAX(equity) OVER (
+                            PARTITION BY bucket_id ORDER BY ts_event ASC
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                        ) AS run_peak
+                    FROM older
+                ),
                 ranked AS (
                     SELECT
                         ts_event,
+                        equity,
+                        bucket_id,
+                        run_peak,
                         ROW_NUMBER() OVER (
                             PARTITION BY bucket_id ORDER BY ts_event DESC
                         ) AS rn_last,
@@ -1018,15 +1032,40 @@ class LiveLedger:
                         ROW_NUMBER() OVER (
                             PARTITION BY bucket_id ORDER BY equity DESC, ts_event ASC
                         ) AS rn_max,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY bucket_id
+                            ORDER BY CASE
+                                WHEN run_peak > 0.0 THEN (run_peak - equity) / run_peak
+                                ELSE 0.0
+                            END DESC,
+                            ts_event ASC
+                        ) AS rn_dd,
                         MIN(equity) OVER (PARTITION BY bucket_id) AS min_eq,
                         MAX(equity) OVER (PARTITION BY bucket_id) AS max_eq
-                    FROM older
+                    FROM with_peak
+                ),
+                dd_trough AS (
+                    SELECT bucket_id, ts_event AS trough_ts, run_peak AS peak_eq
+                    FROM ranked
+                    WHERE rn_dd = 1 AND run_peak > equity
+                ),
+                dd_peak AS (
+                    SELECT r.bucket_id, MIN(r.ts_event) AS peak_ts
+                    FROM ranked r
+                    JOIN dd_trough d
+                      ON r.bucket_id = d.bucket_id
+                     AND r.ts_event < d.trough_ts
+                     AND r.equity = d.peak_eq
+                    GROUP BY r.bucket_id
                 ),
                 keep AS (
                     SELECT ts_event
                     FROM ranked
                     WHERE rn_last = 1
                        OR (min_eq < max_eq AND (rn_min = 1 OR rn_max = 1))
+                       OR (rn_dd = 1 AND run_peak > equity)
+                    UNION
+                    SELECT peak_ts AS ts_event FROM dd_peak
                 )
                 DELETE FROM equity_snapshots
                 WHERE ts_event < ?

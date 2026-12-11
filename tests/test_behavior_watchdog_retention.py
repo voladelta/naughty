@@ -467,6 +467,52 @@ def test_ledger_compact_equity_snapshots_preserves_drawdown_and_idempotency(
         assert pruned == 1  # Bucket A at day 0 pruned; Bucket B at day 1 retained.
 
 
+def test_ledger_compact_preserves_drawdown_when_low_precedes_high(tmp_path: Path) -> None:
+    """Regression: intra-bucket peak before trough is kept even when a later higher peak occurs."""
+    db_path = tmp_path / "ledger_dd.db"
+    t0 = 1_700_000_000 * _SEC_NS
+    now_ns = t0 + 10 * _DAY_NS
+
+    with LiveLedger(db_path) as ledger:
+        ledger.record_session_start(
+            run_name="dd-order",
+            mode="paper",
+            strategy_name="demo",
+            trader_id="NAUGHTY-DD",
+            timeframe="1m",
+            environment="mainnet",
+            symbols=("BTC",),
+            initial_capital=100.0,
+            started_at_ns=t0,
+        )
+        # Peak 120 -> trough 80 (33.33% DD), followed by later bucket high 150 -> close 140.
+        for i, eq in enumerate([100.0, 120.0, 80.0, 150.0, 140.0]):
+            ledger.record_equity_snapshot(ts_event=t0 + i * 60 * _SEC_NS, equity=eq)
+
+        with LiveLedgerReader(db_path) as rdr:
+            pre_dd = rdr.query_report().summary.max_drawdown
+
+        deleted = ledger.compact_equity_snapshots(
+            now_ns=now_ns,
+            raw_retention_ns=7 * _DAY_NS,
+            bucket_ns=_HOUR_NS,
+        )
+        assert deleted == 1  # 100.0 dropped; 120 (dd peak), 80 (trough), 150 (max), 140 (last) kept.
+        assert (
+            ledger.compact_equity_snapshots(
+                now_ns=now_ns,
+                raw_retention_ns=7 * _DAY_NS,
+                bucket_ns=_HOUR_NS,
+            )
+            == 0
+        )
+
+    with LiveLedgerReader(db_path) as rdr:
+        post_dd = rdr.query_report().summary.max_drawdown
+    assert pre_dd == pytest.approx((120.0 - 80.0) / 120.0)
+    assert post_dd == pytest.approx(pre_dd)
+
+
 # ---------------------------------------------------------------------------
 # Bridge Liveness Watchdog, Stale-Feed Tripwire, & Equity Snapshot Throttling
 # ---------------------------------------------------------------------------
