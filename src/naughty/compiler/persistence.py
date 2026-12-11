@@ -478,7 +478,7 @@ def load_strategy_state(
 
     reb_raw = payload.get("rebalancer")
     if isinstance(reb_raw, Mapping):
-        rebalancer.ctx.load_from_dict(reb_raw)
+        rebalancer.ctx.load_from_dict(reb_raw, lane_map=tradable_lane_map)
         rebalancer.rebuild_stop_index()
 
     mode_b_next_flatten_ns = _parse_opt_int(payload.get("mode_b_next_flatten_ns"))
