@@ -106,6 +106,8 @@ class ExecTaskState(StrEnum):
     """Explicit lifecycle state for an in-flight Mode B execution policy task."""
 
     WORKING = "working"
+    CANCELING_FOR_REPRICE = "canceling_for_reprice"
+    CANCELING_FOR_FALLBACK = "canceling_for_fallback"
     FALLBACK_MARKET = "fallback_market"
     COMPLETED = "completed"
 
@@ -125,6 +127,7 @@ class _ExecTerminalAction(StrEnum):
 
     CLEAR = "clear"
     HOLD_TWAP = "hold_twap"
+    CHASE_REPRICE = "chase_reprice"
     FALLBACK_MARKET = "fallback_market"
 
 
@@ -218,14 +221,15 @@ class _ActiveExecTask:
             self.state = ExecTaskState.COMPLETED
             return _ExecTimerAction.NOOP
         if self.kind is OrderKind.POST_ONLY:
-            self.state = ExecTaskState.FALLBACK_MARKET
+            self.state = ExecTaskState.CANCELING_FOR_FALLBACK
             return _ExecTimerAction.FALLBACK_MARKET
         if self.kind is OrderKind.LIMIT_CHASE:
             if self.chases_done < self.max_chases:
                 self.chases_done += 1
+                self.state = ExecTaskState.CANCELING_FOR_REPRICE
                 return _ExecTimerAction.CHASE_REPRICE
             if self.fallback_to_market:
-                self.state = ExecTaskState.FALLBACK_MARKET
+                self.state = ExecTaskState.CANCELING_FOR_FALLBACK
                 return _ExecTimerAction.FALLBACK_MARKET
             self.state = ExecTaskState.COMPLETED
             return _ExecTimerAction.CANCEL
@@ -233,6 +237,18 @@ class _ActiveExecTask:
         return _ExecTimerAction.NOOP
 
     def on_terminal(self, *, is_fill: bool, is_rejected: bool) -> _ExecTerminalAction:
+        if self.state is ExecTaskState.CANCELING_FOR_REPRICE:
+            if is_fill:
+                self.state = ExecTaskState.COMPLETED
+                return _ExecTerminalAction.CLEAR
+            self.state = ExecTaskState.WORKING
+            return _ExecTerminalAction.CHASE_REPRICE
+        if self.state is ExecTaskState.CANCELING_FOR_FALLBACK:
+            if is_fill:
+                self.state = ExecTaskState.COMPLETED
+                return _ExecTerminalAction.CLEAR
+            self.state = ExecTaskState.FALLBACK_MARKET
+            return _ExecTerminalAction.FALLBACK_MARKET
         if self.state is not ExecTaskState.WORKING:
             return _ExecTerminalAction.CLEAR
         if self.kind is OrderKind.TWAP and self.remaining_slices:
@@ -620,6 +636,21 @@ class _ModeBExecutor:
         )
         return True
 
+    def _request_cancel_and_replace(
+        self,
+        cid: ClientOrderId,
+        task: _ActiveExecTask,
+        *,
+        force_market: bool,
+    ) -> None:
+        """Cancel a working order and submit its replacement only after cancel is confirmed."""
+        self._exec_tasks[cid] = task
+        _safe_cancel_order(self._host, cid)
+        if cid in self._exec_tasks and not self._host.cache.is_order_open(cid):
+            self._exec_tasks.pop(cid, None)
+            task.state = ExecTaskState.FALLBACK_MARKET if force_market else ExecTaskState.WORKING
+            self._replace_working_order(cid, task, force_market=force_market, cancel_old=False)
+
     def _on_exec_alert(self, event: TimeEvent) -> None:
         cid = self._exec_timers.pop(str(event.name), None)
         if cid is None:
@@ -650,9 +681,9 @@ class _ModeBExecutor:
                     discard_old_pending=True,
                 )
             case _ExecTimerAction.CHASE_REPRICE:
-                self._replace_working_order(cid, task, force_market=False, cancel_old=True)
+                self._request_cancel_and_replace(cid, task, force_market=False)
             case _ExecTimerAction.FALLBACK_MARKET:
-                self._replace_working_order(cid, task, force_market=True, cancel_old=True)
+                self._request_cancel_and_replace(cid, task, force_market=True)
             case _ExecTimerAction.CANCEL:
                 _safe_cancel_order(self._host, cid)
             case _ as unreachable:
@@ -913,6 +944,9 @@ class _ModeBExecutor:
             match task.on_terminal(is_fill=is_fill, is_rejected=is_rejected):
                 case _ExecTerminalAction.HOLD_TWAP:
                     return
+                case _ExecTerminalAction.CHASE_REPRICE:
+                    self._clear_exec_task(cid)
+                    self._replace_working_order(cid, task, force_market=False, cancel_old=False)
                 case _ExecTerminalAction.FALLBACK_MARKET:
                     self._clear_exec_task(cid)
                     self._replace_working_order(cid, task, force_market=True, cancel_old=False)
