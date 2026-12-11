@@ -333,6 +333,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._diagnostics: dict[str, int] = dict.fromkeys(
             (*_DIAGNOSTIC_KEYS, "universe_drop_exits"), 0
         )
+        self._pos_realized_pnl_seen: dict[str, float] = {}
         self._watch_items: tuple[tuple[str, int, bool], ...] = tuple(
             (name, sid, plan.slots[sid].dtype is ExprDType.BOOL)
             for name, sid in plan.watch_slots.items()
@@ -1638,8 +1639,33 @@ class NaughtyStrategy(NautilusStrategy):
     def on_order_expired(self, event: OrderExpired) -> None:
         self._handle_terminal_nonfill_order(event.client_order_id, event.instrument_id)
 
+    def _record_position_realized_pnl_delta(self, event: Any, *, closed: bool) -> None:
+        if self._valuation.allocated_capital is None:
+            return
+        pos_id = getattr(event, "position_id", None) or getattr(event, "instrument_id", None)
+        pos_key = str(pos_id) if pos_id is not None else ""
+        raw_rpnl = getattr(event, "realized_pnl", None)
+        if raw_rpnl is None:
+            if closed and pos_key:
+                self._pos_realized_pnl_seen.pop(pos_key, None)
+            return
+        rpnl = float(raw_rpnl.as_double() if hasattr(raw_rpnl, "as_double") else raw_rpnl)
+        if not _isfinite(rpnl):
+            return
+        if closed:
+            prev = self._pos_realized_pnl_seen.pop(pos_key, 0.0) if pos_key else 0.0
+        else:
+            prev = self._pos_realized_pnl_seen.get(pos_key, 0.0) if pos_key else 0.0
+            if pos_key:
+                self._pos_realized_pnl_seen[pos_key] = rpnl
+        delta = rpnl - prev
+        if delta != 0.0 and _isfinite(delta):
+            self._valuation.record_strategy_realized_pnl(delta)
+
     def on_position_opened(self, event: PositionOpened) -> None:
         idx = self._valuation.on_position_opened(event, self._inst_id_to_tradable_idx)
+        if idx is not None:
+            self._record_position_realized_pnl_delta(event, closed=False)
         if (
             idx is not None
             and self._plan.mode is StrategyMode.MODE_B
@@ -1651,6 +1677,8 @@ class NaughtyStrategy(NautilusStrategy):
 
     def on_position_changed(self, event: PositionChanged) -> None:
         idx = self._valuation.on_position_changed(event, self._inst_id_to_tradable_idx)
+        if idx is not None:
+            self._record_position_realized_pnl_delta(event, closed=False)
         if self._plan.mode is StrategyMode.MODE_A and idx is not None:
             self._lifecycles[idx].ctx.avg_entry_px = float(event.avg_px_open)
         if (obs := self._observer) is not None:
@@ -1660,13 +1688,8 @@ class NaughtyStrategy(NautilusStrategy):
         idx, is_flat = self._valuation.on_position_closed(
             event, portfolio=self.portfolio, inst_id_to_idx=self._inst_id_to_tradable_idx
         )
-        if idx is not None and self._valuation.allocated_capital is not None:
-            raw_rpnl = getattr(event, "realized_pnl", None)
-            if raw_rpnl is not None:
-                rpnl = float(
-                    raw_rpnl.as_double() if hasattr(raw_rpnl, "as_double") else raw_rpnl
-                )
-                self._valuation.record_strategy_realized_pnl(rpnl)
+        if idx is not None:
+            self._record_position_realized_pnl_delta(event, closed=True)
         if (obs := self._observer) is not None:
             obs.on_position_closed(event, strategy=self)
         if self._plan.mode is not StrategyMode.MODE_A or idx is None or not is_flat:
