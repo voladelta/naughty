@@ -125,6 +125,7 @@ class _RunPhase(StrEnum):
     FLATTENED = "flattened"
     FLATTENED_HALTED = "flattened_halted"
     STOPPED_FLATTENED = "stopped_flattened"
+    STOPPED_FLATTENED_HALTED = "stopped_flattened_halted"
 
 
 class NaughtyStrategyConfig(StrategyConfig):
@@ -464,7 +465,10 @@ class NaughtyStrategy(NautilusStrategy):
     @property
     def flattened_on_stop(self) -> bool:
         """Return ``True`` if ``on_stop()`` executed an emergency flatten."""
-        return self._run_phase is _RunPhase.STOPPED_FLATTENED
+        return self._run_phase in (
+            _RunPhase.STOPPED_FLATTENED,
+            _RunPhase.STOPPED_FLATTENED_HALTED,
+        )
 
     def naughty_set_risk_callback(
         self, callback: Callable[[str, dict[str, Any]], None] | None
@@ -485,7 +489,11 @@ class NaughtyStrategy(NautilusStrategy):
     @property
     def is_halted(self) -> bool:
         """Return ``True`` when manually/disconnect halted (reduce-only mode)."""
-        return self._run_phase in (_RunPhase.HALTED, _RunPhase.FLATTENED_HALTED)
+        return self._run_phase in (
+            _RunPhase.HALTED,
+            _RunPhase.FLATTENED_HALTED,
+            _RunPhase.STOPPED_FLATTENED_HALTED,
+        )
 
     @property
     def halt_reason(self) -> str | None:
@@ -567,7 +575,9 @@ class NaughtyStrategy(NautilusStrategy):
         self._halt_reason = str(reason)
         if self._run_phase is _RunPhase.FLATTENED:
             self._run_phase = _RunPhase.FLATTENED_HALTED
-        elif self._run_phase is not _RunPhase.STOPPED_FLATTENED:
+        elif self._run_phase is _RunPhase.STOPPED_FLATTENED:
+            self._run_phase = _RunPhase.STOPPED_FLATTENED_HALTED
+        elif self._run_phase is not _RunPhase.STOPPED_FLATTENED_HALTED:
             self._run_phase = _RunPhase.HALTED
         self._cancel_open_entry_orders(reason=self._halt_reason)
         summary = {"halted": True, "reason": self._halt_reason}
@@ -798,7 +808,11 @@ class NaughtyStrategy(NautilusStrategy):
     ) -> dict[str, Any]:
         """Cancel open strategy orders and submit ``reduce_only`` market closes for positions."""
         if from_stop:
-            self._run_phase = _RunPhase.STOPPED_FLATTENED
+            self._run_phase = (
+                _RunPhase.STOPPED_FLATTENED_HALTED
+                if self.is_halted
+                else _RunPhase.STOPPED_FLATTENED
+            )
         elif self.is_halted:
             self._run_phase = _RunPhase.FLATTENED_HALTED
         else:

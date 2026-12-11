@@ -652,6 +652,22 @@ def test_strategy_checkpoint_roundtrips_halted_state() -> None:
     assert compiled2.is_halted is False
     assert compiled2.naughty_can_open_positions() is True
 
+    # Shutdown flatten on an already-halted run must preserve durable halt state.
+    compiled2._run_phase = _RunPhase.HALTED
+    compiled2._halt_reason = "operator_halt"
+    compiled2._run_phase = (
+        _RunPhase.STOPPED_FLATTENED_HALTED if compiled2.is_halted else _RunPhase.STOPPED_FLATTENED
+    )
+    assert compiled2.flattened_on_stop is True
+    assert compiled2.is_halted is True
+    blob2 = compiled2.on_save()
+    compiled3 = compile_strategy(
+        strat, instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}, timeframe="1h"
+    )
+    compiled3.on_load(blob2)
+    assert compiled3.is_halted is True
+    assert compiled3.halt_reason == "operator_halt"
+
 
 # ---------------------------------------------------------------------------
 # 5. Signal-feed disconnect timer semantics & secret guardrails
