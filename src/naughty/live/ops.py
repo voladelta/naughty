@@ -1,5 +1,6 @@
 """Fleet-wide live operations HTTP server, Prometheus metrics, and crash/event watcher daemon."""
 
+import ipaddress
 import logging
 import os
 import secrets
@@ -76,6 +77,23 @@ class OpsServerConfig:
     event_sink: EventSinkProtocol | None = None
     command_runner: CommandRunner | None = None
     systemd_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if not self.read_token and not _is_loopback_host(self.host):
+            raise ValueError(
+                f"Binding OpsServer to non-loopback host {self.host!r} requires read_token "
+                "(set NAUGHTY_OPS_TOKEN)."
+            )
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().lower()
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
 
 
 def ops_config_from_env(
