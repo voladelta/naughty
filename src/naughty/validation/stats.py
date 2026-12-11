@@ -803,7 +803,7 @@ def block_bootstrap(
         boot_sr, boot_ret, boot_cagr, boot_dd, boot_gm = (
             np.empty(nb, dtype=np.float64) for _ in range(5)
         )
-        idx_dtype: type[np.int32] | type[np.int64] = np.int32 if n < (1 << 31) else np.int64
+        idx_dtype: type[np.int32 | np.int64] = np.int32 if n < (1 << 31) else np.int64
         arange_n = np.arange(n, dtype=idx_dtype)
         n_blocks = (n + eff_block - 1) // eff_block
         offsets = np.arange(eff_block, dtype=idx_dtype)

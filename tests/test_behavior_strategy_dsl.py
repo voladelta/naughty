@@ -1,7 +1,5 @@
 """Black-box behavioral tests for Strategy DSL, @strategy templates, validation, and compilation."""
 
-from __future__ import annotations
-
 import pickle
 from typing import Annotated, Any, cast
 

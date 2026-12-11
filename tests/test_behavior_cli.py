@@ -1,7 +1,5 @@
 """Black-box CLI behavioral tests for ``naughty.cli.main([...])``."""
 
-from __future__ import annotations
-
 import importlib
 import io
 import json

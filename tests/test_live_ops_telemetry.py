@@ -1,7 +1,5 @@
 """Tests for live ops telemetry, schema v3 TCA/SQL, sinks, Mode B, halt/resume, and OpsServer."""
 
-from __future__ import annotations
-
 import gc
 import json
 import os
