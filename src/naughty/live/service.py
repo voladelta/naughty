@@ -1094,6 +1094,27 @@ def read_events_log(
     return list(window), total_matched
 
 
+def _read_complete_lines_from(path: Path, offset: int) -> tuple[list[str], int]:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            chunk = fh.read()
+    except FileNotFoundError:
+        return [], offset
+    if not chunk:
+        return [], offset
+    last_nl = chunk.rfind(b"\n")
+    if last_nl == -1:
+        return [], offset
+    complete = chunk[: last_nl + 1]
+    decoded = [
+        part.decode("utf-8", errors="replace").rstrip("\r\n")
+        for part in complete.splitlines()
+        if part.strip()
+    ]
+    return decoded, offset + len(complete)
+
+
 def _read_new_complete_lines(
     events_path: Path,
     offset: int,
@@ -1104,26 +1125,35 @@ def _read_new_complete_lines(
     except FileNotFoundError:
         return [], offset, prev_file_id
     file_id = (st.st_dev, st.st_ino)
-    eff_offset = 0 if (prev_file_id is not None and file_id != prev_file_id) else offset
+    rotated_tail: list[str] = []
+    if prev_file_id is not None and file_id != prev_file_id:
+        rotated_paths = _iter_events_log_paths(events_path, include_rotated=True)[:-1]
+        matched_idx: int | None = None
+        for idx, cand in enumerate(rotated_paths):
+            try:
+                cst = cand.stat()
+            except FileNotFoundError:
+                continue
+            if (cst.st_dev, cst.st_ino) == prev_file_id:
+                matched_idx = idx
+                if cst.st_size > offset:
+                    tail, _ = _read_complete_lines_from(cand, offset)
+                    rotated_tail.extend(tail)
+                break
+        if matched_idx is not None:
+            for newer in rotated_paths[matched_idx + 1 :]:
+                tail, _ = _read_complete_lines_from(newer, 0)
+                rotated_tail.extend(tail)
+        eff_offset = 0
+    else:
+        eff_offset = offset
     if st.st_size < eff_offset:
         eff_offset = 0
     if st.st_size == eff_offset:
-        return [], eff_offset, file_id
-    with events_path.open("rb") as fh:
-        fh.seek(eff_offset)
-        chunk = fh.read()
-    if not chunk:
-        return [], eff_offset, file_id
-    last_nl = chunk.rfind(b"\n")
-    if last_nl == -1:
-        return [], eff_offset, file_id
-    complete = chunk[: last_nl + 1]
-    new_offset = eff_offset + len(complete)
-    decoded = [
-        part.decode("utf-8", errors="replace").rstrip("\r\n")
-        for part in complete.splitlines()
-        if part.strip()
-    ]
+        return rotated_tail, eff_offset, file_id
+    decoded, new_offset = _read_complete_lines_from(events_path, eff_offset)
+    if rotated_tail:
+        return [*rotated_tail, *decoded], new_offset, file_id
     return decoded, new_offset, file_id
 
 

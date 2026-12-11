@@ -416,6 +416,25 @@ def test_jsonl_event_logger_rotation_restart_and_log_readers(tmp_path: Path) -> 
     assert not (tmp_path / "no_rot.jsonl.1").exists()
 
 
+def test_follow_events_log_drains_unread_tail_across_rotation(tmp_path: Path) -> None:
+    """Regression: unread events moved into rotated backup between polls are not skipped."""
+    from naughty.live.service import _read_new_complete_lines
+
+    events_path = tmp_path / "events.jsonl"
+    with _JsonlEventLogger(events_path, max_bytes=260, backup_count=3) as ev_log:
+        ev_log.log("tick", seq=0, pad="a" * 32)
+        initial, offset, file_id = _read_new_complete_lines(events_path, 0, None)
+        assert [json.loads(line)["seq"] for line in initial] == [0]
+
+        # Append unread record(s) to old inode, then force rotation(s) before next poll.
+        for seq in range(1, 6):
+            ev_log.log("tick", seq=seq, pad="a" * 32)
+        assert ev_log.rotations >= 1
+
+        new_lines, _offset2, _file_id2 = _read_new_complete_lines(events_path, offset, file_id)
+        assert [json.loads(line)["seq"] for line in new_lines] == [1, 2, 3, 4, 5]
+
+
 # ---------------------------------------------------------------------------
 # SQLite Ledger Equity Snapshot Compaction
 # ---------------------------------------------------------------------------
