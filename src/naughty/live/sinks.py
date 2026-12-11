@@ -1,13 +1,4 @@
-"""Unified live event model, fan-out ``EventBus``, and non-blocking coalescing ``WebhookSink``.
-
-Design invariants:
-- Zero new third-party dependencies (stdlib ``queue`` + ``threading`` + existing ``httpx``).
-- Zero hot-loop blocking: ``WebhookSink.emit()`` is O(1) ``put_nowait`` with per-``(event, symbol)``
-  cooldown coalescing so venue outages never trigger HTTP 429 bans or stall the trading thread.
-- Single fan-out hub: ``EventBus`` accepts operational events from strategy, OMS, bridge, feed,
-  and node lifecycle, fanning them out to ``events.jsonl``, ``ledger.db`` ``events``, and any
-  attached ``EventSinkProtocol``.
-"""
+"""Unified live event model, fan-out ``EventBus``, and non-blocking coalescing ``WebhookSink``."""
 
 import logging
 import math
@@ -28,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 type EventSeverityLiteral = Literal["info", "warning", "error", "critical"]
 type WebhookModeLiteral = Literal["auto", "json", "telegram", "discord"]
+type _QueueItem = tuple[LiveEvent, int] | None
+type WebhookSender = Callable[[str, dict[str, Any]], None]
 
 _WEBHOOK_MODES: Final[frozenset[str]] = frozenset(get_args(WebhookModeLiteral.__value__))
 DEFAULT_WEBHOOK_COOLDOWN_SECS: Final[float] = 10.0
@@ -35,11 +28,9 @@ DEFAULT_WEBHOOK_TIMEOUT_SECS: Final[float] = 5.0
 DEFAULT_WEBHOOK_DRAIN_SECS: Final[float] = 3.0
 DEFAULT_WEBHOOK_MAX_QUEUE: Final[int] = 1024
 
-# High-frequency sampled events that must never bloat ledger.db's operational events table.
 _NON_SQL_EVENTS: Final[frozenset[str]] = frozenset(
     {"aux_poll", "bar_step", "quote_tick", "trade_tick", "mark_tick"}
 )
-
 _CRITICAL_EVENTS: Final[frozenset[str]] = frozenset(
     {
         "risk_breaker_tripped",
@@ -54,13 +45,7 @@ _ERROR_EVENTS: Final[frozenset[str]] = frozenset(
     {"order_rejected", "order_denied", "stale_feed_tripwire"}
 )
 _WARNING_EVENTS: Final[frozenset[str]] = frozenset(
-    {
-        "rebalance_timeout",
-        "risk_order_blocked",
-        "instrument_missing",
-        "run_halted",
-        "run_resumed",
-    }
+    {"rebalance_timeout", "risk_order_blocked", "instrument_missing", "run_halted", "run_resumed"}
 )
 
 
@@ -95,14 +80,10 @@ def parse_severity(value: EventSeverity | str) -> EventSeverity:
         ) from exc
 
 
-def infer_event_severity(
-    event: str,
-    fields: Mapping[str, Any] | None = None,
-) -> EventSeverity:
+def infer_event_severity(event: str, fields: Mapping[str, Any] | None = None) -> EventSeverity:
     """Infer canonical operational severity from event name and payload fields."""
     if fields:
-        raw_sev = fields.get("severity")
-        if raw_sev is not None:
+        if (raw_sev := fields.get("severity")) is not None:
             with contextlib.suppress(ValueError):
                 return parse_severity(raw_sev)
         if event in ("order_rejected", "order_denied") and bool(fields.get("reduce_only", False)):
@@ -119,15 +100,11 @@ def infer_event_severity(
 def _default_message(event: str, symbol: str | None, fields: Mapping[str, Any]) -> str:
     if isinstance(msg := fields.get("message"), str) and msg.strip():
         return msg.strip()
-    parts: list[str] = [event]
-    if symbol:
-        parts.append(f"[{symbol}]")
-    if isinstance(reason := fields.get("reason"), str) and reason:
-        parts.append(reason)
-    elif isinstance(detail := fields.get("detail"), str) and detail:
-        parts.append(detail)
-    elif isinstance(err := fields.get("error"), str) and err:
-        parts.append(err)
+    parts = [event] + ([f"[{symbol}]"] if symbol else [])
+    for key in ("reason", "detail", "error"):
+        if isinstance(val := fields.get(key), str) and val:
+            parts.append(val)
+            break
     return " ".join(parts)
 
 
@@ -169,26 +146,17 @@ def make_live_event(
     fields: Mapping[str, Any] | None = None,
 ) -> LiveEvent:
     """Construct a normalized ``LiveEvent`` with inferred severity and timestamp."""
-    raw_fields: dict[str, Any] = dict(fields) if fields else {}
-    eff_symbol = symbol
-    if eff_symbol is None:
-        raw_sym = raw_fields.get("symbol")
-        if isinstance(raw_sym, str) and raw_sym.strip():
-            eff_symbol = raw_sym.strip()
-    eff_sev = (
-        parse_severity(severity)
-        if severity is not None
-        else infer_event_severity(event, raw_fields)
-    )
-    eff_ts = int(ts_event) if ts_event is not None else time.time_ns()
-    eff_msg = message if message is not None else _default_message(event, eff_symbol, raw_fields)
+    raw = dict(fields) if fields else {}
+    if symbol is None and isinstance(raw_sym := raw.get("symbol"), str) and raw_sym.strip():
+        symbol = raw_sym.strip()
+    eff_sev = parse_severity(severity) if severity is not None else infer_event_severity(event, raw)
     return LiveEvent(
-        ts_event=eff_ts,
+        ts_event=int(ts_event) if ts_event is not None else time.time_ns(),
         severity=eff_sev,
         event=event,
-        symbol=eff_symbol,
-        message=eff_msg,
-        fields=frozendict(raw_fields),
+        symbol=symbol,
+        message=message if message is not None else _default_message(event, symbol, raw),
+        fields=frozendict(raw),
     )
 
 
@@ -197,36 +165,19 @@ class EventSinkProtocol(Protocol):
     """Minimal non-blocking sink contract for live operational alerts."""
 
     def emit(self, event: LiveEvent) -> None: ...
-
     def close(self) -> None: ...
 
 
-class _EventLedgerWriter(Protocol):
-    """Minimal ledger contract used by ``EventBus`` to persist operational events."""
-
-    def record_event(self, event: LiveEvent) -> int | None: ...
-
-
-class _JsonlLogTarget(Protocol):
-    """Minimal JSONL logger contract used by ``EventBus``."""
-
-    def log(self, event: str, **fields: Any) -> None: ...
-
-
 class EventBus:
-    """Unified fan-out hub routing operational events to JSONL, SQLite ledger, and external sinks.
-
-    Implements ``.log(event, **fields)`` as a drop-in replacement for ``_JsonlEventLogger`` so
-    strategy, OMS, bridge, feed, and node lifecycle share a single event backbone.
-    """
+    """Single fan-out hub routing operational events to JSONL, SQLite ledger, and external sinks."""
 
     __slots__ = ("_jsonl", "_ledger", "_run_name", "_sink")
 
     def __init__(
         self,
         *,
-        jsonl_logger: _JsonlLogTarget | None = None,
-        ledger: _EventLedgerWriter | None = None,
+        jsonl_logger: Any = None,
+        ledger: Any = None,
         sink: EventSinkProtocol | None = None,
         run_name: str | None = None,
     ) -> None:
@@ -276,15 +227,16 @@ class EventBus:
         """Build and fan out a ``LiveEvent``."""
         if self._run_name is not None:
             fields.setdefault("run", self._run_name)
-        live_event = make_live_event(
-            event,
-            severity=severity,
-            symbol=symbol,
-            message=message,
-            ts_event=ts_event,
-            fields=fields,
+        return self.emit_event(
+            make_live_event(
+                event,
+                severity=severity,
+                symbol=symbol,
+                message=message,
+                ts_event=ts_event,
+                fields=fields,
+            )
         )
-        return self.emit_event(live_event)
 
     def log(self, event: str, **fields: Any) -> None:
         """Drop-in ``_JsonlEventLogger.log`` compatible entrypoint."""
@@ -307,9 +259,15 @@ class EventBus:
                 self._sink.close()
 
 
-# ---------------------------------------------------------------------------
-# Non-Blocking Coalescing WebhookSink (JSON / Telegram / Discord)
-# ---------------------------------------------------------------------------
+def _require_finite_float(val: float, name: str, *, positive: bool = False) -> float:
+    if (
+        isinstance(val, bool)
+        or not math.isfinite(float(val))
+        or (val <= 0.0 if positive else val < 0.0)
+    ):
+        kind = "positive" if positive else "non-negative"
+        raise ValueError(f"{name} must be a {kind} finite float, got {val!r}.")
+    return float(val)
 
 
 def _detect_webhook_mode(
@@ -326,18 +284,12 @@ def _detect_webhook_mode(
 
 
 def _format_alert_text(
-    event: LiveEvent,
-    *,
-    suppressed: int = 0,
-    cooldown_secs: float = DEFAULT_WEBHOOK_COOLDOWN_SECS,
+    event: LiveEvent, *, suppressed: int = 0, cooldown_secs: float = DEFAULT_WEBHOOK_COOLDOWN_SECS
 ) -> str:
-    ts_iso = datetime.fromtimestamp(event.ts_event / 1_000_000_000.0, tz=UTC).strftime(
-        "%Y-%m-%d %H:%M:%SZ"
-    )
+    ts = datetime.fromtimestamp(event.ts_event / 1e9, tz=UTC).strftime("%Y-%m-%d %H:%M:%SZ")
     run_tag = f"[{event.fields['run']}] " if "run" in event.fields else ""
     sym_tag = f" {event.symbol}" if event.symbol else ""
-    header = f"[{event.severity.value.upper()}] {run_tag}{event.event}{sym_tag} ({ts_iso})"
-    lines = [header]
+    lines = [f"[{event.severity.value.upper()}] {run_tag}{event.event}{sym_tag} ({ts})"]
     if event.message and event.message != event.event:
         lines.append(event.message)
     if suppressed > 0:
@@ -360,28 +312,13 @@ def _build_webhook_payload(
         }
     if mode == "discord":
         return {
-            "content": _format_alert_text(
-                event, suppressed=suppressed, cooldown_secs=cooldown_secs
-            ),
+            "content": _format_alert_text(event, suppressed=suppressed, cooldown_secs=cooldown_secs)
         }
-    return {
-        **event.to_dict(),
-        "suppressed": suppressed,
-    }
-
-
-type _QueueItem = tuple[LiveEvent, int] | None
-type WebhookSender = Callable[[str, dict[str, Any]], None]
+    return {**event.to_dict(), "suppressed": suppressed}
 
 
 class WebhookSink:
-    """Non-blocking background webhook alerter with per-``(event, symbol)`` cooldown coalescing.
-
-    - ``emit()`` is O(1) ``put_nowait`` (never blocks the trading loop).
-    - First alert per ``(event, symbol)`` fires immediately; subsequent bursts within
-      ``cooldown_secs`` are coalesced into ``"(+N suppressed in last Xs)"``.
-    - ``close()`` drains pending alerts with a bounded ``drain_timeout_secs`` (default 3s).
-    """
+    """Non-blocking background webhook alerter with per-``(event, symbol)`` cooldown coalescing."""
 
     __slots__ = (
         "_chat_id",
@@ -425,28 +362,6 @@ class WebhookSink:
             raise ValueError(
                 f"WebhookSink mode must be one of {sorted(_WEBHOOK_MODES)}, got {mode!r}."
             )
-        if (
-            isinstance(cooldown_secs, bool)
-            or not math.isfinite(float(cooldown_secs))
-            or cooldown_secs < 0.0
-        ):
-            raise ValueError(
-                f"cooldown_secs must be a non-negative finite float, got {cooldown_secs!r}."
-            )
-        if (
-            isinstance(timeout_secs, bool)
-            or not math.isfinite(float(timeout_secs))
-            or timeout_secs <= 0.0
-        ):
-            raise ValueError(f"timeout_secs must be a positive finite float, got {timeout_secs!r}.")
-        if (
-            isinstance(drain_timeout_secs, bool)
-            or not math.isfinite(float(drain_timeout_secs))
-            or drain_timeout_secs < 0.0
-        ):
-            raise ValueError(
-                f"drain_timeout_secs must be non-negative finite float, got {drain_timeout_secs!r}."
-            )
         if isinstance(max_queue, bool) or not isinstance(max_queue, int) or max_queue < 1:
             raise ValueError(f"max_queue must be an int >= 1, got {max_queue!r}.")
 
@@ -456,16 +371,15 @@ class WebhookSink:
             raise ValueError("Telegram webhook mode requires a non-empty chat_id.")
         self._chat_id = str(chat_id).strip() if chat_id is not None else None
         self._headers = dict(headers) if headers else {}
-        self._cooldown_secs = float(cooldown_secs)
+        self._cooldown_secs = _require_finite_float(cooldown_secs, "cooldown_secs")
+        self._timeout_secs = _require_finite_float(timeout_secs, "timeout_secs", positive=True)
+        self._drain_timeout_secs = _require_finite_float(drain_timeout_secs, "drain_timeout_secs")
         self._min_rank = SEVERITY_RANK[parse_severity(min_severity)]
-        self._timeout_secs = float(timeout_secs)
-        self._drain_timeout_secs = float(drain_timeout_secs)
         self._sender = sender
         self._mono_fn = _mono_fn or time.monotonic
 
         self._queue: queue.Queue[_QueueItem] = queue.Queue(maxsize=max_queue)
         self._cooldown_lock = threading.Lock()
-        # key=(event, symbol) -> [last_emit_mono, suppressed_count, last_suppressed_event]
         self._cooldown_state: dict[tuple[str, str | None], list[Any]] = {}
         self._closed: bool = False
         self._sent_count = 0
@@ -473,9 +387,7 @@ class WebhookSink:
         self._client: Any = None
 
         self._thread = threading.Thread(
-            target=self._worker_loop,
-            name="naughty-webhook-sink",
-            daemon=True,
+            target=self._worker_loop, name="naughty-webhook-sink", daemon=True
         )
         self._thread.start()
 
@@ -516,9 +428,7 @@ class WebhookSink:
                 return
             if entry is not None:
                 suppressed = int(entry[1])
-                entry[0] = now
-                entry[1] = 0
-                entry[2] = None
+                entry[:] = [now, 0, None]
             else:
                 self._cooldown_state[key] = [now, 0, None]
         self._enqueue(event, suppressed)
@@ -539,41 +449,31 @@ class WebhookSink:
         )
         if self._sender is not None:
             self._sender(self._url, payload)
-            self._sent_count += 1
-            return
-        if self._client is None:
-            self._client = httpx.Client(timeout=self._timeout_secs, headers=self._headers or None)
-        resp = self._client.post(self._url, json=payload)
-        resp.raise_for_status()
+        else:
+            if self._client is None:
+                self._client = httpx.Client(
+                    timeout=self._timeout_secs, headers=self._headers or None
+                )
+            self._client.post(self._url, json=payload).raise_for_status()
         self._sent_count += 1
 
     def _worker_loop(self) -> None:
         try:
-            while True:
-                item = self._queue.get()
-                if item is None:
-                    self._queue.task_done()
-                    return
+            while (item := self._queue.get()) is not None:
                 event, suppressed = item
                 try:
                     self._send_one(event, suppressed)
                 except Exception as exc:
-                    status_code = getattr(getattr(exc, "response", None), "status_code", None)
-                    if status_code is not None:
-                        logger.warning(
-                            "WebhookSink delivery failed for %s: HTTP %s (%s)",
-                            event.event,
-                            status_code,
-                            type(exc).__name__,
-                        )
-                    else:
-                        logger.warning(
-                            "WebhookSink delivery failed for %s: %s",
-                            event.event,
-                            type(exc).__name__,
-                        )
+                    code = getattr(getattr(exc, "response", None), "status_code", None)
+                    detail = (
+                        f"HTTP {code} ({type(exc).__name__})"
+                        if code is not None
+                        else type(exc).__name__
+                    )
+                    logger.warning("WebhookSink delivery failed for %s: %s", event.event, detail)
                 finally:
                     self._queue.task_done()
+            self._queue.task_done()
         finally:
             if self._client is not None:
                 with contextlib.suppress(Exception):
@@ -590,15 +490,15 @@ class WebhookSink:
             for entry in self._cooldown_state.values():
                 if entry[1] > 0 and entry[2] is not None:
                     trailing.append((entry[2], int(entry[1])))
-                    entry[1] = 0
-                    entry[2] = None
+                    entry[1], entry[2] = 0, None
         for ev, supp in trailing:
             self._enqueue(ev, supp)
         with contextlib.suppress(queue.Full):
             self._queue.put_nowait(None)
-        eff_timeout = self._drain_timeout_secs if timeout is None else float(timeout)
         if self._thread.is_alive():
-            self._thread.join(timeout=eff_timeout)
+            self._thread.join(
+                timeout=self._drain_timeout_secs if timeout is None else float(timeout)
+            )
 
     def __enter__(self) -> Self:
         return self
@@ -607,16 +507,7 @@ class WebhookSink:
         self.close()
 
 
-def TelegramSink(
-    bot_token: str,
-    chat_id: str,
-    *,
-    cooldown_secs: float = DEFAULT_WEBHOOK_COOLDOWN_SECS,
-    min_severity: EventSeverity | EventSeverityLiteral = EventSeverity.WARNING,
-    timeout_secs: float = DEFAULT_WEBHOOK_TIMEOUT_SECS,
-    drain_timeout_secs: float = DEFAULT_WEBHOOK_DRAIN_SECS,
-    sender: WebhookSender | None = None,
-) -> WebhookSink:
+def TelegramSink(bot_token: str, chat_id: str, **kwargs: Any) -> WebhookSink:
     """Convenience constructor for a Telegram Bot API ``sendMessage`` ``WebhookSink``."""
     token = str(bot_token).strip()
     if not token:
@@ -625,70 +516,28 @@ def TelegramSink(
         f"https://api.telegram.org/bot{token}/sendMessage",
         mode="telegram",
         chat_id=chat_id,
-        cooldown_secs=cooldown_secs,
-        min_severity=min_severity,
-        timeout_secs=timeout_secs,
-        drain_timeout_secs=drain_timeout_secs,
-        sender=sender,
+        **kwargs,
     )
 
 
-def DiscordSink(
-    webhook_url: str,
-    *,
-    cooldown_secs: float = DEFAULT_WEBHOOK_COOLDOWN_SECS,
-    min_severity: EventSeverity | EventSeverityLiteral = EventSeverity.WARNING,
-    timeout_secs: float = DEFAULT_WEBHOOK_TIMEOUT_SECS,
-    drain_timeout_secs: float = DEFAULT_WEBHOOK_DRAIN_SECS,
-    sender: WebhookSender | None = None,
-) -> WebhookSink:
+def DiscordSink(webhook_url: str, **kwargs: Any) -> WebhookSink:
     """Convenience constructor for a Discord webhook ``WebhookSink``."""
-    return WebhookSink(
-        webhook_url,
-        mode="discord",
-        cooldown_secs=cooldown_secs,
-        min_severity=min_severity,
-        timeout_secs=timeout_secs,
-        drain_timeout_secs=drain_timeout_secs,
-        sender=sender,
-    )
+    return WebhookSink(webhook_url, mode="discord", **kwargs)
 
 
 def webhook_sink_from_env(
-    env: Mapping[str, str] | None = None,
-    *,
-    cooldown_secs: float = DEFAULT_WEBHOOK_COOLDOWN_SECS,
-    min_severity: EventSeverity | EventSeverityLiteral = EventSeverity.WARNING,
-    sender: WebhookSender | None = None,
+    env: Mapping[str, str] | None = None, **kwargs: Any
 ) -> WebhookSink | None:
     """Build a ``WebhookSink`` from standard ``NAUGHTY_*`` environment variables if set."""
     src = os.environ if env is None else env
     if tg_token := src.get("NAUGHTY_TELEGRAM_BOT_TOKEN", "").strip():
-        tg_chat = src.get("NAUGHTY_TELEGRAM_CHAT_ID", "").strip()
-        if not tg_chat:
+        if not (tg_chat := src.get("NAUGHTY_TELEGRAM_CHAT_ID", "").strip()):
             raise ValueError("NAUGHTY_TELEGRAM_BOT_TOKEN is set without NAUGHTY_TELEGRAM_CHAT_ID.")
-        return TelegramSink(
-            tg_token,
-            tg_chat,
-            cooldown_secs=cooldown_secs,
-            min_severity=min_severity,
-            sender=sender,
-        )
+        return TelegramSink(tg_token, tg_chat, **kwargs)
     if discord_url := src.get("NAUGHTY_DISCORD_WEBHOOK_URL", "").strip():
-        return DiscordSink(
-            discord_url,
-            cooldown_secs=cooldown_secs,
-            min_severity=min_severity,
-            sender=sender,
-        )
+        return DiscordSink(discord_url, **kwargs)
     if webhook_url := src.get("NAUGHTY_WEBHOOK_URL", "").strip():
-        return WebhookSink(
-            webhook_url,
-            mode="auto",
-            cooldown_secs=cooldown_secs,
-            min_severity=min_severity,
-            sender=sender,
-        )
+        return WebhookSink(webhook_url, mode="auto", **kwargs)
     return None
 
 

@@ -2203,16 +2203,13 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_halt(args: argparse.Namespace) -> int:
+def _cmd_halt_or_resume(args: argparse.Namespace, *, action: str) -> int:
     state_dir = _resolve_run_dir_cli(
         args.target,
         hint="Pass a run name from `naughty run --name/--service` or a valid --state-dir path.",
     )
-    res = halt_run(
-        state_dir,
-        reason=str(args.reason),
-        command_runner=_SERVICE_COMMAND_RUNNER,
-    )
+    fn = halt_run if action == "halt" else resume_run
+    res = fn(state_dir, reason=str(args.reason), command_runner=_SERVICE_COMMAND_RUNNER)
     if args.json:
         _print_json(
             {
@@ -2226,41 +2223,30 @@ def _cmd_halt(args: argparse.Namespace) -> int:
         )
         return 0
     if not args.quiet:
-        if res.request_written:
-            label = _style("Halt requested:", f"{_ANSI_BOLD}{_ANSI_YELLOW}")
-            print(f"{label} {res.name} (reduce-only mode; reason={res.reason})")
+        if not res.request_written:
+            print(
+                f"{_style('Not running:', f'{_ANSI_BOLD}{_ANSI_YELLOW}')} "
+                f"{res.name} (status={res.status.value})"
+            )
+        elif action == "halt":
+            print(
+                f"{_style('Halt requested:', f'{_ANSI_BOLD}{_ANSI_YELLOW}')} "
+                f"{res.name} (reduce-only mode; reason={res.reason})"
+            )
         else:
-            label = _style("Not running:", f"{_ANSI_BOLD}{_ANSI_YELLOW}")
-            print(f"{label} {res.name} (status={res.status.value})")
+            print(
+                f"{_style('Resume requested:', f'{_ANSI_BOLD}{_ANSI_GREEN}')} "
+                f"{res.name} (reason={res.reason})"
+            )
     return 0
+
+
+def _cmd_halt(args: argparse.Namespace) -> int:
+    return _cmd_halt_or_resume(args, action="halt")
 
 
 def _cmd_resume(args: argparse.Namespace) -> int:
-    state_dir = _resolve_run_dir_cli(
-        args.target,
-        hint="Pass a run name from `naughty run --name/--service` or a valid --state-dir path.",
-    )
-    res = resume_run(
-        state_dir,
-        reason=str(args.reason),
-        command_runner=_SERVICE_COMMAND_RUNNER,
-    )
-    if args.json:
-        _print_json(
-            {
-                "name": res.name,
-                "state_dir": str(res.state_dir),
-                "status": res.status.value,
-                "action": res.action,
-                "reason": res.reason,
-                "request_written": res.request_written,
-            }
-        )
-        return 0
-    if not args.quiet:
-        label = _style("Resume requested:", f"{_ANSI_BOLD}{_ANSI_GREEN}")
-        print(f"{label} {res.name} (reason={res.reason})")
-    return 0
+    return _cmd_halt_or_resume(args, action="resume")
 
 
 def _cmd_ops_serve(args: argparse.Namespace) -> int:

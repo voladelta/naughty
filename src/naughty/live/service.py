@@ -1068,6 +1068,39 @@ def _count_ledger_open_positions(state_dir: Path) -> int:
         return 0
 
 
+def _control_run(
+    state_dir: str | Path,
+    *,
+    action: Literal["halt", "resume"],
+    reason: str,
+    require_active: bool,
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+) -> HaltResult:
+    inspection = inspect_run_status(
+        state_dir,
+        systemd_dir=systemd_dir,
+        command_runner=command_runner or default_command_runner,
+    )
+    resolved_dir = inspection.state_dir
+    is_active = (
+        inspection.unit_name is not None and inspection.unit_active
+    ) or inspection.lock_held
+    req_path: Path | None = None
+    if not require_active or is_active:
+        writer = write_halt_request if action == "halt" else write_resume_request
+        req_path = writer(resolved_dir, reason=reason)
+    return HaltResult(
+        name=inspection.name,
+        state_dir=resolved_dir,
+        status=inspection.status,
+        action=action,
+        reason=reason,
+        request_written=req_path is not None,
+        request_path=req_path,
+    )
+
+
 def halt_run(
     state_dir: str | Path,
     *,
@@ -1076,35 +1109,13 @@ def halt_run(
     command_runner: CommandRunner | None = None,
 ) -> HaltResult:
     """Signal a running managed session to enter reduce-only halt mode."""
-    runner = command_runner or default_command_runner
-    inspection = inspect_run_status(
+    return _control_run(
         state_dir,
-        systemd_dir=systemd_dir,
-        command_runner=runner,
-    )
-    resolved_dir = inspection.state_dir
-    is_active = (inspection.unit_name is not None and inspection.unit_active) or (
-        inspection.lock_held
-    )
-    if not is_active:
-        return HaltResult(
-            name=inspection.name,
-            state_dir=resolved_dir,
-            status=inspection.status,
-            action="halt",
-            reason=reason,
-            request_written=False,
-            request_path=None,
-        )
-    req_path = write_halt_request(resolved_dir, reason=reason)
-    return HaltResult(
-        name=inspection.name,
-        state_dir=resolved_dir,
-        status=inspection.status,
         action="halt",
         reason=reason,
-        request_written=True,
-        request_path=req_path,
+        require_active=True,
+        systemd_dir=systemd_dir,
+        command_runner=command_runner,
     )
 
 
@@ -1116,22 +1127,13 @@ def resume_run(
     command_runner: CommandRunner | None = None,
 ) -> HaltResult:
     """Signal a halted managed session to clear halt state and resume new entries."""
-    runner = command_runner or default_command_runner
-    inspection = inspect_run_status(
+    return _control_run(
         state_dir,
-        systemd_dir=systemd_dir,
-        command_runner=runner,
-    )
-    resolved_dir = inspection.state_dir
-    req_path = write_resume_request(resolved_dir, reason=reason)
-    return HaltResult(
-        name=inspection.name,
-        state_dir=resolved_dir,
-        status=inspection.status,
         action="resume",
         reason=reason,
-        request_written=True,
-        request_path=req_path,
+        require_active=False,
+        systemd_dir=systemd_dir,
+        command_runner=command_runner,
     )
 
 
