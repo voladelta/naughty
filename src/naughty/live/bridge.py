@@ -1480,11 +1480,17 @@ class _LiveAuxBridgeActor(DataActor):
                 resume_fn(reason=reason)
                 self._checkpoint_state(reason="remote_resume")
 
-        # Unlink only after state has been durably checkpointed.
+        # Unlink only after durable checkpointing and only if the file was not replaced mid-poll.
         if halt_req is not None:
-            clear_halt_request(self._state_root)
+            clear_halt_request(
+                self._state_root,
+                expected_requested_at_utc=str(halt_req.get("requested_at_utc") or ""),
+            )
         if resume_req is not None:
-            clear_resume_request(self._state_root)
+            clear_resume_request(
+                self._state_root,
+                expected_requested_at_utc=str(resume_req.get("requested_at_utc") or ""),
+            )
 
     def _on_control_file_timer(self, _event: Any) -> None:
         self.poll_control_files()

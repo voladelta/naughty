@@ -142,9 +142,22 @@ def _peek_control_request(
     return payload
 
 
-def _clear_control_request(state_dir: str | Path, filename: str) -> None:
+def _clear_control_request(
+    state_dir: str | Path,
+    filename: str,
+    *,
+    expected_requested_at_utc: str | None = None,
+) -> None:
+    req_path = Path(state_dir) / filename
+    if expected_requested_at_utc is not None:
+        current = _peek_control_request(state_dir, filename, default_reason="")
+        if (
+            current is None
+            or str(current.get("requested_at_utc") or "") != expected_requested_at_utc
+        ):
+            return
     with contextlib.suppress(OSError):
-        (Path(state_dir) / filename).unlink()
+        req_path.unlink()
 
 
 def _consume_control_request(
@@ -182,9 +195,15 @@ def peek_halt_request(state_dir: str | Path) -> dict[str, Any] | None:
     return _peek_control_request(state_dir, HALT_REQUEST_FILENAME, default_reason="halt")
 
 
-def clear_halt_request(state_dir: str | Path) -> None:
-    """Remove ``<state_dir>/.halt_request`` if present."""
-    _clear_control_request(state_dir, HALT_REQUEST_FILENAME)
+def clear_halt_request(
+    state_dir: str | Path, *, expected_requested_at_utc: str | None = None
+) -> None:
+    """Remove ``<state_dir>/.halt_request`` if present (and unchanged when timestamp given)."""
+    _clear_control_request(
+        state_dir,
+        HALT_REQUEST_FILENAME,
+        expected_requested_at_utc=expected_requested_at_utc,
+    )
 
 
 def consume_halt_request(state_dir: str | Path) -> dict[str, Any] | None:
@@ -202,9 +221,15 @@ def peek_resume_request(state_dir: str | Path) -> dict[str, Any] | None:
     return _peek_control_request(state_dir, RESUME_REQUEST_FILENAME, default_reason="resume")
 
 
-def clear_resume_request(state_dir: str | Path) -> None:
-    """Remove ``<state_dir>/.resume_request`` if present."""
-    _clear_control_request(state_dir, RESUME_REQUEST_FILENAME)
+def clear_resume_request(
+    state_dir: str | Path, *, expected_requested_at_utc: str | None = None
+) -> None:
+    """Remove ``<state_dir>/.resume_request`` if present (and unchanged when timestamp given)."""
+    _clear_control_request(
+        state_dir,
+        RESUME_REQUEST_FILENAME,
+        expected_requested_at_utc=expected_requested_at_utc,
+    )
 
 
 def consume_resume_request(state_dir: str | Path) -> dict[str, Any] | None:
