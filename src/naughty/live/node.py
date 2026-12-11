@@ -82,9 +82,9 @@ lazy from naughty.live.watchdog import (
     StaleFeedError,
     StaleFeedTimeoutInput,
     SystemdNotifier,
+    require_finite_secs,
     resolve_equity_snapshot_interval_secs,
     resolve_stale_feed_timeout_secs,
-    safe_notify,
 )
 lazy from naughty.portfolio import model_exclude_symbols
 lazy from naughty.runner.venues import Fees
@@ -658,24 +658,10 @@ def _run_node(
     eff_equity_snapshot_interval_secs = resolve_equity_snapshot_interval_secs(
         equity_snapshot_interval_secs
     )
-    if equity_raw_retention_secs is not None and (
-        isinstance(equity_raw_retention_secs, bool)
-        or not math.isfinite(float(equity_raw_retention_secs))
-        or float(equity_raw_retention_secs) < 0.0
-    ):
-        raise ValueError(
-            "equity_raw_retention_secs must be a non-negative finite float or None, "
-            f"got {equity_raw_retention_secs!r}"
-        )
-    if (
-        isinstance(equity_downsample_bucket_secs, bool)
-        or not math.isfinite(float(equity_downsample_bucket_secs))
-        or float(equity_downsample_bucket_secs) <= 0.0
-    ):
-        raise ValueError(
-            "equity_downsample_bucket_secs must be a positive finite float, "
-            f"got {equity_downsample_bucket_secs!r}"
-        )
+    require_finite_secs(
+        equity_raw_retention_secs, "equity_raw_retention_secs", allow_zero=True, allow_none=True
+    )
+    require_finite_secs(equity_downsample_bucket_secs, "equity_downsample_bucket_secs")
     if events_max_bytes is not None and (
         isinstance(events_max_bytes, bool) or int(events_max_bytes) < 0
     ):
@@ -776,7 +762,7 @@ def _run_node(
     )
     notifier = SystemdNotifier()
     if notifier.enabled:
-        safe_notify(notifier.notify_status, f"Starting {strategy.name} ({timeframe})...")
+        notifier.notify_status(f"Starting {strategy.name} ({timeframe})...")
 
     state_root = Path(state_dir) if state_dir is not None else None
     state_path = (state_root / "state.json") if state_root is not None else None
@@ -897,7 +883,7 @@ def _run_node(
         compiled.naughty_set_subscribed_bar_types(tuple(native_bar_types))
 
         if hydrate_warmup and notifier.enabled:
-            safe_notify(notifier.notify_status, f"Hydrating warmup for {strategy.name}...")
+            notifier.notify_status(f"Hydrating warmup for {strategy.name}...")
         warmup_bars_loaded, seeded_aux, seeded_prices = _hydrate_live_warmup(
             compiled,
             plan=plan,

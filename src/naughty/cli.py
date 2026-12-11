@@ -72,6 +72,7 @@ lazy from naughty.live.service import (
 lazy from naughty.live.state import DEFAULT_EVENTS_BACKUP_COUNT, DEFAULT_EVENTS_MAX_BYTES
 lazy from naughty.live.watchdog import (
     DEFAULT_WATCHDOG_SECS,
+    require_finite_secs,
     resolve_equity_snapshot_interval_secs,
     resolve_stale_feed_timeout_secs,
 )
@@ -1816,39 +1817,17 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
         if args.warmup_bars is not None
         else None
     )
-    raw_watchdog = args.watchdog_secs
-    if (
-        isinstance(raw_watchdog, bool)
-        or not math.isfinite(float(raw_watchdog))
-        or float(raw_watchdog) < 0.0
-    ):
-        raise CliError(
-            f"--watchdog-secs must be a non-negative finite number, got {raw_watchdog!r}.",
-            exit_code=2,
-        )
-    watchdog_sec: float | None = float(raw_watchdog) if float(raw_watchdog) > 0.0 else None
-
-    raw_events_mb = args.events_max_mb
-    if (
-        isinstance(raw_events_mb, bool)
-        or not math.isfinite(float(raw_events_mb))
-        or float(raw_events_mb) < 0.0
-    ):
-        raise CliError(
-            f"--events-max-mb must be a non-negative finite number, got {raw_events_mb!r}.",
-            exit_code=2,
-        )
-    events_max_bytes: int | None = (
-        max(1, round(float(raw_events_mb) * 1024 * 1024)) if float(raw_events_mb) > 0.0 else None
-    )
-    events_backup_count = _validate_nonneg_int(args.events_backups, "--events-backups")
-
     try:
+        wd_val = require_finite_secs(args.watchdog_secs, "--watchdog-secs", allow_zero=True)
+        ev_mb = require_finite_secs(args.events_max_mb, "--events-max-mb", allow_zero=True)
         equity_snapshot_interval_secs = resolve_equity_snapshot_interval_secs(
             args.equity_snapshot_interval
         )
     except ValueError as exc:
         raise CliError(str(exc), exit_code=2) from exc
+    watchdog_sec: float | None = wd_val if wd_val else None
+    events_max_bytes: int | None = max(1, round(ev_mb * 1024 * 1024)) if ev_mb else None
+    events_backup_count = _validate_nonneg_int(args.events_backups, "--events-backups")
 
     stale_feed_spec = str(args.stale_feed_timeout).strip()
     loaded, timeframe, symbol, symbols = _load_command_target(args, fallback_timeframe="1m")
@@ -1944,7 +1923,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
                 else None
             ),
             events_max_mb=(
-                float(raw_events_mb) if float(raw_events_mb) != default_events_mb else None
+                ev_mb if ev_mb is not None and ev_mb != default_events_mb else None
             ),
             events_backups=(
                 events_backup_count if events_backup_count != DEFAULT_EVENTS_BACKUP_COUNT else None

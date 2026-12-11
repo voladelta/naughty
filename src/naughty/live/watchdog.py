@@ -1,10 +1,10 @@
-"""Zero-dependency systemd ``sd_notify`` watchdog and stale-feed liveness helpers."""
+"""Zero-dependency systemd ``sd_notify`` watchdog and explicit stale-feed liveness monitor."""
 
 import math
 import os
 import socket
+from enum import StrEnum
 from typing import Any, Final, Literal
-lazy import contextlib
 
 from naughty.expr import NaughtyError, parse_timeframe_ns, parse_wall_duration_ns
 
@@ -21,12 +21,7 @@ _AUTO_TOKEN: Final[Literal["auto"]] = "auto"
 
 
 class StaleFeedError(NaughtyError, RuntimeError):
-    """Raised when a live/paper session stops due to a silent market-data stall.
-
-    Exiting with ``StaleFeedError`` causes CLI sessions to return a non-zero exit code so
-    ``systemd`` units configured with ``Restart=on-failure`` automatically restart cleanly
-    after state and ledger persistence complete.
-    """
+    """Raised when a live/paper session stops due to a silent market-data stall."""
 
     def __init__(
         self,
@@ -42,52 +37,64 @@ class StaleFeedError(NaughtyError, RuntimeError):
         self.result = result
 
 
-def _parse_positive_duration_secs(
-    spec: float | int | str,
+def require_finite_secs(
+    value: Any,
+    name: str,
+    *,
+    allow_zero: bool = False,
+    allow_none: bool = False,
+) -> float | None:
+    """Validate a finite numeric duration in seconds."""
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{name} cannot be None.")
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}.") from exc
+    if (
+        isinstance(value, bool)
+        or not math.isfinite(val)
+        or (val < 0.0 if allow_zero else val <= 0.0)
+    ):
+        bound = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be a {bound} finite float, got {value!r}.")
+    return val
+
+
+def _parse_duration_secs(
+    spec: float | int | str | None,
     *,
     param_name: str,
-    allow_zero_disable: bool = False,
 ) -> float | None:
-    """Parse seconds or a wall-clock duration string (e.g. ``'60s'``, ``'3m'``)."""
+    """Parse seconds or a wall-clock duration string (``None`` / ``0`` / ``'off'`` -> ``None``)."""
+    if spec is None:
+        return None
     if isinstance(spec, bool) or not isinstance(spec, int | float | str):
         raise TypeError(
             f"{param_name} must be a float, int, duration string, or None, got {spec!r}."
         )
-    if isinstance(spec, int | float):
-        val = float(spec)
-        if not math.isfinite(val):
-            raise ValueError(f"{param_name} must be finite, got {spec!r}.")
-        if val == 0.0 and allow_zero_disable:
+    if isinstance(spec, str):
+        text = spec.strip()
+        if text.lower() in _DISABLE_TOKENS:
             return None
-        if val <= 0.0:
-            bound = ">= 0" if allow_zero_disable else "> 0"
-            raise ValueError(f"{param_name} must be {bound}, got {spec!r}.")
-        return val
-    text = spec.strip()
-    lowered = text.lower()
-    if allow_zero_disable and lowered in _DISABLE_TOKENS:
-        return None
-    try:
-        numeric = float(text)
-    except ValueError:
-        numeric = None
-    if numeric is not None:
-        if not math.isfinite(numeric):
-            raise ValueError(f"{param_name} must be finite, got {spec!r}.")
-        if numeric == 0.0 and allow_zero_disable:
-            return None
-        if numeric <= 0.0:
-            bound = ">= 0" if allow_zero_disable else "> 0"
-            raise ValueError(f"{param_name} must be {bound}, got {spec!r}.")
-        return numeric
-    try:
-        ns = parse_wall_duration_ns(text)
-    except Exception as exc:
-        raise ValueError(
-            f"Invalid {param_name} value {spec!r}; expected positive seconds or wall-clock "
-            "duration (e.g. '60s', '3m')."
-        ) from exc
-    return ns / 1_000_000_000.0
+        try:
+            numeric: float | None = float(text)
+        except ValueError:
+            numeric = None
+        if numeric is None:
+            try:
+                return parse_wall_duration_ns(text) / 1_000_000_000.0
+            except Exception as exc:
+                raise ValueError(
+                    f"Invalid {param_name} value {spec!r}; expected positive seconds or "
+                    "wall-clock duration (e.g. '60s', '3m')."
+                ) from exc
+    else:
+        numeric = float(spec)
+    val = require_finite_secs(numeric, param_name, allow_zero=True)
+    return None if val == 0.0 else val
 
 
 def resolve_stale_feed_timeout_secs(
@@ -96,58 +103,28 @@ def resolve_stale_feed_timeout_secs(
     timeframe: str,
     has_continuous_feed: bool,
 ) -> float | None:
-    """Resolve ``stale_feed_timeout`` into positive seconds or ``None`` (disabled).
-
-    - ``"auto"``: ``180.0``s when continuous streams (quotes, trades, mark/index prices, or
-      native WS asset contexts) are subscribed; otherwise ``max(180.0, 2.5 * timeframe_secs)``
-      so slower bar-only timeframes (e.g. ``1h``/``4h``) never false-trip between bar closes.
-    - ``None`` / ``0`` / ``"off"``: disabled (returns ``None``).
-    - Positive ``int``/``float`` or wall-clock duration string (e.g. ``"90s"``, ``"5m"``): exact
-      timeout in seconds.
-    """
-    if timeout is None:
-        return None
+    """Resolve ``stale_feed_timeout`` into positive seconds or ``None`` (disabled)."""
     if isinstance(timeout, str) and timeout.strip().lower() == _AUTO_TOKEN:
         if has_continuous_feed:
             return DEFAULT_STALE_FEED_MIN_SECS
         tf_secs = parse_timeframe_ns(timeframe) / 1_000_000_000.0
         return max(DEFAULT_STALE_FEED_MIN_SECS, _STALE_FEED_BAR_MULTIPLIER * tf_secs)
-    return _parse_positive_duration_secs(
-        timeout,
-        param_name="stale_feed_timeout",
-        allow_zero_disable=True,
-    )
+    return _parse_duration_secs(timeout, param_name="stale_feed_timeout")
 
 
 def resolve_equity_snapshot_interval_secs(
     interval: EquitySnapshotIntervalInput,
 ) -> float | None:
-    """Resolve ``equity_snapshot_interval_secs`` into positive seconds or ``None`` (every bar).
-
-    - Positive ``int``/``float`` or wall-clock duration string (e.g. ``"60s"``, ``"5m"``): throttle
-      bar-flush equity snapshots to at most once per interval.
-    - ``None`` / ``0`` / ``"off"``: disable throttling (record on every bar flush).
-    """
-    if interval is None:
-        return None
-    return _parse_positive_duration_secs(
-        interval,
-        param_name="equity_snapshot_interval_secs",
-        allow_zero_disable=True,
-    )
+    """Resolve ``equity_snapshot_interval_secs`` into positive seconds or ``None`` (every bar)."""
+    return _parse_duration_secs(interval, param_name="equity_snapshot_interval_secs")
 
 
 def _normalize_notify_socket(raw: str | None) -> str | None:
-    if not raw:
-        return None
-    addr = raw.strip()
-    if len(addr) < 2:
+    if not raw or len(addr := raw.strip()) < 2:
         return None
     if addr.startswith("@"):
         return "\0" + addr[1:]
-    if addr.startswith("/"):
-        return addr
-    return None
+    return addr if addr.startswith("/") else None
 
 
 def _parse_watchdog_usec(
@@ -160,26 +137,17 @@ def _parse_watchdog_usec(
         return None
     try:
         usec = int(raw_usec.strip())
+        if usec <= 0:
+            return None
+        if raw_pid and int(raw_pid.strip()) != current_pid:
+            return None
     except ValueError:
         return None
-    if usec <= 0:
-        return None
-    if raw_pid:
-        try:
-            expected_pid = int(raw_pid.strip())
-        except ValueError:
-            return None
-        if expected_pid != current_pid:
-            return None
     return usec
 
 
 class SystemdNotifier:
-    """Zero-dependency ``sd_notify(3)`` client over Unix ``SOCK_DGRAM`` sockets.
-
-    Becomes a clean no-op when ``NOTIFY_SOCKET`` is unset (interactive runs, non-systemd hosts,
-    or unit tests without a mock socket).
-    """
+    """Zero-dependency ``sd_notify(3)`` client over Unix ``SOCK_DGRAM`` (no-op when disabled)."""
 
     __slots__ = ("_addr", "_watchdog_usec")
 
@@ -190,19 +158,17 @@ class SystemdNotifier:
         watchdog_usec: int | None = None,
         from_env: bool = True,
     ) -> None:
-        if notify_socket is not None:
-            self._addr = _normalize_notify_socket(notify_socket)
-        elif from_env:
-            self._addr = _normalize_notify_socket(os.environ.get("NOTIFY_SOCKET"))
-        else:
-            self._addr = None
+        raw_sock = notify_socket if notify_socket is not None else (
+            os.environ.get("NOTIFY_SOCKET") if from_env else None
+        )
+        self._addr = _normalize_notify_socket(raw_sock)
 
         if watchdog_usec is not None:
             if isinstance(watchdog_usec, bool) or int(watchdog_usec) < 0:
                 raise ValueError(
                     f"watchdog_usec must be a non-negative integer, got {watchdog_usec!r}."
                 )
-            self._watchdog_usec = int(watchdog_usec) if int(watchdog_usec) > 0 else None
+            self._watchdog_usec: int | None = int(watchdog_usec) or None
         elif from_env:
             self._watchdog_usec = _parse_watchdog_usec(
                 os.environ.get("WATCHDOG_USEC"),
@@ -214,23 +180,19 @@ class SystemdNotifier:
 
     @property
     def enabled(self) -> bool:
-        """Return ``True`` when a valid systemd ``NOTIFY_SOCKET`` is configured."""
         return self._addr is not None
 
     @property
     def watchdog_usec(self) -> int | None:
-        """Return configured ``WATCHDOG_USEC`` (microseconds) when active, else ``None``."""
         return self._watchdog_usec if self._addr is not None else None
 
     @property
     def watchdog_secs(self) -> float | None:
-        """Return configured watchdog timeout in seconds when active, else ``None``."""
         usec = self.watchdog_usec
         return (usec / 1_000_000.0) if usec is not None else None
 
     @property
     def watchdog_ping_interval_secs(self) -> float | None:
-        """Return recommended ``WATCHDOG=1`` heartbeat interval (``watchdog_secs / 3``)."""
         secs = self.watchdog_secs
         if secs is None:
             return None
@@ -240,67 +202,152 @@ class SystemdNotifier:
         )
 
     def notify(self, state: str) -> bool:
-        """Send a raw ``sd_notify`` payload; returns ``True`` if delivered, ``False`` otherwise."""
+        """Send a raw ``sd_notify`` payload; suppresses transport errors and returns delivery ok."""
         if self._addr is None or not state:
             return False
         af_unix = getattr(socket, "AF_UNIX", None)
         if af_unix is None:  # pragma: no cover - non-POSIX fallback
             return False
-        payload = state.encode("utf-8")
         try:
             with socket.socket(af_unix, socket.SOCK_DGRAM) as sock:
                 sock.setblocking(False)
-                sock.sendto(payload, self._addr)
+                sock.sendto(state.encode("utf-8"), self._addr)
         except OSError:
             return False
         return True
 
-    @staticmethod
-    def _sanitize_status(status: str) -> str:
-        return status.replace("\r", " ").replace("\n", " ").strip()
+    def _emit(self, *directives: str, status: str | None = None) -> bool:
+        lines = list(directives)
+        if status and (cleaned := status.replace("\r", " ").replace("\n", " ").strip()):
+            lines.append(f"STATUS={cleaned}")
+        return self.notify("\n".join(lines)) if lines else False
 
     def notify_ready(self, *, status: str | None = None) -> bool:
-        """Emit ``READY=1`` (and optional ``STATUS=...``) once startup completes."""
-        lines = ["READY=1"]
-        if status:
-            lines.append(f"STATUS={self._sanitize_status(status)}")
-        return self.notify("\n".join(lines))
+        return self._emit("READY=1", status=status)
 
     def notify_watchdog(self, *, status: str | None = None) -> bool:
-        """Emit ``WATCHDOG=1`` (and optional ``STATUS=...``) while event loop & feed are healthy."""
-        lines = ["WATCHDOG=1"]
-        if status:
-            lines.append(f"STATUS={self._sanitize_status(status)}")
-        return self.notify("\n".join(lines))
+        return self._emit("WATCHDOG=1", status=status)
 
     def notify_status(self, status: str) -> bool:
-        """Emit a human-readable ``STATUS=...`` update for ``systemctl --user status``."""
-        cleaned = self._sanitize_status(status)
-        return self.notify(f"STATUS={cleaned}") if cleaned else False
+        return self._emit(status=status)
 
     def notify_stopping(self, *, status: str | None = None) -> bool:
-        """Emit ``STOPPING=1`` when initiating graceful shutdown."""
-        lines = ["STOPPING=1"]
-        if status:
-            lines.append(f"STATUS={self._sanitize_status(status)}")
-        return self.notify("\n".join(lines))
+        return self._emit("STOPPING=1", status=status)
 
 
-def safe_notify(fn: Any, *args: Any, **kwargs: Any) -> bool:
-    """Invoke a notifier method suppressing any unexpected transport error."""
-    with contextlib.suppress(Exception):
-        return bool(fn(*args, **kwargs))
-    return False
+class LivenessState(StrEnum):
+    """Explicit lifecycle state of the live-feed liveness & systemd watchdog monitor."""
+
+    IDLE = "idle"
+    RUNNING = "running"
+    STALE = "stale"
+    STOPPED = "stopped"
+
+
+class LivenessMonitor:
+    """Explicit state machine coordinating feed freshness checks and ``sd_notify`` heartbeats."""
+
+    __slots__ = (
+        "_last_activity_mono",
+        "_last_ping_mono",
+        "_notifier",
+        "_state",
+        "_timeout_secs",
+        "pings_sent",
+        "stale_elapsed_secs",
+    )
+
+    def __init__(
+        self,
+        *,
+        timeout_secs: float | None = None,
+        notifier: SystemdNotifier | None = None,
+        now_mono: float = 0.0,
+    ) -> None:
+        self._timeout_secs = require_finite_secs(
+            timeout_secs, "stale_feed_timeout_secs", allow_none=True
+        )
+        self._notifier = notifier if notifier is not None else SystemdNotifier(from_env=False)
+        self._state = LivenessState.IDLE
+        self._last_activity_mono = now_mono
+        self._last_ping_mono = now_mono
+        self.stale_elapsed_secs: float | None = None
+        self.pings_sent: int = 0
+
+    @property
+    def state(self) -> LivenessState:
+        return self._state
+
+    @property
+    def timeout_secs(self) -> float | None:
+        return self._timeout_secs
+
+    @property
+    def stale_tripped(self) -> bool:
+        return self.stale_elapsed_secs is not None
+
+    @property
+    def last_activity_mono(self) -> float:
+        return self._last_activity_mono
+
+    @property
+    def timer_interval_secs(self) -> float | None:
+        candidates: list[float] = []
+        if self._timeout_secs is not None:
+            candidates.append(min(10.0, max(0.05, self._timeout_secs / 4.0)))
+        if (ping_iv := self._notifier.watchdog_ping_interval_secs) is not None:
+            candidates.append(min(10.0, max(0.05, ping_iv / 2.0)))
+        return min(candidates) if candidates else None
+
+    def start(self, now_mono: float, *, status: str) -> None:
+        self._last_activity_mono = now_mono
+        self._last_ping_mono = now_mono
+        self._state = LivenessState.RUNNING
+        self._notifier.notify_ready(status=status)
+
+    def mark_active(self, now_mono: float) -> None:
+        self._last_activity_mono = now_mono
+
+    def tick(self, now_mono: float, *, status: str) -> bool:
+        """Advance liveness check; returns ``True`` while healthy, ``False`` on stall/stopped."""
+        if self._state is not LivenessState.RUNNING:
+            return False
+        if self._timeout_secs is not None:
+            elapsed = now_mono - self._last_activity_mono
+            if elapsed >= self._timeout_secs:
+                self._state = LivenessState.STALE
+                self.stale_elapsed_secs = elapsed
+                self._notifier.notify_status(
+                    f"Stale feed detected ({elapsed:.1f}s >= {self._timeout_secs:.1f}s); "
+                    "stopping for restart"
+                )
+                return False
+        if (
+            (ping_iv := self._notifier.watchdog_ping_interval_secs) is not None
+            and (now_mono - self._last_ping_mono) >= ping_iv
+        ):
+            if self._notifier.notify_watchdog(status=status):
+                self.pings_sent += 1
+            self._last_ping_mono = now_mono
+        return True
+
+    def stop(self, *, reason: str) -> None:
+        if self._state is LivenessState.STOPPED:
+            return
+        self._state = LivenessState.STOPPED
+        self._notifier.notify_stopping(status=f"Stopping ({reason})")
 
 
 __all__ = [
     "DEFAULT_STALE_FEED_MIN_SECS",
     "DEFAULT_WATCHDOG_SECS",
     "EquitySnapshotIntervalInput",
+    "LivenessMonitor",
+    "LivenessState",
     "StaleFeedError",
     "StaleFeedTimeoutInput",
     "SystemdNotifier",
+    "require_finite_secs",
     "resolve_equity_snapshot_interval_secs",
     "resolve_stale_feed_timeout_secs",
-    "safe_notify",
 ]

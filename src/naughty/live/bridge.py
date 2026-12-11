@@ -58,7 +58,7 @@ lazy from naughty.live.ledger import (
     LiveLedger,
 )
 lazy from naughty.live.state import _JsonlEventLogger, save_strategy_state
-lazy from naughty.live.watchdog import SystemdNotifier, safe_notify
+lazy from naughty.live.watchdog import LivenessMonitor, SystemdNotifier, require_finite_secs
 lazy from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate, LiveAuxPollerProtocol
 
 logger = logging.getLogger(__name__)
@@ -285,6 +285,14 @@ _DEFAULT_FULL_SUB_PLAN: Final[LiveSubscriptionPlan] = LiveSubscriptionPlan(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _EquityRetention:
+    snapshot_interval_ns: int = round(DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS * 1_000_000_000)
+    raw_retention_ns: int | None = DEFAULT_EQUITY_RAW_RETENTION_SECS * 1_000_000_000
+    downsample_bucket_ns: int = DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS * 1_000_000_000
+    compaction_interval_ns: int = round(DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS * 1_000_000_000)
+
+
 class _LiveAuxBridgeActor(DataActor):
     """Lightweight Nautilus v2 ``DataActor`` bridging live HL/TradFi aux feeds into NaughtyStrategy.
 
@@ -326,28 +334,11 @@ class _LiveAuxBridgeActor(DataActor):
         self._last_mark_sync_mono: float = 0.0
         self._latest_marks: dict[str, float] = {}
         self._dirty_marks: dict[str, float] = {}
-        self._equity_snapshot_interval_ns: int = round(
-            DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS * 1_000_000_000
-        )
-        self._last_equity_snapshot_ts_ns: int = -1
-        self._equity_raw_retention_ns: int | None = (
-            DEFAULT_EQUITY_RAW_RETENTION_SECS * 1_000_000_000
-        )
-        self._equity_downsample_bucket_ns: int = (
-            DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS * 1_000_000_000
-        )
-        self._equity_compaction_interval_ns: int = round(
-            DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS * 1_000_000_000
-        )
-        self._last_compaction_ts_ns: int = -1
-        self._stale_feed_timeout_secs: float | None = None
-        self._systemd_notifier: SystemdNotifier | None = None
+        self._equity_retention = _EquityRetention()
+        self._last_equity_snapshot_ts_ns: int | None = None
+        self._last_compaction_ts_ns: int | None = None
+        self._liveness = LivenessMonitor()
         self._liveness_timer_name: str | None = None
-        self._last_feed_activity_mono: float = 0.0
-        self._last_watchdog_ping_mono: float = 0.0
-        self.stale_feed_tripped: bool = False
-        self.stale_feed_elapsed_secs: float = 0.0
-        self.watchdog_pings_sent: int = 0
         self.equity_snapshots_compacted: int = 0
         self._on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None
         self._max_seconds: float | None = None
@@ -398,7 +389,7 @@ class _LiveAuxBridgeActor(DataActor):
 
     @property
     def stale_feed_timeout_secs(self) -> float | None:
-        return self._stale_feed_timeout_secs
+        return self._liveness.timeout_secs
 
     def configure(
         self,
@@ -462,91 +453,42 @@ class _LiveAuxBridgeActor(DataActor):
         self._last_mark_sync_mono = 0.0
         self._latest_marks.clear()
         self._dirty_marks.clear()
-        if equity_snapshot_interval_secs is None:
-            self._equity_snapshot_interval_ns = 0
-        else:
-            if (
-                isinstance(equity_snapshot_interval_secs, bool)
-                or not math.isfinite(float(equity_snapshot_interval_secs))
-                or float(equity_snapshot_interval_secs) < 0.0
-            ):
-                raise ValueError(
-                    "equity_snapshot_interval_secs must be a non-negative finite float or None, "
-                    f"got {equity_snapshot_interval_secs!r}"
-                )
-            self._equity_snapshot_interval_ns = round(
-                float(equity_snapshot_interval_secs) * 1_000_000_000
-            )
-        self._last_equity_snapshot_ts_ns = -1
-        if equity_raw_retention_secs is None:
-            self._equity_raw_retention_ns = None
-        else:
-            if (
-                isinstance(equity_raw_retention_secs, bool)
-                or not math.isfinite(float(equity_raw_retention_secs))
-                or float(equity_raw_retention_secs) < 0.0
-            ):
-                raise ValueError(
-                    "equity_raw_retention_secs must be a non-negative finite float or None, "
-                    f"got {equity_raw_retention_secs!r}"
-                )
-            self._equity_raw_retention_ns = round(
-                float(equity_raw_retention_secs) * 1_000_000_000
-            )
-        if (
-            isinstance(equity_downsample_bucket_secs, bool)
-            or not math.isfinite(float(equity_downsample_bucket_secs))
-            or float(equity_downsample_bucket_secs) <= 0.0
-        ):
-            raise ValueError(
-                "equity_downsample_bucket_secs must be a positive finite float, "
-                f"got {equity_downsample_bucket_secs!r}"
-            )
-        self._equity_downsample_bucket_ns = max(
-            1, round(float(equity_downsample_bucket_secs) * 1_000_000_000)
+        snap_s = require_finite_secs(
+            equity_snapshot_interval_secs,
+            "equity_snapshot_interval_secs",
+            allow_zero=True,
+            allow_none=True,
         )
-        if (
-            isinstance(equity_compaction_interval_secs, bool)
-            or not math.isfinite(float(equity_compaction_interval_secs))
-            or float(equity_compaction_interval_secs) <= 0.0
-        ):
-            raise ValueError(
-                "equity_compaction_interval_secs must be a positive finite float, "
-                f"got {equity_compaction_interval_secs!r}"
-            )
-        self._equity_compaction_interval_ns = max(
-            1, round(float(equity_compaction_interval_secs) * 1_000_000_000)
+        raw_s = require_finite_secs(
+            equity_raw_retention_secs,
+            "equity_raw_retention_secs",
+            allow_zero=True,
+            allow_none=True,
         )
-        self._last_compaction_ts_ns = -1
-        if stale_feed_timeout_secs is not None and (
-            isinstance(stale_feed_timeout_secs, bool)
-            or not math.isfinite(float(stale_feed_timeout_secs))
-            or float(stale_feed_timeout_secs) <= 0.0
-        ):
-            raise ValueError(
-                "stale_feed_timeout_secs must be a positive finite float or None, "
-                f"got {stale_feed_timeout_secs!r}"
-            )
-        self._stale_feed_timeout_secs = (
-            float(stale_feed_timeout_secs) if stale_feed_timeout_secs is not None else None
+        bucket_s = require_finite_secs(
+            equity_downsample_bucket_secs, "equity_downsample_bucket_secs"
         )
-        self._systemd_notifier = systemd_notifier
+        comp_s = require_finite_secs(
+            equity_compaction_interval_secs, "equity_compaction_interval_secs"
+        )
+        assert bucket_s is not None and comp_s is not None
+        self._equity_retention = _EquityRetention(
+            snapshot_interval_ns=0 if snap_s is None else round(snap_s * 1_000_000_000),
+            raw_retention_ns=None if raw_s is None else round(raw_s * 1_000_000_000),
+            downsample_bucket_ns=max(1, round(bucket_s * 1_000_000_000)),
+            compaction_interval_ns=max(1, round(comp_s * 1_000_000_000)),
+        )
+        self._last_equity_snapshot_ts_ns = None
+        self._last_compaction_ts_ns = None
+        self._liveness = LivenessMonitor(
+            timeout_secs=stale_feed_timeout_secs,
+            notifier=systemd_notifier,
+            now_mono=time.monotonic(),
+        )
         self._liveness_timer_name = None
-        now_mono = time.monotonic()
-        self._last_feed_activity_mono = now_mono
-        self._last_watchdog_ping_mono = now_mono
-        self.stale_feed_tripped = False
-        self.stale_feed_elapsed_secs = 0.0
-        self.watchdog_pings_sent = 0
         self.equity_snapshots_compacted = 0
         self._on_bar_step = on_bar_step
-        if max_seconds is not None and (
-            isinstance(max_seconds, bool)
-            or not math.isfinite(float(max_seconds))
-            or float(max_seconds) <= 0.0
-        ):
-            raise ValueError(f"max_seconds must be a positive finite float, got {max_seconds!r}")
-        self._max_seconds = float(max_seconds) if max_seconds is not None else None
+        self._max_seconds = require_finite_secs(max_seconds, "max_seconds", allow_none=True)
         self._stop_callback = stop_callback
         self._max_seconds_alert_name = None
         self._shutdown_done = False
@@ -632,20 +574,20 @@ class _LiveAuxBridgeActor(DataActor):
 
     def _maybe_compact_ledger(self, ts_event: int) -> None:
         ledger = self._ledger
-        raw_ret = self._equity_raw_retention_ns
-        if ledger is None or raw_ret is None:
+        ret = self._equity_retention
+        if ledger is None or ret.raw_retention_ns is None:
             return
         if (
-            self._last_compaction_ts_ns >= 0
-            and (ts_event - self._last_compaction_ts_ns) < self._equity_compaction_interval_ns
+            self._last_compaction_ts_ns is not None
+            and (ts_event - self._last_compaction_ts_ns) < ret.compaction_interval_ns
         ):
             return
         self._last_compaction_ts_ns = ts_event
         try:
             deleted = ledger.compact_equity_snapshots(
                 now_ns=ts_event,
-                raw_retention_ns=raw_ret,
-                bucket_ns=self._equity_downsample_bucket_ns,
+                raw_retention_ns=ret.raw_retention_ns,
+                bucket_ns=ret.downsample_bucket_ns,
             )
         except Exception as exc:
             self._logger.log("ledger_compaction_warning", error=str(exc))
@@ -655,8 +597,8 @@ class _LiveAuxBridgeActor(DataActor):
             self._logger.log(
                 "ledger_compacted",
                 deleted_rows=deleted,
-                raw_retention_secs=raw_ret / 1_000_000_000.0,
-                bucket_secs=self._equity_downsample_bucket_ns / 1_000_000_000.0,
+                raw_retention_secs=ret.raw_retention_ns / 1_000_000_000.0,
+                bucket_secs=ret.downsample_bucket_ns / 1_000_000_000.0,
             )
 
     def _sync_ledger_mtm(
@@ -681,11 +623,12 @@ class _LiveAuxBridgeActor(DataActor):
                 self._logger.log("ledger_mtm_warning", error=str(exc))
         if not record_snapshot:
             return
+        ret = self._equity_retention
         if (
             not force_snapshot
-            and self._equity_snapshot_interval_ns > 0
-            and self._last_equity_snapshot_ts_ns >= 0
-            and (ts_event - self._last_equity_snapshot_ts_ns) < self._equity_snapshot_interval_ns
+            and ret.snapshot_interval_ns > 0
+            and self._last_equity_snapshot_ts_ns is not None
+            and (ts_event - self._last_equity_snapshot_ts_ns) < ret.snapshot_interval_ns
         ):
             return
         compiled = self._compiled
@@ -991,10 +934,6 @@ class _LiveAuxBridgeActor(DataActor):
             self.subscribe_bars(bt)
 
         try:
-            now_mono = time.monotonic()
-            self._last_feed_activity_mono = now_mono
-            self._last_watchdog_ping_mono = now_mono
-
             if self._max_seconds is not None and self._stop_callback is not None:
                 alert_name = f"naughty-max-seconds-{self._trader_id}"
                 with contextlib.suppress(RuntimeError):
@@ -1006,23 +945,12 @@ class _LiveAuxBridgeActor(DataActor):
                     )
                     self._max_seconds_alert_name = alert_name
 
-            liveness_intervals: list[float] = []
-            if self._stale_feed_timeout_secs is not None:
-                liveness_intervals.append(
-                    min(10.0, max(0.05, self._stale_feed_timeout_secs / 4.0))
-                )
-            if (
-                self._systemd_notifier is not None
-                and (ping_iv := self._systemd_notifier.watchdog_ping_interval_secs) is not None
-            ):
-                liveness_intervals.append(min(10.0, max(0.05, ping_iv / 2.0)))
-            if liveness_intervals:
+            if (liveness_iv := self._liveness.timer_interval_secs) is not None:
                 liveness_timer = f"naughty-liveness-{self._trader_id}"
-                interval_ns = max(50_000_000, round(min(liveness_intervals) * 1_000_000_000))
                 with contextlib.suppress(RuntimeError):
                     self.clock.set_timer_ns(
                         name=liveness_timer,
-                        interval_ns=interval_ns,
+                        interval_ns=max(50_000_000, round(liveness_iv * 1_000_000_000)),
                         callback=self._on_liveness_timer,
                     )
                     self._liveness_timer_name = liveness_timer
@@ -1070,67 +998,54 @@ class _LiveAuxBridgeActor(DataActor):
                             callback=self._on_synth_bar_timer,
                         )
                         self._trade_bar_timer_name = timer_name
-            if self._systemd_notifier is not None:
-                safe_notify(
-                    self._systemd_notifier.notify_ready,
-                    status=f"Running {self._strategy_name} ({self._timeframe})",
-                )
+            self._liveness.start(
+                time.monotonic(),
+                status=f"Running {self._strategy_name} ({self._timeframe})",
+            )
         except BaseException:
             self.shutdown(reason="start_failure")
             raise
 
+    @property
+    def stale_feed_tripped(self) -> bool:
+        return self._liveness.stale_tripped
+
+    @property
+    def stale_feed_elapsed_secs(self) -> float:
+        return self._liveness.stale_elapsed_secs or 0.0
+
+    @property
+    def watchdog_pings_sent(self) -> int:
+        return self._liveness.pings_sent
+
     def _mark_feed_active(self, now_mono: float | None = None) -> None:
-        self._last_feed_activity_mono = time.monotonic() if now_mono is None else float(now_mono)
+        self._liveness.mark_active(time.monotonic() if now_mono is None else float(now_mono))
 
     def check_liveness(self, now_mono: float | None = None) -> bool:
-        """Verify feed freshness and emit ``WATCHDOG=1`` heartbeat when healthy.
-
-        Returns ``True`` while healthy and ``False`` if the stale-feed tripwire fired or the
-        bridge is already shutting down.
-        """
-        if self._shutdown_done or self.stale_feed_tripped:
-            return False
+        """Advance liveness check; returns ``True`` while healthy, ``False`` if stalled/stopped."""
         now = time.monotonic() if now_mono is None else float(now_mono)
-        if self._stale_feed_timeout_secs is not None:
-            elapsed = now - self._last_feed_activity_mono
-            if elapsed >= self._stale_feed_timeout_secs:
-                self.stale_feed_tripped = True
-                self.stale_feed_elapsed_secs = elapsed
-                self._logger.log(
-                    "stale_feed_tripwire",
-                    elapsed_secs=round(elapsed, 3),
-                    timeout_secs=self._stale_feed_timeout_secs,
-                    timeframe=self._timeframe,
-                    bars_received=self.bars_received,
-                    quotes_received=self.quotes_received,
-                    trades_received=self.trades_received,
-                    aux_updates=self.aux_updates,
-                    last_bar_ts_seen=self._last_bar_ts_seen,
-                )
-                if self._systemd_notifier is not None:
-                    safe_notify(
-                        self._systemd_notifier.notify_status,
-                        f"Stale feed detected ({elapsed:.1f}s >= "
-                        f"{self._stale_feed_timeout_secs:.1f}s); stopping for restart",
-                    )
-                if self._stop_callback is not None:
-                    self._stop_callback()
-                return False
-
-        notifier = self._systemd_notifier
-        if (
-            notifier is not None
-            and (ping_iv := notifier.watchdog_ping_interval_secs) is not None
-            and (now - self._last_watchdog_ping_mono) >= ping_iv
-        ):
-            status = (
-                f"Running {self._strategy_name} ({self._timeframe}) "
-                f"bars={self.bars_received} quotes={self.quotes_received}"
+        was_tripped = self._liveness.stale_tripped
+        status = (
+            f"Running {self._strategy_name} ({self._timeframe}) "
+            f"bars={self.bars_received} quotes={self.quotes_received}"
+        )
+        if self._liveness.tick(now, status=status):
+            return True
+        if not was_tripped and self._liveness.stale_tripped:
+            self._logger.log(
+                "stale_feed_tripwire",
+                elapsed_secs=round(self.stale_feed_elapsed_secs, 3),
+                timeout_secs=self._liveness.timeout_secs,
+                timeframe=self._timeframe,
+                bars_received=self.bars_received,
+                quotes_received=self.quotes_received,
+                trades_received=self.trades_received,
+                aux_updates=self.aux_updates,
+                last_bar_ts_seen=self._last_bar_ts_seen,
             )
-            if safe_notify(notifier.notify_watchdog, status=status):
-                self.watchdog_pings_sent += 1
-            self._last_watchdog_ping_mono = now
-        return True
+            if self._stop_callback is not None:
+                self._stop_callback()
+        return False
 
     def _on_liveness_timer(self, _event: Any) -> None:
         self.check_liveness()
@@ -1530,8 +1445,7 @@ class _LiveAuxBridgeActor(DataActor):
             return
         self._shutdown_done = True
         self._stop_event.set()
-        if self._systemd_notifier is not None:
-            safe_notify(self._systemd_notifier.notify_stopping, status=f"Stopping ({reason})")
+        self._liveness.stop(reason=reason)
         for attr in ("_max_seconds_alert_name", "_trade_bar_timer_name", "_liveness_timer_name"):
             if (timer_name := getattr(self, attr)) is not None:
                 setattr(self, attr, None)

@@ -15,12 +15,12 @@ lazy import signal
 lazy import subprocess
 lazy import threading
 lazy import time
-lazy from collections.abc import Callable, Collection, Mapping, Sequence
+lazy from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 lazy from dataclasses import asdict, replace
 lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
-from naughty.live.watchdog import DEFAULT_WATCHDOG_SECS
+from naughty.live.watchdog import DEFAULT_WATCHDOG_SECS, require_finite_secs
 lazy from naughty.adapters._http import atomic_write_file
 lazy from naughty.live.ledger import LEDGER_FILENAME, LiveLedgerReader
 lazy from naughty.live.state import EVENTS_FILENAME, _atomic_write_json
@@ -671,13 +671,6 @@ def build_service_exec_start(
     return " ".join(_quote_systemd_arg(tok) for tok in cmd)
 
 
-def _format_systemd_seconds(value: int | float) -> str:
-    val = float(value)
-    if val.is_integer():
-        return f"{int(val)}s"
-    return f"{val:g}s"
-
-
 def render_systemd_unit(
     *,
     name: str,
@@ -690,22 +683,9 @@ def render_systemd_unit(
 ) -> str:
     """Render a systemd ``--user`` unit file (never embedding private keys inline).
 
-    When ``watchdog_sec`` is set (default: ``60`` seconds), emits ``Type=notify``,
-    ``TimeoutStartSec=180``, and ``WatchdogSec=<N>s`` so systemd supervises both startup
-    readiness (``READY=1``) and live event-loop health (``WATCHDOG=1``) alongside
-    ``Restart=on-failure``. Pass ``watchdog_sec=None`` to fall back to ``Type=simple``.
+    Defaults to ``Type=notify`` + ``WatchdogSec=60s``; ``watchdog_sec=None`` uses ``Type=simple``.
     """
-    eff_watchdog: float | None = None
-    if watchdog_sec is not None:
-        if (
-            isinstance(watchdog_sec, bool)
-            or not math.isfinite(float(watchdog_sec))
-            or float(watchdog_sec) <= 0.0
-        ):
-            raise ValueError(
-                f"watchdog_sec must be a positive finite number or None, got {watchdog_sec!r}."
-            )
-        eff_watchdog = float(watchdog_sec)
+    eff_watchdog = require_finite_secs(watchdog_sec, "watchdog_sec", allow_none=True)
 
     desc = _sanitize_systemd_description(f"naughty {mode} run: {name} ({strategy_name})")
     lines = [
@@ -724,8 +704,8 @@ def render_systemd_unit(
         lines.append(f"EnvironmentFile={env_quoted}")
     lines.append(f"ExecStart={exec_start}")
     if eff_watchdog is not None:
-        lines.append("TimeoutStartSec=180")
-        lines.append(f"WatchdogSec={_format_systemd_seconds(eff_watchdog)}")
+        wd_fmt = f"{int(eff_watchdog)}s" if eff_watchdog.is_integer() else f"{eff_watchdog:g}s"
+        lines.extend(("TimeoutStartSec=180", f"WatchdogSec={wd_fmt}"))
     lines.extend(
         [
             "Restart=on-failure",
@@ -1059,6 +1039,27 @@ def _iter_events_log_paths(events_path: Path, *, include_rotated: bool) -> list[
     return [*(p for _, p in rotated), events_path]
 
 
+def _iter_matching_events(
+    paths: Sequence[Path],
+    *,
+    events: frozenset[str] | None,
+    since_ns: int | None,
+) -> Iterator[tuple[str, dict[str, Any] | None]]:
+    for path in paths:
+        try:
+            fh = path.open("r", encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
+        with fh:
+            for line in fh:
+                raw = line.rstrip("\r\n")
+                if not raw:
+                    continue
+                parsed = _parse_event_json_line(raw)
+                if _event_record_matches(parsed, events=events, since_ns=since_ns):
+                    yield raw, parsed
+
+
 def read_events_log(
     events_path: Path,
     *,
@@ -1077,20 +1078,10 @@ def read_events_log(
         maxlen=lines if lines > 0 else None
     )
     total_matched = 0
-    for path in _iter_events_log_paths(events_path, include_rotated=include_rotated):
-        try:
-            fh = path.open("r", encoding="utf-8", errors="replace")
-        except FileNotFoundError:
-            continue
-        with fh:
-            for line in fh:
-                raw = line.rstrip("\r\n")
-                if not raw:
-                    continue
-                parsed = _parse_event_json_line(raw)
-                if _event_record_matches(parsed, events=allowed_events, since_ns=since_ns):
-                    total_matched += 1
-                    window.append((raw, parsed))
+    paths = _iter_events_log_paths(events_path, include_rotated=include_rotated)
+    for item in _iter_matching_events(paths, events=allowed_events, since_ns=since_ns):
+        total_matched += 1
+        window.append(item)
     return list(window), total_matched
 
 
@@ -1178,19 +1169,8 @@ def follow_events_log(
         maxlen=lines if lines > 0 else None
     )
     if include_rotated:
-        for rot_path in _iter_events_log_paths(events_path, include_rotated=True)[:-1]:
-            try:
-                fh = rot_path.open("r", encoding="utf-8", errors="replace")
-            except FileNotFoundError:
-                continue
-            with fh:
-                for line in fh:
-                    raw = line.rstrip("\r\n")
-                    if not raw:
-                        continue
-                    parsed = _parse_event_json_line(raw)
-                    if _event_record_matches(parsed, events=allowed_events, since_ns=since_ns):
-                        window.append((raw, parsed))
+        rot_paths = _iter_events_log_paths(events_path, include_rotated=True)[:-1]
+        window.extend(_iter_matching_events(rot_paths, events=allowed_events, since_ns=since_ns))
     initial_lines, offset, file_id = _read_new_complete_lines(events_path, 0, None)
     for raw in initial_lines:
         parsed = _parse_event_json_line(raw)

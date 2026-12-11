@@ -638,7 +638,7 @@ def test_bridge_liveness_watchdog_and_stale_feed_tripwire(tmp_path: Path) -> Non
             assert any(m.startswith("READY=1") for m in msgs)
 
             # Healthy feed activity keeps check_liveness() True and sends WATCHDOG=1 pings.
-            t_base = bridge._last_feed_activity_mono
+            t_base = bridge._liveness.last_activity_mono
             bridge._mark_feed_active(t_base + 5.0)
             assert bridge.check_liveness(now_mono=t_base + 11.0) is True
             assert bridge.watchdog_pings_sent == 1
