@@ -612,11 +612,15 @@ class _LiveAuxBridgeActor(DataActor):
             self._last_observed_funding = cur_fund
             return
         delta_cash = cash - prev_cash
+        tol = max(1.0, 1e-4 * max(abs(prev_cash), abs(cash)))
+        if abs(delta_cash) <= tol:
+            # Exchange cash balance has not moved; do not infer a capital flow from
+            # funding/realized-PnL attribution arriving ahead of the venue balance update.
+            return
         expected_delta = (cur_rpnl - self._last_observed_realized) + (
             cur_fund - self._last_observed_funding
         )
         inferred_flow = delta_cash - expected_delta
-        tol = max(1.0, 1e-4 * max(abs(prev_cash), abs(cash)))
         self._last_observed_cash = cash
         self._last_observed_realized = cur_rpnl
         self._last_observed_funding = cur_fund
