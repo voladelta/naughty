@@ -568,11 +568,11 @@ class NaughtyStrategy(NautilusStrategy):
                         self._cancel_order_safe(order, reason=reason)
                 lctx.entry_order_id = None
                 lctx.oco_entry_order_id = None
-        elif self._plan.mode is StrategyMode.MODE_B:
+        else:
             if self._rebalancer.ctx.phase is RebalancePhase.PHASE2_INCREASING:
                 self._mode_b._abort_active_rebalance()
             else:
-                self._mode_b._clear_all_exec_tasks()
+                self._mode_b.cancel_all_exec_tasks()
 
         try:
             open_orders = self.cache.orders_open(strategy_id=getattr(self, "id", None))
@@ -907,7 +907,9 @@ class NaughtyStrategy(NautilusStrategy):
             if 0 <= sym_i < len(old_all_symbols)
         }
         old_subscribed = set(self._subscribe_bar_types)
-        old_tradable_set = set(self._tradable_symbols)
+        old_tradable_symbols = self._tradable_symbols
+        old_tradable_set = set(old_tradable_symbols)
+        old_mode_b = self._mode_b
         ref_only = tuple(s for s in self._inst_map if s not in old_tradable_set)
         expanded_inst_map: dict[str, InstrumentId] = {**self._inst_map, **added}
 
@@ -983,6 +985,12 @@ class NaughtyStrategy(NautilusStrategy):
         )
 
         self.on_load(saved_state)
+        if self._plan.mode is StrategyMode.MODE_B:
+            old_mode_b.transfer_inflight_tasks_to(
+                self._mode_b,
+                old_tradable_symbols=old_tradable_symbols,
+                new_tradable_sym_to_idx={s: i for i, s in enumerate(self._tradable_symbols)},
+            )
         for tf_i, old_ohlcv in enumerate(old_tape.ohlcv):
             if tf_i >= len(self._tape.ohlcv):
                 break

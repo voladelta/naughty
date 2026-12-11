@@ -345,9 +345,15 @@ class _ModeBExecutor:
         for task in self._exec_tasks.values():
             task.alert_name = None
 
-    def _abort_active_rebalance(self) -> None:
-        self.cancel_all_timers()
+    def cancel_all_exec_tasks(self) -> None:
+        for alert_name in list(self._exec_timers):
+            _cancel_timer_if_active(self._host.clock, alert_name)
+        self._exec_timers.clear()
         self._exec_tasks.clear()
+
+    def _abort_active_rebalance(self) -> None:
+        self.cancel_rebalance_timeout_timer()
+        self.cancel_all_exec_tasks()
         if self._rebalancer.ctx.phase is not RebalancePhase.IDLE:
             for stale_cid in self._rebalancer.reset_to_idle():
                 _safe_cancel_order(self._host, stale_cid)
@@ -450,6 +456,38 @@ class _ModeBExecutor:
             quantity=qty_obj,
             reduce_only=reduce_only,
         )
+
+    def transfer_inflight_tasks_to(
+        self,
+        target: _ModeBExecutor,
+        *,
+        old_tradable_symbols: tuple[str, ...],
+        new_tradable_sym_to_idx: dict[str, int],
+    ) -> None:
+        """Migrate in-flight execution tasks, timers, and stale-flatten IDs after hot-add."""
+        for cid, task in list(self._exec_tasks.items()):
+            if task.alert_name is not None:
+                _cancel_timer_if_active(self._host.clock, task.alert_name)
+                self._exec_timers.pop(task.alert_name, None)
+                task.alert_name = None
+            self._exec_tasks.pop(cid, None)
+            if not (0 <= task.leg_idx < len(old_tradable_symbols)):
+                continue
+            new_idx = new_tradable_sym_to_idx.get(old_tradable_symbols[task.leg_idx])
+            if new_idx is None:
+                continue
+            task.leg_idx = new_idx
+            target._exec_tasks[cid] = task
+            delay = task.next_alert_delay_ns(is_order_open=target._host.cache.is_order_open(cid))
+            if delay is not None:
+                target._schedule_exec_alert(cid, task, delay)
+        for old_idx, flat_cid in list(self._stale_flatten_cids.items()):
+            if 0 <= old_idx < len(old_tradable_symbols):
+                new_idx = new_tradable_sym_to_idx.get(old_tradable_symbols[old_idx])
+                if new_idx is not None:
+                    target._stale_flatten_cids[new_idx] = flat_cid
+        self._stale_flatten_cids.clear()
+        self._exec_timers.clear()
 
     def _schedule_exec_alert(
         self, cid: ClientOrderId, task: _ActiveExecTask, delay_ns: int
