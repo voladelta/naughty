@@ -341,9 +341,6 @@ class _ModeBExecutor:
         # 1c. Immediate stale_expired / Universe.max_stale flatten on every base step
         self.check_stale_flattens(precomp=precomp)
 
-        if not self._host.naughty_can_open_positions():
-            return
-
         # 2. Scheduled every= rebalance boundary
         if self._every_ns is not None and not _is_timeframe_boundary(ts_event, self._every_ns):
             return
@@ -518,6 +515,7 @@ class _ModeBExecutor:
         if not bool(np.any(rebal_mask)):
             return
 
+        can_open = self._host.naughty_can_open_positions()
         p1_orders: list[tuple[int, float, Any]] = []
         p2_targets: list[tuple[int, float]] = []
 
@@ -543,7 +541,7 @@ class _ModeBExecutor:
                     )
                     if ord_p1 is not None:
                         p1_orders.append((idx, px, ord_p1))
-                if is_sign_flip:
+                if is_sign_flip and can_open:
                     p2_targets.append((idx, w_tgt))
                 continue
 
@@ -568,7 +566,8 @@ class _ModeBExecutor:
                 p1_orders.append((idx, px, ord_p1))
                 continue
 
-            p2_targets.append((idx, w_tgt))
+            if can_open:
+                p2_targets.append((idx, w_tgt))
 
         if not p1_orders and not p2_targets:
             return
