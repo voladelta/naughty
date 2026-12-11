@@ -1104,13 +1104,19 @@ def _run_node(
             _sr = state_root
             compiled.naughty_set_flatten_request_checker(lambda: consume_flatten_request(_sr))
         if isinstance(signal_feed, TradeGwSignalFeed):
-            signal_feed.set_disconnect_timeout_callback(
-                lambda info: event_logger.log(
+            prev_disconnect_cb = signal_feed._on_disconnect_timeout
+
+            def _chained_disconnect_cb(info: dict[str, Any]) -> None:
+                event_logger.log(
                     "signal_feed_disconnect_timeout",
                     severity="critical",
                     **info,
                 )
-            )
+                if prev_disconnect_cb is not None:
+                    prev_disconnect_cb(info)
+
+            signal_feed.set_disconnect_timeout_callback(_chained_disconnect_cb)
+            stack.callback(signal_feed.set_disconnect_timeout_callback, prev_disconnect_cb)
 
         bridge = _LiveAuxBridgeActor(DataActorConfig())
         effective_on_bar_step = on_bar_step
