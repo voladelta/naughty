@@ -4,25 +4,29 @@ SQLite ledger v1->v2 migration, live funding attribution, and shared-account iso
 
 import json
 import sqlite3
+import sys
 from types import SimpleNamespace
 from typing import Any
 lazy from collections.abc import Sequence
 lazy from pathlib import Path
 
 import pytest
-from nautilus_trader.model import InstrumentId, Venue
+from nautilus_trader.model import ClientOrderId, InstrumentId, Venue
 
 import naughty as nt
 from conftest import start_ledger_session, upsert_open_position
 from naughty.cli import main as cli_main
+from naughty.compiler.lifecycle import LifecycleState
 from naughty.compiler.persistence import (
     STRATEGY_STATE_VERSION,
     CheckpointCompatibilityError,
 )
+from naughty.compiler.rebalancer import RebalancerFSM
 from naughty.compiler.risk import RiskGuard, RiskLimits, RiskOnTrip
 from naughty.compiler.valuation import _PortfolioValuation
 from naughty.expr import InvalidExprError
 from naughty.funding import FundingLedgerFSM
+from naughty.live.bridge import _LiveAuxBridgeActor
 from naughty.live.ledger import (
     LEDGER_FILENAME,
     LEDGER_SCHEMA_VERSION,
@@ -35,6 +39,7 @@ from naughty.live.service import (
     CommandResult,
     RunManifest,
     RunStatus,
+    StopResult,
     build_service_exec_start,
     flatten_run,
     save_run_manifest,
@@ -48,6 +53,7 @@ from naughty.live.state import (
 )
 from naughty.live.state import load_strategy_state as load_envelope_state
 from naughty.live.state import save_strategy_state as save_envelope_state
+from naughty.strategy.specs import StopCooldown
 
 _NS_PER_SEC = 1_000_000_000
 _NS_PER_HOUR = 3_600 * _NS_PER_SEC
@@ -819,3 +825,277 @@ class TestLiveFundingAndSharedAccount:
         val.set_strategy_funding_pnl(-20.0)
         eq = val.compute_portfolio_equity(portfolio=portfolio, cache=cache, is_live=True)
         assert eq == pytest.approx(10_480.0)
+
+
+# =============================================================================
+# 5. Review Hardening Regressions (8 fixes)
+# =============================================================================
+
+
+class TestReviewHardeningRegressions:
+    def test_flatten_run_unconfirmed_when_open_ledger_positions_remain(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        state_dir = tmp_path / "open-pos-run"
+        state_dir.mkdir()
+        t0 = 1_700_000_000 * _NS_PER_SEC
+        with LiveLedger(state_dir / "ledger.db") as ledger:
+            start_ledger_session(ledger, "open-pos-run", 10_000.0, t0, mode="live")
+            upsert_open_position(
+                ledger,
+                "POS-1",
+                "BTC",
+                1.0,
+                50_000.0,
+                0.0,
+                0.0,
+                t0,
+                t0,
+            )
+
+        def _fake_stop_run(
+            _target: Any,
+            *,
+            clean: bool = False,
+            timeout_s: float = 15.0,
+            flatten: bool = False,
+            flatten_reason: str = "cli_stop",
+        ) -> StopResult:
+            del clean, timeout_s, flatten_reason
+            consume_flatten_request(state_dir)
+            return StopResult(
+                name="open-pos-run",
+                state_dir=state_dir,
+                previous_status=RunStatus.RUNNING,
+                status=RunStatus.STOPPED,
+                stopped_via="sigterm",
+                pid=99999,
+                unit_name=None,
+                cleaned=False,
+                removed_unit_path=None,
+                flatten_requested=flatten,
+            )
+
+        monkeypatch.setattr(sys.modules["naughty.live.service"], "stop_run", _fake_stop_run)
+        res = flatten_run(state_dir)
+        assert res.ledger_open_positions == 1
+        assert res.flattened is False
+
+    def test_mode_a_resting_entry_notional_counts_toward_gross_leverage(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        strat = (
+            nt.Strategy("resting_lev")
+            .long(enter=nt.close > 0.0, exit=nt.close < 0.0)
+            .size(pct_equity=0.5, max_gross=2.0)
+        )
+        compiled = strat.compile(
+            instruments={"BTC": _BTC_IID, "SOL": _SOL_IID},
+            timeframe="1h",
+            risk_limits=RiskLimits(max_gross_leverage=1.0),
+        )
+        cid = ClientOrderId("O-REST-1")
+        compiled._lifecycles[0].ctx.state = LifecycleState.ENTRY_WORKING
+        compiled._lifecycles[0].ctx.entry_order_id = cid
+
+        fake_order = SimpleNamespace(
+            is_closed=False,
+            is_reduce_only=False,
+            leaves_qty=1.0,
+            quantity=1.0,
+            price=SimpleNamespace(as_double=lambda: 9_000.0),
+            trigger_price=None,
+        )
+        fake_meta = SimpleNamespace(multiplier=1.0, is_inverse=False)
+
+        monkeypatch.setattr(
+            type(compiled._valuation),
+            "get_inst_meta",
+            lambda _self, _idx, _cache: fake_meta,
+        )
+        fake_cache = SimpleNamespace(order=lambda c: fake_order if c == cid else None)
+        monkeypatch.setattr(type(compiled), "cache", property(lambda _self: fake_cache))
+        resting = compiled._mode_a._resting_entry_notional(compiled._precomp)
+        assert resting == pytest.approx(9_000.0)
+        # Skipping idx=0 avoids double-counting same-bar entries
+        assert compiled._mode_a._resting_entry_notional(
+            compiled._precomp, skip_idxs={0}
+        ) == pytest.approx(0.0)
+
+    def test_risk_halt_cancels_resting_entry_orders(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        strat = (
+            nt.Strategy("halt_cancel")
+            .long(enter=nt.close > 0.0, exit=nt.close < 0.0)
+            .size(pct_equity=0.5)
+        )
+        compiled = strat.compile(
+            instruments={"BTC": _BTC_IID},
+            timeframe="1h",
+            risk_limits=RiskLimits(max_drawdown_pct=0.05, on_trip="halt"),
+        )
+        cid = ClientOrderId("O-ENTRY-HALT")
+        compiled._lifecycles[0].ctx.state = LifecycleState.ENTRY_WORKING
+        compiled._lifecycles[0].ctx.entry_order_id = cid
+
+        canceled: list[Any] = []
+        monkeypatch.setattr(
+            type(compiled._mode_a),
+            "cancel_lifecycle_orders",
+            lambda _self, lctx, **_kw: canceled.append(lctx.entry_order_id),
+        )
+        compiled.naughty_evaluate_risk_equity(10_000.0, ts_event=1_000)
+        trip = compiled.naughty_evaluate_risk_equity(9_000.0, ts_event=2_000)
+        assert trip is not None
+        assert cid in canceled
+
+    def test_mode_b_allows_reduce_only_exit_during_risk_halt(self) -> None:
+        rg = RiskGuard(RiskLimits(max_drawdown_pct=0.05, on_trip="halt"))
+        rg.evaluate_equity(10_000.0, ts_event=1_000)
+        assert rg.evaluate_equity(9_000.0, ts_event=2_000) is not None
+        assert rg.is_tripped is True
+        # Reduce-only exit orders remain permitted even while halted; new opens are blocked
+        assert (
+            rg.check_new_order(
+                order_notional=5_000.0,
+                current_gross_notional=5_000.0,
+                equity=9_000.0,
+                is_reduce_only=True,
+            )
+            is None
+        )
+        assert (
+            rg.check_new_order(
+                order_notional=1_000.0,
+                current_gross_notional=0.0,
+                equity=9_000.0,
+                is_reduce_only=False,
+            )
+            is not None
+        )
+
+    def test_live_capital_flow_ignores_funding_before_cash_update(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "cf_funding.db"
+        t0 = 1_700_000_000 * _NS_PER_SEC
+        cash_box = [10_000.0]
+        fsm = FundingLedgerFSM()
+        with LiveLedger(db_path) as ledger:
+            start_ledger_session(ledger, "cf-fund", 10_000.0, t0, mode="live")
+            actor_stub: Any = SimpleNamespace(
+                _mode="live",
+                _last_observed_cash=None,
+                _last_observed_realized=0.0,
+                _last_observed_funding=0.0,
+                _record_event=lambda *_a, **_kw: None,
+            )
+            fake_val = SimpleNamespace(
+                allocated_capital=None,
+                compute_account_cash_balance=lambda **_kw: cash_box[0],
+            )
+            fake_strat = SimpleNamespace(
+                portfolio=None,
+                cache=None,
+                naughty_notify_capital_flow=lambda _amt, **_kw: None,
+            )
+            # First snapshot seeds baseline cash = 10_000, funding = 0
+            _LiveAuxBridgeActor._detect_live_capital_flow(
+                actor_stub,
+                compiled=fake_strat,
+                valuation=fake_val,
+                ledger=ledger,
+                eff_eq=10_000.0,
+                ts_event=t0,
+            )
+            # Funding settlement attributed (-50) BEFORE venue cash updates (still 10_000)
+            rec = fsm.settle(
+                ts_event=t0 + _NS_PER_HOUR,
+                symbol="BTC",
+                rate=0.001,
+                mark_price=50_000.0,
+                current_qty={"BTC": 1.0},
+            )
+            assert rec is not None
+            ledger.record_funding(rec)
+            _LiveAuxBridgeActor._detect_live_capital_flow(
+                actor_stub,
+                compiled=fake_strat,
+                valuation=fake_val,
+                ledger=ledger,
+                eff_eq=10_000.0,
+                ts_event=t0 + _NS_PER_HOUR,
+            )
+            # Venue cash now reflects the -50 funding settlement (cash = 9_950)
+            cash_box[0] = 9_950.0
+            _LiveAuxBridgeActor._detect_live_capital_flow(
+                actor_stub,
+                compiled=fake_strat,
+                valuation=fake_val,
+                ledger=ledger,
+                eff_eq=9_950.0,
+                ts_event=t0 + 2 * _NS_PER_HOUR,
+            )
+
+        with LiveLedgerReader(db_path) as reader:
+            report = reader.query_report()
+            assert report.capital_flows == ()
+            assert report.summary.net_capital_flows == pytest.approx(0.0)
+
+    def test_allocated_capital_tracks_partial_exit_realized_pnl_deltas(self) -> None:
+        strat = (
+            nt.Strategy("partial_rpnl")
+            .long(enter=nt.close > 0.0, exit=nt.close < 0.0)
+            .size(pct_equity=0.5)
+        )
+        compiled = strat.compile(
+            instruments={"BTC": _BTC_IID},
+            timeframe="1h",
+            allocated_capital=10_000.0,
+        )
+        # Entry commission realized on open (-5), then partial exit (+100 cumulative),
+        # then final close (+250 cumulative). Net strategy realized PnL must be +250 (not +350).
+        compiled._record_position_realized_pnl_delta(
+            SimpleNamespace(position_id="P-1", realized_pnl=-5.0), closed=False
+        )
+        assert compiled._valuation.strategy_realized_pnl == pytest.approx(-5.0)
+        compiled._record_position_realized_pnl_delta(
+            SimpleNamespace(position_id="P-1", realized_pnl=100.0), closed=False
+        )
+        assert compiled._valuation.strategy_realized_pnl == pytest.approx(100.0)
+        compiled._record_position_realized_pnl_delta(
+            SimpleNamespace(position_id="P-1", realized_pnl=250.0), closed=True
+        )
+        assert compiled._valuation.strategy_realized_pnl == pytest.approx(250.0)
+        assert "P-1" not in compiled._pos_realized_pnl_seen
+
+    def test_mode_b_rebalancer_leg_state_remaps_on_symbol_reorder(self) -> None:
+        old_fsm = RebalancerFSM(num_legs=2, cooldown_policy=StopCooldown.NEXT_REBALANCE)
+        old_fsm.ctx.legs[0].rebalance_px = 50_000.0  # BTC
+        old_fsm.ctx.legs[1].rebalance_px = 3_000.0  # ETH
+        old_fsm.ctx.pending_p2_targets = [(0, 0.4), (1, 0.6)]
+        raw = old_fsm.ctx.to_dict()
+
+        # Reordered universe: [ETH, BTC] -> lane_map = (1, 0)
+        new_fsm = RebalancerFSM(num_legs=2, cooldown_policy=StopCooldown.NEXT_REBALANCE)
+        new_fsm.ctx.load_from_dict(raw, lane_map=(1, 0))
+        assert new_fsm.ctx.legs[0].rebalance_px == pytest.approx(3_000.0)  # ETH
+        assert new_fsm.ctx.legs[1].rebalance_px == pytest.approx(50_000.0)  # BTC
+        assert new_fsm.ctx.pending_p2_targets == [(1, 0.4), (0, 0.6)]
+
+    def test_plan_fingerprint_changes_on_stop_rule_kind_change(self) -> None:
+        strat_pct = (
+            nt.Strategy("stop_kind_fp")
+            .long(enter=nt.close > 0.0, exit=nt.close < 0.0)
+            .stop_loss(pct=0.02)
+            .size(pct_equity=0.5)
+        )
+        strat_offset = (
+            nt.Strategy("stop_kind_fp")
+            .long(enter=nt.close > 0.0, exit=nt.close < 0.0)
+            .stop_loss(offset=0.02)
+            .size(pct_equity=0.5)
+        )
+        c1 = strat_pct.compile(instruments={"BTC": _BTC_IID}, timeframe="1h")
+        c2 = strat_offset.compile(instruments={"BTC": _BTC_IID}, timeframe="1h")
+        assert c1.naughty_plan_fingerprint() != c2.naughty_plan_fingerprint()
+
