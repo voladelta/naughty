@@ -337,8 +337,8 @@ class _FleetWatcher:
                     )
                 )
             if ins.name not in new_watermarks:
-                new_watermarks[ins.name] = self._seed_event_watermark(ins.state_dir)
-                continue
+                # Runs discovered after startup seeding are newly started: relay from event 0.
+                new_watermarks[ins.name] = 0
             if sink is not None:
                 db_path = ins.state_dir / LEDGER_FILENAME
                 if db_path.is_file():
