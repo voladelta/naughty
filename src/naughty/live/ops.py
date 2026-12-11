@@ -49,6 +49,35 @@ DEFAULT_OPS_HOST: Final[str] = "127.0.0.1"
 DEFAULT_OPS_PORT: Final[int] = 8790
 DEFAULT_OPS_POLL_SECS: Final[float] = 5.0
 DEFAULT_OPS_MAX_BODY_BYTES: Final[int] = 65_536
+_OPS_MAX_CONCURRENT_REQUESTS: Final[int] = 64
+
+
+class _BoundedOpsHTTPServer(ThreadingHTTPServer):
+    """``ThreadingHTTPServer`` that bounds concurrent worker threads."""
+
+    def __init__(
+        self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler]
+    ) -> None:
+        self._worker_sem = threading.BoundedSemaphore(_OPS_MAX_CONCURRENT_REQUESTS)
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._worker_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_sem.release()
+
+
 _RELAY_MIN_SEVERITY: Final[EventSeverity] = EventSeverity.WARNING
 _SEVERITY_RANK: Final[frozendict[str, int]] = frozendict(
     {
@@ -609,6 +638,7 @@ class OpsServer:
 
         class _OpsRequestHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 10.0
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 logger.debug("ops http %s %s", self.address_string(), format % args)
@@ -929,7 +959,7 @@ class OpsServer:
                 return self.server_address
             self._started_mono = time.monotonic()
             self._watcher.start()
-            httpd = ThreadingHTTPServer(
+            httpd = _BoundedOpsHTTPServer(
                 (self._cfg.host, int(self._cfg.port)),
                 self._build_handler_cls(),
             )
