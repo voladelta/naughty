@@ -26,6 +26,7 @@ from naughty.live.ledger import (
 from naughty.live.service import (
     CommandResult,
     ServiceError,
+    _read_new_complete_lines,
     build_service_exec_start,
     follow_events_log,
     install_and_start_service,
@@ -418,8 +419,6 @@ def test_jsonl_event_logger_rotation_restart_and_log_readers(tmp_path: Path) -> 
 
 def test_follow_events_log_drains_unread_tail_across_rotation(tmp_path: Path) -> None:
     """Regression: unread events moved into rotated backup between polls are not skipped."""
-    from naughty.live.service import _read_new_complete_lines
-
     events_path = tmp_path / "events.jsonl"
     with _JsonlEventLogger(events_path, max_bytes=260, backup_count=3) as ev_log:
         ev_log.log("tick", seq=0, pad="a" * 32)
@@ -433,6 +432,30 @@ def test_follow_events_log_drains_unread_tail_across_rotation(tmp_path: Path) ->
 
         new_lines, _offset2, _file_id2 = _read_new_complete_lines(events_path, offset, file_id)
         assert [json.loads(line)["seq"] for line in new_lines] == [1, 2, 3, 4, 5]
+
+
+def test_jsonl_event_logger_prunes_stale_backups_after_retention_reduction(tmp_path: Path) -> None:
+    """Regression: lowering backup_count prunes higher-numbered backups on next rotation."""
+    events_path = tmp_path / "events.jsonl"
+    with _JsonlEventLogger(events_path, max_bytes=160, backup_count=4) as log1:
+        for i in range(12):
+            log1.log("tick", seq=i, pad="a" * 32)
+    assert (tmp_path / "events.jsonl.3").is_file()
+    assert (tmp_path / "events.jsonl.4").is_file()
+
+    # Restart with lower backup_count=1 -> .2, .3, .4 must be pruned on rotation.
+    with _JsonlEventLogger(events_path, max_bytes=160, backup_count=1) as log2:
+        for i in range(12, 16):
+            log2.log("tick", seq=i, pad="b" * 32)
+    assert (tmp_path / "events.jsonl.1").is_file()
+    for stale in (2, 3, 4):
+        assert not (tmp_path / f"events.jsonl.{stale}").exists()
+
+    # Restart with backup_count=0 -> .1 is also pruned on rotation.
+    with _JsonlEventLogger(events_path, max_bytes=160, backup_count=0) as log3:
+        for i in range(16, 20):
+            log3.log("tick", seq=i, pad="c" * 32)
+    assert not (tmp_path / "events.jsonl.1").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -558,7 +581,8 @@ def test_ledger_compact_preserves_drawdown_when_low_precedes_high(tmp_path: Path
             raw_retention_ns=7 * _DAY_NS,
             bucket_ns=_HOUR_NS,
         )
-        assert deleted == 1  # 100.0 dropped; 120 (dd peak), 80 (trough), 150 (max), 140 (last) kept.
+        # 100.0 dropped; 120 (dd peak), 80 (trough), 150 (max), 140 (last) kept.
+        assert deleted == 1
         assert (
             ledger.compact_equity_snapshots(
                 now_ns=now_ns,

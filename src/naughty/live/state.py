@@ -222,10 +222,18 @@ class _JsonlEventLogger:
             fh.close()
         parent = self._path.parent
         base_name = self._path.name
+        prefix = f"{base_name}."
+        min_prune = max(1, self._backup_count)
+        with contextlib.suppress(OSError):
+            for entry in parent.iterdir():
+                name = entry.name
+                if not name.startswith(prefix):
+                    continue
+                suffix = name[len(prefix) :]
+                if suffix.isdigit() and int(suffix) >= min_prune and entry.is_file():
+                    with contextlib.suppress(FileNotFoundError):
+                        entry.unlink()
         if self._backup_count > 0:
-            oldest = parent / f"{base_name}.{self._backup_count}"
-            with contextlib.suppress(FileNotFoundError):
-                oldest.unlink()
             for idx in range(self._backup_count - 1, 0, -1):
                 src = parent / f"{base_name}.{idx}"
                 if src.exists():

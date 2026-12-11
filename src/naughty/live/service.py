@@ -819,7 +819,7 @@ def install_and_start_service(
 
     runner = command_runner or default_command_runner
     _run_systemctl(runner, ["daemon-reload"], action="daemon-reload")
-    # Persist unit_name before `enable --now` so failed Type=notify starts remain stoppable/cleanable.
+    # Persist unit_name before `enable --now` so failed Type=notify starts stay cleanable.
     mark_manifest_started(
         state_dir=resolved_state,
         name=slug,
