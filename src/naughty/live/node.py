@@ -54,7 +54,13 @@ lazy from naughty.expr import CompilationError, FfillLimitInput, parse_timeframe
 lazy from naughty.funding import FundingLedgerFSM, floor_hour_ns
 lazy from naughty.live.bridge import _LiveAuxBridgeActor, build_live_subscription_plan
 lazy from naughty.live.feed import ExecStyleLiteral, SignalFeedProtocol
-lazy from naughty.live.ledger import LiveLedger, LiveLedgerObserver
+lazy from naughty.live.ledger import (
+    DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS,
+    DEFAULT_EQUITY_RAW_RETENTION_SECS,
+    DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    LiveLedger,
+    LiveLedgerObserver,
+)
 lazy from naughty.live.service import (
     RUN_MANIFEST_FILENAME,
     load_run_manifest,
@@ -62,12 +68,23 @@ lazy from naughty.live.service import (
     mark_manifest_stopped,
 )
 lazy from naughty.live.state import (
+    DEFAULT_EVENTS_BACKUP_COUNT,
+    DEFAULT_EVENTS_MAX_BYTES,
     EVENTS_FILENAME,
     StateDirLock,
     _atomic_write_json,
     _JsonlEventLogger,
     load_strategy_state,
     save_strategy_state,
+)
+lazy from naughty.live.watchdog import (
+    EquitySnapshotIntervalInput,
+    StaleFeedError,
+    StaleFeedTimeoutInput,
+    SystemdNotifier,
+    resolve_equity_snapshot_interval_secs,
+    resolve_stale_feed_timeout_secs,
+    safe_notify,
 )
 lazy from naughty.portfolio import model_exclude_symbols
 lazy from naughty.runner.venues import Fees
@@ -104,6 +121,12 @@ class _PaperKwargs(TypedDict, total=False, closed=True):
     stop_event: threading.Event | None
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None
     stale_stream_recovery: bool | None
+    stale_feed_timeout: StaleFeedTimeoutInput
+    equity_snapshot_interval_secs: EquitySnapshotIntervalInput
+    equity_raw_retention_secs: float | None
+    equity_downsample_bucket_secs: float
+    events_max_bytes: int | None
+    events_backup_count: int
     cache_database_config: CacheDatabaseConfig | None
     data_engine_config: LiveDataEngineConfig | None
     exec_engine_config: LiveExecutionEngineConfig | None
@@ -583,6 +606,12 @@ def _run_node(
     stop_event: threading.Event | None = None,
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
     stale_stream_recovery: bool | None = None,
+    stale_feed_timeout: StaleFeedTimeoutInput = "auto",
+    equity_snapshot_interval_secs: EquitySnapshotIntervalInput = DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    equity_raw_retention_secs: float | None = float(DEFAULT_EQUITY_RAW_RETENTION_SECS),
+    equity_downsample_bucket_secs: float = float(DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS),
+    events_max_bytes: int | None = DEFAULT_EVENTS_MAX_BYTES,
+    events_backup_count: int = DEFAULT_EVENTS_BACKUP_COUNT,
     max_retries: int | None = None,
     reconciliation: bool | None = None,
     reconciliation_lookback_mins: int | None = None,
@@ -623,6 +652,42 @@ def _run_node(
     if isinstance(timeout_connection_secs, bool) or int(timeout_connection_secs) <= 0:
         raise ValueError(
             f"timeout_connection_secs must be a positive integer, got {timeout_connection_secs!r}"
+        )
+    eff_equity_snapshot_interval_secs = resolve_equity_snapshot_interval_secs(
+        equity_snapshot_interval_secs
+    )
+    if equity_raw_retention_secs is not None and (
+        isinstance(equity_raw_retention_secs, bool)
+        or not math.isfinite(float(equity_raw_retention_secs))
+        or float(equity_raw_retention_secs) < 0.0
+    ):
+        raise ValueError(
+            "equity_raw_retention_secs must be a non-negative finite float or None, "
+            f"got {equity_raw_retention_secs!r}"
+        )
+    if (
+        isinstance(equity_downsample_bucket_secs, bool)
+        or not math.isfinite(float(equity_downsample_bucket_secs))
+        or float(equity_downsample_bucket_secs) <= 0.0
+    ):
+        raise ValueError(
+            "equity_downsample_bucket_secs must be a positive finite float, "
+            f"got {equity_downsample_bucket_secs!r}"
+        )
+    if events_max_bytes is not None and (
+        isinstance(events_max_bytes, bool) or int(events_max_bytes) < 0
+    ):
+        raise ValueError(
+            f"events_max_bytes must be a non-negative integer or None, got {events_max_bytes!r}"
+        )
+    if isinstance(events_backup_count, bool) or int(events_backup_count) < 0:
+        raise ValueError(
+            f"events_backup_count must be a non-negative integer, got {events_backup_count!r}"
+        )
+    # Eagerly validate non-'auto' stale_feed_timeout syntax before acquiring locks or adapters.
+    if not (isinstance(stale_feed_timeout, str) and stale_feed_timeout.strip().lower() == "auto"):
+        resolve_stale_feed_timeout_secs(
+            stale_feed_timeout, timeframe=timeframe, has_continuous_feed=False
         )
 
     (
@@ -695,6 +760,22 @@ def _run_node(
     ):
         sub_plan = replace(sub_plan, quotes=True)
 
+    has_continuous_feed = bool(
+        sub_plan.quotes
+        or sub_plan.trades
+        or sub_plan.mark_prices
+        or sub_plan.index_prices
+        or sub_plan.asset_ctxs_ws
+    )
+    eff_stale_feed_timeout_secs = resolve_stale_feed_timeout_secs(
+        stale_feed_timeout,
+        timeframe=timeframe,
+        has_continuous_feed=has_continuous_feed,
+    )
+    notifier = SystemdNotifier()
+    if notifier.enabled:
+        safe_notify(notifier.notify_status, f"Starting {strategy.name} ({timeframe})...")
+
     state_root = Path(state_dir) if state_dir is not None else None
     state_path = (state_root / "state.json") if state_root is not None else None
     strategy_state_path = (state_root / "strategy_state.json") if state_root is not None else None
@@ -735,7 +816,11 @@ def _run_node(
             stack.callback(ledger.close)
             ledger_path = ledger.path
 
-        event_logger = _JsonlEventLogger(events_path)
+        event_logger = _JsonlEventLogger(
+            events_path,
+            max_bytes=events_max_bytes,
+            backup_count=events_backup_count,
+        )
         stack.callback(event_logger.close)
         stack.callback(hl_adapter.close)
 
@@ -809,6 +894,8 @@ def _run_node(
             native_bar_types.append(bt)
         compiled.naughty_set_subscribed_bar_types(tuple(native_bar_types))
 
+        if hydrate_warmup and notifier.enabled:
+            safe_notify(notifier.notify_status, f"Hydrating warmup for {strategy.name}...")
         warmup_bars_loaded, seeded_aux, seeded_prices = _hydrate_live_warmup(
             compiled,
             plan=plan,
@@ -830,11 +917,12 @@ def _run_node(
             TraderId(trader_id),
             Environment.SANDBOX if mode == "paper" else Environment.LIVE,
         )
+        eff_stale_recovery = True if stale_stream_recovery is None else bool(stale_stream_recovery)
         builder.add_data_client(
             HYPERLIQUID,
             HyperliquidDataClientFactory(),
             hl_adapter.build_data_client_config(
-                stale_stream_recovery_enabled=stale_stream_recovery,
+                stale_stream_recovery_enabled=eff_stale_recovery,
             ),
         )
         if mode == "paper":
@@ -912,6 +1000,11 @@ def _run_node(
             max_seconds=max_seconds,
             stop_callback=_safe_stop,
             sub_minute_bar_types=sub_minute_bar_types,
+            equity_snapshot_interval_secs=eff_equity_snapshot_interval_secs,
+            equity_raw_retention_secs=equity_raw_retention_secs,
+            equity_downsample_bucket_secs=equity_downsample_bucket_secs,
+            stale_feed_timeout_secs=eff_stale_feed_timeout_secs,
+            systemd_notifier=notifier if notifier.enabled else None,
         )
         bridge.last_aux.update(seeded_aux)
         bridge.last_prices.update(seeded_prices)
@@ -999,6 +1092,17 @@ def _run_node(
                 },
             )
 
+        if bridge.stale_feed_tripped:
+            timeout_val = eff_stale_feed_timeout_secs or 0.0
+            raise StaleFeedError(
+                f"Stale market-data feed detected for {strategy.name!r} ({timeframe}): "
+                f"no live market events received for {bridge.stale_feed_elapsed_secs:.1f}s "
+                f"(timeout={timeout_val:.1f}s).",
+                elapsed_secs=bridge.stale_feed_elapsed_secs,
+                timeout_secs=timeout_val,
+                result=result,
+            )
+
         return result
 
 
@@ -1026,6 +1130,12 @@ def paper(
     stop_event: threading.Event | None = None,
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
     stale_stream_recovery: bool | None = None,
+    stale_feed_timeout: StaleFeedTimeoutInput = "auto",
+    equity_snapshot_interval_secs: EquitySnapshotIntervalInput = DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    equity_raw_retention_secs: float | None = float(DEFAULT_EQUITY_RAW_RETENTION_SECS),
+    equity_downsample_bucket_secs: float = float(DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS),
+    events_max_bytes: int | None = DEFAULT_EVENTS_MAX_BYTES,
+    events_backup_count: int = DEFAULT_EVENTS_BACKUP_COUNT,
     cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
@@ -1070,6 +1180,12 @@ def paper(
         stop_event=stop_event,
         on_bar_step=on_bar_step,
         stale_stream_recovery=stale_stream_recovery,
+        stale_feed_timeout=stale_feed_timeout,
+        equity_snapshot_interval_secs=equity_snapshot_interval_secs,
+        equity_raw_retention_secs=equity_raw_retention_secs,
+        equity_downsample_bucket_secs=equity_downsample_bucket_secs,
+        events_max_bytes=events_max_bytes,
+        events_backup_count=events_backup_count,
         cache_database_config=cache_database_config,
         data_engine_config=data_engine_config,
         exec_engine_config=exec_engine_config,
@@ -1146,6 +1262,12 @@ def live(
     stop_event: threading.Event | None = None,
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
     stale_stream_recovery: bool | None = None,
+    stale_feed_timeout: StaleFeedTimeoutInput = "auto",
+    equity_snapshot_interval_secs: EquitySnapshotIntervalInput = DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    equity_raw_retention_secs: float | None = float(DEFAULT_EQUITY_RAW_RETENTION_SECS),
+    equity_downsample_bucket_secs: float = float(DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS),
+    events_max_bytes: int | None = DEFAULT_EVENTS_MAX_BYTES,
+    events_backup_count: int = DEFAULT_EVENTS_BACKUP_COUNT,
     max_retries: int | None = None,
     reconciliation: bool | None = None,
     reconciliation_lookback_mins: int | None = None,
@@ -1187,6 +1309,12 @@ def live(
         stop_event=stop_event,
         on_bar_step=on_bar_step,
         stale_stream_recovery=stale_stream_recovery,
+        stale_feed_timeout=stale_feed_timeout,
+        equity_snapshot_interval_secs=equity_snapshot_interval_secs,
+        equity_raw_retention_secs=equity_raw_retention_secs,
+        equity_downsample_bucket_secs=equity_downsample_bucket_secs,
+        events_max_bytes=events_max_bytes,
+        events_backup_count=events_backup_count,
         max_retries=max_retries,
         reconciliation=reconciliation,
         reconciliation_lookback_mins=reconciliation_lookback_mins,
