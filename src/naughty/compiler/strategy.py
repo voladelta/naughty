@@ -72,7 +72,7 @@ lazy from naughty.compiler.precompute import (
     precompute_backtest_tape,
     sync_precomp_final_state_to_tape,
 )
-lazy from naughty.compiler.rebalancer import RebalancerFSM
+lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
 lazy from naughty.compiler.risk import RiskGuard, RiskLimits, RiskOnTrip, RiskTripRecord
 lazy from naughty.compiler.tape import BarFreshness, _compile_tape
 lazy from naughty.compiler.valuation import _PortfolioValuation
@@ -529,17 +529,30 @@ class NaughtyStrategy(NautilusStrategy):
                 if lctx.state is LifecycleState.ENTRY_WORKING:
                     self._mode_a.cancel_lifecycle_orders(lctx, track_canceling_entry_idx=idx)
                 else:
-                    if lctx.entry_order_id is not None:
-                        self._mode_a.cancel_order_if_open(lctx.entry_order_id)
-                        lctx.entry_order_id = None
-                    if lctx.oco_entry_order_id is not None:
-                        self._mode_a.cancel_order_if_open(lctx.oco_entry_order_id)
-                        lctx.oco_entry_order_id = None
+                    for cid in (lctx.entry_order_id, lctx.oco_entry_order_id):
+                        if cid is None:
+                            continue
+                        try:
+                            order = self.cache.order(cid)
+                        except Exception:
+                            order = None
+                        if order is not None and not order.is_closed:
+                            try:
+                                self.cancel_order(order)
+                            except Exception as exc:
+                                self._emit_risk_event(
+                                    "risk_halt_cancel_warning",
+                                    reason=reason,
+                                    client_order_id=str(cid),
+                                    error=str(exc),
+                                )
+                    lctx.entry_order_id = None
+                    lctx.oco_entry_order_id = None
         elif self._rebalancer.ctx.phase is RebalancePhase.PHASE2_INCREASING:
             self._mode_b._abort_active_rebalance()
 
         try:
-            open_orders = self.cache.orders_open(strategy_id=self.id)
+            open_orders = self.cache.orders_open(strategy_id=getattr(self, "id", None))
         except Exception:
             return
         for order in open_orders:
