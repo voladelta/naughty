@@ -1031,9 +1031,16 @@ class _LiveAuxBridgeActor(DataActor):
         candidates = [s for s in new_symbols if s not in known and s not in self._universe_exclude]
         if not candidates:
             return ()
+        known_iids = set(self._symbol_by_inst_id.keys())
         new_inst_map: dict[str, InstrumentId] = {}
         for sym in candidates:
-            new_inst_map[sym] = InstrumentId.from_str(venue.resolve_instrument_id(sym))
+            iid = InstrumentId.from_str(venue.resolve_instrument_id(sym))
+            if iid in known_iids:
+                continue
+            known_iids.add(iid)
+            new_inst_map[sym] = iid
+        if not new_inst_map:
+            return ()
         add_fn = getattr(self._compiled, "naughty_add_symbols", None)
         added: tuple[str, ...] = (
             tuple(add_fn(new_inst_map, subscribe=True))
