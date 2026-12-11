@@ -565,6 +565,14 @@ class _ModeBExecutor:
         cancel_old: bool,
         discard_old_pending: bool = False,
     ) -> None:
+        if not self._host.naughty_can_open_positions():
+            task.state = ExecTaskState.COMPLETED
+            if discard_old_pending:
+                self._phase_pending_set(task.phase).discard(old_cid)
+            self._settle_phase_if_empty(
+                task.phase, precomp=self._last_precomp, is_live=task.is_live
+            )
+            return
         ctx = self._rebalancer.ctx
         px = self._fresh_mark_price(task.leg_idx, task.mark_px)
         new_ord = self._build_policy_order(

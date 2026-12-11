@@ -568,8 +568,11 @@ class NaughtyStrategy(NautilusStrategy):
                         self._cancel_order_safe(order, reason=reason)
                 lctx.entry_order_id = None
                 lctx.oco_entry_order_id = None
-        elif self._rebalancer.ctx.phase is RebalancePhase.PHASE2_INCREASING:
-            self._mode_b._abort_active_rebalance()
+        elif self._plan.mode is StrategyMode.MODE_B:
+            if self._rebalancer.ctx.phase is RebalancePhase.PHASE2_INCREASING:
+                self._mode_b._abort_active_rebalance()
+            else:
+                self._mode_b._clear_all_exec_tasks()
 
         try:
             open_orders = self.cache.orders_open(strategy_id=getattr(self, "id", None))
