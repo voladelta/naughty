@@ -6,7 +6,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any, Final, Literal
 lazy import contextlib
 lazy import threading
 lazy from collections import deque
@@ -58,7 +58,13 @@ lazy from naughty.live.ledger import (
     DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
     LiveLedger,
 )
-lazy from naughty.live.state import _JsonlEventLogger, save_strategy_state
+lazy from naughty.live.sinks import EventBus
+lazy from naughty.live.state import (
+    _JsonlEventLogger,
+    consume_halt_request,
+    consume_resume_request,
+    save_strategy_state,
+)
 lazy from naughty.live.watchdog import LivenessMonitor, SystemdNotifier, require_finite_secs
 lazy from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate, LiveAuxPollerProtocol
 
@@ -377,7 +383,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._ox: OxArchive | None = None
         self._tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = ()
         self._custom_aux_pollers: tuple[_ActiveAuxPoller, ...] = ()
-        self._logger: _JsonlEventLogger = _JsonlEventLogger(None)
+        self._logger: _JsonlEventLogger | EventBus = _JsonlEventLogger(None)
         self._strategy_state_path: Path | None = None
         self._mode: str = "paper"
         self._strategy_name: str = ""
@@ -436,6 +442,9 @@ class _LiveAuxBridgeActor(DataActor):
         self._sub_minute_bar_type_set: frozenset[BarType] = frozenset()
         self._trade_bar_stream: HyperliquidLiveTradeBarStream | None = None
         self._trade_bar_timer_name: str | None = None
+        self._control_timer_name: str | None = None
+        self._state_root: Path | None = None
+        self._on_disconnect: Literal["restart", "flatten_and_halt"] = "restart"
         self._trade_bar_stream_factory: Callable[..., Any] | None = None
 
         self._poll_queue: _CoalescingPollBuffer = _CoalescingPollBuffer()
@@ -462,7 +471,7 @@ class _LiveAuxBridgeActor(DataActor):
         hl_adapter: Hyperliquid | None = None,
         live_venue: LiveVenueAdapter | None = None,
         tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = (),
-        event_logger: _JsonlEventLogger,
+        event_logger: _JsonlEventLogger | EventBus,
         state_path: Path | None = None,
         mode: str,
         strategy_name: str,
@@ -490,6 +499,8 @@ class _LiveAuxBridgeActor(DataActor):
         systemd_notifier: SystemdNotifier | None = None,
         universe_refresh_secs: float | None = None,
         universe_exclude: frozenset[str] = frozenset(),
+        on_disconnect: Literal["restart", "flatten_and_halt"] = "restart",
+        state_root: Path | None = None,
     ) -> None:
         del state_path  # Retained for backward compatibility with callers/tests.
         self._compiled = compiled_strategy
@@ -509,6 +520,10 @@ class _LiveAuxBridgeActor(DataActor):
         self._tradfi_adapters = tradfi_adapters
         self._logger = event_logger
         self._strategy_state_path = strategy_state_path
+        self._state_root = state_root or (
+            strategy_state_path.parent if strategy_state_path is not None else None
+        )
+        self._on_disconnect = on_disconnect
         self._mode = mode
         self._strategy_name = strategy_name
         self._trader_id = trader_id
@@ -1306,6 +1321,16 @@ class _LiveAuxBridgeActor(DataActor):
                     )
                     self._liveness_timer_name = liveness_timer
 
+            if self._state_root is not None:
+                control_timer = f"naughty-control-{self._trader_id}"
+                with contextlib.suppress(RuntimeError):
+                    self.clock.set_timer_ns(
+                        name=control_timer,
+                        interval_ns=1_500_000_000,
+                        callback=self._on_control_file_timer,
+                    )
+                    self._control_timer_name = control_timer
+
             if self._has_active_poll_sources():
                 self._stop_event.clear()
                 self._poller_thread = threading.Thread(
@@ -1388,15 +1413,57 @@ class _LiveAuxBridgeActor(DataActor):
                 elapsed_secs=round(self.stale_feed_elapsed_secs, 3),
                 timeout_secs=self._liveness.timeout_secs,
                 timeframe=self._timeframe,
+                on_disconnect=self._on_disconnect,
                 bars_received=self.bars_received,
                 quotes_received=self.quotes_received,
                 trades_received=self.trades_received,
                 aux_updates=self.aux_updates,
                 last_bar_ts_seen=self._last_bar_ts_seen,
             )
+            if self._on_disconnect == "flatten_and_halt" and self._compiled is not None:
+                halt_fn = getattr(self._compiled, "naughty_halt", None)
+                if callable(halt_fn):
+                    with contextlib.suppress(Exception):
+                        halt_fn(reason="stale_feed_disconnect")
+                flatten_fn = getattr(self._compiled, "naughty_emergency_flatten", None)
+                summary: Any = None
+                if callable(flatten_fn):
+                    try:
+                        summary = flatten_fn(reason="disconnect_flatten")
+                    except Exception as exc:
+                        summary = {"error": str(exc)}
+                self._logger.log(
+                    "disconnect_flatten",
+                    severity="critical",
+                    elapsed_secs=round(self.stale_feed_elapsed_secs, 3),
+                    timeout_secs=self._liveness.timeout_secs,
+                    timeframe=self._timeframe,
+                    summary=summary,
+                )
+                self._checkpoint_state(reason="disconnect_flatten")
             if self._stop_callback is not None:
                 self._stop_callback()
         return False
+
+    def poll_control_files(self) -> None:
+        """Consume ``.halt_request`` / ``.resume_request`` control files if present."""
+        if self._state_root is None or self._compiled is None:
+            return
+        if (halt_req := consume_halt_request(self._state_root)) is not None:
+            reason = str(halt_req.get("reason") or "remote_halt")
+            halt_fn = getattr(self._compiled, "naughty_halt", None)
+            if callable(halt_fn):
+                halt_fn(reason=reason)
+                self._checkpoint_state(reason="remote_halt")
+        if (resume_req := consume_resume_request(self._state_root)) is not None:
+            reason = str(resume_req.get("reason") or "remote_resume")
+            resume_fn = getattr(self._compiled, "naughty_resume", None)
+            if callable(resume_fn):
+                resume_fn(reason=reason)
+                self._checkpoint_state(reason="remote_resume")
+
+    def _on_control_file_timer(self, _event: Any) -> None:
+        self.poll_control_files()
 
     def _on_liveness_timer(self, _event: Any) -> None:
         self.check_liveness()
@@ -1804,7 +1871,12 @@ class _LiveAuxBridgeActor(DataActor):
         self._shutdown_done = True
         self._stop_event.set()
         self._liveness.stop(reason=reason)
-        for attr in ("_max_seconds_alert_name", "_trade_bar_timer_name", "_liveness_timer_name"):
+        for attr in (
+            "_max_seconds_alert_name",
+            "_trade_bar_timer_name",
+            "_liveness_timer_name",
+            "_control_timer_name",
+        ):
             if (timer_name := getattr(self, attr)) is not None:
                 setattr(self, attr, None)
                 with contextlib.suppress(Exception):

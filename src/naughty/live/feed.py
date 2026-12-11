@@ -22,7 +22,7 @@ lazy import re
 lazy import secrets
 lazy import threading
 lazy import time
-lazy from collections.abc import Mapping
+lazy from collections.abc import Callable, Mapping
 lazy from datetime import UTC, datetime
 lazy from decimal import Decimal
 lazy from http import HTTPStatus
@@ -161,6 +161,7 @@ class TradeGwSignalFeed:
         "_client_count",
         "_clients",
         "_disconnect_flatten_after_ms",
+        "_disconnect_timer",
         "_exec_style",
         "_host",
         "_latest",
@@ -169,6 +170,7 @@ class TradeGwSignalFeed:
         "_loop",
         "_max_notional_usd",
         "_max_queue",
+        "_on_disconnect_timeout",
         "_ping_interval",
         "_ping_timeout",
         "_port",
@@ -200,6 +202,7 @@ class TradeGwSignalFeed:
         exec_style: ExecStyleLiteral = "market",
         disconnect_flatten_after_ms: int = 0,
         announce: bool = True,
+        on_disconnect_timeout: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         _validate_choice(target_mode, "target_mode", _TARGET_MODES)
         _validate_choice(exec_style, "exec_style", _EXEC_STYLES)
@@ -234,6 +237,7 @@ class TradeGwSignalFeed:
             disconnect_flatten_after_ms, "disconnect_flatten_after_ms", 0
         )
         self._announce = announce
+        self._on_disconnect_timeout = on_disconnect_timeout
 
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
@@ -245,6 +249,14 @@ class TradeGwSignalFeed:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_async: asyncio.Event | None = None
         self._clients: set[asyncio.Queue[tuple[int, str]]] = set()
+        self._disconnect_timer: asyncio.TimerHandle | None = None
+
+    def set_disconnect_timeout_callback(
+        self, callback: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        """Attach or replace the callback invoked when all clients stay disconnected."""
+        with self._lock:
+            self._on_disconnect_timeout = callback
 
     # -- properties -------------------------------------------------------
 
@@ -410,6 +422,9 @@ class TradeGwSignalFeed:
                 started.set_result(None)
                 await stop_async.wait()
         finally:
+            if self._disconnect_timer is not None:
+                self._disconnect_timer.cancel()
+                self._disconnect_timer = None
             self._clients.clear()
             with self._lock:
                 self._client_count = 0
@@ -435,9 +450,33 @@ class TradeGwSignalFeed:
         response.headers["WWW-Authenticate"] = "Bearer"
         return response
 
+    def _cancel_disconnect_timer(self) -> None:
+        if self._disconnect_timer is not None:
+            self._disconnect_timer.cancel()
+            self._disconnect_timer = None
+
+    def _fire_disconnect_timeout(self) -> None:
+        self._disconnect_timer = None
+        with self._lock:
+            if self._client_count > 0:
+                return
+            cb = self._on_disconnect_timeout
+        if cb is not None:
+            try:
+                cb(
+                    {
+                        "strategy": self._strategy,
+                        "disconnect_flatten_after_ms": self._disconnect_flatten_after_ms,
+                        "url": self.url,
+                    }
+                )
+            except Exception as exc:
+                logger.warning("signal_feed on_disconnect_timeout callback failed: %s", exc)
+
     async def _handle_client(self, connection: ServerConnection) -> None:
         queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue(maxsize=self._max_queue)
         self._clients.add(queue)
+        self._cancel_disconnect_timer()
         with self._lock:
             self._client_count += 1
         try:
@@ -459,7 +498,21 @@ class TradeGwSignalFeed:
         finally:
             self._clients.discard(queue)
             with self._lock:
+                prev_count = self._client_count
                 self._client_count = max(0, self._client_count - 1)
+                dropped_to_zero = prev_count >= 1 and self._client_count == 0
+            if (
+                dropped_to_zero
+                and self._disconnect_flatten_after_ms > 0
+                and self._loop is not None
+                and self._stop_async is not None
+                and not self._stop_async.is_set()
+            ):
+                self._cancel_disconnect_timer()
+                self._disconnect_timer = self._loop.call_later(
+                    self._disconnect_flatten_after_ms / 1000.0,
+                    self._fire_disconnect_timeout,
+                )
 
     async def _send_loop(
         self,
