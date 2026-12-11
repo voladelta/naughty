@@ -3,10 +3,11 @@
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any, Protocol, Self, runtime_checkable
+lazy import logging
 lazy import time
 lazy from array import array
 lazy from collections import deque
-lazy from collections.abc import Mapping, Sequence
+lazy from collections.abc import Callable, Mapping, Sequence
 lazy from datetime import UTC, datetime
 
 from nautilus_trader.trading import Strategy as NautilusStrategy
@@ -37,6 +38,7 @@ lazy from nautilus_trader.model import (
 lazy from naughty.compiler._primitives import (
     _DIAGNOSTIC_KEYS,
     _EMPTY_FLOAT_MAP,
+    _QTY_EPS,
     _bar_ohlcv_tuple,
     _bar_snapshot_from_row,
     _extract_sym_aux_frozen,
@@ -59,6 +61,7 @@ lazy from naughty.compiler.lifecycle import LifecycleContext, LifecycleFSM, Life
 lazy from naughty.compiler.oms_mode_a import _ModeAExecutor
 lazy from naughty.compiler.oms_mode_b import _ModeBExecutor
 lazy from naughty.compiler.persistence import (
+    compute_plan_fingerprint,
     load_strategy_state,
     reconcile_open_state,
     save_strategy_state,
@@ -70,6 +73,7 @@ lazy from naughty.compiler.precompute import (
     sync_precomp_final_state_to_tape,
 )
 lazy from naughty.compiler.rebalancer import RebalancerFSM
+lazy from naughty.compiler.risk import RiskGuard, RiskLimits, RiskOnTrip, RiskTripRecord
 lazy from naughty.compiler.tape import BarFreshness, _compile_tape
 lazy from naughty.compiler.valuation import _PortfolioValuation
 lazy from naughty.expr import (
@@ -122,6 +126,10 @@ class NaughtyStrategyConfig(StrategyConfig):
     sync_grace_ms: int
     rebalance_timeout_ms: int
     is_live: bool | None
+    risk_limits: RiskLimits | None
+    flatten_on_stop: bool
+    allocated_capital: float | None
+    isolate_positions: bool
 
     def __new__(
         cls,
@@ -132,6 +140,10 @@ class NaughtyStrategyConfig(StrategyConfig):
         sync_grace_ms: int = 250,
         rebalance_timeout_ms: int = 5_000,
         is_live: bool | None = None,
+        risk_limits: RiskLimits | None = None,
+        flatten_on_stop: bool = False,
+        allocated_capital: float | None = None,
+        isolate_positions: bool = False,
         strategy_id: StrategyId | None = None,
         order_id_tag: str | None = None,
         oms_type: OmsType | None = None,
@@ -146,6 +158,10 @@ class NaughtyStrategyConfig(StrategyConfig):
             sync_grace_ms,
             rebalance_timeout_ms,
             is_live,
+            risk_limits,
+            flatten_on_stop,
+            allocated_capital,
+            isolate_positions,
         )
         # Upstream NautilusTrader PyO3 stub omits kwargs on StrategyConfig.__new__
         return StrategyConfig.__new__(
@@ -166,6 +182,10 @@ class NaughtyStrategyConfig(StrategyConfig):
         sync_grace_ms: int = 250,
         rebalance_timeout_ms: int = 5_000,
         is_live: bool | None = None,
+        risk_limits: RiskLimits | None = None,
+        flatten_on_stop: bool = False,
+        allocated_capital: float | None = None,
+        isolate_positions: bool = False,
         strategy_id: StrategyId | None = None,
         order_id_tag: str | None = None,
         oms_type: OmsType | None = None,
@@ -180,6 +200,10 @@ class NaughtyStrategyConfig(StrategyConfig):
         self.sync_grace_ms = sync_grace_ms
         self.rebalance_timeout_ms = rebalance_timeout_ms
         self.is_live = is_live
+        self.risk_limits = risk_limits
+        self.flatten_on_stop = flatten_on_stop
+        self.allocated_capital = allocated_capital
+        self.isolate_positions = isolate_positions
 
 
 class NaughtyStrategy(NautilusStrategy):
@@ -336,6 +360,14 @@ class NaughtyStrategy(NautilusStrategy):
         self._last_model_bars: Mapping[str, BarSnapshot] = frozendict()
         self._last_model_aux: Mapping[str, Mapping[str, float]] = frozendict()
         self._observer: StrategyLifecycleObserver | None = None
+        self._risk_guard: RiskGuard | None = (
+            RiskGuard(config.risk_limits) if config.risk_limits is not None else None
+        )
+        self._flatten_halted: bool = False
+        self._flattened_on_stop: bool = False
+        self._risk_callback: Callable[[str, dict[str, Any]], None] | None = None
+        self._flatten_request_checker: Callable[[], dict[str, Any] | None] | None = None
+        self._stop_callback: Callable[[], None] | None = None
 
         self._valuation = _PortfolioValuation(
             inst_map=self._inst_map,
@@ -343,6 +375,8 @@ class NaughtyStrategy(NautilusStrategy):
             tradable_inst_ids=self._tradable_inst_ids,
             venues=self._venues,
             universe_where_slot=self._plan.universe_where_slot,
+            allocated_capital=config.allocated_capital,
+            isolate_positions=config.isolate_positions,
         )
         self._mode_a = _ModeAExecutor(
             host=self,
@@ -379,12 +413,259 @@ class NaughtyStrategy(NautilusStrategy):
             ),
         )
 
-    # --- Public Introspection & Telemetry Hooks ---
+    # --- Public Introspection, Risk & Emergency Flatten Hooks ---
 
     @property
     def naughty_plan(self) -> StrategyPlan:
         """Return the validated ``StrategyPlan`` compiled into this strategy."""
         return self._plan
+
+    def naughty_plan_fingerprint(self) -> str:
+        """Return the deterministic SHA-256 fingerprint of this strategy's AST/slot plan."""
+        return compute_plan_fingerprint(
+            self._plan, self._tape, portfolio_model=self._portfolio_model
+        )
+
+    @property
+    def risk_guard(self) -> RiskGuard | None:
+        """Expose optional runtime ``RiskGuard`` circuit breaker FSM."""
+        return self._risk_guard
+
+    @property
+    def flattened_on_stop(self) -> bool:
+        """Return ``True`` if ``on_stop()`` executed an emergency flatten."""
+        return self._flattened_on_stop
+
+    def naughty_set_risk_callback(
+        self, callback: Callable[[str, dict[str, Any]], None] | None
+    ) -> None:
+        """Attach or clear a structured risk/flatten telemetry callback ``(event, fields)``."""
+        self._risk_callback = callback
+
+    def naughty_set_stop_callback(self, callback: Callable[[], None] | None) -> None:
+        """Attach or clear a stop callback invoked when ``RiskLimits.stop_on_trip=True``."""
+        self._stop_callback = callback
+
+    def naughty_set_flatten_request_checker(
+        self, checker: Callable[[], dict[str, Any] | None] | None
+    ) -> None:
+        """Attach a callback checking for external flatten-on-stop control requests."""
+        self._flatten_request_checker = checker
+
+    def _emit_risk_event(self, event: str, **fields: Any) -> None:
+        log = logging.getLogger(__name__)
+        if event in ("risk_breaker_tripped", "emergency_flatten"):
+            log.error("naughty[%s] %s", event, fields)
+        else:
+            log.warning("naughty[%s] %s", event, fields)
+        if self._risk_callback is not None:
+            try:
+                self._risk_callback(event, fields)
+            except Exception as exc:
+                log.warning("risk_callback failed for %s: %s", event, exc)
+
+    def naughty_can_open_positions(self) -> bool:
+        """Return ``True`` when neither emergency flatten nor a tripped risk breaker blocks entry."""
+        if self._flatten_halted:
+            return False
+        return self._risk_guard is None or not self._risk_guard.is_tripped
+
+    def naughty_risk_max_gross(self) -> float | None:
+        """Return active runtime ``RiskLimits.max_gross_leverage`` if configured."""
+        return self._risk_guard.limits.max_gross_leverage if self._risk_guard is not None else None
+
+    def naughty_check_new_order(
+        self,
+        symbol: str,
+        *,
+        order_notional: float,
+        current_gross_notional: float,
+        equity: float,
+        is_reduce_only: bool = False,
+    ) -> bool:
+        """Run pre-trade risk gates for a prospective order; reduce-only orders always pass."""
+        if is_reduce_only:
+            return True
+        if self._flatten_halted:
+            self._diagnostics["risk_blocks"] += 1
+            self._emit_risk_event(
+                "risk_order_blocked",
+                symbol=symbol,
+                reason="flatten_halted",
+                order_notional=order_notional,
+            )
+            return False
+        rg = self._risk_guard
+        if rg is None:
+            return True
+        block_reason = rg.check_new_order(
+            order_notional=order_notional,
+            current_gross_notional=current_gross_notional,
+            equity=equity,
+            is_reduce_only=False,
+        )
+        if block_reason is not None:
+            self._diagnostics["risk_blocks"] += 1
+            self._emit_risk_event(
+                "risk_order_blocked",
+                symbol=symbol,
+                reason=block_reason,
+                order_notional=order_notional,
+                current_gross_notional=current_gross_notional,
+                equity=equity,
+            )
+            return False
+        return True
+
+    def _handle_risk_trip(self, trip: RiskTripRecord) -> None:
+        self._diagnostics["risk_trips"] += 1
+        rg = self._risk_guard
+        on_trip = rg.limits.on_trip if rg is not None else RiskOnTrip.FLATTEN_AND_HALT
+        self._emit_risk_event(
+            "risk_breaker_tripped",
+            reason=trip.reason,
+            detail=trip.detail,
+            ts_event=trip.ts_event,
+            equity=trip.equity,
+            high_water_mark=trip.high_water_mark,
+            daily_anchor_equity=trip.daily_anchor_equity,
+            consecutive_rejections=trip.consecutive_rejections,
+            on_trip=str(on_trip),
+        )
+        if on_trip == RiskOnTrip.FLATTEN_AND_HALT:
+            self.naughty_emergency_flatten(reason=f"risk_trip:{trip.reason}")
+        if rg is not None and rg.limits.stop_on_trip and self._stop_callback is not None:
+            self._stop_callback()
+
+    def naughty_evaluate_risk_equity(self, equity: float, ts_event: int) -> RiskTripRecord | None:
+        """Evaluate current equity against drawdown and daily-loss kill-switches."""
+        rg = self._risk_guard
+        if rg is None:
+            return None
+        trip = rg.evaluate_equity(equity, ts_event)
+        if trip is not None:
+            self._handle_risk_trip(trip)
+        return trip
+
+    def naughty_notify_capital_flow(
+        self, amount: float, *, equity_before: float | None = None
+    ) -> None:
+        """Notify strategy valuation and risk guard of an external deposit/withdrawal."""
+        self._valuation.record_capital_flow(amount)
+        if self._risk_guard is not None:
+            self._risk_guard.adjust_for_capital_flow(amount, equity_before=equity_before)
+
+    def naughty_set_funding_pnl(self, cumulative_funding: float) -> None:
+        """Sync cumulative strategy funding PnL into isolated valuation."""
+        self._valuation.set_strategy_funding_pnl(cumulative_funding)
+
+    def naughty_emergency_flatten(self, reason: str = "emergency_flatten") -> dict[str, Any]:
+        """Cancel all open strategy orders and submit ``reduce_only`` market closes for all positions."""
+        self._flatten_halted = True
+        self._diagnostics["emergency_flattens"] += 1
+        canceled_symbols: list[str] = []
+        submitted_closes: list[dict[str, Any]] = []
+        is_live = self._barrier.is_live
+
+        if self._plan.mode is StrategyMode.MODE_B:
+            self._mode_b._abort_active_rebalance()
+
+        for idx, (sym, iid) in enumerate(
+            zip(self._tradable_symbols, self._tradable_inst_ids, strict=True)
+        ):
+            if self._plan.mode is StrategyMode.MODE_A:
+                self._mode_a.cancel_lifecycle_orders(
+                    self._lifecycles[idx].ctx, track_canceling_entry_idx=idx
+                )
+            try:
+                self.cancel_all_orders(iid)
+                canceled_symbols.append(sym)
+            except Exception as exc:
+                self._emit_risk_event(
+                    "emergency_flatten_cancel_warning", symbol=sym, reason=reason, error=str(exc)
+                )
+
+            try:
+                net_pos = self.portfolio.net_position(iid)
+                net_f = float(net_pos)
+            except Exception:
+                continue
+            if not _isfinite(net_f) or abs(net_f) <= _QTY_EPS:
+                continue
+
+            if self._plan.mode is StrategyMode.MODE_A:
+                close_order = self._mode_a._build_checked_reduce_only_market(
+                    idx, iid, net_pos, detail=reason
+                )
+                if close_order is not None:
+                    self._valuation.invalidate_step_equity()
+                    cid = close_order.client_order_id
+                    self._order_to_tradable_idx[cid] = idx
+                    lfsm = self._lifecycles[idx]
+                    if lfsm.ctx.state is LifecycleState.OPEN_PROTECTED:
+                        lfsm.begin_exit(exit_order_id=cid, reverse_to=None)
+                    else:
+                        self._mode_a._stray_flatten_cids[cid] = idx
+                    self.submit_order(close_order)
+                    submitted_closes.append(
+                        {
+                            "symbol": sym,
+                            "instrument_id": str(iid),
+                            "side": "SELL" if net_f > 0.0 else "BUY",
+                            "qty": abs(net_f),
+                            "client_order_id": str(cid),
+                            "reduce_only": True,
+                        }
+                    )
+                    continue
+            else:
+                close_order = self._mode_b._build_reduce_only_flatten(idx, net_pos, detail=reason)
+                if close_order is not None:
+                    self._valuation.invalidate_step_equity()
+                    cid = close_order.client_order_id
+                    self._mode_b._stale_flatten_cids[idx] = cid
+                    self.submit_order(close_order)
+                    submitted_closes.append(
+                        {
+                            "symbol": sym,
+                            "instrument_id": str(iid),
+                            "side": "SELL" if net_f > 0.0 else "BUY",
+                            "qty": abs(net_f),
+                            "client_order_id": str(cid),
+                            "reduce_only": True,
+                        }
+                    )
+                    continue
+
+            # Fallback when instrument metadata is absent in cache
+            try:
+                self.close_all_positions(iid, reduce_only=True)
+                submitted_closes.append(
+                    {
+                        "symbol": sym,
+                        "instrument_id": str(iid),
+                        "side": "SELL" if net_f > 0.0 else "BUY",
+                        "qty": abs(net_f),
+                        "client_order_id": None,
+                        "reduce_only": True,
+                    }
+                )
+            except Exception as exc:
+                self._emit_risk_event(
+                    "emergency_flatten_close_warning",
+                    symbol=sym,
+                    reason=reason,
+                    is_live=is_live,
+                    error=str(exc),
+                )
+
+        summary = {
+            "reason": reason,
+            "canceled_symbols": canceled_symbols,
+            "submitted_closes": submitted_closes,
+        }
+        self._emit_risk_event("emergency_flatten", **summary)
+        return summary
 
     @property
     def barrier_fsm(self) -> BarrierFSM:
@@ -778,6 +1059,8 @@ class NaughtyStrategy(NautilusStrategy):
         # Ultra-fast flat no-signal path for precomputed single-asset Mode A
         if (
             allow_orders
+            and self._risk_guard is None
+            and not self._flatten_halted
             and precomp.active
             and self._plan.mode is StrategyMode.MODE_A
             and len(self._lifecycles) == 1
@@ -815,6 +1098,16 @@ class NaughtyStrategy(NautilusStrategy):
             self._record_watched(ts_event)
 
         if allow_orders:
+            if self._risk_guard is not None:
+                pre_eq = val.compute_portfolio_equity(
+                    portfolio=self.portfolio,
+                    cache=self.cache,
+                    is_live=self._barrier.is_live,
+                    cache_ts_event=ts_event,
+                    tape=self._tape,
+                    precomp=precomp,
+                )
+                self.naughty_evaluate_risk_equity(pre_eq, ts_event)
             if self._plan.mode is StrategyMode.MODE_A:
                 self._mode_a.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
             else:
@@ -829,8 +1122,12 @@ class NaughtyStrategy(NautilusStrategy):
                 is_live=self._barrier.is_live,
                 cache_ts_event=ts_event,
                 allow_flat_cache=True,
+                tape=self._tape,
+                precomp=precomp,
             )
         )
+        if allow_orders and self._risk_guard is not None:
+            self.naughty_evaluate_risk_equity(eq, ts_event)
         self._equity_ts.append(ts_event)
         self._equity_vals.append(eq)
 
@@ -939,8 +1236,9 @@ class NaughtyStrategy(NautilusStrategy):
         if is_live:
             self._precomp.disable()
         try:
+            self._valuation._strategy_id = self.strategy_id
             self._valuation.init_runtime_caches(cache=self.cache, portfolio=self.portfolio)
-        except RuntimeError:
+        except (RuntimeError, AttributeError):
             # Strategy invoked outside a registered Trader (e.g. direct on_start unit tests)
             self._valuation.venue_meta_list = None
         self._reconcile_open_state()
@@ -978,6 +1276,19 @@ class NaughtyStrategy(NautilusStrategy):
             self._dispatch_flush_batch(pending, allow_orders=False)
         sync_precomp_final_state_to_tape(precomp, self._tape)
         self._mode_b.cancel_rebalance_timeout_timer()
+        req = (
+            self._flatten_request_checker()
+            if self._flatten_request_checker is not None
+            else None
+        )
+        if self._cfg.flatten_on_stop or req is not None:
+            reason = (
+                str(req.get("reason", "flatten_request"))
+                if isinstance(req, Mapping)
+                else "flatten_on_stop"
+            )
+            self.naughty_emergency_flatten(reason=reason)
+            self._flattened_on_stop = True
 
     def on_reset(self) -> None:
         self._tape.reset()
@@ -988,6 +1299,10 @@ class NaughtyStrategy(NautilusStrategy):
         self._mode_a.reset()
         self._mode_b.reset()
         self._rebalancer.reset()
+        if self._risk_guard is not None:
+            self._risk_guard.reset()
+        self._flatten_halted = False
+        self._flattened_on_stop = False
         for k in (*_DIAGNOSTIC_KEYS, "universe_drop_exits"):
             self._diagnostics[k] = 0
         for col in self._watched_cols.values():
@@ -1015,6 +1330,7 @@ class NaughtyStrategy(NautilusStrategy):
     def on_save(self) -> dict[str, bytes]:
         return save_strategy_state(
             strategy_name=self._plan.strategy_name,
+            plan=self._plan,
             tape=self._tape,
             precomp=self._precomp,
             barrier=self._barrier,
@@ -1024,11 +1340,14 @@ class NaughtyStrategy(NautilusStrategy):
             mode_b_next_flatten_ns=self._mode_b.next_flatten_ns,
             diagnostics=self.naughty_diagnostics(),
             portfolio_model=self._portfolio_model,
+            risk_guard=self._risk_guard,
+            valuation=self._valuation,
         )
 
     def on_load(self, state: dict[str, bytes]) -> None:
         loaded_ok, last_ts, mb_flat_ns = load_strategy_state(
             state,
+            plan=self._plan,
             tape=self._tape,
             barrier=self._barrier,
             tradable_symbols=self._tradable_symbols,
@@ -1037,6 +1356,8 @@ class NaughtyStrategy(NautilusStrategy):
             rebalancer=self._rebalancer,
             diagnostics=self._diagnostics,
             portfolio_model=self._portfolio_model,
+            risk_guard=self._risk_guard,
+            valuation=self._valuation,
         )
         if not loaded_ok:
             return
@@ -1224,6 +1545,8 @@ class NaughtyStrategy(NautilusStrategy):
 
     def on_order_filled(self, event: OrderFilled) -> None:
         self._valuation.invalidate_equity()
+        if self._risk_guard is not None:
+            self._risk_guard.on_order_accepted()
         match self._plan.mode:
             case StrategyMode.MODE_A:
                 self._mode_a.on_order_filled(
@@ -1248,14 +1571,31 @@ class NaughtyStrategy(NautilusStrategy):
                 )
 
     def on_order_accepted(self, event: OrderAccepted) -> None:
+        if self._risk_guard is not None:
+            self._risk_guard.on_order_accepted()
         if self._plan.mode is StrategyMode.MODE_A:
             self._mode_a.on_order_accepted(event, precomp=self._precomp)
 
+    def _record_order_rejection(self, event: OrderRejected | OrderDenied) -> None:
+        rg = self._risk_guard
+        if rg is None:
+            return
+        reason = str(getattr(event, "reason", ""))
+        trip = rg.on_order_rejected(
+            ts_event=int(getattr(event, "ts_event", 0)),
+            client_order_id=str(event.client_order_id),
+            reason=reason,
+        )
+        if trip is not None:
+            self._handle_risk_trip(trip)
+
     def on_order_rejected(self, event: OrderRejected) -> None:
         self._handle_terminal_nonfill_order(event.client_order_id, event.instrument_id)
+        self._record_order_rejection(event)
 
     def on_order_denied(self, event: OrderDenied) -> None:
         self._handle_terminal_nonfill_order(event.client_order_id, event.instrument_id)
+        self._record_order_rejection(event)
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
         self._handle_terminal_nonfill_order(event.client_order_id, event.instrument_id)
@@ -1285,6 +1625,13 @@ class NaughtyStrategy(NautilusStrategy):
         idx, is_flat = self._valuation.on_position_closed(
             event, portfolio=self.portfolio, inst_id_to_idx=self._inst_id_to_tradable_idx
         )
+        if idx is not None and self._valuation.allocated_capital is not None:
+            raw_rpnl = getattr(event, "realized_pnl", None)
+            if raw_rpnl is not None:
+                rpnl = float(
+                    raw_rpnl.as_double() if hasattr(raw_rpnl, "as_double") else raw_rpnl
+                )
+                self._valuation.record_strategy_realized_pnl(rpnl)
         if (obs := self._observer) is not None:
             obs.on_position_closed(event, strategy=self)
         if self._plan.mode is not StrategyMode.MODE_A or idx is None or not is_flat:
@@ -1310,6 +1657,10 @@ def compile_strategy(
     strategy_id: str | None = None,
     is_live: bool | None = None,
     reference_only: Sequence[str] = (),
+    risk_limits: RiskLimits | None = None,
+    flatten_on_stop: bool = False,
+    allocated_capital: float | None = None,
+    isolate_positions: bool = False,
     _plan: StrategyPlan | None = None,
 ) -> NaughtyStrategy:
     """Compile an immutable ``Strategy`` into a native ``NaughtyStrategy``."""
@@ -1328,6 +1679,25 @@ def compile_strategy(
     _require_nonneg_int(rebalance_timeout_ms, "rebalance_timeout_ms")
     if is_live is not None and not isinstance(is_live, bool):
         raise InvalidExprError(f"is_live must be bool | None, got {is_live!r}.")
+    if risk_limits is not None and not isinstance(risk_limits, RiskLimits):
+        raise InvalidExprError(
+            f"risk_limits must be RiskLimits | None, got {type(risk_limits).__name__!r}."
+        )
+    if not isinstance(flatten_on_stop, bool):
+        raise InvalidExprError(f"flatten_on_stop must be bool, got {flatten_on_stop!r}.")
+    if not isinstance(isolate_positions, bool):
+        raise InvalidExprError(f"isolate_positions must be bool, got {isolate_positions!r}.")
+    if allocated_capital is not None:
+        if (
+            isinstance(allocated_capital, bool)
+            or not isinstance(allocated_capital, int | float)
+            or not _isfinite(float(allocated_capital))
+            or float(allocated_capital) <= 0.0
+        ):
+            raise InvalidExprError(
+                f"allocated_capital must be a positive finite float, got {allocated_capital!r}."
+            )
+        allocated_capital = float(allocated_capital)
 
     plan = (
         _plan
@@ -1354,6 +1724,10 @@ def compile_strategy(
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
         is_live=is_live,
+        risk_limits=risk_limits,
+        flatten_on_stop=flatten_on_stop,
+        allocated_capital=allocated_capital,
+        isolate_positions=isolate_positions,
         strategy_id=resolved_sid,
         oms_type=oms_type,
         manage_contingent_orders=True,
