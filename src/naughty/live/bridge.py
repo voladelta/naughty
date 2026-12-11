@@ -1448,7 +1448,7 @@ class _LiveAuxBridgeActor(DataActor):
         return False
 
     def poll_control_files(self) -> None:
-        """Apply ``.halt_request`` / ``.resume_request`` in chronological order, checkpointing first."""
+        """Apply ``.halt_request`` / ``.resume_request`` in order, checkpointing before unlink."""
         if self._state_root is None or self._compiled is None:
             return
         halt_req = peek_halt_request(self._state_root)
