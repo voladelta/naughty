@@ -1367,6 +1367,7 @@ class _ModeBExecutor:
             <= 0.0
         ):
             ctx.phase = RebalancePhase.IDLE
+            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
             check_mode_b_phase_invariant(ctx)
             return False
 
