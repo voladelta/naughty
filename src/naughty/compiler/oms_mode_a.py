@@ -848,27 +848,33 @@ class _ModeAExecutor:
         occupied = sum(1 for lf in lifecycles if lf.occupies_slot) if max_slots is not None else 0
         pre_occupied = occupied
         pending_step_notional = 0.0
+        step_submitted_idxs: set[int] = set()
         for _, _, idx, side in candidates:
             if max_slots is not None and occupied >= max_slots:
                 break
             was_occupied = lifecycles[idx].occupies_slot
             if side is None:
-                pending_step_notional += self.submit_oco_entry(
+                added_not = self.submit_oco_entry(
                     idx=idx,
                     ts_event=ts_event,
                     precomp=precomp,
                     is_live=is_live,
                     extra_pending_notional=pending_step_notional,
+                    skip_resting_idxs=step_submitted_idxs,
                 )
             else:
-                pending_step_notional += self.submit_entry(
+                added_not = self.submit_entry(
                     idx=idx,
                     side=side,
                     ts_event=ts_event,
                     precomp=precomp,
                     is_live=is_live,
                     extra_pending_notional=pending_step_notional,
+                    skip_resting_idxs=step_submitted_idxs,
                 )
+            if added_not > 0.0:
+                pending_step_notional += added_not
+                step_submitted_idxs.add(idx)
             if max_slots is not None and not was_occupied and lifecycles[idx].occupies_slot:
                 occupied += 1
         if max_slots is not None and occupied > pre_occupied:
@@ -1185,6 +1191,54 @@ class _ModeAExecutor:
             ),
         )
 
+    def _resting_entry_notional(
+        self,
+        precomp: PrecomputedTapeState,
+        *,
+        skip_idxs: set[int] | None = None,
+    ) -> float:
+        """Estimate gross notional of working non-reduce-only entry orders from prior bars."""
+        cache = self._host.cache
+        total = 0.0
+        for sym_i, lfsm in enumerate(self._lifecycles):
+            if skip_idxs and sym_i in skip_idxs:
+                continue
+            lctx = lfsm.ctx
+            if lctx.state is not LifecycleState.ENTRY_WORKING:
+                continue
+            meta = self._valuation.get_inst_meta(sym_i, cache)
+            if meta is None:
+                continue
+            sym_notional = 0.0
+            for cid in (lctx.entry_order_id, lctx.oco_entry_order_id):
+                if cid is None:
+                    continue
+                order = cache.order(cid)
+                if order is None or order.is_closed or bool(order.is_reduce_only):
+                    continue
+                raw_qty = getattr(order, "leaves_qty", None)
+                if raw_qty is None:
+                    raw_qty = getattr(order, "quantity", 0.0)
+                qty_f = abs(float(raw_qty))
+                if not _isfinite(qty_f) or qty_f <= _QTY_EPS:
+                    continue
+                px_obj = getattr(order, "price", None) or getattr(order, "trigger_price", None)
+                ref_px = (
+                    float(px_obj.as_double() if hasattr(px_obj, "as_double") else px_obj)
+                    if px_obj is not None
+                    else self._valuation.latest_mark_price(
+                        sym_i, tape=self._tape, precomp=precomp, cache=cache
+                    )
+                )
+                if not _isfinite(ref_px) or ref_px <= 0.0:
+                    continue
+                unit_not = _unit_notional(meta, ref_px)
+                if _isfinite(unit_not) and unit_not > 0.0:
+                    # OCO siblings are mutually exclusive; count the larger leg notional.
+                    sym_notional = max(sym_notional, qty_f * unit_not)
+            total += sym_notional
+        return total
+
     def _compute_qty(
         self,
         *,
@@ -1196,6 +1250,7 @@ class _ModeAExecutor:
         is_live: bool,
         record_dust_skip: bool = True,
         extra_pending_notional: float = 0.0,
+        skip_resting_idxs: set[int] | None = None,
     ) -> tuple[Quantity | None, bool, float]:
         size_spec = self._spec.size_spec
         assert size_spec is not None
@@ -1220,6 +1275,7 @@ class _ModeAExecutor:
                 tape=self._tape,
                 precomp=precomp,
             )
+            + self._resting_entry_notional(precomp, skip_idxs=skip_resting_idxs)
             + extra_pending_notional
         )
         eff_max_gross = size_spec.max_gross
@@ -1328,6 +1384,7 @@ class _ModeAExecutor:
         is_live: bool,
         record_dust_skip: bool = True,
         extra_pending_notional: float = 0.0,
+        skip_resting_idxs: set[int] | None = None,
     ) -> tuple[_PreparedEntryLeg | None, bool, float]:
         rule = self._spec.long_rule if side is OrderSide.BUY else self._spec.short_rule
         if rule is None:
@@ -1391,6 +1448,7 @@ class _ModeAExecutor:
             is_live=is_live,
             record_dust_skip=record_dust_skip,
             extra_pending_notional=extra_pending_notional,
+            skip_resting_idxs=skip_resting_idxs,
         )
         if qty_obj is None:
             return None, was_dust, 0.0
@@ -1492,6 +1550,7 @@ class _ModeAExecutor:
         precomp: PrecomputedTapeState,
         is_live: bool,
         extra_pending_notional: float = 0.0,
+        skip_resting_idxs: set[int] | None = None,
     ) -> float:
         lfsm = self._lifecycles[idx]
         if self._has_pending_stray_flatten(idx) or not self._host.naughty_can_open_positions():
@@ -1524,6 +1583,7 @@ class _ModeAExecutor:
                 is_live=is_live,
                 record_dust_skip=False,
                 extra_pending_notional=extra_pending_notional,
+                skip_resting_idxs=skip_resting_idxs,
             )
             for side in (OrderSide.BUY, OrderSide.SELL)
         )
@@ -1595,6 +1655,7 @@ class _ModeAExecutor:
         precomp: PrecomputedTapeState,
         is_live: bool,
         extra_pending_notional: float = 0.0,
+        skip_resting_idxs: set[int] | None = None,
     ) -> float:
         lfsm = self._lifecycles[idx]
         if self._has_pending_stray_flatten(idx) or not self._host.naughty_can_open_positions():
@@ -1618,6 +1679,7 @@ class _ModeAExecutor:
             precomp=precomp,
             is_live=is_live,
             extra_pending_notional=extra_pending_notional,
+            skip_resting_idxs=skip_resting_idxs,
         )
         if leg is None:
             return 0.0
