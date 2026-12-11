@@ -481,6 +481,19 @@ class _ModeBExecutor:
         ctx = self._rebalancer.ctx
         return ctx.pending_p1_ids if phase is RebalancePhase.PHASE1_REDUCING else ctx.pending_p2_ids
 
+    def _effective_rebalance_timeout_ns(self) -> int:
+        if self._rebalance_timeout_ns <= 0:
+            return 0
+        policy = self._order_policy()
+        horizon_secs = 0.0
+        if policy.kind is OrderKind.TWAP and policy.twap_slices > 1:
+            horizon_secs = (policy.twap_slices - 1) * policy.twap_interval_secs
+        elif policy.kind is OrderKind.LIMIT_CHASE:
+            horizon_secs = (policy.max_chases + 1) * policy.chase_interval_secs
+        elif policy.kind is OrderKind.POST_ONLY and policy.fallback_after_secs is not None:
+            horizon_secs = policy.fallback_after_secs
+        return self._rebalance_timeout_ns + int(horizon_secs * 1_000_000_000)
+
     def _fresh_mark_price(self, leg_idx: int, fallback: float) -> float:
         precomp = self._last_precomp
         px = (
@@ -1316,12 +1329,13 @@ class _ModeBExecutor:
             if not self._rebalancer.ctx.pending_p1_ids:
                 self.execute_phase2_increases(precomp=precomp, is_live=is_live)
             else:
-                if self._rebalance_timeout_ns > 0:
+                timeout_ns = self._effective_rebalance_timeout_ns()
+                if timeout_ns > 0:
                     alert_name = f"naughty_rebal_timeout_{ts_event}"
                     _cancel_timer_if_active(self._host.clock, alert_name)
                     self._host.clock.set_time_alert_ns(
                         alert_name,
-                        int(self._host.clock.timestamp_ns()) + self._rebalance_timeout_ns,
+                        int(self._host.clock.timestamp_ns()) + timeout_ns,
                         self._timeout_cb,
                     )
                     self._rebalancer.ctx.timeout_alert_name = alert_name
