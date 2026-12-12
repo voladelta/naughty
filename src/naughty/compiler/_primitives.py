@@ -591,11 +591,7 @@ def _quantize_qty_down(meta: _InstMeta, raw_qty: float | Decimal) -> tuple[float
             if margin < frac < (1.0 - margin):
                 if fl <= 0:
                     return 0.0, None
-                qty_obj = Quantity.from_raw(fl * raw_mult, meta.size_precision)
-                qty_f = fl / scale
-                if qty_f <= 0.0:
-                    return 0.0, None
-                return qty_f, qty_obj
+                return fl / scale, Quantity.from_raw(fl * raw_mult, meta.size_precision)
     raw_dec = _to_qty_decimal(raw_qty)
     if raw_dec is None:
         return 0.0, None

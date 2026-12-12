@@ -6,7 +6,7 @@ from math import inf as _INF
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any, Protocol, assert_never
-lazy from collections.abc import Callable, Iterator, Mapping
+lazy from collections.abc import Callable, Mapping
 lazy from decimal import Decimal
 
 lazy import numpy as np
@@ -1116,7 +1116,7 @@ class _ModeBExecutor:
                     del self._stale_flatten_cids[leg_i]
                     break
 
-        task = self._exec_tasks.get(cid) if self._exec_tasks else None
+        task = self._exec_tasks.get(cid)
         if task is not None:
             match task.on_terminal(is_fill=is_fill, is_rejected=is_rejected):
                 case _ExecTerminalAction.HOLD_TWAP:
@@ -1140,16 +1140,6 @@ class _ModeBExecutor:
             self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
         check_mode_b_phase_invariant(self._rebalancer.ctx)
 
-    def _iter_open_legs(self) -> Iterator[tuple[int, InstrumentId]]:
-        open_ids = (
-            self._valuation.open_inst_ids if self._valuation.venue_meta_list is not None else None
-        )
-        if open_ids is not None and not open_ids:
-            return
-        for idx, iid in enumerate(self._tradable_inst_ids):
-            if open_ids is None or iid in open_ids:
-                yield idx, iid
-
     def check_stale_flattens(self, *, precomp: PrecomputedTapeState) -> None:
         """Immediately flatten any open leg breaching ``stale_expired`` or ``max_stale``."""
         max_sb = self._max_stale_bars
@@ -1164,11 +1154,18 @@ class _ModeBExecutor:
             and not precomp.any_stale[precomp.row]
         ):
             return
+        open_ids = (
+            self._valuation.open_inst_ids if self._valuation.venue_meta_list is not None else None
+        )
+        if open_ids is not None and not open_ids:
+            return
         _, _, _, base_stale = precomp.base_step_arrays(self._tape)
         streak_base = precomp.base_missing_streak(self._tape)
         rebal_legs = self._rebalancer.ctx.legs
 
-        for idx, iid in self._iter_open_legs():
+        for idx, iid in enumerate(self._tradable_inst_ids):
+            if open_ids is not None and iid not in open_ids:
+                continue
             is_stale_flat = flatten_stale and bool(base_stale[idx])
             is_max_stale = max_sb is not None and int(streak_base[idx]) > max_sb
             if not (is_stale_flat or is_max_stale):
@@ -1271,13 +1268,8 @@ class _ModeBExecutor:
         raw_net_pos: list[Any] = [None] * num_legs
 
         for idx, iid in enumerate(self._tradable_inst_ids):
-            if use_precomp:
-                px = close_lists[idx][prow]
-                if not (0.0 < px < _INF):
-                    px = self._valuation.latest_mark_price(
-                        idx, tape=self._tape, precomp=precomp, cache=self._host.cache
-                    )
-            else:
+            px = close_lists[idx][prow] if use_precomp else _NAN
+            if not (0.0 < px < _INF):
                 px = self._valuation.latest_mark_price(
                     idx, tape=self._tape, precomp=precomp, cache=self._host.cache
                 )
@@ -1313,7 +1305,7 @@ class _ModeBExecutor:
         w_lists = precomp.flists[w_slot] if (use_precomp and w_slot is not None) else None
         stale_cids = self._stale_flatten_cids
         for idx, sym in enumerate(self._tradable_symbols):
-            if stale_cids and (pending_flat_cid := stale_cids.get(idx)) is not None:
+            if (pending_flat_cid := stale_cids.get(idx)) is not None:
                 if self._host.cache.is_order_open(pending_flat_cid):
                     sc.disposition[idx] = LegDisposition.SKIP
                     continue
@@ -1437,11 +1429,8 @@ class _ModeBExecutor:
             is_sign_flip = abs(cur_qty) > _QTY_EPS and (cur_qty * w_tgt < 0.0)
             if is_flat_tgt or is_sign_flip:
                 if abs(cur_qty) > _QTY_EPS:
-                    net_pos_raw = (
-                        raw_net_pos[idx]
-                        if raw_net_pos[idx] is not None
-                        else self._host.portfolio.net_position(iid)
-                    )
+                    net_pos_raw = raw_net_pos[idx]
+                    assert net_pos_raw is not None
                     if policy.kind is OrderKind.MARKET:
                         ord_p1 = self._build_reduce_only_flatten(idx, net_pos_raw)
                     else:
@@ -1469,11 +1458,8 @@ class _ModeBExecutor:
 
             if abs(cur_qty) > _QTY_EPS and abs(w_tgt) < abs(w_act):
                 tgt_abs_qty, tgt_obj = _quantize_qty_down(meta, (equity * abs(w_tgt)) / unit_not)
-                net_pos_cached = (
-                    raw_net_pos[idx]
-                    if raw_net_pos[idx] is not None
-                    else self._host.portfolio.net_position(iid)
-                )
+                net_pos_cached = raw_net_pos[idx]
+                assert net_pos_cached is not None
                 exact_abs_pos = abs(net_pos_cached)
                 trim_raw: float | Decimal = (
                     exact_abs_pos - (tgt_obj.as_decimal() if tgt_obj is not None else Decimal(0))
@@ -1590,17 +1576,12 @@ class _ModeBExecutor:
             ):
                 continue
             meta = self._valuation.get_inst_meta(leg_i, self._host.cache)
-            if use_precomp:
-                px = close_lists[leg_i][prow]
-                if not (_isfinite(px) and px > 0.0):
-                    px = self._valuation.latest_mark_price(
-                        leg_i, tape=self._tape, precomp=precomp, cache=self._host.cache
-                    )
-            else:
+            px = close_lists[leg_i][prow] if use_precomp else _NAN
+            if not (0.0 < px < _INF):
                 px = self._valuation.latest_mark_price(
                     leg_i, tape=self._tape, precomp=precomp, cache=self._host.cache
                 )
-            if meta is None or not _isfinite(px) or px <= 0.0:
+            if meta is None or not (0.0 < px < _INF):
                 continue
             iid = self._tradable_inst_ids[leg_i]
 
@@ -1612,7 +1593,7 @@ class _ModeBExecutor:
                 continue
 
             inc_f, inc_obj = _quantize_qty_down(meta, abs(delta_signed))
-            if inc_obj is None or not _meets_min_limits(meta, inc_f, px):
+            if inc_obj is None or inc_f <= _QTY_EPS or not _meets_min_limits(meta, inc_f, px):
                 self._diagnostics["dust_skips"] += 1
                 continue
 
@@ -1698,13 +1679,8 @@ class _ModeBExecutor:
                 and self._host.cache.is_order_open(leg_ctx.resting_stop_order_id)
             ):
                 continue
-            if use_precomp:
-                close_px = close_lists[idx][prow]
-                if not (0.0 < close_px < _INF):
-                    close_px = self._valuation.latest_mark_price(
-                        idx, tape=self._tape, precomp=precomp, cache=self._host.cache
-                    )
-            else:
+            close_px = close_lists[idx][prow] if use_precomp else _NAN
+            if not (0.0 < close_px < _INF):
                 close_px = self._valuation.latest_mark_price(
                     idx, tape=self._tape, precomp=precomp, cache=self._host.cache
                 )

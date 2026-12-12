@@ -787,6 +787,7 @@ class _ModeAExecutor:
                 continue
 
             is_stale = bool(base_stale[idx])
+            out_of_uni = False
             if (is_stale or uni_slot is not None) and state not in (
                 LifecycleState.FLAT_READY,
                 LifecycleState.FLAT_LOCKOUT,
@@ -801,8 +802,6 @@ class _ModeAExecutor:
                 )
                 if skip_step:
                     continue
-            else:
-                out_of_uni = False
 
             if not base_active[idx]:
                 continue
