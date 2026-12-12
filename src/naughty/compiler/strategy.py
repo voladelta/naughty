@@ -1408,27 +1408,16 @@ class NaughtyStrategy(NautilusStrategy):
             and self._lifecycles[0].ctx.state is LifecycleState.FLAT_READY
         ):
             row = precomp.row
-            if row >= 0:
-                sa_long_en = precomp.sa_long_en
-                sa_short_en = precomp.sa_short_en
-                sa_uni = precomp.sa_uni
-                if (
-                    not precomp.sa_active[row]
-                    or (sa_uni is not None and not sa_uni[row])
-                    or (
-                        (sa_long_en is None or not sa_long_en[row])
-                        and (sa_short_en is None or not sa_short_en[row])
-                    )
-                ):
-                    if self._watch_items:
-                        cols = self._watched_cols
-                        cols["ts_event"].append(ts_event)
-                        cols["symbol"].append(self._tradable_symbols[0])
-                        for dst_col, src_cols in precomp.watch_cols:
-                            dst_col.append(src_cols[0][row])
-                    self._equity_ts.append(ts_event)
-                    self._equity_vals.append(val.flat_cash_total)
-                    return
+            if row >= 0 and not precomp.flat_entry_mask[0][row]:
+                if self._watch_items:
+                    cols = self._watched_cols
+                    cols["ts_event"].append(ts_event)
+                    cols["symbol"].append(self._tradable_symbols[0])
+                    for dst_col, src_cols in precomp.watch_cols:
+                        dst_col.append(src_cols[0][row])
+                self._equity_ts.append(ts_event)
+                self._equity_vals.append(val.flat_cash_total)
+                return
 
         if self._portfolio_model is not None:
             self.naughty_notify_portfolio_bar(ts_event)

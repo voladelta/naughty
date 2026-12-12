@@ -432,9 +432,6 @@ class _ModeAExecutor:
 
     # --- Low-level Order Helpers ---
 
-    def _read_bool(self, precomp: PrecomputedTapeState, slot_id: int | None, sym_idx: int) -> bool:
-        return precomp.read_bool(self._tape, slot_id, sym_idx)
-
     def _read_float(
         self, precomp: PrecomputedTapeState, slot_id: int | None, sym_idx: int
     ) -> float:
@@ -639,7 +636,7 @@ class _ModeAExecutor:
             _, _, _, base_stale = precomp.base_step_arrays(self._tape)
             uni_slot = self._plan.universe_where_slot
             if not bool(base_stale[idx]) and (
-                uni_slot is None or self._read_bool(precomp, uni_slot, idx)
+                uni_slot is None or precomp.read_bool(self._tape, uni_slot, idx)
             ):
                 self.submit_entry(
                     idx=idx, side=rev, ts_event=ts_event, precomp=precomp, is_live=is_live
@@ -698,7 +695,7 @@ class _ModeAExecutor:
         if state in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
             return False, False
         out_of_uni = is_stale or (
-            uni_slot is not None and not self._read_bool(precomp, uni_slot, idx)
+            uni_slot is not None and not precomp.read_bool(self._tape, uni_slot, idx)
         )
         if not out_of_uni:
             return False, False
@@ -740,8 +737,8 @@ class _ModeAExecutor:
         use_precomp = precomp.active and precomp.row >= 0
         prow = precomp.row
         lifecycles = self._lifecycles
-        act_lists = precomp.active_lists if use_precomp else ()
-        _, base_active, _, base_stale = precomp.base_step_arrays(self._tape)
+        tape = self._tape
+        _, base_active, _, base_stale = precomp.base_step_arrays(tape)
         eligible_flat_indices: list[int] = []
         can_open = self._host.naughty_can_open_positions()
 
@@ -757,6 +754,14 @@ class _ModeAExecutor:
                 continue
 
             ctx = lfsm.ctx
+            # Lockouts and working orders must still advance on bars without signals.
+            if (
+                use_precomp
+                and ctx.state is LifecycleState.FLAT_READY
+                and not precomp.flat_entry_mask[idx][prow]
+            ):
+                continue
+
             out_of_uni, skip_step = self._handle_universe_drop(
                 idx,
                 ctx,
@@ -768,8 +773,7 @@ class _ModeAExecutor:
             if skip_step:
                 continue
 
-            is_active = act_lists[idx][prow] if use_precomp else bool(base_active[idx])
-            if not is_active:
+            if not base_active[idx]:
                 continue
 
             state = ctx.state
@@ -779,10 +783,10 @@ class _ModeAExecutor:
 
             decision, conflict = lfsm.on_step(
                 ts_event=ts_event,
-                long_enter=self._read_bool(precomp, plan.long_enter_slot, idx),
-                long_exit=self._read_bool(precomp, plan.long_exit_slot, idx),
-                short_enter=self._read_bool(precomp, plan.short_enter_slot, idx),
-                short_exit=self._read_bool(precomp, plan.short_exit_slot, idx),
+                long_enter=precomp.read_bool(tape, plan.long_enter_slot, idx),
+                long_exit=precomp.read_bool(tape, plan.long_exit_slot, idx),
+                short_enter=precomp.read_bool(tape, plan.short_enter_slot, idx),
+                short_exit=precomp.read_bool(tape, plan.short_exit_slot, idx),
             )
             if ctx.state is not state:
                 self._check_lifecycle(lfsm, state)
@@ -821,12 +825,12 @@ class _ModeAExecutor:
             lf_ctx = lifecycles[idx].ctx
             if lf_ctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
                 continue
-            if uni_slot is not None and not self._read_bool(precomp, uni_slot, idx):
+            if uni_slot is not None and not precomp.read_bool(tape, uni_slot, idx):
                 continue
             should_enter, side = self._resolve_flat_entry_side(
                 lf_ctx,
-                self._read_bool(precomp, plan.long_enter_slot, idx),
-                self._read_bool(precomp, plan.short_enter_slot, idx),
+                precomp.read_bool(tape, plan.long_enter_slot, idx),
+                precomp.read_bool(tape, plan.short_enter_slot, idx),
             )
             if not should_enter:
                 continue

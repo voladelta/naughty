@@ -1146,6 +1146,14 @@ class _ModeBExecutor:
         flatten_stale = self._stale_position == "flatten"
         if not flatten_stale and max_sb is None:
             return
+        if (
+            max_sb is None
+            and precomp.active
+            and precomp.row >= 0
+            and precomp.any_stale is not None
+            and not precomp.any_stale[precomp.row]
+        ):
+            return
         _, _, _, base_stale = precomp.base_step_arrays(self._tape)
         streak_base = precomp.base_missing_streak(self._tape)
         rebal_legs = self._rebalancer.ctx.legs
@@ -1621,10 +1629,6 @@ class _ModeBExecutor:
                 and self._host.cache.is_order_open(leg_ctx.resting_stop_order_id)
             ):
                 continue
-            net_pos = self._host.portfolio.net_position(iid)
-            net_qty = float(net_pos)
-            if abs(net_qty) <= _QTY_EPS:
-                continue
             close_px = self._valuation.latest_mark_price(
                 idx, tape=self._tape, precomp=precomp, cache=self._host.cache
             )
@@ -1632,16 +1636,25 @@ class _ModeBExecutor:
                 continue
 
             ref_px = self._resolve_stop_ref_price(iid, leg_ctx, sl_spec)
+            if close_px == ref_px:
+                continue
 
+            # A valid strict stop is below its anchor for a long and above it for a short.
+            # Only a position on the side implied by the price move can trigger.
+            check_long = close_px < ref_px
             sl_px = _compute_sl_price(
                 sl_spec.rule.kind,
                 precomp.read_float(self._tape, sl_slot, idx),
-                OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL,
+                OrderSide.BUY if check_long else OrderSide.SELL,
                 ref_px,
             )
-            if not _isfinite(sl_px) or not (
-                (close_px <= sl_px) if net_qty > 0.0 else (close_px >= sl_px)
-            ):
+            breached = close_px <= sl_px if check_long else close_px >= sl_px
+            if not _isfinite(sl_px) or not breached:
+                continue
+
+            net_pos = self._host.portfolio.net_position(iid)
+            net_qty = float(net_pos)
+            if abs(net_qty) <= _QTY_EPS or (net_qty > 0.0) != check_long:
                 continue
 
             self._submit_reduce_only_flatten(
