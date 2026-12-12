@@ -2267,8 +2267,8 @@ def test_mode_a_dynamic_stop_loss_restart_partial_expiry_and_edge_cases() -> Non
 
 def test_quantize_qty_down_float_fast_path_matches_decimal() -> None:
     """Float fast path in ``_quantize_qty_down`` matches exact Decimal rounding on boundaries."""
-    for lot in ("1", "0.01", "0.0001", "0.000001", "0.05"):
-        inst = make_linear_perp("BTCUSDT", lot_size=lot)
+    for lot in ("1", "0.01", "0.001", "0.0001", "0.000001", "0.05"):
+        inst = make_linear_perp("BTCUSDT", size_increment=lot)
         meta = _build_inst_meta(inst)
         inc_dec = meta.size_inc_dec
         cases = [
@@ -2283,6 +2283,9 @@ def test_quantize_qty_down_float_fast_path_matches_decimal() -> None:
             0.29,
             0.299999999999,
             1.23456789,
+            math.nextafter(16.000002, 0.0),
+            16.000002,
+            math.nextafter(16.000002, math.inf),
             99.9999999999,
             12345.6789,
             1e12,

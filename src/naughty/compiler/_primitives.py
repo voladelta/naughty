@@ -585,7 +585,10 @@ def _quantize_qty_down(meta: _InstMeta, raw_qty: float | Decimal) -> tuple[float
         if scaled < 1e14:
             fl = _floor(scaled)
             frac = scaled - fl
-            if 1e-9 < frac < (1.0 - 1e-9):
+            # Allow for rounding both the decimal input to float and the scaled product.
+            # Near either lot boundary, use the exact Decimal path below.
+            margin = 2.0 * math.ulp(scaled)
+            if margin < frac < (1.0 - margin):
                 if fl <= 0:
                     return 0.0, None
                 qty_obj = Quantity.from_raw(fl * raw_mult, meta.size_precision)
