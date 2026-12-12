@@ -1395,26 +1395,27 @@ class NaughtyStrategy(NautilusStrategy):
     def naughty_finalize_base_step(self, ts_event: int, *, allow_orders: bool) -> None:
         precomp = self._precomp
         val = self._valuation
-        # Ultra-fast flat no-signal path for precomputed single-asset Mode A
+        # Ultra-fast flat no-signal path for precomputed Mode A (single- and multi-asset)
         if (
             allow_orders
             and self._risk_guard is None
             and self._run_phase is _RunPhase.ACTIVE
             and precomp.active
             and self._plan.mode is StrategyMode.MODE_A
-            and len(self._lifecycles) == 1
             and val.flat_cash_valid
             and not val.open_inst_ids
-            and self._lifecycles[0].ctx.state is LifecycleState.FLAT_READY
         ):
             row = precomp.row
-            if row >= 0 and not precomp.flat_entry_mask[0][row]:
+            if row >= 0 and not precomp.any_flat_entry[row] and self._mode_a.is_all_flat_ready():
                 if self._watch_items:
                     cols = self._watched_cols
-                    cols["ts_event"].append(ts_event)
-                    cols["symbol"].append(self._tradable_symbols[0])
-                    for dst_col, src_cols in precomp.watch_cols:
-                        dst_col.append(src_cols[0][row])
+                    ts_col = cols["ts_event"]
+                    sym_col = cols["symbol"]
+                    for sym_i, sym in enumerate(self._tradable_symbols):
+                        ts_col.append(ts_event)
+                        sym_col.append(sym)
+                        for dst_col, src_cols in precomp.watch_cols:
+                            dst_col.append(src_cols[sym_i][row])
                 self._equity_ts.append(ts_event)
                 self._equity_vals.append(val.flat_cash_total)
                 return

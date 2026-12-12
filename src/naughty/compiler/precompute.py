@@ -172,6 +172,7 @@ class PrecomputedTapeState:
     blists: dict[int, tuple[list[bool], ...]] = field(default_factory=dict)
     close_lists: tuple[list[float], ...] = ()
     flat_entry_mask: tuple[bytes, ...] = ()
+    any_flat_entry: bytes = b""
     watch_cols: list[tuple[list[Any], tuple[list[Any], ...]]] = field(default_factory=list)
     model_base_cols: list[ModelBaseCol] = field(default_factory=list)
     model_aux_has_any: list[bool] = field(default_factory=list)
@@ -2062,6 +2063,7 @@ def precompute_backtest_tape(
 
     close_lists = tuple(base_ohlcv_3d[:, i, 3].tolist() for i in range(num_tradable))
     flat_entry_mask: tuple[bytes, ...] = ()
+    any_flat_entry = b""
     any_stale = None
     if plan.mode is StrategyMode.MODE_A:
         # One byte per symbol/bar. Broadcast scalar slots without modifying shared CSE arrays.
@@ -2073,6 +2075,11 @@ def precompute_backtest_tape(
         if plan.universe_where_slot is not None:
             entries &= bslots[plan.universe_where_slot]
         flat_entry_mask = tuple(lane.tobytes() for lane in entries.T)
+        any_flat_entry = (
+            flat_entry_mask[0]
+            if num_tradable == 1
+            else np.ascontiguousarray(entries.any(axis=1), dtype=np.bool_).tobytes()
+        )
     else:
         any_stale = base_stale_2d[:, :num_tradable].any(axis=1)
 
@@ -2136,6 +2143,7 @@ def precompute_backtest_tape(
         blists=blists,
         close_lists=close_lists,
         flat_entry_mask=flat_entry_mask,
+        any_flat_entry=any_flat_entry,
         watch_cols=precomp_watch_cols,
         model_base_cols=model_base_cols,
         model_aux_has_any=model_aux_has_any,
