@@ -18,6 +18,7 @@ from nautilus_trader.model import OrderFilled, OrderSide
 import naughty as nt
 from naughty.compiler import NaughtyStrategy, PositionState
 from naughty.compiler.persistence import _canonicalize_expr_shallow, _canonicalize_spec_value
+from naughty.strategy.plan import _collect_by_timeframes
 from naughty.ta import close
 
 
@@ -473,6 +474,15 @@ def test_position_aware_preserves_has_unbound_leaves_and_on_validation() -> None
     strat = nt.Strategy("mode_b_clock_pos").weights({"BTCUSDT": clock_expr})
     plan = strat.inspect(timeframe="1h", instruments={"BTCUSDT": "BTCUSDT-PERP.BINANCE"})
     assert plan.leg_weight_slots["BTCUSDT"] is not None
+
+
+def test_collect_by_timeframes_includes_clock_position_aware_htf() -> None:
+    """Universe.by HTF freshness tracking includes clock-only position_aware indicators."""
+    clock_htf = _HeldClearLatch(
+        nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0)
+    ).tf("4h")
+    assert _collect_by_timeframes(clock_htf) == ("4h",)
+
 
 
 

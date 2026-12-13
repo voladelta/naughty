@@ -23,6 +23,7 @@ from naughty.strategy.specs import EntryConflictPolicy, Universe
 lazy from naughty.strategy.specs import InstrumentsInput, PriceRule, StrategyMode
 lazy from naughty.streams import ResolutionLiteral
 lazy from naughty.ta import UdfExpr
+lazy from naughty.ta.nodes import _has_per_symbol_position_aware
 
 
 @lru_cache(maxsize=4096)
@@ -142,7 +143,7 @@ def _collect_by_timeframes(expr: Expr[Any] | None) -> tuple[str, ...]:
             continue
         seen.add(nid)
         if isinstance(node, TimeframeExpr):
-            if node.has_unbound_leaves():
+            if node.has_unbound_leaves() or _has_per_symbol_position_aware(node):
                 found.add(node.timeframe)
         elif node.has_tf_node():
             stack.extend(node.children())

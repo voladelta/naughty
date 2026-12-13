@@ -51,6 +51,26 @@ def _validate_ohlc(h: Expr[float], l_: Expr[float], c: Expr[float], name: str) -
     require_float_expr(c, f"{name}.close")
 
 
+def _has_per_symbol_position_aware(expr: Expr[Any]) -> bool:
+    """Return ``True`` if ``expr`` contains a ``position_aware`` UDF not bound to one symbol."""
+    seen: set[int] = set()
+    stack: list[Expr[Any]] = [expr]
+    while stack:
+        node = stack.pop()
+        nid = id(node)
+        if nid in seen:
+            continue
+        seen.add(nid)
+        if (
+            isinstance(node, UdfExpr)
+            and node.position_aware
+            and len(node.referenced_symbols()) != 1
+        ):
+            return True
+        stack.extend(node.children())
+    return False
+
+
 def _bind_if_single_symbol(leaf: BarField, ref_expr: Expr[Any]) -> Expr[float]:
     if not ref_expr.has_unbound_leaves():
         syms = ref_expr.referenced_symbols()
