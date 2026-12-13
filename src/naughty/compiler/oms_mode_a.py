@@ -2396,6 +2396,63 @@ class _ModeAExecutor:
             )
             if abs(expected_qty - ctx.protected_qty) > _QTY_EPS or qty_mismatch:
                 self.spawn_or_resize_fill_protection(idx, precomp=precomp)
+                ord_obj = self._host.cache.order(cid)
+                if ord_obj is not None and bool(getattr(ord_obj, "is_pending_update", False)):
+                    return
+            self._reconcile_dynamic_protection_price(idx, cid, ord_obj)
+
+    def _reconcile_dynamic_protection_price(
+        self, idx: int, cid: ClientOrderId, ord_obj: Any | None
+    ) -> None:
+        """Reconcile a newly accepted dynamic SL/TP order with the latest frozen risk value.
+
+        When an entry fills intrabar, protection is submitted before bar-close dynamic
+        risk evaluation runs (or as a pending OTO leg). During bar close, ``_is_open``
+        is still ``False`` until ``OrderAccepted`` arrives, so the price update is
+        skipped; reconciling on acceptance ensures the resting order reflects the latest
+        dynamic level before the next bar trades.
+        """
+        ctx = self._lifecycles[idx].ctx
+        if ctx.side is None or not _isfinite(ctx.avg_entry_px) or ord_obj is None:
+            return
+        meta = self._valuation.get_inst_meta(idx, self._host.cache)
+        if meta is None:
+            return
+        inst = meta.inst
+        frozen = ctx.frozen_risk
+        prot_anchor_px = (
+            frozen.limit_anchor_px
+            if (
+                frozen.sl_anchor is StopAnchor.LIMIT_PRICE
+                and _isfinite(frozen.limit_anchor_px)
+                and frozen.limit_anchor_px > 0.0
+            )
+            else ctx.avg_entry_px
+        )
+        if cid == ctx.tp_order_id and self._tp_dynamic and frozen.tp_kind is not None:
+            tp_f = _compute_tp_price(
+                frozen.tp_kind,
+                frozen.tp_val,
+                ctx.side,
+                prot_anchor_px,
+                strict_side=False,
+            )
+            if (tp_px := self._make_positive_price(inst, tp_f)) is not None:
+                self.safe_modify_order(cid, price=tp_px)
+        elif cid == ctx.sl_order_id and not ctx.be_moved and frozen.sl_kind is not None:
+            sl_dynamic = (
+                self._long_risk if ctx.side is OrderSide.BUY else self._short_risk
+            ).sl_dynamic
+            if sl_dynamic:
+                sl_f = _compute_sl_price(
+                    frozen.sl_kind,
+                    frozen.sl_val,
+                    ctx.side,
+                    prot_anchor_px,
+                    strict_side=False,
+                )
+                if (sl_px := self._make_positive_price(inst, sl_f)) is not None:
+                    self.safe_modify_order(cid, trigger_price=sl_px)
 
     def handle_terminal_nonfill(
         self,

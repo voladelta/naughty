@@ -2595,3 +2595,107 @@ def test_mode_a_multi_asset_flat_fast_path_preserves_watch() -> None:
     assert set(watched["symbol"].to_list()) == {"BTCUSDT", "ETHUSDT", "SOLUSDT"}
     assert len(res.equity_curve()) == n
     assert res.final_equity == pytest.approx(10_000.0)
+
+
+def test_dynamic_tp_and_sl_reconcile_when_accepted_after_bar_close() -> None:
+    """Dynamic SL/TP orders still SUBMITTED at bar close reconcile to the new target on accept."""
+    n = 46
+    t0 = 1_704_067_200_000_000_000
+    hour_ns = 3_600_000_000_000
+    ts = np.arange(n, dtype=np.int64) * hour_ns + t0
+    o = np.full(n, 100.0)
+    h = np.full(n, 100.0)
+    low = np.full(n, 100.0)
+    c = np.full(n, 100.0)
+    # Bar 40: dip fills limit at 97.32 and closes at 96 (EMA9 -> 99.2, SMA9 -> 99.5556)
+    o[40], h[40], low[40], c[40] = 100.0, 100.0, 95.0, 96.0
+    # Bar 41: rebounds to 99.8 (above updated MA, below stale 100.0)
+    o[41], h[41], low[41], c[41] = 96.0, 99.8, 96.0, 97.0
+    for i in range(42, n):
+        o[i], h[i], low[i], c[i] = 96.0, 96.5, 95.5, 96.0
+
+    df = pl.DataFrame(
+        {"ts_event": ts, "open": o, "high": h, "low": low, "close": c, "volume": np.full(n, 1000.0)}
+    )
+    for label, ma, expected_tp in (
+        ("ema9", nt.ta.ema(close, 9), 99.2),
+        ("sma9", nt.ta.sma(close, 9), (8 * 100.0 + 96.0) / 9.0),
+    ):
+        spec = (
+            Strategy(f"dyn_tp_reconcile_{label}")
+            .long(
+                enter=ma > 0.0,
+                order=Order.limit(at=ma * (1.0 - 0.0268), dynamic=True),
+                reenter="immediate",
+            )
+            .size(pct_equity=0.5)
+            .take_profit(at=ma, dynamic=True)
+        )
+        res = nt.run(
+            spec,
+            data=df,
+            timeframe="1h",
+            capital=10_000.0,
+            venue="BINANCE_PERP",
+            bar_timestamps="close",
+        )
+        first = res.trades().row(0, named=True)
+        assert first["is_closed"] is True
+        assert (int(first["ts_opened"]) - t0) // hour_ns == 40
+        assert (int(first["ts_closed"]) - t0) // hour_ns == 41
+        assert float(first["avg_px_close"]) == pytest.approx(expected_tp, abs=1e-3)
+
+        rep = nt.verify_parity(
+            spec,
+            data={"BTCUSDT": df},
+            timeframe="1h",
+            warmup_bars=15,
+            restart_bar=35,
+            capital=10_000.0,
+            venue="BINANCE_PERP",
+            bar_timestamps="close",
+        )
+        assert rep.passed, f"Parity failed for {label}: {rep.mismatches}"
+
+    # Symmetric check for dynamic SL tightening on the fill bar while pending acceptance
+    o_sl = np.full(n, 100.0)
+    h_sl = np.full(n, 100.0)
+    l_sl = np.full(n, 100.0)
+    c_sl = np.full(n, 100.0)
+    # Bar 40: dips to 95 (fills at 97.32) and closes at 105 -> new dynamic SL = close - 5 = 100
+    o_sl[40], h_sl[40], l_sl[40], c_sl[40] = 100.0, 106.0, 95.0, 105.0
+    # Bar 41: dips to 99 (breaches updated SL=100, above stale SL=95)
+    o_sl[41], h_sl[41], l_sl[41], c_sl[41] = 105.0, 105.0, 99.0, 104.0
+    df_sl = pl.DataFrame(
+        {
+            "ts_event": ts,
+            "open": o_sl,
+            "high": h_sl,
+            "low": l_sl,
+            "close": c_sl,
+            "volume": np.full(n, 1000.0),
+        }
+    )
+    ma_sl = nt.ta.ema(close, 9)
+    spec_sl = (
+        Strategy("dyn_sl_reconcile")
+        .long(
+            enter=ma_sl > 0.0,
+            order=Order.limit(at=ma_sl * (1.0 - 0.0268), dynamic=True),
+        )
+        .size(pct_equity=0.5)
+        .stop_loss(at=close - 5.0, dynamic=True)
+    )
+    res_sl = nt.run(
+        spec_sl,
+        data=df_sl,
+        timeframe="1h",
+        capital=10_000.0,
+        venue="BINANCE_PERP",
+        bar_timestamps="close",
+    )
+    first_sl = res_sl.trades().row(0, named=True)
+    assert first_sl["is_closed"] is True
+    assert (int(first_sl["ts_opened"]) - t0) // hour_ns == 40
+    assert (int(first_sl["ts_closed"]) - t0) // hour_ns == 41
+    assert float(first_sl["avg_px_close"]) == pytest.approx(100.0, abs=1e-3)
