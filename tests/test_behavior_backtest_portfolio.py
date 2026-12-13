@@ -1751,6 +1751,64 @@ def test_composite_pending_rebalance_and_allocator_checkpoint() -> None:
     assert sleeve.rebalance_count == 0
 
 
+def test_allocator_per_symbol_warmup_updates_lagging_symbol_baseline() -> None:
+    sleeve = _StatefulTestSleeve([{"BTC": 0.5, "ETH": 0.5}])
+    model = CompositePortfolioModel(
+        [SleeveSpec("base", sleeve)],
+        base_timeframe="1m",
+        allocator=EwmaVolTargetAllocator(target_vol=0.2),
+    )
+    ctx = PortfolioContext(
+        ts_event=_T0_NS,
+        symbols=("BTC", "ETH"),
+        close={"BTC": 100.0, "ETH": 200.0},
+        volume={"BTC": 1.0, "ETH": 1.0},
+        aux={},
+        positions={},
+        actual_weights={},
+        equity=100_000.0,
+        active_mask={"BTC": True, "ETH": True},
+    )
+    model.on_bar(
+        _T0_NS,
+        {
+            "BTC": BarSnapshot(100.0, 100.0, 100.0, 100.0, 1.0),
+            "ETH": BarSnapshot(200.0, 200.0, 200.0, 200.0, 1.0),
+        },
+        {},
+    )
+    assert model.target_weights(ctx) == {"BTC": 0.5, "ETH": 0.5}
+    t1 = _T0_NS + MIN_NS
+    model.on_bar(
+        t1,
+        {
+            "BTC": BarSnapshot(100.0, 100.0, 100.0, 100.0, 1.0),
+            "ETH": BarSnapshot(200.0, 200.0, 200.0, 200.0, 1.0),
+        },
+        {},
+    )
+    ckpt = json.loads(json.dumps(model.save_state()))
+    model.load_state(ckpt)
+
+    # Per-symbol warmup after restart: BTC arrives first up to t2, then ETH arrives up to t2.
+    t2 = _T0_NS + 2 * MIN_NS
+    t3 = _T0_NS + 3 * MIN_NS
+    model.on_bar(t2, {"BTC": BarSnapshot(110.0, 110.0, 110.0, 110.0, 1.0)}, {})
+    model.on_bar(t2, {"ETH": BarSnapshot(220.0, 220.0, 220.0, 220.0, 1.0)}, {})
+    # Late BTC bar from t0 must still not clobber BTC's t2 baseline.
+    model.on_bar(_T0_NS, {"BTC": BarSnapshot(90.0, 90.0, 90.0, 90.0, 1.0)}, {})
+    # Live bar at t3 with unchanged closes -> zero return (gross factor remains 1.05 from t2 BTC).
+    model.on_bar(
+        t3,
+        {
+            "BTC": BarSnapshot(110.0, 110.0, 110.0, 110.0, 1.0),
+            "ETH": BarSnapshot(220.0, 220.0, 220.0, 220.0, 1.0),
+        },
+        {},
+    )
+    assert model.save_state()["allocator"]["cur_day_gross"]["base"] == pytest.approx(1.05)
+
+
 def test_allocator_day_close_cannot_be_finalized_twice_on_restore() -> None:
     allocator = EwmaVolTargetAllocator(target_vol=0.2)
     allocator.update_step(_T0_NS - MIN_NS, {"a": 0.1})

@@ -1332,6 +1332,7 @@ class CompositePortfolioModel:
         )
         self._allocation: _AllocationPhase | _TrackingReturns = _AllocationPhase.WAITING_FOR_WEIGHTS
         self._alloc_prev_closes: dict[str, float] = {}
+        self._alloc_prev_close_ts: dict[str, int] = {}
         self._latest_effective_scales: dict[str, float] = dict(self._base_sleeve_scales)
         self._cached_effective_scales: dict[str, float] | None = None
         self._paused: bool = False
@@ -1617,10 +1618,12 @@ class CompositePortfolioModel:
         self, allocator: SleeveAllocator, ts: int, bars: Mapping[str, BarSnapshot]
     ) -> None:
         allocation = self._allocation
-        if isinstance(allocation, _TrackingReturns) and ts <= allocation.last_ts:
-            return  # Late closes must not overwrite the next return's baseline.
         prev_c = self._alloc_prev_closes
-        if allocation is not _AllocationPhase.WAITING_FOR_WEIGHTS:
+        prev_ts = self._alloc_prev_close_ts
+        should_step = allocation is _AllocationPhase.ARMED or (
+            isinstance(allocation, _TrackingReturns) and ts > allocation.last_ts
+        )
+        if should_step:
             sleeve_rets: dict[str, float] = {}
             sleeve_w: dict[str, Mapping[str, float]] = {}
             for rt in self._enabled_sleeves:
@@ -1647,7 +1650,10 @@ class CompositePortfolioModel:
                 self._allocation = _TrackingReturns(ts)
         for sym, snap in bars.items():
             if _isfinite(snap.close) and snap.close > 0.0:
-                prev_c[sym] = snap.close
+                last_sym_ts = prev_ts.get(sym)
+                if last_sym_ts is None or ts > last_sym_ts:
+                    prev_c[sym] = snap.close
+                    prev_ts[sym] = ts
 
     def on_bar(
         self,
@@ -1872,12 +1878,17 @@ class CompositePortfolioModel:
             raw_alloc = state.get("allocator")
             if isinstance(raw_alloc, Mapping):
                 self._allocator.load_state(raw_alloc)
+            last_ts: int | None = None
             if state.get("alloc_started"):
                 last_ts = _decode_opt_int(state.get("alloc_last_ts"))
                 self._allocation = (
                     _TrackingReturns(last_ts) if last_ts is not None else _AllocationPhase.ARMED
                 )
-            self._alloc_prev_closes.update(_decode_finite_float_map(state.get("alloc_prev_closes")))
+            restored_closes = _decode_finite_float_map(state.get("alloc_prev_closes"))
+            self._alloc_prev_closes.update(restored_closes)
+            if last_ts is not None:
+                for sym in restored_closes:
+                    self._alloc_prev_close_ts[sym] = last_ts
         self._weights_version += 1
         self._cached_net_weights = None
         self._cached_effective_scales = None
@@ -1891,6 +1902,7 @@ class CompositePortfolioModel:
             self._allocator.reset()
         self._allocation = _AllocationPhase.WAITING_FOR_WEIGHTS
         self._alloc_prev_closes.clear()
+        self._alloc_prev_close_ts.clear()
         self._latest_effective_scales = dict(self._base_sleeve_scales)
         self._weights_version += 1
         self._cached_weights_version = -1
