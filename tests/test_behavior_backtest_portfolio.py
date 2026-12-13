@@ -1790,10 +1790,13 @@ def test_allocator_per_symbol_warmup_updates_lagging_symbol_baseline() -> None:
     ckpt = json.loads(json.dumps(model.save_state()))
     model.load_state(ckpt)
 
-    # Per-symbol warmup after restart: BTC arrives first up to t2, then ETH arrives up to t2.
+    # Per-symbol warmup after restart: BTC arrives first up to t2, then checkpoint with uneven
+    # symbol coverage (BTC at t2, ETH still at t1), then restore and replay ETH at t2.
     t2 = _T0_NS + 2 * MIN_NS
     t3 = _T0_NS + 3 * MIN_NS
     model.on_bar(t2, {"BTC": BarSnapshot(110.0, 110.0, 110.0, 110.0, 1.0)}, {})
+    uneven_ckpt = json.loads(json.dumps(model.save_state()))
+    model.load_state(uneven_ckpt)
     model.on_bar(t2, {"ETH": BarSnapshot(220.0, 220.0, 220.0, 220.0, 1.0)}, {})
     # Late BTC bar from t0 must still not clobber BTC's t2 baseline.
     model.on_bar(_T0_NS, {"BTC": BarSnapshot(90.0, 90.0, 90.0, 90.0, 1.0)}, {})

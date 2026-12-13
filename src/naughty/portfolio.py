@@ -1843,6 +1843,7 @@ class CompositePortfolioModel:
             out["allocator"] = self._allocator.save_state()
             out["alloc_started"] = self._allocation is not _AllocationPhase.WAITING_FOR_WEIGHTS
             out["alloc_prev_closes"] = _encode_finite_float_map(self._alloc_prev_closes)
+            out["alloc_prev_close_ts"] = dict(self._alloc_prev_close_ts)
             out["alloc_last_ts"] = (
                 self._allocation.last_ts if isinstance(self._allocation, _TrackingReturns) else None
             )
@@ -1886,9 +1887,18 @@ class CompositePortfolioModel:
                 )
             restored_closes = _decode_finite_float_map(state.get("alloc_prev_closes"))
             self._alloc_prev_closes.update(restored_closes)
+            raw_prev_ts = state.get("alloc_prev_close_ts")
+            if isinstance(raw_prev_ts, Mapping):
+                for sym, raw_ts in raw_prev_ts.items():
+                    if (
+                        isinstance(sym, str)
+                        and sym in restored_closes
+                        and (sym_ts := _decode_opt_int(raw_ts)) is not None
+                    ):
+                        self._alloc_prev_close_ts[sym] = sym_ts
             if last_ts is not None:
                 for sym in restored_closes:
-                    self._alloc_prev_close_ts[sym] = last_ts
+                    self._alloc_prev_close_ts.setdefault(sym, last_ts)
         self._weights_version += 1
         self._cached_net_weights = None
         self._cached_effective_scales = None
