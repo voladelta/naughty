@@ -654,6 +654,7 @@ def test_cli_report_sections_limits_duration_color_json_and_csv(
     assert "\033[" not in out_plain
     for heading in ("Run & PnL Summary", "Open Positions (1)", "Closed Trades (5)"):
         assert heading in out_plain
+    assert "Opened (UTC)" in out_plain
 
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setenv("FORCE_COLOR", "1")
@@ -661,10 +662,56 @@ def test_cli_report_sections_limits_duration_color_json_and_csv(
     out_colored = capsys.readouterr().out
     assert "\033[" in out_colored
     assert "Run & PnL Summary" not in out_colored
+    assert "Opened (UTC)" in out_colored
     tbl_lines = [
         ln for ln in out_colored.splitlines() if ln.startswith(("┌", "├", "└", "│", "+", "|"))
     ]
     assert len({display_width(ln) for ln in tbl_lines}) == 1
+
+    # Seed open-only fills and verify Recent Fills renders in default `all`, `--section fills`,
+    # and JSON payload even when there are zero closed trades.
+    open_only_dir = _seed_demo_run(
+        runs_root / "open-fills-paper", name="open-fills-paper", stopped=False, n_trades=0
+    )
+    with LiveLedger.for_state_dir(open_only_dir) as ledger:
+        for i, (sym, px, qty) in enumerate((("NEAR", 2.4724, 2247.0), ("ZEC", 714.35, 7.77))):
+            ledger.record_fill(
+                event_id=f"ev-fill-{i}",
+                trade_id=f"tr-fill-{i}",
+                client_order_id=f"cid-fill-{i}",
+                venue_order_id=f"vid-fill-{i}",
+                position_id=f"pos-fill-{i}",
+                instrument_id=f"{sym}-USD-PERP.HYPERLIQUID",
+                symbol=sym,
+                side="SELL",
+                order_type="MARKET",
+                liquidity_side="TAKER",
+                qty=qty,
+                price=px,
+                commission=0.50,
+                commission_currency="USDC",
+                ts_event=1_767_225_600_000_000_000 + (i + 1) * 60_000_000_000,
+                order_context="entry",
+            )
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    assert cli.main(["report", "open-fills-paper"]) == 0
+    out_open_all = capsys.readouterr().out
+    assert "Recent Fills (2)" in out_open_all
+    assert "NEAR" in out_open_all and "ZEC" in out_open_all
+
+    assert cli.main(["report", "open-fills-paper", "--section", "fills", "--limit", "1"]) == 0
+    out_fills_only = capsys.readouterr().out
+    assert "Recent Fills (2)" in out_fills_only
+    assert "Run & PnL Summary" not in out_fills_only
+    assert "Showing 1 of 2 fills" in out_fills_only
+
+    j_fills = _run_json(
+        capsys, ["report", "open-fills-paper", "--section", "fills", "--limit", "1", "--json"]
+    )
+    assert j_fills["total_fills"] == 2
+    assert len(j_fills["fills"]) == 1
+    assert j_fills["fills"][0]["symbol"] == "ZEC"  # newest first
 
     j_lim = _run_json(
         capsys, ["report", "alpha-paper", "--section", "trades", "--limit", "2", "--json"]

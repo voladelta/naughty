@@ -825,6 +825,12 @@ def _run_node(
     custom_poll_streams = frozenset().union(*(s for _, s in active_poller_pairs))
     base_tf_ns = parse_timeframe_ns(timeframe)
     has_htf_bars = any(parse_timeframe_ns(tf) != base_tf_ns for tf in plan.timeframes)
+    caps_fn = getattr(live_venue, "capabilities", None)
+    venue_streams = caps_fn().provides_streams if callable(caps_fn) else frozenset()
+    venue_market = str(getattr(live_venue, "market", "")).lower()
+    supports_live_mark_prices = bool(
+        "mark_px" in venue_streams or venue_market in ("usdm", "coinm")
+    )
     sub_plan = build_live_subscription_plan(
         plan.required_streams,
         min_resolution=plan.min_resolution,
@@ -835,6 +841,7 @@ def _run_node(
         timeframe=timeframe,
         has_htf_bars=has_htf_bars,
         is_hyperliquid=is_hl,
+        live_mtm=supports_live_mark_prices,
     )
     # In paper mode on sub-minute timeframes, SandboxExecutionClient does not receive native
     # exchange bars; ensure L1 quotes flow into Nautilus DataEngine so simulated orders can fill.

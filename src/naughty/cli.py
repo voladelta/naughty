@@ -3915,7 +3915,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     report_p.add_argument(
         "--section",
-        choices=("all", "summary", "positions", "trades"),
+        choices=("all", "summary", "positions", "trades", "fills"),
         default="all",
         help="Output section to render (default: `all`).",
     )

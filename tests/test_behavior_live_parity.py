@@ -1038,9 +1038,18 @@ def test_capability_gated_subscription_plan_matrix() -> None:
     )
     f_only = plan(frozenset({"funding"}), min_resolution="bar", settle_funding=True)
     assert f_only.funding_rates
+    assert f_only.mark_prices
     assert not (
         f_only.quotes or f_only.trades or f_only.asset_ctxs_ws or f_only.needs_poller_thread
     )
+
+    # Perpetual funding or explicit live_mtm enables mark_prices even for bar-only strategies
+    bar_funding = plan(frozenset(), min_resolution="bar", settle_funding=True)
+    assert bar_funding.funding_rates
+    assert bar_funding.mark_prices
+    mtm_only = plan(frozenset(), min_resolution="bar", settle_funding=False, live_mtm=True)
+    assert not mtm_only.funding_rates
+    assert mtm_only.mark_prices
 
     oi_p = plan(frozenset({"oi"}), settle_funding=False)
     assert oi_p.asset_ctxs_ws
@@ -1587,6 +1596,125 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
     with LiveLedgerReader(db_path) as rdr:
         by_sym = {p.symbol: p.mark_px for p in rdr.query_report().positions}
         assert by_sym == pytest.approx({"BTC": 110.0, "ETH": 60.0})
+
+
+def test_bridge_bar_completion_and_mark_price_mtm_snapshots_and_risk(tmp_path: Path) -> None:
+    """Bar completion flushes MTM immediately (no 1-bar lag) and mark ticks sync equity + risk."""
+    t0 = T0_NS
+    db_path = tmp_path / "mtm_sync.db"
+    equity_box = [10_000.0]
+    risk_calls: list[tuple[float, int]] = []
+    btc_bt = BarType.from_str(f"{_BTC_IID}-1-HOUR-LAST-EXTERNAL")
+    eth_bt = BarType.from_str(f"{_ETH_IID}-1-HOUR-LAST-EXTERNAL")
+
+    compiled_stub = SimpleNamespace(
+        portfolio=None,
+        cache=None,
+        _risk_guard=object(),
+        _valuation=SimpleNamespace(
+            allocated_capital=None,
+            compute_portfolio_equity=lambda **_kw: equity_box[0],
+        ),
+        naughty_evaluate_risk_equity=lambda eq, ts: risk_calls.append((eq, ts)),
+    )
+
+    with LiveLedger(db_path) as ledger:
+        ledger.record_session_start(
+            run_name="mtm-sync",
+            mode="paper",
+            strategy_name="bar_only",
+            trader_id="NAUGHTY-MTM",
+            timeframe="1h",
+            environment="mainnet",
+            symbols=("BTC", "ETH"),
+            initial_capital=10_000.0,
+            started_at_ns=t0,
+        )
+        ledger.upsert_position(
+            position_id="POS-BTC",
+            instrument_id=str(_BTC_IID),
+            symbol="BTC",
+            side="SHORT",
+            qty=1.0,
+            signed_qty=-1.0,
+            avg_px_open=100.0,
+            mark_px=100.0,
+            realized_pnl=-0.10,
+            commission=0.10,
+            ts_opened=t0,
+            ts_updated=t0,
+        )
+        ledger.upsert_position(
+            position_id="POS-ETH",
+            instrument_id=str(_ETH_IID),
+            symbol="ETH",
+            side="SHORT",
+            qty=2.0,
+            signed_qty=-2.0,
+            avg_px_open=50.0,
+            mark_px=50.0,
+            realized_pnl=-0.10,
+            commission=0.10,
+            ts_opened=t0,
+            ts_updated=t0,
+        )
+
+        bridge = _BridgeTestHarness().configure_for_test(
+            strategy_name="bar_only",
+            compiled_strategy=compiled_stub,
+            symbol_by_inst_id={_BTC_IID: "BTC", _ETH_IID: "ETH"},
+            traded_symbols=("BTC", "ETH"),
+            timeframe="1h",
+            event_logger=_JsonlEventLogger(tmp_path / "mtm_events.jsonl"),
+            clock_ts_ns=t0,
+            ledger=ledger,
+            subscription_plan=LiveSubscriptionPlan(funding_rates=True, mark_prices=True),
+            equity_snapshot_interval_secs=60.0,
+        )
+
+        # First completed bar flushes fresh bar closes immediately without waiting for next bar
+        equity_box[0] = 9_985.80
+        bridge.on_bar(_bar_ev(btc_bt, t0 + HOUR_NS, 110.0))
+        bridge.on_bar(_bar_ev(eth_bt, t0 + HOUR_NS, 52.0))
+
+        with LiveLedgerReader(db_path) as rdr:
+            rep_bar = rdr.query_report()
+        by_sym = {p.symbol: (p.mark_px, p.unrealized_pnl) for p in rep_bar.positions}
+        assert by_sym["BTC"] == pytest.approx((110.0, -10.0))
+        assert by_sym["ETH"] == pytest.approx((52.0, -4.0))
+        assert rep_bar.summary.equity == pytest.approx(9_985.80)
+        assert len(rep_bar.equity_snapshots) == 1
+
+        # Intrabar mark_price updates positions immediately (1s throttle), evaluates RiskLimits,
+        # and records a new equity snapshot once snapshot_interval_secs (60s) has elapsed.
+        equity_box[0] = 9_970.00
+        bridge._last_mark_sync_mono = 0.0
+        bridge.on_mark_price(_px_ev(_BTC_IID, "120.00", t0 + HOUR_NS + 30 * _NS_PER_SEC))
+        assert risk_calls[-1] == (pytest.approx(9_970.00), t0 + HOUR_NS + 30 * _NS_PER_SEC)
+        with LiveLedgerReader(db_path) as rdr:
+            rep_mid = rdr.query_report()
+        assert {p.symbol: p.mark_px for p in rep_mid.positions}["BTC"] == pytest.approx(120.0)
+        # Snapshot still throttled at +30s (< 60s)
+        assert len(rep_mid.equity_snapshots) == 1
+
+        equity_box[0] = 9_965.00
+        bridge._last_mark_sync_mono = 0.0
+        bridge.on_mark_price(_px_ev(_BTC_IID, "125.00", t0 + HOUR_NS + 65 * _NS_PER_SEC))
+        with LiveLedgerReader(db_path) as rdr:
+            rep_snap = rdr.query_report()
+        assert rep_snap.summary.equity == pytest.approx(9_965.00)
+        assert len(rep_snap.equity_snapshots) == 2
+
+        # Newer bar close beats an older cached mark_price in _effective_marks()
+        equity_box[0] = 9_990.00
+        bridge.on_bar(_bar_ev(btc_bt, t0 + 2 * HOUR_NS, 105.0))
+        bridge.on_bar(_bar_ev(eth_bt, t0 + 2 * HOUR_NS, 51.0))
+        with LiveLedgerReader(db_path) as rdr:
+            rep_bar2 = rdr.query_report()
+        assert {p.symbol: p.mark_px for p in rep_bar2.positions} == pytest.approx(
+            {"BTC": 105.0, "ETH": 51.0}
+        )
+        assert rep_bar2.summary.equity == pytest.approx(9_990.00)
 
 
 @pytest.mark.usefixtures("_collect_pyo3_before_threads")

@@ -189,6 +189,7 @@ def build_live_subscription_plan(
     timeframe: str | None = None,
     has_htf_bars: bool = False,
     is_hyperliquid: bool = True,
+    live_mtm: bool = False,
 ) -> LiveSubscriptionPlan:
     """Derive the minimal set of live subscriptions from static strategy capabilities."""
     is_tick = str(min_resolution).strip().lower() == "tick"
@@ -203,7 +204,9 @@ def build_live_subscription_plan(
     return LiveSubscriptionPlan(
         quotes=is_tick or bool(required_streams & _QUOTE_STREAMS),
         trades=subscribe_trades,
-        mark_prices=bool(required_streams & _MARK_PRICE_STREAMS),
+        mark_prices=bool(required_streams & _MARK_PRICE_STREAMS)
+        or bool(settle_funding)
+        or bool(live_mtm),
         index_prices=bool(required_streams & _INDEX_PRICE_STREAMS),
         funding_rates=bool(settle_funding) or ("funding" in required_streams),
         asset_ctxs_ws=bool(is_hyperliquid and (required_streams & _ASSET_CTX_POLL_STREAMS)),
@@ -403,7 +406,9 @@ class _LiveAuxBridgeActor(DataActor):
         self._ledger: LiveLedger | None = None
         self._last_mark_sync_mono: float = 0.0
         self._latest_marks: dict[str, float] = {}
+        self._latest_mark_ts: dict[str, int] = {}
         self._dirty_marks: dict[str, float] = {}
+        self._last_price_ts: dict[str, int] = {}
         self._capital_flow = _CapitalFlowTracker()
         self._equity_retention = _EquityRetention()
         self._last_equity_snapshot_ts_ns: int | None = None
@@ -541,7 +546,9 @@ class _LiveAuxBridgeActor(DataActor):
         self._ledger = ledger
         self._last_mark_sync_mono = 0.0
         self._latest_marks.clear()
+        self._latest_mark_ts.clear()
         self._dirty_marks.clear()
+        self._last_price_ts.clear()
         self._capital_flow.reset()
         snap_s = require_finite_secs(
             equity_snapshot_interval_secs,
@@ -629,6 +636,13 @@ class _LiveAuxBridgeActor(DataActor):
         if subscription_plan is not None:
             self._sub_plan = subscription_plan
         elif plan_obj is not None:
+            venue_obj = self._live_venue if self._live_venue is not None else self._hl
+            caps_fn = getattr(venue_obj, "capabilities", None)
+            venue_streams = caps_fn().provides_streams if callable(caps_fn) else frozenset()
+            venue_market = str(getattr(venue_obj, "market", "")).lower()
+            supports_live_marks = bool(
+                "mark_px" in venue_streams or venue_market in ("usdm", "coinm")
+            )
             self._sub_plan = build_live_subscription_plan(
                 eff_required_streams or frozenset(),
                 min_resolution=getattr(plan_obj, "min_resolution", "bar"),
@@ -638,6 +652,7 @@ class _LiveAuxBridgeActor(DataActor):
                 custom_aux_poll_streams=custom_poll_streams,
                 timeframe=timeframe,
                 has_htf_bars=bool(self._htf_tf_specs),
+                live_mtm=ledger is not None and supports_live_marks,
             )
         else:
             self._sub_plan = replace(
@@ -803,38 +818,43 @@ class _LiveAuxBridgeActor(DataActor):
                 bucket_secs=ret.downsample_bucket_ns / 1_000_000_000.0,
             )
 
-    def _sync_ledger_mtm(
+    def _effective_marks(self) -> dict[str, float]:
+        if not self._latest_marks:
+            return dict(self.last_prices)
+        return {
+            **self.last_prices,
+            **{
+                sym: mark_px
+                for sym, mark_px in self._latest_marks.items()
+                if self._latest_mark_ts.get(sym, 0) >= self._last_price_ts.get(sym, -1)
+            },
+        }
+
+    def _record_equity_snapshot_and_risk(
         self,
         ts_event: int,
         *,
-        record_snapshot: bool = False,
+        record_snapshot: bool = True,
         force_snapshot: bool = False,
     ) -> None:
         ledger = self._ledger
-        if ledger is None:
-            return
-        effective_marks = (
-            {**self.last_prices, **self._latest_marks} if self._latest_marks else self.last_prices
-        )
-        if effective_marks:
-            self._dirty_marks.clear()
-            self._last_mark_sync_mono = time.monotonic()
-            try:
-                ledger.update_mark_prices(effective_marks, ts_updated=ts_event)
-            except Exception as exc:
-                self._logger.log("ledger_mtm_warning", error=str(exc))
-        if not record_snapshot:
-            return
         ret = self._equity_retention
-        if (
-            not force_snapshot
-            and ret.snapshot_interval_ns > 0
-            and self._last_equity_snapshot_ts_ns is not None
-            and (ts_event - self._last_equity_snapshot_ts_ns) < ret.snapshot_interval_ns
-        ):
-            return
+        should_record_snapshot = bool(
+            record_snapshot
+            and ledger is not None
+            and (
+                force_snapshot
+                or ret.snapshot_interval_ns <= 0
+                or self._last_equity_snapshot_ts_ns is None
+                or (ts_event - self._last_equity_snapshot_ts_ns) >= ret.snapshot_interval_ns
+            )
+        )
         compiled = self._compiled
         if compiled is None:
+            return
+        eval_risk = getattr(compiled, "naughty_evaluate_risk_equity", None)
+        has_risk_guard = callable(eval_risk) and getattr(compiled, "_risk_guard", None) is not None
+        if not should_record_snapshot and not has_risk_guard:
             return
         valuation = getattr(compiled, "_valuation", None)
         if valuation is None:
@@ -865,30 +885,56 @@ class _LiveAuxBridgeActor(DataActor):
             self._mode == "paper" and getattr(valuation, "allocated_capital", None) is None
         )
         eff_eq = acct_eq + funding_pnl if add_funding else acct_eq
-        self._detect_live_capital_flow(
-            compiled=compiled,
-            valuation=valuation,
-            ledger=ledger,
-            eff_eq=eff_eq,
-            ts_event=ts_event,
-        )
         snapshot_ok = False
-        try:
-            ledger.record_equity_snapshot(
+        if should_record_snapshot:
+            assert ledger is not None
+            self._detect_live_capital_flow(
+                compiled=compiled,
+                valuation=valuation,
+                ledger=ledger,
+                eff_eq=eff_eq,
                 ts_event=ts_event,
-                equity=eff_eq,
-                funding_pnl=funding_pnl if self._funding_ledger is not None else None,
             )
-            self._last_equity_snapshot_ts_ns = ts_event
-            snapshot_ok = True
-        except Exception as exc:
-            self._logger.log("ledger_snapshot_warning", error=str(exc))
-        eval_risk = getattr(compiled, "naughty_evaluate_risk_equity", None)
+            try:
+                ledger.record_equity_snapshot(
+                    ts_event=ts_event,
+                    equity=eff_eq,
+                    funding_pnl=funding_pnl if self._funding_ledger is not None else None,
+                )
+                self._last_equity_snapshot_ts_ns = ts_event
+                snapshot_ok = True
+            except Exception as exc:
+                self._logger.log("ledger_snapshot_warning", error=str(exc))
         if callable(eval_risk):
             with contextlib.suppress(Exception):
                 eval_risk(eff_eq, ts_event)
         if snapshot_ok:
             self._maybe_compact_ledger(ts_event)
+
+    def _sync_ledger_mtm(
+        self,
+        ts_event: int,
+        *,
+        record_snapshot: bool = False,
+        force_snapshot: bool = False,
+    ) -> None:
+        ledger = self._ledger
+        if ledger is not None:
+            effective_marks = self._effective_marks()
+            if effective_marks:
+                self._dirty_marks.clear()
+                self._last_mark_sync_mono = time.monotonic()
+                try:
+                    ledger.update_mark_prices(effective_marks, ts_updated=ts_event)
+                except Exception as exc:
+                    self._logger.log("ledger_mtm_warning", error=str(exc))
+        if not record_snapshot:
+            return
+        self._record_equity_snapshot_and_risk(
+            ts_event,
+            record_snapshot=True,
+            force_snapshot=force_snapshot,
+        )
 
     def _checkpoint_state(self, *, reason: str) -> None:
         if self._strategy_state_path is None or self._compiled is None:
@@ -1667,7 +1713,9 @@ class _LiveAuxBridgeActor(DataActor):
             self._drain_poll_queue()
         return self._symbol_by_inst_id.get(event.instrument_id)
 
-    def _update_last_price_from_bar(self, sym: str, bar: Any) -> None:
+    def _update_last_price_from_bar(
+        self, sym: str, bar: Any, *, ts_event: int | None = None
+    ) -> None:
         if (raw_close := getattr(bar, "close", None)) is None:
             return
         close_px = (
@@ -1675,6 +1723,8 @@ class _LiveAuxBridgeActor(DataActor):
         )
         if math.isfinite(close_px) and close_px > 0.0:
             self.last_prices[sym] = close_px
+            if ts_event is not None:
+                self._last_price_ts[sym] = max(self._last_price_ts.get(sym, -1), ts_event)
 
     def on_quote(self, quote: Any) -> None:
         if (sym := self._resolve_event_symbol(quote)) is None:
@@ -1686,11 +1736,13 @@ class _LiveAuxBridgeActor(DataActor):
         mid = 0.5 * (bid + ask)
         spread = max(0.0, ask - bid)
         depth = (bid_sz + ask_sz) * mid
+        ts_ns = int(quote.ts_event)
         self.last_prices[sym] = mid
+        self._last_price_ts[sym] = max(self._last_price_ts.get(sym, -1), ts_ns)
         self._emit_aux(
             sym,
             {"spread": spread, "bid_sz": bid_sz, "ask_sz": ask_sz, "l1_depth_usd": depth},
-            ts_event=int(quote.ts_event),
+            ts_event=ts_ns,
         )
         self._log_sampled(
             self.quotes_received,
@@ -1739,6 +1791,7 @@ class _LiveAuxBridgeActor(DataActor):
             is_buy=trade.aggressor_side == AggressorSide.BUY,
         )
         self.last_prices[sym] = px
+        self._last_price_ts[sym] = max(self._last_price_ts.get(sym, -1), ts_ns)
         if sym not in self._sub_minute_bar_types:
             self._emit_aux(sym, {"buy_vol": cur_buy, "sell_vol": cur_sell}, ts_event=ts_ns)
         self._log_sampled(
@@ -1761,16 +1814,21 @@ class _LiveAuxBridgeActor(DataActor):
         is_valid_px = math.isfinite(px) and px > 0.0
         if is_valid_px:
             self._latest_marks[sym] = px
+            self._latest_mark_ts[sym] = max(self._latest_mark_ts.get(sym, -1), ts_ev)
         self._emit_aux(sym, {"mark_px": px}, ts_event=ts_ev)
-        if self._ledger is not None and is_valid_px:
+        if is_valid_px and (self._ledger is not None or self._compiled is not None):
             self._dirty_marks[sym] = px
             now_mono = time.monotonic()
             if (now_mono - self._last_mark_sync_mono) >= 1.0:
                 self._last_mark_sync_mono = now_mono
                 batch = dict(self._dirty_marks)
                 self._dirty_marks.clear()
-                with contextlib.suppress(Exception):
-                    self._ledger.update_mark_prices(batch, ts_updated=ts_ev)
+                if self._ledger is not None:
+                    with contextlib.suppress(Exception):
+                        self._ledger.update_mark_prices(batch, ts_updated=ts_ev)
+                self._record_equity_snapshot_and_risk(
+                    ts_ev, record_snapshot=True, force_snapshot=False
+                )
 
     def on_index_price(self, index_price: Any) -> None:
         if (sym := self._resolve_event_symbol(index_price)) is None:
@@ -1848,7 +1906,7 @@ class _LiveAuxBridgeActor(DataActor):
             self._emit_bar_step(self._last_bar_ts_seen)
             self._bar_step_seen_syms.clear()
 
-        self._update_last_price_from_bar(sym, bar)
+        self._update_last_price_from_bar(sym, bar, ts_event=bar_ts)
 
         # Capture pre-rebalance open quantities on hourly :00 boundaries for delayed funding.
         if (
@@ -1875,9 +1933,10 @@ class _LiveAuxBridgeActor(DataActor):
             self._emit_aux(sym, {"liq_buy_usd": l_buy, "liq_sell_usd": l_sell}, ts_event=bar_ts)
         if not self._traded_symbols or len(self._bar_step_seen_syms) >= len(self._traded_symbols):
             self._emit_bar_step(bar_ts)
+            self._sync_ledger_mtm(bar_ts, record_snapshot=True)
 
     def _handle_htf_bar(self, sym: str, bar: Any, *, bar_tf: str, bar_ts: int) -> None:
-        self._update_last_price_from_bar(sym, bar)
+        self._update_last_price_from_bar(sym, bar, ts_event=bar_ts)
         if self._sub_plan.trades:
             b_buy, b_sell = self._htf_flow_buckets.get((sym, bar_tf), {}).get(bar_ts, (0.0, 0.0))
             self._dispatch_aux(
