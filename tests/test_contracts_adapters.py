@@ -757,6 +757,72 @@ def test_hl_presets_asset_ctx_and_configs(tmp_path: Path, monkeypatch: pytest.Mo
     assert empty_bundle.instruments == {}
 
 
+def test_hl_live_address_resolution_precedence_and_env_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pk = "0x" + "11" * 32
+    acct_env = "0x" + "aa" * 20
+    vault_env = "0x" + "bb" * 20
+    acct_cfg = "0x" + "cc" * 20
+    vault_cfg = "0x" + "dd" * 20
+    acct_cli = "0x" + "ee" * 20
+    vault_cli = "0x" + "ff" * 20
+
+    for var in (
+        "HL_ACCOUNT_ADDRESS",
+        "HYPERLIQUID_ACCOUNT_ADDRESS",
+        "HL_VAULT_ADDRESS",
+        "HYPERLIQUID_VAULT_ADDRESS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"HL_ACCOUNT_ADDRESS={acct_env}\nHL_VAULT_ADDRESS={vault_env}\n",
+        encoding="utf-8",
+    )
+
+    # 1. ~/.env fallback when no explicit addresses are provided
+    adapter = hl.Hyperliquid(private_key=pk, env_file=env_file)
+    assert adapter.resolve_live_addresses() == (acct_env, vault_env)
+    cfg = adapter.build_live_exec_config()
+    assert cfg.account_address == acct_env
+    assert cfg.vault_address == vault_env
+
+    # 2. Explicit CLI vault override must NOT mix in HL_ACCOUNT_ADDRESS from ~/.env
+    cfg_cli_vault = adapter.build_live_exec_config(vault_address=f"  {vault_cli}  ")
+    assert cfg_cli_vault.account_address is None
+    assert cfg_cli_vault.vault_address == vault_cli
+
+    # 3. Explicit CLI account override must NOT mix in HL_VAULT_ADDRESS from ~/.env
+    cfg_cli_acct = adapter.build_live_exec_config(account_address=acct_cli)
+    assert cfg_cli_acct.account_address == acct_cli
+    assert cfg_cli_acct.vault_address is None
+
+    # 4. Constructor overrides env/~/.env, and call args override constructor without mixing
+    adapter_cfg = hl.Hyperliquid(
+        private_key=pk,
+        account_address=acct_cfg,
+        env_file=env_file,
+    )
+    assert adapter_cfg.resolve_live_addresses() == (acct_cfg, None)
+    assert adapter_cfg.resolve_live_addresses(vault_address=vault_cli) == (None, vault_cli)
+    assert adapter_cfg.resolve_live_addresses(
+        account_address=acct_cli, vault_address=vault_cli
+    ) == (acct_cli, vault_cli)
+
+    # 5. os.environ takes precedence over ~/.env and supports HYPERLIQUID_* aliases
+    monkeypatch.setenv("HYPERLIQUID_ACCOUNT_ADDRESS", acct_cfg)
+    monkeypatch.setenv("HYPERLIQUID_VAULT_ADDRESS", vault_cfg)
+    assert adapter.resolve_live_addresses() == (acct_cfg, vault_cfg)
+
+    # 6. Missing env_file + unset env yields (None, None)
+    for var in ("HYPERLIQUID_ACCOUNT_ADDRESS", "HYPERLIQUID_VAULT_ADDRESS"):
+        monkeypatch.delenv(var, raising=False)
+    bare = hl.Hyperliquid(private_key=pk, env_file=tmp_path / "missing.env")
+    assert bare.resolve_live_addresses(account_address="   ", vault_address="") == (None, None)
+
+
 def test_hl_universe_listing_cache_bulk_aux_and_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -299,18 +299,64 @@ def list_supported_nautilus_venues() -> tuple[str, ...]:
     return tuple(sorted(venues))
 
 
-def _filter_supported_kwargs(callable_obj: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
-    """Filter ``kwargs`` to parameters accepted by ``callable_obj``."""
-    if not kwargs:
+def _filter_supported_kwargs(
+    callable_obj: Any,
+    kwargs: Mapping[str, Any],
+    *,
+    fallback_all: bool = True,
+) -> dict[str, Any]:
+    """Filter non-``None`` entries of ``kwargs`` to keyword params accepted by ``callable_obj``."""
+    non_null = {k: v for k, v in kwargs.items() if v is not None}
+    if not non_null:
         return {}
     try:
         sig = inspect.signature(callable_obj)
     except TypeError, ValueError:
-        return dict(kwargs)
+        return non_null if fallback_all else {}
     params = sig.parameters
     if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return dict(kwargs)
-    return {k: v for k, v in kwargs.items() if k in params and v is not None}
+        return non_null
+    return {
+        k: v
+        for k, v in non_null.items()
+        if (param := params.get(k)) is not None
+        and param.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+
+
+def discover_venue_live_universe(
+    live_venue: Any,
+    *,
+    exclude: set[str] | frozenset[str] = frozenset(),
+    account_address: str | None = None,
+    vault_address: str | None = None,
+) -> list[str] | None:
+    """Invoke ``live_venue.discover_live_universe`` (or legacy ``fetch_perp_universe``).
+
+    Forwards non-empty ``account_address`` / ``vault_address`` only when accepted by the
+    venue callable's signature (explicit keyword parameters or ``**kwargs``), preserving
+    compatibility with adapters whose ``discover_live_universe`` only accepts ``exclude=``.
+
+    Returns ``None`` when ``live_venue`` implements neither discovery method.
+    """
+    fn = getattr(live_venue, "discover_live_universe", None)
+    if not callable(fn):
+        fn = getattr(live_venue, "fetch_perp_universe", None)
+    if not callable(fn):
+        return None
+    extra = _filter_supported_kwargs(
+        fn,
+        {
+            "account_address": account_address.strip() or None if account_address else None,
+            "vault_address": vault_address.strip() or None if vault_address else None,
+        },
+        fallback_all=False,
+    )
+    return list(fn(exclude=set(exclude), **extra))
 
 
 class NautilusVenue(BaseAdapter):
@@ -624,6 +670,7 @@ _BINANCE_MARKET_ALIASES: dict[str, Any] = {
 __all__ = [
     "LiveVenueAdapter",
     "NautilusVenue",
+    "discover_venue_live_universe",
     "is_live_venue_adapter",
     "list_supported_nautilus_venues",
     "resolve_live_venue",

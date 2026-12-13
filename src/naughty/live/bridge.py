@@ -43,7 +43,10 @@ lazy from naughty.adapters.hyperliquid_ws import (
     SynthesizedBar,
     is_sub_minute_timeframe,
 )
-lazy from naughty.adapters.live_venue import LiveVenueAdapter
+lazy from naughty.adapters.live_venue import (
+    LiveVenueAdapter,
+    discover_venue_live_universe,
+)
 lazy from naughty.adapters.oxarchive import (
     OxArchive,
     OxArchiveLiveLiquidationStream,
@@ -404,6 +407,8 @@ class _LiveAuxBridgeActor(DataActor):
         self._live_venue: LiveVenueAdapter | None = None
         self._universe_refresh_secs: float | None = None
         self._universe_exclude: frozenset[str] = frozenset()
+        self._account_address: str | None = None
+        self._vault_address: str | None = None
         self._ox: OxArchive | None = None
         self._tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = ()
         self._custom_aux_pollers: tuple[_ActiveAuxPoller, ...] = ()
@@ -532,6 +537,8 @@ class _LiveAuxBridgeActor(DataActor):
         systemd_notifier: SystemdNotifier | None = None,
         universe_refresh_secs: float | None = None,
         universe_exclude: frozenset[str] = frozenset(),
+        account_address: str | None = None,
+        vault_address: str | None = None,
         on_disconnect: Literal["restart", "flatten_and_halt"] = "restart",
         state_root: Path | None = None,
         bars_timestamp_on_close: bool | None = None,
@@ -627,6 +634,8 @@ class _LiveAuxBridgeActor(DataActor):
             universe_refresh_secs, "universe_refresh_secs", allow_zero=False, allow_none=True
         )
         self._universe_exclude = frozenset(universe_exclude)
+        self._account_address = account_address.strip() or None if account_address else None
+        self._vault_address = vault_address.strip() or None if vault_address else None
         self._on_bar_step = on_bar_step
         self._max_seconds = require_finite_secs(max_seconds, "max_seconds", allow_none=True)
         self._stop_callback = stop_callback
@@ -1107,12 +1116,14 @@ class _LiveAuxBridgeActor(DataActor):
         venue = self._live_venue
         if venue is None:
             return ()
-        discover_fn = getattr(venue, "discover_live_universe", None)
-        if not callable(discover_fn):
-            discover_fn = getattr(venue, "fetch_perp_universe", None)
-        if not callable(discover_fn):
+        discovered = discover_venue_live_universe(
+            venue,
+            exclude=self._universe_exclude,
+            account_address=self._account_address,
+            vault_address=self._vault_address,
+        )
+        if discovered is None:
             return ()
-        discovered = discover_fn(exclude=set(self._universe_exclude))
         known = set(self._traded_symbols)
         return tuple(s for s in discovered if s not in known and s not in self._universe_exclude)
 

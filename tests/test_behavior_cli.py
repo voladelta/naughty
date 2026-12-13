@@ -528,11 +528,29 @@ def test_cli_run_dry_paper_signal_feed_and_live_dispatch(
     assert len(calls) == before_live
 
     assert (
-        cli.main(["run", "live", strat_arg, "--symbol", "BTC", "-t", "1m", "--confirm-live"]) == 0
+        cli.main(
+            [
+                "run",
+                "live",
+                strat_arg,
+                "--symbol",
+                "BTC",
+                "-t",
+                "1m",
+                "--account-address",
+                "0xACCOUNT123",
+                "--vault-address",
+                "0xVAULT456",
+                "--confirm-live",
+            ]
+        )
+        == 0
     )
     assert "LiveResult(mode=live" in capsys.readouterr().out
     assert calls[-1][0] == "live"
     assert calls[-1][1]["confirm_live"] is True
+    assert calls[-1][1]["account_address"] == "0xACCOUNT123"
+    assert calls[-1][1]["vault_address"] == "0xVAULT456"
 
 
 def test_cli_service_install_stop_clean_and_report_e2e(

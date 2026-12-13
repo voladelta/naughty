@@ -144,7 +144,7 @@ wheels = [
 
 [[package]]
 name = "naughty"
-version = "0.14.6"
+version = "0.14.7"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

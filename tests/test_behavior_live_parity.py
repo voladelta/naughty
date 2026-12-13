@@ -1330,6 +1330,102 @@ def test_live_node_guards_builder_knobs_and_universe_exclusion(
             )
 
 
+def test_live_forwards_account_and_vault_addresses_to_discovery_exec_and_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """nt.live() forwards account/vault addresses to discovery, exec config, and bridge."""
+    acct_addr = "0x" + "12" * 20
+    vault_addr = "0x" + "34" * 20
+    pk = "0x" + "56" * 32
+
+    class _PositionAwareHL(nt.Hyperliquid):
+        def __init__(self) -> None:
+            super().__init__(hip3=False, env_file=tmp_path / "missing.env")
+            self.discovery_calls: list[tuple[set[str] | None, str | None, str | None]] = []
+            self.extra_position_symbols: tuple[str, ...] = ("OPENPOS",)
+
+        def discover_live_universe(
+            self,
+            *,
+            exclude: set[str] | None = None,
+            account_address: str | None = None,
+            vault_address: str | None = None,
+        ) -> tuple[str, ...]:
+            self.discovery_calls.append((exclude, account_address, vault_address))
+            base = ["BTC", "ETH"]
+            if account_address == acct_addr and vault_address == vault_addr:
+                base.extend(self.extra_position_symbols)
+            excl = exclude or set()
+            return tuple(s for s in base if s not in excl)
+
+    venue = _PositionAwareHL()
+    strat = (
+        nt.Strategy("pos_aware_live")
+        .use(venue)
+        .universe(exclude=("PURR",))
+        .weights(model=_CountingPortfolioModel(), every="1h")
+    )
+
+    live_log: list[tuple[str, Any]] = []
+    actors, _ = _patch_live_node(monkeypatch, builder_log=live_log)
+    res = nt.live(
+        strat,
+        timeframe="1h",
+        private_key=pk,
+        account_address=f"  {acct_addr}  ",
+        vault_address=f" {vault_addr} ",
+        confirm_live=True,
+    )
+
+    # 1. Startup discovery received stripped account_address & vault_address and included OPENPOS
+    assert res.traded_symbols == ("BTC", "ETH", "OPENPOS")
+    assert venue.discovery_calls == [({"PURR"}, acct_addr, vault_addr)]
+
+    # 2. Live execution client config received the exact same normalized addresses
+    exec_calls = [args for name, (args, _kw) in live_log if name == "add_exec_client"]
+    assert len(exec_calls) == 1
+    exec_cfg = exec_calls[0][2]
+    assert exec_cfg.account_address == acct_addr
+    assert exec_cfg.vault_address == vault_addr
+
+    # 3. Bridge periodic universe refresh also forwards the same addresses
+    bridge = actors[0]
+    bridge.request_instrument = lambda _iid: None
+    bridge.subscribe_bars = lambda _bt: None
+    venue.extra_position_symbols = ("OPENPOS", "LATERPOS")
+    assert bridge.poll_universe_once() == ("LATERPOS",)
+    assert venue.discovery_calls[-1] == ({"PURR"}, acct_addr, vault_addr)
+
+    # 4. Legacy subclass whose discover_live_universe only takes exclude= remains compatible
+    class _LegacySubHL(nt.Hyperliquid):
+        def __init__(self) -> None:
+            super().__init__(hip3=False, env_file=tmp_path / "missing.env")
+            self.calls: list[set[str] | None] = []
+
+        def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
+            self.calls.append(exclude)
+            return ("BTC",)
+
+    legacy_venue = _LegacySubHL()
+    legacy_strat = (
+        nt.Strategy("legacy_live")
+        .use(legacy_venue)
+        .weights(model=_CountingPortfolioModel(), every="1h")
+    )
+    _patch_live_node(monkeypatch)
+    legacy_res = nt.live(
+        legacy_strat,
+        timeframe="1h",
+        private_key=pk,
+        account_address=acct_addr,
+        vault_address=vault_addr,
+        confirm_live=True,
+    )
+    assert legacy_res.traded_symbols == ("BTC",)
+    assert legacy_venue.calls == [set()]
+
+
 def test_bridge_on_start_ws_asset_ctxs_dex_filtering_premium_and_funding_cutoff(
     tmp_path: Path,
 ) -> None:

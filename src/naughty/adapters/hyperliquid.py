@@ -46,6 +46,7 @@ from naughty.adapters._http import (
     request_with_retry,
 )
 from naughty.adapters.base import (
+    AdapterAuthError,
     BaseAdapter,
     compute_impact_spread_bps,
     is_tradfi_reference_symbol,
@@ -94,6 +95,27 @@ HL_PRIVATE_KEY_ENV_NAMES: Final[tuple[str, ...]] = (
     "HL_PRIVATE_KEY",
     "HYPERLIQUID_PRIVATE_KEY",
 )
+HL_ACCOUNT_ADDRESS_ENV_NAMES: Final[tuple[str, ...]] = (
+    "HL_ACCOUNT_ADDRESS",
+    "HYPERLIQUID_ACCOUNT_ADDRESS",
+)
+HL_VAULT_ADDRESS_ENV_NAMES: Final[tuple[str, ...]] = (
+    "HL_VAULT_ADDRESS",
+    "HYPERLIQUID_VAULT_ADDRESS",
+)
+
+
+def _load_optional_env_value(
+    env_names: Sequence[str],
+    *,
+    env_file: Path | None = None,
+) -> str | None:
+    """Load an optional configuration value from environment variables or ``~/.env``."""
+    try:
+        return load_env_secret(env_names, env_file=env_file)
+    except AdapterAuthError:
+        return None
+
 
 HYPERLIQUID_LIVE_POLL_STREAMS: Final[frozenset[str]] = frozenset(
     {
@@ -653,6 +675,34 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
     def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
         return tuple(self.fetch_perp_universe(exclude=exclude or ()))
 
+    def resolve_live_addresses(
+        self,
+        *,
+        account_address: str | None = None,
+        vault_address: str | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Resolve ``(account_address, vault_address)`` with env / ``~/.env`` fallback.
+
+        Uses strict three-tier precedence without cross-tier mixing:
+        1. Explicit call arguments (e.g. CLI ``--account-address`` / ``--vault-address``)
+        2. Adapter constructor arguments (``Hyperliquid(account_address=..., vault_address=...)``)
+        3. Environment / ``env_file`` (``~/.env``) variables (``HL_ACCOUNT_ADDRESS`` /
+           ``HYPERLIQUID_ACCOUNT_ADDRESS`` and ``HL_VAULT_ADDRESS`` /
+           ``HYPERLIQUID_VAULT_ADDRESS``)
+        """
+        for raw_acct, raw_vault in (
+            (account_address, vault_address),
+            (self._account_address, self._vault_address),
+        ):
+            acct = raw_acct.strip() or None if raw_acct else None
+            vault = raw_vault.strip() or None if raw_vault else None
+            if acct is not None or vault is not None:
+                return acct, vault
+        return (
+            _load_optional_env_value(HL_ACCOUNT_ADDRESS_ENV_NAMES, env_file=self._env_file),
+            _load_optional_env_value(HL_VAULT_ADDRESS_ENV_NAMES, env_file=self._env_file),
+        )
+
     def build_data_client_config(
         self,
         *,
@@ -720,11 +770,15 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
                 label="Hyperliquid private key",
             )
         )
+        resolved_account, resolved_vault = self.resolve_live_addresses(
+            account_address=account_address,
+            vault_address=vault_address,
+        )
         product_types = [HyperliquidProductType.PERP] if not self.hip3 else None
         return HyperliquidExecutionClientConfig(
             private_key=resolved_pk,
-            account_address=account_address or self._account_address,
-            vault_address=vault_address or self._vault_address,
+            account_address=resolved_account,
+            vault_address=resolved_vault,
             environment=self.nautilus_environment,
             proxy_url=proxy_url,
             http_timeout_secs=http_timeout_secs,
@@ -1056,7 +1110,9 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
 
 
 __all__ = [
+    "HL_ACCOUNT_ADDRESS_ENV_NAMES",
     "HL_PRIVATE_KEY_ENV_NAMES",
+    "HL_VAULT_ADDRESS_ENV_NAMES",
     "HYPERLIQUID_LIVE_POLL_STREAMS",
     "HYPERLIQUID_LIVE_STREAMS",
     "HYPERLIQUID_MAINNET_INFO_URL",

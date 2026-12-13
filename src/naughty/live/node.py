@@ -44,6 +44,7 @@ lazy from naughty.adapters.hyperliquid import Hyperliquid
 lazy from naughty.adapters.hyperliquid_ws import SUB_MINUTE_THRESHOLD_NS
 lazy from naughty.adapters.live_venue import (
     LiveVenueAdapter,
+    discover_venue_live_universe,
     is_live_venue_adapter,
     resolve_live_venue,
 )
@@ -258,15 +259,18 @@ def _discover_venue_universe(
     live_venue: Any,
     *,
     exclude: set[str] | frozenset[str],
+    account_address: str | None = None,
+    vault_address: str | None = None,
 ) -> list[str]:
     """Discover tradeable symbols from any ``LiveVenueAdapter`` or duck-typed venue adapter."""
-    excl = set(exclude)
-    discover_fn = getattr(live_venue, "discover_live_universe", None)
-    if callable(discover_fn):
-        return list(discover_fn(exclude=excl))
-    fetch_fn = getattr(live_venue, "fetch_perp_universe", None)
-    if callable(fetch_fn):
-        return list(fetch_fn(exclude=excl))
+    discovered = discover_venue_live_universe(
+        live_venue,
+        exclude=exclude,
+        account_address=account_address,
+        vault_address=vault_address,
+    )
+    if discovered is not None:
+        return discovered
     raise CompilationError(
         f"Live venue {live_venue!r} does not implement dynamic universe discovery. "
         "Pass explicit symbols=/instruments= or provide a universe_fetcher."
@@ -281,6 +285,9 @@ def _build_live_instrument_map(
     symbols: Sequence[str] | None = None,
     raw_adapters: Sequence[Any] = (),
     timeframe: str = "1m",
+    *,
+    account_address: str | None = None,
+    vault_address: str | None = None,
 ) -> tuple[dict[str, str], tuple[str, ...], tuple[str, ...]]:
     """Resolve traded venue instruments and optional non-tradeable reference symbols."""
     venue_name = str(getattr(live_venue, "venue_name", "HYPERLIQUID")).upper()
@@ -306,7 +313,12 @@ def _build_live_instrument_map(
         ):
             venue_label = "Hyperliquid" if venue_name == "HYPERLIQUID" else venue_name
             try:
-                traded_candidates = _discover_venue_universe(live_venue, exclude=exclude_set)
+                traded_candidates = _discover_venue_universe(
+                    live_venue,
+                    exclude=exclude_set,
+                    account_address=account_address,
+                    vault_address=vault_address,
+                )
             except CompilationError:
                 raise
             except Exception as exc:
@@ -804,6 +816,8 @@ def _run_node(
     venue_name = live_venue.venue_name
     venue_suffix = f".{venue_name}"
     is_hl = isinstance(live_venue, Hyperliquid)
+    eff_account_address = account_address.strip() or None if account_address else None
+    eff_vault_address = vault_address.strip() or None if vault_address else None
 
     inst_map, traded_syms, ref_syms = _build_live_instrument_map(
         strategy,
@@ -813,6 +827,8 @@ def _run_node(
         symbols=symbols,
         raw_adapters=raw_adapters,
         timeframe=timeframe,
+        account_address=eff_account_address,
+        vault_address=eff_vault_address,
     )
     if not traded_syms:
         raise CompilationError(
@@ -1078,8 +1094,8 @@ def _run_node(
             if is_hl:
                 exec_cfg_kwargs.update(
                     private_key=private_key,
-                    account_address=account_address,
-                    vault_address=vault_address,
+                    account_address=eff_account_address,
+                    vault_address=eff_vault_address,
                     max_retries=max_retries,
                 )
             else:
@@ -1224,6 +1240,8 @@ def _run_node(
             systemd_notifier=notifier if notifier.enabled else None,
             universe_refresh_secs=eff_universe_refresh_secs,
             universe_exclude=_strategy_excluded_symbols(strategy),
+            account_address=eff_account_address,
+            vault_address=eff_vault_address,
             on_disconnect=on_disconnect,
             state_root=state_root,
             bars_timestamp_on_close=bars_ts_on_close,

@@ -44,6 +44,7 @@ from naughty.adapters.live_venue import (
     _DEFAULT_QUOTE_CURRENCY_BY_VENUE,
     LiveVenueAdapter,
     NautilusVenue,
+    discover_venue_live_universe,
     list_supported_nautilus_venues,
     resolve_live_venue,
 )
@@ -356,6 +357,137 @@ def test_poll_buffer_preserves_universe_add_and_bridge_poll_universe_once() -> N
     eth_id = InstrumentId.from_str("ETH-USD-PERP.HYPERLIQUID")
     assert bridge._symbol_by_inst_id[eth_id] == "ETH"
     assert any(bt.instrument_id == eth_id for bt in bridge._subscribe_bar_types)
+
+
+def test_discover_live_universe_forwards_account_and_vault_addresses() -> None:
+    seen_explicit: list[tuple[set[str] | None, str | None, str | None]] = []
+
+    class _ExplicitAddrVenue:
+        venue_name = "HYPERLIQUID"
+        environment_label = "mainnet"
+
+        def resolve_instrument_id(self, symbol: str) -> str:
+            return f"{symbol}-USD-PERP.HYPERLIQUID"
+
+        def canonical_symbol(self, symbol: str) -> str:
+            return symbol.split("-", maxsplit=1)[0].split(".", maxsplit=1)[0]
+
+        def discover_live_universe(
+            self,
+            *,
+            exclude: set[str] | None = None,
+            account_address: str | None = None,
+            vault_address: str | None = None,
+        ) -> tuple[str, ...]:
+            seen_explicit.append((exclude, account_address, vault_address))
+            syms = ["BTC"]
+            if vault_address == "0xVAULT":
+                syms.append("DOGE")
+            elif account_address == "0xACCT":
+                syms.append("SOL")
+            return tuple(s for s in syms if s not in (exclude or set()))
+
+    class _KwargsVenue:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def discover_live_universe(
+            self, *, exclude: set[str] | None = None, **kwargs: Any
+        ) -> tuple[str, ...]:
+            self.calls.append({"exclude": exclude, **kwargs})
+            return ("BTC",)
+
+    class _AccountOnlyVenue:
+        def __init__(self) -> None:
+            self.calls: list[str | None] = []
+
+        def discover_live_universe(
+            self, *, exclude: set[str] | None = None, account_address: str | None = None
+        ) -> tuple[str, ...]:
+            del exclude
+            self.calls.append(account_address)
+            return ("BTC",)
+
+    class _LegacyVenue:
+        def __init__(self) -> None:
+            self.calls: list[set[str] | None] = []
+
+        def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
+            self.calls.append(exclude)
+            return ("BTC", "ETH")
+
+    # 1. Explicit params receive stripped non-empty addresses
+    v_explicit = _ExplicitAddrVenue()
+    assert discover_venue_live_universe(
+        v_explicit,
+        exclude={"PEPE"},
+        account_address="  0xACCT  ",
+        vault_address="0xVAULT",
+    ) == ["BTC", "DOGE"]
+    assert seen_explicit[-1] == ({"PEPE"}, "0xACCT", "0xVAULT")
+
+    # 2. **kwargs venues only receive non-empty addresses (no stray None kwargs)
+    v_kw = _KwargsVenue()
+    assert discover_venue_live_universe(
+        v_kw, exclude=set(), account_address="  ", vault_address=None
+    ) == ["BTC"]
+    assert v_kw.calls[-1] == {"exclude": set()}
+    assert discover_venue_live_universe(v_kw, exclude=set(), account_address="0xA") == ["BTC"]
+    assert v_kw.calls[-1] == {"exclude": set(), "account_address": "0xA"}
+
+    # 3. Single-parameter and legacy venues ignore unsupported kwargs without TypeError
+    v_acct = _AccountOnlyVenue()
+    assert discover_venue_live_universe(
+        v_acct, exclude=set(), account_address="0xA", vault_address="0xV"
+    ) == ["BTC"]
+    assert v_acct.calls == ["0xA"]
+
+    v_legacy = _LegacyVenue()
+    assert discover_venue_live_universe(
+        v_legacy, exclude={"ETH"}, account_address="0xA", vault_address="0xV"
+    ) == ["BTC", "ETH"]
+    assert v_legacy.calls == [{"ETH"}]
+
+    # 4. _build_live_instrument_map forwards account/vault into startup discovery
+    dyn_strat = nt.Strategy("dyn_addr").universe(top=5, by=nt.volume).weights(nt.close * 0.0)
+    _, traded_acct, _ = _build_live_instrument_map(
+        dyn_strat,
+        v_explicit,
+        instruments=None,
+        symbol=None,
+        account_address="0xACCT",
+    )
+    assert traded_acct == ("BTC", "SOL")
+
+    # 5. _LiveAuxBridgeActor.poll_universe_once forwards account/vault on periodic refresh
+    btc_id = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
+    compiled = (
+        nt.Strategy("bridge_addr")
+        .weights(nt.when(nt.close > 0, 0.25).otherwise(0.25))
+        .compile(instruments={"BTC": btc_id}, timeframe="1h")
+    )
+    bridge = _LiveAuxBridgeActor()
+    bridge.configure(
+        compiled_strategy=compiled,
+        symbol_by_inst_id={btc_id: "BTC"},
+        live_venue=v_explicit,  # ty: ignore[invalid-argument-type]
+        event_logger=_JsonlEventLogger(None),
+        mode="live",
+        strategy_name="bridge_addr",
+        trader_id="TEST-LIVE",
+        timeframe="1h",
+        traded_symbols=("BTC",),
+        reference_symbols=(),
+        required_streams=frozenset(),
+        universe_refresh_secs=60.0,
+        account_address="0xACCT",
+        vault_address="0xVAULT",
+    )
+    bridge.request_instrument = lambda _iid: None  # ty: ignore[invalid-assignment]
+    bridge.subscribe_bars = lambda _bt: None  # ty: ignore[invalid-assignment]
+    added_vault = bridge.poll_universe_once()
+    assert added_vault == ("DOGE",)
+    assert seen_explicit[-1] == (set(), "0xACCT", "0xVAULT")
 
 
 # =====================================================================
