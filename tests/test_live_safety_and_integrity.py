@@ -300,6 +300,23 @@ class TestStrategyRiskIntegration:
             compiled.on_stop()
         assert compiled.naughty_diagnostics()["emergency_flattens"] == 1
 
+    def test_risk_guard_out_of_order_day_does_not_rewind_daily_anchor(self) -> None:
+        rg = RiskGuard(RiskLimits(max_daily_loss_pct=0.05))
+        day1 = 10 * _NS_PER_DAY
+        day2 = 11 * _NS_PER_DAY
+        assert rg.evaluate_equity(10_000.0, day1 + _NS_PER_HOUR) is None
+        assert rg.evaluate_equity(10_000.0, day2 + _NS_PER_HOUR) is None
+        assert rg.daily_anchor_day == 11
+        assert rg.daily_anchor_equity == pytest.approx(10_000.0)
+        # Out-of-order day1 event must not rewind daily_anchor_day or reset daily_anchor_equity
+        assert rg.evaluate_equity(9_700.0, day1 + 2 * _NS_PER_HOUR) is None
+        assert rg.daily_anchor_day == 11
+        assert rg.daily_anchor_equity == pytest.approx(10_000.0)
+        # Subsequent day2 drop still trips against original day2 anchor
+        trip = rg.evaluate_equity(9_400.0, day2 + 2 * _NS_PER_HOUR)
+        assert trip is not None
+        assert trip.reason == "max_daily_loss_pct"
+
     def test_on_stop_consumes_flatten_request_even_without_flatten_on_stop(
         self, tmp_path: Path
     ) -> None:

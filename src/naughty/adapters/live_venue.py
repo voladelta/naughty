@@ -83,6 +83,25 @@ _STANDARD_LIVE_STREAMS: frozenset[str] = frozenset(
         "sell_vol",
     }
 )
+_SPOT_LIVE_STREAMS: frozenset[str] = frozenset(
+    {
+        "spread",
+        "bid_sz",
+        "ask_sz",
+        "l1_depth_usd",
+        "buy_vol",
+        "sell_vol",
+    }
+)
+_SPOT_ONLY_EXCHANGES: frozenset[str] = frozenset(
+    {
+        "betfair",
+        "coinbase",
+        "interactive_brokers",
+        "kalshi",
+        "polymarket",
+    }
+)
 
 
 @runtime_checkable
@@ -403,10 +422,14 @@ class NautilusVenue(BaseAdapter):
         return self._quote_currency
 
     def capabilities(self) -> AdapterCapabilities:
+        norm_exchange = self._exchange.lower().replace("-", "_")
+        streams = (
+            _SPOT_LIVE_STREAMS if norm_exchange in _SPOT_ONLY_EXCHANGES else _STANDARD_LIVE_STREAMS
+        )
         return AdapterCapabilities(
             name=self._name,
             provides_ohlcv=False,
-            provides_streams=_STANDARD_LIVE_STREAMS,
+            provides_streams=streams,
             resolutions=frozenset({"bar", "tick"}),
             supports_execution=True,
             supports_live=True,

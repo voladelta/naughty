@@ -53,7 +53,11 @@ lazy from naughty.compiler import NaughtyStrategy, RiskLimits
 lazy from naughty.compiler.strategy import StrategyLifecycleObserver
 lazy from naughty.expr import CompilationError, FfillLimitInput, parse_timeframe_ns
 lazy from naughty.funding import FundingLedgerFSM, floor_hour_ns
-lazy from naughty.live.bridge import _LiveAuxBridgeActor, build_live_subscription_plan
+lazy from naughty.live.bridge import (
+    _LiveAuxBridgeActor,
+    build_live_subscription_plan,
+    venue_supports_live_mark_prices,
+)
 lazy from naughty.live.feed import ExecStyleLiteral, SignalFeedProtocol
 lazy from naughty.live.ledger import (
     DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS,
@@ -825,16 +829,19 @@ def _run_node(
     custom_poll_streams = frozenset().union(*(s for _, s in active_poller_pairs))
     base_tf_ns = parse_timeframe_ns(timeframe)
     has_htf_bars = any(parse_timeframe_ns(tf) != base_tf_ns for tf in plan.timeframes)
+    supports_live_mark_prices = venue_supports_live_mark_prices(live_venue)
+    eff_settle_funding = bool(settle_funding) and supports_live_mark_prices
     sub_plan = build_live_subscription_plan(
         plan.required_streams,
         min_resolution=plan.min_resolution,
-        settle_funding=settle_funding,
+        settle_funding=eff_settle_funding,
         has_tradfi_adapters=bool(tradfi_adapters),
         has_oxarchive_adapter=ox_adapter is not None,
         custom_aux_poll_streams=custom_poll_streams,
         timeframe=timeframe,
         has_htf_bars=has_htf_bars,
         is_hyperliquid=is_hl,
+        live_mtm=supports_live_mark_prices,
     )
     # In paper mode on sub-minute timeframes, SandboxExecutionClient does not receive native
     # exchange bars; ensure L1 quotes flow into Nautilus DataEngine so simulated orders can fill.
@@ -955,7 +962,7 @@ def _run_node(
             if saved_ledger is not None:
                 funding_ledger = saved_ledger
 
-        if funding_ledger is None and settle_funding:
+        if funding_ledger is None and eff_settle_funding:
             funding_ledger = FundingLedgerFSM(initial_watermark_ns=floor_hour_ns(time.time_ns()))
         if funding_ledger is not None:
             compiled.naughty_set_funding_pnl(funding_ledger.cumulative_funding)

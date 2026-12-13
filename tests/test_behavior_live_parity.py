@@ -62,6 +62,8 @@ from conftest import (
 )
 from naughty.adapters.base import LiquidationSide, LiquidationTick
 from naughty.adapters.hyperliquid_ws import SynthesizedBar
+from naughty.adapters.live_venue import NautilusVenue, resolve_live_venue
+from naughty.compiler.risk import RiskGuard, RiskLimits
 from naughty.expr import close
 from naughty.funding import FundingLedgerFSM, FundingLedgerPhase, FundingSettlementRecord
 from naughty.live import (
@@ -102,6 +104,7 @@ from naughty.live import (
     supports_unicode,
     use_color,
 )
+from naughty.live.bridge import venue_supports_live_mark_prices
 from naughty.strategy import StrategyMode
 from naughty.streams import (
     AUX_STREAM_DATA_TYPE,
@@ -1038,9 +1041,18 @@ def test_capability_gated_subscription_plan_matrix() -> None:
     )
     f_only = plan(frozenset({"funding"}), min_resolution="bar", settle_funding=True)
     assert f_only.funding_rates
+    assert f_only.mark_prices
     assert not (
         f_only.quotes or f_only.trades or f_only.asset_ctxs_ws or f_only.needs_poller_thread
     )
+
+    # Perpetual funding or explicit live_mtm enables mark_prices even for bar-only strategies
+    bar_funding = plan(frozenset(), min_resolution="bar", settle_funding=True)
+    assert bar_funding.funding_rates
+    assert bar_funding.mark_prices
+    mtm_only = plan(frozenset(), min_resolution="bar", settle_funding=False, live_mtm=True)
+    assert not mtm_only.funding_rates
+    assert mtm_only.mark_prices
 
     oi_p = plan(frozenset({"oi"}), settle_funding=False)
     assert oi_p.asset_ctxs_ws
@@ -1587,6 +1599,294 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
     with LiveLedgerReader(db_path) as rdr:
         by_sym = {p.symbol: p.mark_px for p in rdr.query_report().positions}
         assert by_sym == pytest.approx({"BTC": 110.0, "ETH": 60.0})
+
+
+def test_bridge_bar_completion_and_mark_price_mtm_snapshots_and_risk(tmp_path: Path) -> None:
+    """Bar completion flushes MTM immediately (no 1-bar lag) and mark ticks sync equity + risk."""
+    t0 = T0_NS
+    db_path = tmp_path / "mtm_sync.db"
+    equity_box = [10_000.0]
+    risk_calls: list[tuple[float, int]] = []
+    btc_bt = BarType.from_str(f"{_BTC_IID}-1-HOUR-LAST-EXTERNAL")
+    eth_bt = BarType.from_str(f"{_ETH_IID}-1-HOUR-LAST-EXTERNAL")
+
+    compiled_stub = SimpleNamespace(
+        portfolio=None,
+        cache=None,
+        _risk_guard=object(),
+        _valuation=SimpleNamespace(
+            allocated_capital=None,
+            compute_portfolio_equity=lambda **_kw: equity_box[0],
+        ),
+        naughty_evaluate_risk_equity=lambda eq, ts: risk_calls.append((eq, ts)),
+    )
+
+    with LiveLedger(db_path) as ledger:
+        ledger.record_session_start(
+            run_name="mtm-sync",
+            mode="paper",
+            strategy_name="bar_only",
+            trader_id="NAUGHTY-MTM",
+            timeframe="1h",
+            environment="mainnet",
+            symbols=("BTC", "ETH"),
+            initial_capital=10_000.0,
+            started_at_ns=t0,
+        )
+        ledger.upsert_position(
+            position_id="POS-BTC",
+            instrument_id=str(_BTC_IID),
+            symbol="BTC",
+            side="SHORT",
+            qty=1.0,
+            signed_qty=-1.0,
+            avg_px_open=100.0,
+            mark_px=100.0,
+            realized_pnl=-0.10,
+            commission=0.10,
+            ts_opened=t0,
+            ts_updated=t0,
+        )
+        ledger.upsert_position(
+            position_id="POS-ETH",
+            instrument_id=str(_ETH_IID),
+            symbol="ETH",
+            side="SHORT",
+            qty=2.0,
+            signed_qty=-2.0,
+            avg_px_open=50.0,
+            mark_px=50.0,
+            realized_pnl=-0.10,
+            commission=0.10,
+            ts_opened=t0,
+            ts_updated=t0,
+        )
+
+        bridge = _BridgeTestHarness().configure_for_test(
+            strategy_name="bar_only",
+            compiled_strategy=compiled_stub,
+            symbol_by_inst_id={_BTC_IID: "BTC", _ETH_IID: "ETH"},
+            traded_symbols=("BTC", "ETH"),
+            timeframe="1h",
+            event_logger=_JsonlEventLogger(tmp_path / "mtm_events.jsonl"),
+            clock_ts_ns=t0,
+            ledger=ledger,
+            subscription_plan=LiveSubscriptionPlan(funding_rates=True, mark_prices=True),
+            equity_snapshot_interval_secs=60.0,
+        )
+
+        # First completed bar flushes fresh bar closes immediately without waiting for next bar
+        equity_box[0] = 9_985.80
+        bridge.on_bar(_bar_ev(btc_bt, t0 + HOUR_NS, 110.0))
+        bridge.on_bar(_bar_ev(eth_bt, t0 + HOUR_NS, 52.0))
+
+        with LiveLedgerReader(db_path) as rdr:
+            rep_bar = rdr.query_report()
+        by_sym = {p.symbol: (p.mark_px, p.unrealized_pnl) for p in rep_bar.positions}
+        assert by_sym["BTC"] == pytest.approx((110.0, -10.0))
+        assert by_sym["ETH"] == pytest.approx((52.0, -4.0))
+        assert rep_bar.summary.equity == pytest.approx(9_985.80)
+        assert len(rep_bar.equity_snapshots) == 1
+
+        # Intrabar mark_price updates positions immediately (1s throttle), evaluates RiskLimits,
+        # and records a new equity snapshot once snapshot_interval_secs (60s) has elapsed.
+        equity_box[0] = 9_970.00
+        bridge._last_mark_sync_mono = 0.0
+        bridge.on_mark_price(_px_ev(_BTC_IID, "120.00", t0 + HOUR_NS + 30 * _NS_PER_SEC))
+        assert risk_calls[-1] == (pytest.approx(9_970.00), t0 + HOUR_NS + 30 * _NS_PER_SEC)
+        with LiveLedgerReader(db_path) as rdr:
+            rep_mid = rdr.query_report()
+        assert {p.symbol: p.mark_px for p in rep_mid.positions}["BTC"] == pytest.approx(120.0)
+        # Snapshot still throttled at +30s (< 60s)
+        assert len(rep_mid.equity_snapshots) == 1
+
+        equity_box[0] = 9_965.00
+        bridge._last_mark_sync_mono = 0.0
+        bridge.on_mark_price(_px_ev(_BTC_IID, "125.00", t0 + HOUR_NS + 65 * _NS_PER_SEC))
+        with LiveLedgerReader(db_path) as rdr:
+            rep_snap = rdr.query_report()
+        assert rep_snap.summary.equity == pytest.approx(9_965.00)
+        assert len(rep_snap.equity_snapshots) == 2
+
+        # Newer bar close beats an older cached mark_price in _effective_marks()
+        equity_box[0] = 9_990.00
+        bridge.on_bar(_bar_ev(btc_bt, t0 + 2 * HOUR_NS, 105.0))
+        bridge.on_bar(_bar_ev(eth_bt, t0 + 2 * HOUR_NS, 51.0))
+        with LiveLedgerReader(db_path) as rdr:
+            rep_bar2 = rdr.query_report()
+        assert {p.symbol: p.mark_px for p in rep_bar2.positions} == pytest.approx(
+            {"BTC": 105.0, "ETH": 51.0}
+        )
+        assert rep_bar2.summary.equity == pytest.approx(9_990.00)
+
+
+def test_spot_venues_disable_mark_prices_and_preserve_bar_stale_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spot venues never subscribe to mark_prices/funding or shrink stale_feed_timeout='auto'."""
+    assert venue_supports_live_mark_prices(nt.Hyperliquid(hip3=False)) is True
+    assert venue_supports_live_mark_prices(nt.Binance(market="usdm")) is True
+    assert venue_supports_live_mark_prices(nt.Binance(market="coinm")) is True
+    assert venue_supports_live_mark_prices(nt.Binance(market="spot")) is False
+    assert venue_supports_live_mark_prices(resolve_live_venue("okx")) is True
+    for spot_ex in ("coinbase", "COINBASE", "Interactive-Brokers", "polymarket", "kalshi"):
+        venue = NautilusVenue(
+            spot_ex,
+            data_factory=SimpleNamespace(),
+            exec_factory=SimpleNamespace(),
+        )
+        assert venue_supports_live_mark_prices(venue) is False
+        assert "mark_px" not in venue.capabilities().provides_streams
+
+    # End-to-end nt.paper() on Binance(market="spot") with default settle_funding=True
+    actors, _ = _patch_live_node(monkeypatch)
+    spot_strat = nt.Strategy("spot_bar").weights(close * 0.0)
+    nt.paper(
+        spot_strat,
+        timeframe="1h",
+        venue=nt.Binance(market="spot"),
+        symbol="BTCUSDT",
+        hydrate_warmup=False,
+        state_dir=tmp_path / "spot_state",
+        stale_feed_timeout="auto",
+    )
+    assert len(actors) == 1
+    bridge = actors[0]
+    assert bridge._sub_plan.mark_prices is False
+    assert bridge._sub_plan.funding_rates is False
+    assert bridge._funding_ledger is None
+    # 1h bar-only feed keeps 2.5 * 3600s = 9000s auto stale timeout (not 180s continuous timeout)
+    assert bridge._liveness.timeout_secs == pytest.approx(9_000.0)
+
+
+def test_bridge_monotonic_timestamps_across_midnight_and_out_of_order_guards(
+    tmp_path: Path,
+) -> None:
+    """Intrabar midnight marks never rewind RiskGuard/snapshots; late events never clobber marks."""
+    day_ns = 24 * HOUR_NS
+    day_d_bar = T0_NS + 23 * HOUR_NS  # 23:00 UTC on Day D
+    day_d1_mark1 = T0_NS + day_ns + 5 * MIN_NS  # 00:05 UTC on Day D+1
+    day_d1_mark2 = T0_NS + day_ns + 10 * MIN_NS  # 00:10 UTC on Day D+1
+    day_d1_bar = T0_NS + day_ns + HOUR_NS  # 01:00 UTC on Day D+1
+    db_path = tmp_path / "monotonic.db"
+    equity_box = [10_000.0]
+    btc_bt = BarType.from_str(f"{_BTC_IID}-1-HOUR-LAST-EXTERNAL")
+    htf_bt = BarType.from_str(f"{_BTC_IID}-4-HOUR-LAST-EXTERNAL")
+
+    rg = RiskGuard(RiskLimits(max_daily_loss_pct=0.05))
+    trips: list[Any] = []
+
+    def _eval_risk(eq: float, ts: int) -> Any:
+        res = rg.evaluate_equity(eq, ts)
+        if res is not None:
+            trips.append(res)
+        return res
+
+    compiled_stub = SimpleNamespace(
+        portfolio=None,
+        cache=None,
+        _risk_guard=rg,
+        _valuation=SimpleNamespace(
+            allocated_capital=None,
+            compute_portfolio_equity=lambda **_kw: equity_box[0],
+        ),
+        naughty_evaluate_risk_equity=_eval_risk,
+    )
+
+    with LiveLedger(db_path) as ledger:
+        ledger.record_session_start(
+            run_name="mono-mtm",
+            mode="paper",
+            strategy_name="mono_strat",
+            trader_id="NAUGHTY-MONO",
+            timeframe="1h",
+            environment="mainnet",
+            symbols=("BTC",),
+            initial_capital=10_000.0,
+            started_at_ns=day_d_bar,
+        )
+        ledger.upsert_position(
+            position_id="POS-BTC",
+            instrument_id=str(_BTC_IID),
+            symbol="BTC",
+            side="SHORT",
+            qty=1.0,
+            signed_qty=-1.0,
+            avg_px_open=100.0,
+            mark_px=100.0,
+            realized_pnl=0.0,
+            commission=0.0,
+            ts_opened=day_d_bar,
+            ts_updated=day_d_bar,
+        )
+
+        bridge = _BridgeTestHarness().configure_for_test(
+            strategy_name="mono_strat",
+            compiled_strategy=compiled_stub,
+            symbol_by_inst_id={_BTC_IID: "BTC"},
+            traded_symbols=("BTC",),
+            timeframe="1h",
+            event_logger=_JsonlEventLogger(tmp_path / "mono_events.jsonl"),
+            clock_ts_ns=day_d_bar,
+            ledger=ledger,
+            subscription_plan=LiveSubscriptionPlan(funding_rates=True, mark_prices=True),
+            equity_snapshot_interval_secs=0.0,
+        )
+        bridge._bar_type_to_tf[htf_bt] = "4h"
+
+        # Complete Day D 23:00 bar -> records Day D snapshot (10,000)
+        bridge.on_bar(_bar_ev(btc_bt, day_d_bar, 100.0))
+        assert rg.daily_anchor_day == day_d_bar // day_ns
+
+        # Intrabar mark crosses UTC midnight into Day D+1 -> sets Day D+1 anchor (10,000)
+        bridge._last_mark_sync_mono = 0.0
+        bridge.on_mark_price(_px_ev(_BTC_IID, "100.00", day_d1_mark1))
+        assert rg.daily_anchor_day == day_d1_mark1 // day_ns
+        assert rg.daily_anchor_equity == pytest.approx(10_000.0)
+
+        # Intrabar loss on Day D+1 (9,700 = -3%)
+        equity_box[0] = 9_700.0
+        bridge._last_mark_sync_mono = 0.0
+        bridge.on_mark_price(_px_ev(_BTC_IID, "103.00", day_d1_mark2))
+
+        # Out-of-order older mark tick must NOT overwrite newer mark price (103.00)
+        bridge._last_mark_sync_mono = 0.0
+        bridge.on_mark_price(_px_ev(_BTC_IID, "90.00", day_d1_mark1))
+        with LiveLedgerReader(db_path) as rdr:
+            assert rdr.query_report().positions[0].mark_px == pytest.approx(103.0)
+
+        # Next bar on Day D+1 arrives: previous-bar bar_flush must NOT rewind RiskGuard
+        # or overwrite the historical Day D 23:00 snapshot!
+        equity_box[0] = 9_400.0  # -6% vs Day D+1 anchor (10,000) -> MUST trip max_daily_loss_pct
+        bridge.on_bar(_bar_ev(btc_bt, day_d1_bar, 106.0))
+        assert rg.daily_anchor_day == day_d1_mark1 // day_ns
+        assert rg.daily_anchor_equity == pytest.approx(10_000.0)
+        assert len(trips) == 1
+        assert trips[0].reason == "max_daily_loss_pct"
+
+        # Late/older base bar and older HTF bar must NOT clobber newer price (106.0) or flush stale
+        bridge.on_bar(_bar_ev(btc_bt, day_d_bar, 88.0))
+        bridge.on_bar(_bar_ev(htf_bt, day_d_bar, 85.0))
+        assert bridge.last_prices["BTC"] == pytest.approx(106.0)
+        with LiveLedgerReader(db_path) as rdr:
+            assert rdr.query_report().positions[0].mark_px == pytest.approx(106.0)
+
+        # Intrabar mark after latest bar, followed by shutdown(): shutdown must use monotonic ts
+        # and NOT overwrite historical Day D 23:00 or Day D+1 01:00 snapshots.
+        equity_box[0] = 9_350.0
+        bridge._last_mark_sync_mono = 0.0
+        bridge.on_mark_price(_px_ev(_BTC_IID, "106.50", day_d1_bar + 5 * MIN_NS))
+        equity_box[0] = 9_300.0
+        bridge.shutdown()
+
+    with LiveLedgerReader(db_path) as rdr:
+        snaps = rdr.query_report().equity_snapshots
+    by_ts = {s.ts_event: s.equity for s in snaps}
+    assert by_ts[day_d_bar] == pytest.approx(10_000.0)
+    assert by_ts[day_d1_bar] == pytest.approx(9_400.0)
+    assert snaps[-1].ts_event == day_d1_bar + 5 * MIN_NS
+    assert snaps[-1].equity == pytest.approx(9_300.0)
 
 
 @pytest.mark.usefixtures("_collect_pyo3_before_threads")

@@ -17,6 +17,7 @@ lazy from pathlib import Path
 from naughty.live.service import RunStatus
 lazy from naughty.live.ledger import (
     LEDGER_FILENAME,
+    FillRecord,
     LedgerReport,
     LiveLedgerReader,
     PositionRecord,
@@ -31,7 +32,7 @@ lazy from naughty.live.service import (
 )
 lazy from naughty.live.state import EVENTS_FILENAME
 
-type ReportSection = Literal["all", "summary", "positions", "trades"]
+type ReportSection = Literal["all", "summary", "positions", "trades", "fills"]
 type CellAlign = Literal["left", "right"]
 
 _ANSI_RESET: Final[str] = "\033[0m"
@@ -407,6 +408,7 @@ def _format_positions_section(
         return f"{heading}\n{_paint('  (no open positions)', _ANSI_DIM, color=color)}"
     rows = [
         (
+            _fmt_utc_ts(pos.ts_opened),
             pos.symbol,
             _color_side(pos.side, color=color),
             _fmt_qty(pos.qty),
@@ -423,13 +425,81 @@ def _format_positions_section(
         for pos in positions
     ]
     table = render_table(
-        ("Symbol", "Side", "Qty", "Entry Px", "Mark Px", "Notional", "uPnL", "uPnL %"),
+        (
+            "Opened (UTC)",
+            "Symbol",
+            "Side",
+            "Qty",
+            "Entry Px",
+            "Mark Px",
+            "Notional",
+            "uPnL",
+            "uPnL %",
+        ),
         rows,
-        alignments=("left", "left", "right", "right", "right", "right", "right", "right"),
+        alignments=(
+            "left",
+            "left",
+            "left",
+            "right",
+            "right",
+            "right",
+            "right",
+            "right",
+            "right",
+        ),
         unicode=unicode,
         color=color,
     )
     return f"{heading}\n{table}"
+
+
+def _recent_fills(fills: Sequence[FillRecord], limit: int) -> Sequence[FillRecord]:
+    return fills[-limit:][::-1] if limit > 0 else fills[::-1]
+
+
+def _format_fills_section(
+    fills: Sequence[FillRecord],
+    *,
+    limit: int,
+    unicode: bool,
+    color: bool,
+) -> str:
+    total = len(fills)
+    shown = _recent_fills(fills, limit)
+    heading = _paint(f"Recent Fills ({total})", _ANSI_BOLD, color=color)
+    if not shown:
+        return f"{heading}\n{_paint('  (no fills)', _ANSI_DIM, color=color)}"
+    rows = [
+        (
+            _fmt_utc_ts(fill.ts_event),
+            fill.symbol,
+            _color_side(fill.side, color=color),
+            fill.order_type.upper(),
+            _fmt_qty(fill.qty),
+            _fmt_price(fill.price),
+            _fmt_usd(fill.notional),
+            _fmt_usd(fill.commission),
+            fill.order_context or "-",
+        )
+        for fill in shown
+    ]
+    table = render_table(
+        ("Time (UTC)", "Symbol", "Side", "Type", "Qty", "Price", "Notional", "Fee", "Context"),
+        rows,
+        alignments=("left", "left", "left", "left", "right", "right", "right", "right", "left"),
+        unicode=unicode,
+        color=color,
+    )
+    out = f"{heading}\n{table}"
+    if limit > 0 and total > limit:
+        note = _paint(
+            f"Showing {len(shown)} of {total} fills (use --limit 0 to show all).",
+            _ANSI_DIM,
+            color=color,
+        )
+        out = f"{out}\n{note}"
+    return out
 
 
 def _format_trades_section(
@@ -502,6 +572,12 @@ def format_run_report(
                 data.ledger.trades, limit=limit, unicode=eff_unicode, color=eff_color
             )
         )
+    if section == "fills" or (section == "all" and data.ledger.fills):
+        blocks.append(
+            _format_fills_section(
+                data.ledger.fills, limit=limit, unicode=eff_unicode, color=eff_color
+            )
+        )
     if data.exported_csv:
         out_dir = next(iter(data.exported_csv.values())).parent
         csv_names = ", ".join(sorted(p.name for p in data.exported_csv.values()))
@@ -524,7 +600,6 @@ def report_to_json_payload(
     """Serialize ``RunReportData`` into a JSON-ready dictionary."""
     insp = data.inspection
     src = data.ledger.meta or insp.manifest
-    shown_trades = data.ledger.trades[:limit] if limit > 0 else data.ledger.trades
     payload: dict[str, Any] = {
         "run": {
             "name": insp.name,
@@ -546,8 +621,13 @@ def report_to_json_payload(
     if section in ("all", "positions"):
         payload["positions"] = [asdict(p) for p in data.ledger.positions]
     if section in ("all", "trades"):
+        shown_trades = data.ledger.trades[:limit] if limit > 0 else data.ledger.trades
         payload["trades"] = [asdict(t) for t in shown_trades]
         payload["total_trades"] = len(data.ledger.trades)
+    if section in ("all", "fills"):
+        shown_fills = _recent_fills(data.ledger.fills, limit)
+        payload["fills"] = [asdict(f) for f in shown_fills]
+        payload["total_fills"] = len(data.ledger.fills)
     if data.exported_csv is not None:
         payload["exported_csv"] = {k: str(v) for k, v in data.exported_csv.items()}
     return payload
