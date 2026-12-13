@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, NamedTuple
 lazy import contextlib
 lazy from collections import deque
@@ -302,23 +303,39 @@ def _step_single_bar(
     return ohlcv_tf
 
 
-def _prepare_checkpoint_restore(
-    tape: CompiledTape,
-    loaded_from_state: bool,
-) -> Callable[[], None] | None:
-    if not loaded_from_state:
-        return None
-    saved_state = tape.dump_stateful_slots()
-    saved_bar_state = tape.snapshot_bar_state()
-    tape.reset_bar_state()
-    for us_ex in tape.universe_select_execs.values():
-        us_ex.reset(tape.fbuf, tape.bbuf)
+class _ReplayPhase(StrEnum):
+    FRESH = "fresh"
+    REPLAYING = "replaying"
+    RESTORED = "restored"
 
-    def _restore() -> None:
-        tape.load_stateful_slots(saved_state)
-        tape.restore_bar_state(saved_bar_state)
 
-    return _restore
+class _WarmupReplay:
+    """Replay history through the checkpoint, then restore once before newer bars."""
+
+    __slots__ = ("_bar_state", "_last_flushed_ts", "_phase", "_slots", "_tape")
+
+    def __init__(self, tape: CompiledTape, loaded_from_state: bool, last_flushed_ts: int) -> None:
+        self._last_flushed_ts = last_flushed_ts
+        if not loaded_from_state:
+            self._phase = _ReplayPhase.FRESH
+            return
+        self._tape = tape
+        self._slots = tape.dump_stateful_slots()
+        self._bar_state = tape.snapshot_bar_state()
+        self._phase = _ReplayPhase.REPLAYING
+        tape.reset_bar_state()
+        for us_ex in tape.universe_select_execs.values():
+            us_ex.reset(tape.fbuf, tape.bbuf)
+
+    def advance(self, ts_event: int) -> None:
+        if self._phase is _ReplayPhase.REPLAYING and ts_event > self._last_flushed_ts:
+            self.finish()
+
+    def finish(self) -> None:
+        if self._phase is _ReplayPhase.REPLAYING:
+            self._tape.load_stateful_slots(self._slots)
+            self._tape.restore_bar_state(self._bar_state)
+            self._phase = _ReplayPhase.RESTORED
 
 
 def hydrate_frames(
@@ -402,7 +419,6 @@ def hydrate_frames(
         return 0
 
     events.sort()
-    restore_checkpoint = _prepare_checkpoint_restore(tape, loaded_from_state)
 
     max_ts_by_tf_sym: dict[tuple[int, int], int] = {}
     latest_finite_aux_by_sym: dict[int, dict[int, float]] = {}
@@ -450,44 +466,45 @@ def hydrate_frames(
         ):
             notify_model_cb(ts_ev)
 
-    if not cross_sectional:
-        for ev in events:
-            if restore_checkpoint is not None and ev.ts_event > loaded_last_flushed_ts:
-                restore_checkpoint()
-                restore_checkpoint = None
-            tape.ohlcv[ev.tf_idx][ev.sym_idx, :] = math.nan
-            _write_fresh_row(ev, clear_missing=True)
-            active_tf = tape.step_active[ev.tf_idx]
-            active_tf.fill(False)
-            active_tf[ev.sym_idx] = True
-            _step_and_notify(ev.tf_idx, ev.ts_event)
-    else:
-        n_events = len(events)
-        pos = 0
-        while pos < n_events:
-            first = events[pos]
-            ts_ev, tf_idx = first.ts_event, first.tf_idx
-            if restore_checkpoint is not None and ts_ev > loaded_last_flushed_ts:
-                restore_checkpoint()
-                restore_checkpoint = None
-            present_by_sym: dict[int, _HydrationEvent] = {}
-            while pos < n_events and events[pos].ts_event == ts_ev and events[pos].tf_idx == tf_idx:
-                ev = events[pos]
-                present_by_sym[ev.sym_idx] = ev
-                pos += 1
+    replay = _WarmupReplay(tape, loaded_from_state, loaded_last_flushed_ts)
+    try:
+        if not cross_sectional:
+            for ev in events:
+                replay.advance(ev.ts_event)
+                tape.ohlcv[ev.tf_idx][ev.sym_idx, :] = math.nan
+                _write_fresh_row(ev, clear_missing=True)
+                active_tf = tape.step_active[ev.tf_idx]
+                active_tf.fill(False)
+                active_tf[ev.sym_idx] = True
+                _step_and_notify(ev.tf_idx, ev.ts_event)
+        else:
+            n_events = len(events)
+            pos = 0
+            while pos < n_events:
+                first = events[pos]
+                ts_ev, tf_idx = first.ts_event, first.tf_idx
+                replay.advance(ts_ev)
+                present_by_sym: dict[int, _HydrationEvent] = {}
+                while (
+                    pos < n_events
+                    and events[pos].ts_event == ts_ev
+                    and events[pos].tf_idx == tf_idx
+                ):
+                    ev = events[pos]
+                    present_by_sym[ev.sym_idx] = ev
+                    pos += 1
 
-            apply_bar_freshness_step(
-                tape=tape,
-                tf_idx=tf_idx,
-                missing_bar=missing_bar,
-                ffill_limit=ffill_limit,
-                has_bar_fn=present_by_sym.__contains__,
-                on_fresh=lambda sym_i, p=present_by_sym: _write_fresh_row(p[sym_i]),
-            )
-            _step_and_notify(tf_idx, ts_ev)
-
-    if restore_checkpoint is not None:
-        restore_checkpoint()
+                apply_bar_freshness_step(
+                    tape=tape,
+                    tf_idx=tf_idx,
+                    missing_bar=missing_bar,
+                    ffill_limit=ffill_limit,
+                    has_bar_fn=present_by_sym.__contains__,
+                    on_fresh=lambda sym_i, p=present_by_sym: _write_fresh_row(p[sym_i]),
+                )
+                _step_and_notify(tf_idx, ts_ev)
+    finally:
+        replay.finish()
 
     for sym_i, aux_vals in latest_finite_aux_by_sym.items():
         if aux_vals:
@@ -605,7 +622,6 @@ def ingest_historical_warmup_bars(
 ) -> None:
     if not bars:
         return
-    restore_checkpoint = _prepare_checkpoint_restore(tape, loaded_from_state)
 
     resolved: list[tuple[int, int, int, Bar]] = []
     for bar in bars:
@@ -645,34 +661,36 @@ def ingest_historical_warmup_bars(
             pending_model_aux.clear()
             pending_model_ts = None
 
-    for bar_ts, tf_idx, sym_idx, bar in resolved:
-        last_ts = last_ref_bar_ts.get((tf_idx, sym_idx))
-        if last_ts is not None and bar_ts <= last_ts:
-            continue
-        if pending_model_ts is not None and bar_ts != pending_model_ts:
-            _flush_pending_model()
-        if restore_checkpoint is not None and bar_ts > loaded_last_flushed_ts:
-            restore_checkpoint()
-            restore_checkpoint = None
-        ohlcv_tf = _step_single_bar(
-            tape=tape,
-            tf_idx=tf_idx,
-            sym_idx=sym_idx,
-            ohlcv_vals=_bar_ohlcv_tuple(bar),
-            ts_int=bar_ts,
-            update_ts=True,
-            aux_series=aux_series,
-            live_aux_by_tf_sym=live_aux_by_tf_sym,
-            last_ref_bar_ts=last_ref_bar_ts,
-        )
-        if portfolio_model is not None and tf_idx == tape.base_tf_idx:
-            pending_model_ts = bar_ts
-            sym = tape.all_symbols[sym_idx]
-            pending_model_bars[sym] = _bar_snapshot_from_row(ohlcv_tf, sym_idx, is_ffilled=False)
-            pending_model_aux[sym] = _extract_sym_aux_frozen(
-                tape.aux_name_to_col, ohlcv_tf, sym_idx
+    replay = _WarmupReplay(tape, loaded_from_state, loaded_last_flushed_ts)
+    try:
+        for bar_ts, tf_idx, sym_idx, bar in resolved:
+            last_ts = last_ref_bar_ts.get((tf_idx, sym_idx))
+            if last_ts is not None and bar_ts <= last_ts:
+                continue
+            if pending_model_ts is not None and bar_ts != pending_model_ts:
+                _flush_pending_model()
+            replay.advance(bar_ts)
+            ohlcv_tf = _step_single_bar(
+                tape=tape,
+                tf_idx=tf_idx,
+                sym_idx=sym_idx,
+                ohlcv_vals=_bar_ohlcv_tuple(bar),
+                ts_int=bar_ts,
+                update_ts=True,
+                aux_series=aux_series,
+                live_aux_by_tf_sym=live_aux_by_tf_sym,
+                last_ref_bar_ts=last_ref_bar_ts,
             )
-    _flush_pending_model()
-    if restore_checkpoint is not None:
-        restore_checkpoint()
+            if portfolio_model is not None and tf_idx == tape.base_tf_idx:
+                pending_model_ts = bar_ts
+                sym = tape.all_symbols[sym_idx]
+                pending_model_bars[sym] = _bar_snapshot_from_row(
+                    ohlcv_tf, sym_idx, is_ffilled=False
+                )
+                pending_model_aux[sym] = _extract_sym_aux_frozen(
+                    tape.aux_name_to_col, ohlcv_tf, sym_idx
+                )
+        _flush_pending_model()
+    finally:
+        replay.finish()
     sync_timeframe_bridges(tape)

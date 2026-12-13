@@ -3,6 +3,7 @@
 import logging
 import os
 import sys
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Self, TextIO
 lazy import base64
@@ -372,6 +373,11 @@ def load_strategy_state(
     return strategy_state, ledger
 
 
+class _LogState(StrEnum):
+    UNOPENED = "unopened"
+    CLOSED = "closed"
+
+
 class _JsonlEventLogger:
     """Thread-safe structured JSONL logger with size-based atomic rotation.
 
@@ -403,16 +409,16 @@ class _JsonlEventLogger:
         self._max_bytes: int | None = eff_max
         self._backup_count: int = int(backup_count)
         self._lock = threading.Lock()
-        self._fh: TextIO | None = None
+        # The open handle itself is the writable state.
+        self._state: _LogState | TextIO = _LogState.UNOPENED
         self._bytes_written: int = 0
-        self._closed: bool = False
         self.rotations: int = 0
         if self._path is not None:
             self._path.parent.mkdir(parents=True, exist_ok=True)
 
     @property
     def closed(self) -> bool:
-        return self._closed
+        return self._state is _LogState.CLOSED
 
     @property
     def max_bytes(self) -> int | None:
@@ -423,24 +429,24 @@ class _JsonlEventLogger:
         return self._backup_count
 
     def _open_handle_locked(self) -> TextIO:
-        assert self._path is not None
-        fh = self._fh
-        if fh is None or fh.closed:
-            try:
-                self._bytes_written = self._path.stat().st_size
-            except FileNotFoundError:
-                self._bytes_written = 0
-            fh = self._path.open("a", encoding="utf-8")
-            self._fh = fh
-        return fh
+        state = self._state
+        if state is _LogState.CLOSED or self._path is None:
+            raise RuntimeError("Cannot open a closed or disabled event log.")
+        if not isinstance(state, _LogState) and not state.closed:
+            return state
+        try:
+            self._bytes_written = self._path.stat().st_size
+        except FileNotFoundError:
+            self._bytes_written = 0
+        self._state = self._path.open("a", encoding="utf-8")
+        return self._state
 
-    def _rotate_locked(self) -> None:
+    def _rotate_locked(self, fh: TextIO) -> None:
+        if fh is not self._state:
+            raise RuntimeError("Cannot rotate an inactive event log handle.")
         assert self._path is not None
-        fh = self._fh
-        self._fh = None
-        if fh is not None and not fh.closed:
-            fh.flush()
-            fh.close()
+        self._state = _LogState.UNOPENED
+        fh.close()
         parent = self._path.parent
         base_name = self._path.name
         prefix = f"{base_name}."
@@ -489,7 +495,7 @@ class _JsonlEventLogger:
         line = json.dumps(record, sort_keys=True, default=str) + "\n"
         line_bytes = len(line.encode("utf-8"))
         with self._lock:
-            if self._closed:
+            if self.closed:
                 logger.debug("Dropping event %r after JsonlEventLogger.close().", event)
                 return
             fh = self._open_handle_locked()
@@ -498,7 +504,7 @@ class _JsonlEventLogger:
                 and self._bytes_written > 0
                 and (self._bytes_written + line_bytes) > self._max_bytes
             ):
-                self._rotate_locked()
+                self._rotate_locked(fh)
                 fh = self._open_handle_locked()
             fh.write(line)
             fh.flush()
@@ -506,10 +512,9 @@ class _JsonlEventLogger:
 
     def close(self) -> None:
         with self._lock:
-            self._closed = True
-            fh = self._fh
-            self._fh = None
-        if fh is not None and not fh.closed:
+            fh = self._state
+            self._state = _LogState.CLOSED
+        if not isinstance(fh, _LogState):
             fh.close()
 
     def __enter__(self) -> Self:
@@ -519,8 +524,8 @@ class _JsonlEventLogger:
         self.close()
 
     def __del__(self) -> None:
-        fh = getattr(self, "_fh", None)
-        if fh is not None and not fh.closed:
+        fh = getattr(self, "_state", _LogState.CLOSED)
+        if not isinstance(fh, _LogState):
             with contextlib.suppress(Exception):
                 fh.close()
 

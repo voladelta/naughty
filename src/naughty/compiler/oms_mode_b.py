@@ -1,12 +1,13 @@
 """Mode B portfolio emergency-stop & two-phase sell-before-buy rebalancer executor."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from math import inf as _INF
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any, Protocol, assert_never
-lazy from collections.abc import Callable, Mapping
+lazy from collections.abc import Callable, Generator, Mapping
 lazy from decimal import Decimal
 
 lazy import numpy as np
@@ -35,7 +36,12 @@ lazy from naughty.compiler.invariants import (
     check_order_invariants,
 )
 lazy from naughty.compiler.precompute import PrecomputedTapeState
-lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM, StopCooldownState
+lazy from naughty.compiler.rebalancer import (
+    RebalancePhase,
+    RebalancerFSM,
+    RebalanceStage,
+    StopCooldownState,
+)
 lazy from naughty.compiler.tape import CompiledTape
 lazy from naughty.compiler.valuation import _PortfolioValuation
 lazy from naughty.portfolio import PortfolioContext, PortfolioModel
@@ -527,9 +533,24 @@ class _ModeBExecutor:
             task.alert_name = None
         return task
 
-    def _phase_pending_set(self, phase: RebalancePhase) -> set[ClientOrderId]:
+    @contextmanager
+    def _dispatch_batch(self, phase: RebalancePhase) -> Generator[None]:
+        """Only the outermost submission can settle the phase or abort a failed batch."""
         ctx = self._rebalancer.ctx
-        return ctx.pending_p1_ids if phase is RebalancePhase.PHASE1_REDUCING else ctx.pending_p2_ids
+        if phase is RebalancePhase.IDLE or ctx.phase is not phase:
+            raise RuntimeError(f"Cannot dispatch {phase} orders while in {ctx.phase}.")
+        if ctx.stage is RebalanceStage.DISPATCHING:
+            # A synchronous rejection may immediately submit a replacement.
+            yield
+            return
+        ctx.dispatching_batch = True
+        try:
+            yield
+        except Exception:
+            self._abort_active_rebalance()
+            raise
+        finally:
+            ctx.dispatching_batch = False
 
     def _effective_rebalance_timeout_ns(self) -> int:
         if self._rebalance_timeout_ns <= 0:
@@ -563,15 +584,19 @@ class _ModeBExecutor:
         is_live: bool,
     ) -> bool:
         """Advance or close the active rebalance phase once its pending set drains."""
-        if self._phase_pending_set(phase):
-            return False
-        if phase is RebalancePhase.PHASE1_REDUCING and precomp is not None:
+        ctx = self._rebalancer.ctx
+        if ctx.phase is not phase:
+            return True
+        stage = ctx.stage
+        if stage is RebalanceStage.READY_FOR_INCREASES and precomp is not None:
             self.cancel_rebalance_timeout_timer()
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
-        elif phase is RebalancePhase.PHASE2_INCREASING:
-            self._rebalancer.ctx.phase = RebalancePhase.IDLE
+        elif stage is RebalanceStage.DRAINED:
+            self._rebalancer.finish_phase2()
             if precomp is not None:
                 self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+        else:
+            return False
         return True
 
     def _plan_leg_order(
@@ -644,7 +669,7 @@ class _ModeBExecutor:
         ):
             task.state = ExecTaskState.COMPLETED
             if discard_old_pending:
-                self._phase_pending_set(task.phase).discard(old_cid)
+                ctx.pending_for(task.phase).discard(old_cid)
             self._settle_phase_if_empty(
                 task.phase, precomp=self._last_precomp, is_live=task.is_live
             )
@@ -665,7 +690,7 @@ class _ModeBExecutor:
             symbol=self._tradable_symbols[task.leg_idx],
         )
         new_cid = new_ord.client_order_id
-        pending_ids = self._phase_pending_set(task.phase)
+        pending_ids = ctx.pending_for(task.phase)
         pending_ids.add(new_cid)
         if discard_old_pending:
             pending_ids.discard(old_cid)
@@ -673,14 +698,11 @@ class _ModeBExecutor:
             task.kind is OrderKind.LIMIT_CHASE or bool(task.remaining_slices)
         ):
             self._exec_tasks[new_cid] = task
-        ctx.dispatching_batch = True
-        try:
+        with self._dispatch_batch(task.phase):
             if cancel_old:
                 _safe_cancel_order(self._host, old_cid)
             ctx.legs[task.leg_idx].rebalance_px = px
             self._host.submit_order(new_ord)
-        finally:
-            ctx.dispatching_batch = False
         if not self._settle_phase_if_empty(
             task.phase, precomp=self._last_precomp, is_live=task.is_live
         ):
@@ -929,13 +951,11 @@ class _ModeBExecutor:
                 }
                 for cid in stale_p1
             ]
-            ctx.pending_p1_ids.clear()
-            ctx.dispatching_batch = True
-            try:
+            with self._dispatch_batch(RebalancePhase.PHASE1_REDUCING):
+                ctx.pending_p1_ids.clear()
                 for cid in stale_p1:
+                    self._clear_exec_task(cid)
                     _safe_cancel_order(self._host, cid)
-            finally:
-                ctx.dispatching_batch = False
             self._diagnostics["rebalance_timeouts"] += 1
             on_timeout = (
                 self._spec.weights_spec.on_timeout
@@ -954,9 +974,7 @@ class _ModeBExecutor:
             )
             if on_timeout == "abort_increases":
                 self.cancel_all_exec_tasks()
-                ctx.pending_p2_targets.clear()
-                ctx.pending_p2_ids.clear()
-                ctx.phase = RebalancePhase.IDLE
+                self._rebalancer.reset_to_idle()
                 self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
                 return
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
@@ -1049,39 +1067,40 @@ class _ModeBExecutor:
         ctx = self._rebalancer.ctx
         policy = self._order_policy()
         is_market = policy.kind is OrderKind.MARKET
-        ctx.dispatching_batch = True
-        for leg_i, px, ord_obj in orders:
-            check_mode_b_phase_order(
-                ord_obj,
-                phase=phase,
-                leg_ctx=ctx.legs[leg_i],
-                symbol=self._tradable_symbols[leg_i],
-            )
-            self._cancel_resting_stop(leg_i)
-            ctx.legs[leg_i].rebalance_px = px
-            cid = ord_obj.client_order_id
-            if not is_market:
-                task = _ActiveExecTask.from_policy(
-                    policy,
+        with self._dispatch_batch(phase):
+            for leg_i, px, ord_obj in orders:
+                check_mode_b_phase_order(
+                    ord_obj,
                     phase=phase,
-                    leg_idx=leg_i,
-                    side=ord_obj.side,
-                    mark_px=px,
-                    is_live=is_live,
-                    twap_tail=twap_tails.get(cid) if twap_tails is not None else None,
+                    leg_ctx=ctx.legs[leg_i],
+                    symbol=self._tradable_symbols[leg_i],
                 )
-                if task is not None:
-                    self._exec_tasks[cid] = task
-            self._host.naughty_track_order_tca(
-                cid,
-                decision_px=px,
-                reduce_only=bool(getattr(ord_obj, "is_reduce_only", False)),
-                order_context=(
-                    "rebalance_p1" if phase is RebalancePhase.PHASE1_REDUCING else "rebalance_p2"
-                ),
-            )
-            self._host.submit_order(ord_obj)
-        ctx.dispatching_batch = False
+                self._cancel_resting_stop(leg_i)
+                ctx.legs[leg_i].rebalance_px = px
+                cid = ord_obj.client_order_id
+                if not is_market:
+                    task = _ActiveExecTask.from_policy(
+                        policy,
+                        phase=phase,
+                        leg_idx=leg_i,
+                        side=ord_obj.side,
+                        mark_px=px,
+                        is_live=is_live,
+                        twap_tail=twap_tails.get(cid) if twap_tails is not None else None,
+                    )
+                    if task is not None:
+                        self._exec_tasks[cid] = task
+                self._host.naughty_track_order_tca(
+                    cid,
+                    decision_px=px,
+                    reduce_only=bool(getattr(ord_obj, "is_reduce_only", False)),
+                    order_context=(
+                        "rebalance_p1"
+                        if phase is RebalancePhase.PHASE1_REDUCING
+                        else "rebalance_p2"
+                    ),
+                )
+                self._host.submit_order(ord_obj)
 
         if self._exec_tasks:
             for _, _, ord_obj in orders:
@@ -1506,9 +1525,9 @@ class _ModeBExecutor:
                 is_live=is_live,
             )
 
-            if not self._rebalancer.ctx.pending_p1_ids:
-                self.execute_phase2_increases(precomp=precomp, is_live=is_live)
-            else:
+            if not self._settle_phase_if_empty(
+                RebalancePhase.PHASE1_REDUCING, precomp=precomp, is_live=is_live
+            ):
                 timeout_ns = self._effective_rebalance_timeout_ns()
                 if timeout_ns > 0:
                     alert_name = f"naughty_rebal_timeout_{ts_event}"
@@ -1528,9 +1547,7 @@ class _ModeBExecutor:
     def execute_phase2_increases(self, *, precomp: PrecomputedTapeState, is_live: bool) -> bool:
         """Size and submit Phase 2 increase orders against realized post-Phase-1 equity."""
         ctx = self._rebalancer.ctx
-        ctx.phase = RebalancePhase.PHASE2_INCREASING
-        targets = list(ctx.pending_p2_targets)
-        ctx.pending_p2_targets.clear()
+        targets = self._rebalancer.take_phase2_targets()
 
         if (
             not targets
@@ -1546,7 +1563,7 @@ class _ModeBExecutor:
             )
             <= 0.0
         ):
-            ctx.phase = RebalancePhase.IDLE
+            self._rebalancer.finish_phase2()
             self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
             check_mode_b_phase_invariant(ctx)
             return False
@@ -1625,7 +1642,7 @@ class _ModeBExecutor:
             p2_orders.append((leg_i, px, ord_p2))
 
         if not p2_orders:
-            ctx.phase = RebalancePhase.IDLE
+            self._rebalancer.finish_phase2()
             self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
             check_mode_b_phase_invariant(ctx)
             return False
@@ -1639,9 +1656,9 @@ class _ModeBExecutor:
             is_live=is_live,
         )
 
-        if not ctx.pending_p2_ids:
-            ctx.phase = RebalancePhase.IDLE
-            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+        self._settle_phase_if_empty(
+            RebalancePhase.PHASE2_INCREASING, precomp=precomp, is_live=is_live
+        )
         check_mode_b_rebalancer_invariant(ctx)
         return True
 

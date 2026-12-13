@@ -681,6 +681,13 @@ def _make_nautilus_scalar_indicator(expr: Any) -> Any:
     return _SINGLE_PERIOD_NAUTILUS[type(expr)](expr.period)
 
 
+class _FlatWindowPhase(StrEnum):
+    TRACKING = "tracking"
+    FLAT = "flat"
+    # EMA retains the influence of earlier prices even after a full constant window.
+    DISQUALIFIED = "disqualified"
+
+
 @dataclass(slots=True)
 class _FlatGuardedBollingerBands:
     """Wrap ``BollingerBands`` so flat windows emit exact zero-spread bands without ULP drift."""
@@ -689,17 +696,19 @@ class _FlatGuardedBollingerBands:
     _period: int
     _pure_const_only: bool = False
     _inner_update: Any = None
-    initialized: bool = False
+    _phase: _FlatWindowPhase = _FlatWindowPhase.TRACKING
     _prev_x: float = _NAN
     _flat_run: int = 0
-    _all_const: bool = True
-    _flat_active: bool = False
 
     def __post_init__(self) -> None:
         self._inner_update = self._inner.update_raw
 
+    @property
+    def initialized(self) -> bool:
+        return self._inner.initialized
+
     def extract_with_width(self) -> tuple[float, float, float, float]:
-        if self._flat_active:
+        if self._phase is _FlatWindowPhase.FLAT:
             x = self._prev_x
             return (x, x, x, _NAN if (x == 0.0 or not _isfinite(x)) else 0.0)
         inner = self._inner
@@ -708,29 +717,25 @@ class _FlatGuardedBollingerBands:
 
     def update_raw(self, value: float) -> None:
         self._inner_update(value)
+        if self._phase is _FlatWindowPhase.DISQUALIFIED:
+            return
         if value == self._prev_x:
-            run = self._flat_run + 1
-            self._flat_run = run
-            if run >= self._period and (self._all_const or not self._pure_const_only):
-                self._flat_active = True
+            self._flat_run += 1
+        elif self._pure_const_only and self._flat_run:
+            self._phase = _FlatWindowPhase.DISQUALIFIED
+            return
         else:
-            if self._flat_run > 0:
-                self._all_const = False
             self._prev_x = value
             self._flat_run = 1
-            self._flat_active = (self._period == 1) and (
-                self._all_const or not self._pure_const_only
-            )
-        if not self.initialized and self._inner.initialized:
-            self.initialized = True
+            self._phase = _FlatWindowPhase.TRACKING
+        if self._flat_run == self._period:
+            self._phase = _FlatWindowPhase.FLAT
 
     def reset(self) -> None:
         self._inner.reset()
-        self.initialized = False
+        self._phase = _FlatWindowPhase.TRACKING
         self._prev_x = _NAN
         self._flat_run = 0
-        self._all_const = True
-        self._flat_active = False
 
 
 def _make_multi_output_spec(

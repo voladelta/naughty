@@ -263,8 +263,6 @@ class _FleetWatcher:
         self._cfg = config
         self._runs_dir = (config.runs_dir or default_runs_root()).resolve()
         self._lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
         self._status_baselines: dict[str, RunStatus] = {}
         self._event_watermarks: dict[str, int] = {}
         self._cached_runs: list[dict[str, Any]] = []
@@ -372,25 +370,13 @@ class _FleetWatcher:
         with self._lock:
             return list(self._cached_runs)
 
-    def start(self) -> None:
-        self.seed()
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._loop, name="naughty-ops-watcher", daemon=True)
-        self._thread.start()
-
-    def _loop(self) -> None:
+    def run(self, stop_event: threading.Event) -> None:
         interval = max(0.1, float(self._cfg.poll_interval_secs))
-        while not self._stop_event.wait(timeout=interval):
+        while not stop_event.wait(timeout=interval):
             try:
                 self.poll_once()
             except Exception as exc:
                 logger.warning("ops watcher poll error: %s", exc)
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
-        self._thread = None
 
 
 class _ServerState(StrEnum):
@@ -408,6 +394,8 @@ class OpsServer:
         self._cfg = config
         self._runs_dir = (config.runs_dir or default_runs_root()).resolve()
         self._watcher = _FleetWatcher(config)
+        self._watcher_stop = threading.Event()
+        self._watcher_thread: threading.Thread | None = None
         self._started_mono: float = time.monotonic()
         self._state: _ServerState = _ServerState.STOPPED
         self._httpd: ThreadingHTTPServer | None = None
@@ -867,22 +855,43 @@ class OpsServer:
                 return self.server_address
             if self._state is _ServerState.STOPPING:
                 raise RuntimeError("OpsServer cannot start while stopping.")
+            if self._watcher_thread is not None and self._watcher_thread.is_alive():
+                raise RuntimeError("OpsServer cannot start while the previous watcher is stopping.")
             self._started_mono = time.monotonic()
-            self._watcher.start()
             httpd = _BoundedOpsHTTPServer(
                 (self._cfg.host, int(self._cfg.port)), self._build_handler_cls()
             )
             httpd.daemon_threads = True
+            try:
+                self._watcher.seed()
+                self._watcher_stop.clear()
+                self._watcher_thread = threading.Thread(
+                    target=self._watcher.run,
+                    args=(self._watcher_stop,),
+                    name="naughty-ops-watcher",
+                    daemon=True,
+                )
+                server_thread = threading.Thread(
+                    target=httpd.serve_forever,
+                    kwargs={"poll_interval": 0.2},
+                    name=f"naughty-ops-http-{httpd.server_address[1]}",
+                    daemon=True,
+                )
+                self._watcher_thread.start()
+                server_thread.start()
+            except BaseException:
+                httpd.server_close()
+                self._stop_watcher()
+                raise
             self._httpd = httpd
-            self._server_thread = threading.Thread(
-                target=httpd.serve_forever,
-                kwargs={"poll_interval": 0.2},
-                name=f"naughty-ops-http-{httpd.server_address[1]}",
-                daemon=True,
-            )
+            self._server_thread = server_thread
             self._state = _ServerState.RUNNING
-            self._server_thread.start()
             return (str(httpd.server_address[0]), int(httpd.server_address[1]))
+
+    def _stop_watcher(self) -> None:
+        self._watcher_stop.set()
+        if self._watcher_thread is not None and self._watcher_thread.is_alive():
+            self._watcher_thread.join(timeout=2.0)
 
     def serve_forever(self) -> None:
         """Start the watcher and block serving HTTP requests until interrupted."""
@@ -915,7 +924,7 @@ class OpsServer:
                     httpd.server_close()
             if thread is not None and thread.is_alive():
                 thread.join(timeout=2.0)
-            self._watcher.stop()
+            self._stop_watcher()
             if self._cfg.event_sink is not None:
                 with contextlib.suppress(Exception):
                     self._cfg.event_sink.close()

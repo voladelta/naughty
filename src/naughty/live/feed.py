@@ -11,6 +11,7 @@ ownership (``account`` is optional and usually routed in trade-gw).
 
 import logging
 import math
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final, Literal, Protocol, Self, get_args, runtime_checkable
 lazy import asyncio
@@ -145,6 +146,21 @@ class SignalFeedProtocol(Protocol):
     ) -> int: ...
 
 
+class _FeedPhase(StrEnum):
+    STOPPED = "stopped"
+    STARTING = "starting"
+    STOPPING = "stopping"
+
+
+@dataclass(frozen=True, slots=True)
+class _Serving:
+    """The running state publishes all bound resources together."""
+
+    loop: asyncio.AbstractEventLoop
+    stop: asyncio.Event
+    port: int
+
+
 class _DisconnectGuardState(StrEnum):
     """Explicit client-disconnect grace-timer FSM state of ``TradeGwSignalFeed``."""
 
@@ -167,7 +183,6 @@ class TradeGwSignalFeed:
         "_advertise_url",
         "_announce",
         "_auth_token",
-        "_bound_port",
         "_client_count",
         "_clients",
         "_disconnect_flatten_after_ms",
@@ -178,7 +193,6 @@ class TradeGwSignalFeed:
         "_latest",
         "_lifecycle_lock",
         "_lock",
-        "_loop",
         "_max_notional_usd",
         "_max_queue",
         "_on_disconnect_timeout",
@@ -187,7 +201,7 @@ class TradeGwSignalFeed:
         "_port",
         "_seq",
         "_source_epoch",
-        "_stop_async",
+        "_state",
         "_strategy",
         "_symbol_map",
         "_target_mode",
@@ -227,7 +241,6 @@ class TradeGwSignalFeed:
         self._strategy = _non_empty_str(strategy, "strategy")
         self._host = _non_empty_str(host, "host")
         self._port = _int_in_range(port, "port", 0, 65_535)
-        self._bound_port: int | None = None
         self._account = _opt_str(account, "account")
         self._auth_token = auth_token
         self._symbol_map = {
@@ -256,9 +269,10 @@ class TradeGwSignalFeed:
         self._seq = 0
         self._client_count = 0
 
+        # Public start/stop calls serialize on _lifecycle_lock. The worker only takes
+        # _lock, which callers release before waiting for bind or joining the thread.
+        self._state: _FeedPhase | _Serving = _FeedPhase.STOPPED
         self._thread: threading.Thread | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._stop_async: asyncio.Event | None = None
         self._clients: set[asyncio.Queue[tuple[int, str]]] = set()
         self._disconnect_state: _DisconnectGuardState = _DisconnectGuardState.IDLE
         self._disconnect_timer: asyncio.TimerHandle | None = None
@@ -300,12 +314,16 @@ class TradeGwSignalFeed:
 
     @property
     def is_running(self) -> bool:
-        thread = self._thread
-        return thread is not None and thread.is_alive() and self._bound_port is not None
+        return isinstance(self._state, _Serving)
+
+    @property
+    def _effective_port(self) -> int:
+        state = self._state
+        return state.port if isinstance(state, _Serving) else self._port
 
     @property
     def url(self) -> str:
-        return f"ws://{_format_ws_host(self._host)}:{self._bound_port or self._port}"
+        return f"ws://{_format_ws_host(self._host)}:{self._effective_port}"
 
     def latest(self) -> dict[str, dict[str, Any]]:
         """Return the latest target message per wire symbol (safe snapshot copy)."""
@@ -333,7 +351,7 @@ class TradeGwSignalFeed:
         bundle = {
             "version": 1,
             "name": f"naughty:{self._strategy}",
-            "source_id": f"sig_naughty_{slug}_{self._bound_port or self._port}",
+            "source_id": f"sig_naughty_{slug}_{self._effective_port}",
             "source_type": "ws_client",
             "config": {
                 "url": self._advertise_url or self.url,
@@ -351,20 +369,28 @@ class TradeGwSignalFeed:
         """Start the WebSocket server in a daemon thread and wait until it is bound."""
         announce_token: str | None = None
         with self._lifecycle_lock:
-            if self.is_running:
-                return
-            started: concurrent.futures.Future[None] = concurrent.futures.Future()
-            self._thread = threading.Thread(
-                target=self._serve_thread,
-                args=(started,),
-                name=f"naughty-signal-feed-{self._port}",
-                daemon=True,
-            )
-            self._thread.start()
+            with self._lock:
+                if isinstance(self._state, _Serving):
+                    return
+                if self._state is not _FeedPhase.STOPPED:
+                    raise RuntimeError(f"Cannot start signal feed while {self._state}.")
+                started: concurrent.futures.Future[None] = concurrent.futures.Future()
+                self._thread = threading.Thread(
+                    target=self._serve_thread,
+                    args=(started,),
+                    name=f"naughty-signal-feed-{self._port}",
+                    daemon=True,
+                )
+                self._state = _FeedPhase.STARTING
+                try:
+                    self._thread.start()
+                except BaseException:
+                    self._state = _FeedPhase.STOPPED
+                    self._thread = None
+                    raise
             try:
                 started.result(timeout=_LIFECYCLE_TIMEOUT_SECS)
             except TimeoutError as exc:
-                started.cancel()
                 self._stop_locked()
                 raise RuntimeError(
                     f"trade-gw signal feed did not bind within {_LIFECYCLE_TIMEOUT_SECS:.1f}s."
@@ -386,18 +412,22 @@ class TradeGwSignalFeed:
             self._stop_locked()
 
     def _stop_locked(self) -> None:
-        thread, loop, stop_async = self._thread, self._loop, self._stop_async
-        if loop is not None and stop_async is not None:
+        with self._lock:
+            state = self._state
+            if state is _FeedPhase.STOPPED:
+                return
+            self._state = _FeedPhase.STOPPING
+            thread = self._thread
+        if isinstance(state, _Serving):
             with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(stop_async.set)
-        if thread is not None:
+                state.loop.call_soon_threadsafe(state.stop.set)
+        if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=_LIFECYCLE_TIMEOUT_SECS)
             if thread.is_alive():
                 logger.warning(
                     "trade-gw signal feed thread did not exit within %.1fs.",
                     _LIFECYCLE_TIMEOUT_SECS,
                 )
-        self._thread = self._loop = self._stop_async = self._bound_port = None
 
     def __enter__(self) -> Self:
         self.start()
@@ -412,12 +442,16 @@ class TradeGwSignalFeed:
         except BaseException as exc:
             if not started.done():
                 started.set_exception(exc)
-            elif not started.cancelled():
+            else:
                 logger.exception("trade-gw signal feed terminated unexpectedly")
+        finally:
+            # Only the exiting worker can release ownership, even after a join timeout.
+            with self._lock:
+                self._state = _FeedPhase.STOPPED
+                self._thread = None
 
     async def _serve(self, started: concurrent.futures.Future[None]) -> None:
         stop_async = asyncio.Event()
-        self._loop, self._stop_async = asyncio.get_running_loop(), stop_async
         try:
             async with serve(
                 self._handle_client,
@@ -431,9 +465,11 @@ class TradeGwSignalFeed:
             ) as server:
                 if not server.sockets:
                     raise RuntimeError("trade-gw signal feed bound no sockets.")
-                self._bound_port = int(server.sockets[0].getsockname()[1])
-                if not started.set_running_or_notify_cancel():
-                    return
+                port = int(server.sockets[0].getsockname()[1])
+                with self._lock:
+                    if self._state is not _FeedPhase.STARTING:
+                        return  # Bind completed after the startup timeout.
+                    self._state = _Serving(asyncio.get_running_loop(), stop_async, port)
                 started.set_result(None)
                 logger.info(
                     "trade-gw signal feed listening on %s (strategy=%s, account=%s)",
@@ -447,7 +483,7 @@ class TradeGwSignalFeed:
             self._clients.clear()
             with self._lock:
                 self._client_count = 0
-            self._loop = self._stop_async = self._bound_port = None
+                self._state = _FeedPhase.STOPPING
 
     def _process_request(self, connection: ServerConnection, request: Request) -> Response | None:
         if self._auth_token is None:
@@ -483,6 +519,9 @@ class TradeGwSignalFeed:
         if self._disconnect_state is not _DisconnectGuardState.GRACE_PERIOD:
             return
         with self._lock:
+            if not self.is_running:
+                self._disconnect_state = _DisconnectGuardState.IDLE
+                return
             if self._client_count > 0:
                 self._disconnect_state = _DisconnectGuardState.CONNECTED
                 return
@@ -509,13 +548,11 @@ class TradeGwSignalFeed:
             remaining == 0
             and self._disconnect_state is _DisconnectGuardState.CONNECTED
             and self._disconnect_flatten_after_ms > 0
-            and self._loop is not None
-            and self._stop_async is not None
-            and not self._stop_async.is_set()
+            and self.is_running
         ):
             self._cancel_disconnect_timer()
             self._disconnect_state = _DisconnectGuardState.GRACE_PERIOD
-            self._disconnect_timer = self._loop.call_later(
+            self._disconnect_timer = asyncio.get_running_loop().call_later(
                 self._disconnect_flatten_after_ms / 1000.0,
                 self._fire_disconnect_timeout,
             )
@@ -631,9 +668,9 @@ class TradeGwSignalFeed:
             payload = _dumps(frame)
             self._latest.pop(wire_symbol, None)
             self._latest[wire_symbol] = (frame, payload)
-            if self._client_count and (loop := self._loop) is not None:
+            if self._client_count and isinstance(self._state, _Serving):
                 with contextlib.suppress(RuntimeError):
-                    loop.call_soon_threadsafe(self._broadcast_nowait, seq, payload)
+                    self._state.loop.call_soon_threadsafe(self._broadcast_nowait, seq, payload)
 
         return dict(frame)
 

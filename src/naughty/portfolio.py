@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass, field
+from enum import StrEnum
 from math import isfinite as _isfinite
 from typing import Any, Final, Literal, Protocol, runtime_checkable
 lazy from collections import deque
@@ -350,6 +351,17 @@ class _BucketAccumulator:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _BetweenBuckets:
+    last_flushed_ts: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenBucket:
+    bucket_id: int
+    last_flushed_ts: int | None
+
+
 class CausalBarRollup:
     """Strictly causal online sub-timeframe to coarser-timeframe bar & aux stream aggregator.
 
@@ -408,8 +420,7 @@ class CausalBarRollup:
         self._sum_streams: frozenset[str] = frozenset(effective_sum)
 
         self._accumulators: dict[str, _BucketAccumulator] = {}
-        self._active_bucket_id: int | None = None
-        self._last_flushed_ts: int | None = None
+        self._bucket: _BetweenBuckets | _OpenBucket = _BetweenBuckets()
 
     @property
     def target_timeframe(self) -> str:
@@ -438,15 +449,19 @@ class CausalBarRollup:
     @property
     def last_flushed_ts(self) -> int | None:
         """Exact UTC close timestamp (ns) of the most recently flushed target bucket."""
-        return self._last_flushed_ts
+        return self._bucket.last_flushed_ts
 
     def _flush_bucket(
         self,
         bucket_id: int,
     ) -> tuple[int, dict[str, BarSnapshot], dict[str, dict[str, float]]] | None:
         bucket_end_ts = (bucket_id + 1) * self._target_tf_ns
-        self._last_flushed_ts = bucket_end_ts
-        self._active_bucket_id = None
+        bucket = self._bucket
+        if isinstance(bucket, _OpenBucket) and bucket.bucket_id != bucket_id:
+            raise RuntimeError("Cannot flush a different bucket while accumulating bars")
+        if bucket.last_flushed_ts is not None and bucket_end_ts <= bucket.last_flushed_ts:
+            raise RuntimeError("Cannot flush an already closed bucket")
+        self._bucket = _BetweenBuckets(bucket_end_ts)
         closed_bars: dict[str, BarSnapshot] = {}
         closed_aux: dict[str, dict[str, float]] = {}
         for sym, acc in self._accumulators.items():
@@ -469,14 +484,14 @@ class CausalBarRollup:
         before_ts: int,
     ) -> tuple[int, dict[str, BarSnapshot], dict[str, dict[str, float]]] | None:
         """Causally flush an accumulated target bucket if its UTC close is ``<= before_ts``."""
-        active_bid = self._active_bucket_id
-        if active_bid is None:
+        bucket = self._bucket
+        if not isinstance(bucket, _OpenBucket):
             return None
         ts = before_ts if type(before_ts) is int else int(before_ts)
-        pending_end_ts = (active_bid + 1) * self._target_tf_ns
+        pending_end_ts = (bucket.bucket_id + 1) * self._target_tf_ns
         if ts < pending_end_ts:
             return None
-        return self._flush_bucket(active_bid)
+        return self._flush_bucket(bucket.bucket_id)
 
     def ingest_all(
         self,
@@ -491,7 +506,8 @@ class CausalBarRollup:
         unflushed earlier bucket onto a later exact boundary tick.
         """
         ts = ts_event if type(ts_event) is int else int(ts_event)
-        last_flushed = self._last_flushed_ts
+        bucket = self._bucket
+        last_flushed = bucket.last_flushed_ts
         if last_flushed is not None and ts <= last_flushed:
             return []
 
@@ -499,12 +515,11 @@ class CausalBarRollup:
         bucket_id = (ts - 1) // tf_ns
         emitted: list[tuple[int, dict[str, BarSnapshot], dict[str, dict[str, float]]]] = []
 
-        active_bid = self._active_bucket_id
-        if active_bid is not None:
-            if bucket_id < active_bid:
+        if isinstance(bucket, _OpenBucket):
+            if bucket_id < bucket.bucket_id:
                 return []
-            if bucket_id > active_bid:
-                flushed_prev = self._flush_bucket(active_bid)
+            if bucket_id > bucket.bucket_id:
+                flushed_prev = self._flush_bucket(bucket.bucket_id)
                 if flushed_prev is not None:
                     emitted.append(flushed_prev)
 
@@ -538,8 +553,8 @@ class CausalBarRollup:
                 if acc is not None and acc.bucket_id == bucket_id:
                     acc.update_aux(sym_aux, sum_streams)
 
-        if bars:
-            self._active_bucket_id = bucket_id
+        if bars and isinstance(self._bucket, _BetweenBuckets):
+            self._bucket = _OpenBucket(bucket_id, self._bucket.last_flushed_ts)
 
         if (ts % tf_ns) == 0:
             flushed_cur = self._flush_bucket(bucket_id)
@@ -571,7 +586,7 @@ class CausalBarRollup:
         """Serialize partial bucket accumulators and last flushed timestamp (strict JSON-safe)."""
         return {
             "target_timeframe": self._target_timeframe,
-            "last_flushed_ts": self._last_flushed_ts,
+            "last_flushed_ts": self.last_flushed_ts,
             "accumulators": {
                 sym: acc.to_dict() for sym, acc in self._accumulators.items() if acc.bucket_id >= 0
             },
@@ -580,14 +595,14 @@ class CausalBarRollup:
     def load_state(self, state: Mapping[str, Any]) -> None:
         """Restore partial bucket accumulators from ``save_state()``."""
         self.reset()
-        self._last_flushed_ts = _decode_opt_int(state.get("last_flushed_ts"))
+        self._bucket = _BetweenBuckets(_decode_opt_int(state.get("last_flushed_ts")))
         raw_accs = state.get("accumulators")
         if isinstance(raw_accs, Mapping):
             self.merge_accumulators(raw_accs)
 
     def merge_accumulators(self, raw_accs: Mapping[Any, Any]) -> None:
         """Merge serialized partial bucket accumulators for symbols not already present."""
-        max_bid = self._active_bucket_id
+        bucket = self._bucket
         for sym, raw_acc in raw_accs.items():
             if (
                 isinstance(sym, str)
@@ -595,16 +610,22 @@ class CausalBarRollup:
                 and isinstance(raw_acc, Mapping)
             ):
                 acc = _BucketAccumulator.from_dict(raw_acc)
+                if acc.bucket_id < 0:
+                    continue
+                if isinstance(bucket, _BetweenBuckets):
+                    end_ts = (acc.bucket_id + 1) * self._target_tf_ns
+                    if bucket.last_flushed_ts is not None and end_ts <= bucket.last_flushed_ts:
+                        continue
+                    bucket = _OpenBucket(acc.bucket_id, bucket.last_flushed_ts)
+                    self._bucket = bucket
+                elif acc.bucket_id != bucket.bucket_id:
+                    continue
                 self._accumulators[sym] = acc
-                if acc.bucket_id >= 0 and (max_bid is None or acc.bucket_id > max_bid):
-                    max_bid = acc.bucket_id
-        self._active_bucket_id = max_bid
 
     def reset(self) -> None:
         """Clear all partial bucket accumulators and flush history."""
         self._accumulators.clear()
-        self._active_bucket_id = None
-        self._last_flushed_ts = None
+        self._bucket = _BetweenBuckets()
 
 
 @dataclass(frozen=True, slots=True)
@@ -745,6 +766,18 @@ class EwmaVolTargetConfig:
         object.__setattr__(self, "min_vol_floor", v_floor)
 
 
+@dataclass(frozen=True, slots=True)
+class _BetweenDays:
+    last_ts: int | None = None
+
+
+@dataclass(slots=True)
+class _TradingDay:
+    day_id: int
+    last_ts: int
+    gross: dict[str, float] = field(default_factory=dict)
+
+
 class EwmaVolTargetAllocator:
     """Strictly-causal reactive EWMA covariance vol-targeting sleeve allocator.
 
@@ -799,9 +832,7 @@ class EwmaVolTargetAllocator:
         self._daily_vol_floor: float = cfg.min_vol_floor / self._ann_sqrt
 
         self._completed_days: int = 0
-        self._last_ts: int | None = None
-        self._cur_day_id: int | None = None
-        self._cur_day_gross: dict[str, float] = {}
+        self._day: _BetweenDays | _TradingDay = _BetweenDays()
         self._w_fast: float = 0.0
         self._w_slow: float = 0.0
         self._s_fast: dict[str, float] = {}
@@ -840,16 +871,16 @@ class EwmaVolTargetAllocator:
         )
         return math.sqrt(max(vf, vs, 0.0))
 
-    def _finalize_day(self) -> None:
-        if self._cur_day_id is None:
-            return
+    def _finalize_day(self, day: _TradingDay) -> None:
+        if self._day is not day:
+            raise RuntimeError("Cannot finalize an inactive day")
         sleeves = self._tracked_sleeves
         ws = self._config.winsor_sigma
         can_winsor = self._completed_days >= 1 and ws is not None
 
         r_win: dict[str, float] = {}
         for s in sleeves:
-            raw_r = self._cur_day_gross.get(s, 1.0) - 1.0
+            raw_r = day.gross.get(s, 1.0) - 1.0
             if not _isfinite(raw_r):
                 raw_r = 0.0
             if can_winsor:
@@ -876,8 +907,7 @@ class EwmaVolTargetAllocator:
                 row_s[t] = bs * row_s.get(t, 0.0) + as_ * (rs * rt)
 
         self._completed_days += 1
-        self._cur_day_id = None
-        self._cur_day_gross.clear()
+        self._day = _BetweenDays(day.last_ts)
 
     def update_step(
         self,
@@ -889,26 +919,29 @@ class EwmaVolTargetAllocator:
         """Ingest one strictly-causal bar return vector; update EWMA on completed UTC days."""
         del sleeve_weights
         ts = ts_event if type(ts_event) is int else int(ts_event)
-        if self._last_ts is not None and ts <= self._last_ts:
+        day = self._day
+        if day.last_ts is not None and ts <= day.last_ts:
             return
 
         day_id = (ts - 1) // _DAY_NS
-        if self._cur_day_id is not None and day_id > self._cur_day_id:
-            self._finalize_day()
+        if isinstance(day, _BetweenDays) or day_id > day.day_id:
+            if isinstance(day, _TradingDay):
+                self._finalize_day(day)
+            day = _TradingDay(day_id, ts)
+            self._day = day
 
         if sleeve_returns:
             self._ensure_sleeves(sleeve_returns.keys())
 
-        self._cur_day_id = day_id
         for s, raw_r in sleeve_returns.items():
             r = raw_r if type(raw_r) is float else float(raw_r)
             if _isfinite(r):
-                prev_g = self._cur_day_gross.get(s, 1.0)
-                self._cur_day_gross[s] = prev_g * max(1e-9, 1.0 + r)
+                prev_g = day.gross.get(s, 1.0)
+                day.gross[s] = prev_g * max(1e-9, 1.0 + r)
 
-        self._last_ts = ts
+        day.last_ts = ts
         if (ts % _DAY_NS) == 0:
-            self._finalize_day()
+            self._finalize_day(day)
 
     def annualized_vols(self) -> dict[str, float]:
         """Return reactive annualized per-sleeve volatilities ``max(fast, slow, floor)``."""
@@ -1005,12 +1038,15 @@ class EwmaVolTargetAllocator:
 
     def save_state(self) -> dict[str, Any]:
         """Serialize allocator EWMA covariance and partial UTC-day state (strict JSON-safe)."""
+        day = self._day
         return {
             "version": 1,
             "completed_days": self._completed_days,
-            "last_ts": self._last_ts,
-            "cur_day_id": self._cur_day_id,
-            "cur_day_gross": _encode_finite_float_map(self._cur_day_gross),
+            "last_ts": day.last_ts,
+            "cur_day_id": day.day_id if isinstance(day, _TradingDay) else None,
+            "cur_day_gross": _encode_finite_float_map(day.gross)
+            if isinstance(day, _TradingDay)
+            else {},
             "w_fast": float(self._w_fast) if _isfinite(self._w_fast) else 0.0,
             "w_slow": float(self._w_slow) if _isfinite(self._w_slow) else 0.0,
             "s_fast": _encode_finite_float_map(self._s_fast),
@@ -1025,9 +1061,13 @@ class EwmaVolTargetAllocator:
         self.reset()
         cd = _decode_opt_int(state.get("completed_days"))
         self._completed_days = max(0, cd) if cd is not None else 0
-        self._last_ts = _decode_opt_int(state.get("last_ts"))
-        self._cur_day_id = _decode_opt_int(state.get("cur_day_id"))
-        self._cur_day_gross.update(_decode_finite_float_map(state.get("cur_day_gross")))
+        last_ts = _decode_opt_int(state.get("last_ts"))
+        day_id = _decode_opt_int(state.get("cur_day_id"))
+        if last_ts is not None and last_ts % _DAY_NS and day_id == last_ts // _DAY_NS:
+            gross = _decode_finite_float_map(state.get("cur_day_gross"))
+            self._day = _TradingDay(day_id, last_ts, gross)
+        else:
+            self._day = _BetweenDays(last_ts)
         self._w_fast = max(0.0, _decode_opt_float(state.get("w_fast"), 0.0))
         self._w_slow = max(0.0, _decode_opt_float(state.get("w_slow"), 0.0))
 
@@ -1056,14 +1096,24 @@ class EwmaVolTargetAllocator:
     def reset(self) -> None:
         """Reset all EWMA covariance statistics and intraday accumulators."""
         self._completed_days = 0
-        self._last_ts = None
-        self._cur_day_id = None
-        self._cur_day_gross.clear()
+        self._day = _BetweenDays()
         self._w_fast = 0.0
         self._w_slow = 0.0
         self._s_fast.clear()
         self._s_slow.clear()
         self._tracked_sleeves.clear()
+
+
+@dataclass(frozen=True, slots=True)
+class _AwaitingBoundary:
+    """No closed rollup awaiting a decision."""
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingRebalance:
+    ts: int
+    bars: dict[str, BarSnapshot]
+    aux: dict[str, dict[str, float]]
 
 
 @dataclass(slots=True)
@@ -1075,21 +1125,23 @@ class _SleeveRuntime:
     history_window: int
     rollup: CausalBarRollup | None
     latest_weights: dict[str, float] = field(default_factory=dict)
-    pending_boundary_ts: int | None = None
-    needs_rebalance: bool = False
-    pending_bars: dict[str, BarSnapshot] = field(default_factory=dict)
-    pending_aux: dict[str, dict[str, float]] = field(default_factory=dict)
+    rebalance: _AwaitingBoundary | _PendingRebalance = _AwaitingBoundary()
     bar_history: dict[str, deque[BarHistoryEntry]] = field(default_factory=dict)
+
+    def schedule_rebalance(
+        self, ts: int, bars: dict[str, BarSnapshot], aux: dict[str, dict[str, float]]
+    ) -> None:
+        if self.rollup is None or not bars:
+            raise RuntimeError("A pending rebalance requires a closed rollup")
+        # A gap may close multiple buckets at one decision time. Only the latest is due.
+        self.rebalance = _PendingRebalance(ts, bars, aux)
 
     def reset(self, *, reset_rollup: bool = True) -> None:
         self.spec.model.reset()
         self.latest_weights.clear()
         if reset_rollup and self.rollup is not None:
             self.rollup.reset()
-        self.pending_boundary_ts = None
-        self.needs_rebalance = False
-        self.pending_bars.clear()
-        self.pending_aux.clear()
+        self.rebalance = _AwaitingBoundary()
         self.bar_history.clear()
 
     def save_state(self) -> dict[str, Any]:
@@ -1111,18 +1163,23 @@ class _SleeveRuntime:
                 for sym, acc_d in rollup_state["accumulators"].items()
                 if sym not in self.exclude_symbols
             }
+        pending = self.rebalance if isinstance(self.rebalance, _PendingRebalance) else None
         return {
             "model": self.spec.model.save_state(),
             "latest_weights": _encode_finite_float_map(self.latest_weights),
             "rollup": rollup_state,
-            "pending_boundary_ts": self.pending_boundary_ts,
-            "needs_rebalance": self.needs_rebalance,
+            "pending_boundary_ts": pending.ts if pending else None,
+            "needs_rebalance": pending is not None,
             "pending_bars": {
-                sym: _serialize_bar_snapshot(snap) for sym, snap in self.pending_bars.items()
-            },
+                sym: _serialize_bar_snapshot(snap) for sym, snap in pending.bars.items()
+            }
+            if pending
+            else {},
             "pending_aux": {
-                sym: _encode_finite_float_map(vals) for sym, vals in self.pending_aux.items()
-            },
+                sym: _encode_finite_float_map(vals) for sym, vals in pending.aux.items()
+            }
+            if pending
+            else {},
             "bar_history": hist_out,
         }
 
@@ -1138,20 +1195,8 @@ class _SleeveRuntime:
             raw_rollup = raw.get("rollup")
             if isinstance(raw_rollup, Mapping):
                 self.rollup.load_state(raw_rollup)
-        self.pending_boundary_ts = _decode_opt_int(raw.get("pending_boundary_ts"))
-        self.needs_rebalance = bool(raw.get("needs_rebalance", False))
-        raw_pbars = raw.get("pending_bars")
-        if isinstance(raw_pbars, Mapping):
-            for sym, bdict in raw_pbars.items():
-                if isinstance(sym, str) and isinstance(bdict, Mapping):
-                    self.pending_bars[sym] = _deserialize_bar_snapshot(bdict)
-        raw_paux = raw.get("pending_aux")
-        if isinstance(raw_paux, Mapping):
-            for sym, adict in raw_paux.items():
-                if isinstance(sym, str):
-                    cleaned = _decode_finite_float_map(adict)
-                    if cleaned:
-                        self.pending_aux[sym] = cleaned
+        if self.rollup is not None and raw.get("needs_rebalance"):
+            self._restore_rebalance(raw)
         if self.history_window > 0 and self.rollup is not None:
             raw_hist = raw.get("bar_history")
             if isinstance(raw_hist, Mapping):
@@ -1175,6 +1220,36 @@ class _SleeveRuntime:
                             )
                         )
                     self.bar_history[sym] = dq
+
+    def _restore_rebalance(self, raw: Mapping[str, Any]) -> None:
+        ts = _decode_opt_int(raw.get("pending_boundary_ts"))
+        raw_bars = raw.get("pending_bars")
+        if ts is None or not isinstance(raw_bars, Mapping):
+            return
+        bars = {
+            sym: _deserialize_bar_snapshot(snap)
+            for sym, snap in raw_bars.items()
+            if isinstance(sym, str) and isinstance(snap, Mapping)
+        }
+        if not bars:
+            return
+        aux: dict[str, dict[str, float]] = {}
+        raw_aux = raw.get("pending_aux")
+        if isinstance(raw_aux, Mapping):
+            for sym, values in raw_aux.items():
+                if sym in bars and (cleaned := _decode_finite_float_map(values)):
+                    aux[sym] = cleaned
+        self.schedule_rebalance(ts, bars, aux)
+
+
+class _AllocationPhase(StrEnum):
+    WAITING_FOR_WEIGHTS = "waiting_for_weights"
+    ARMED = "armed"
+
+
+@dataclass(slots=True)
+class _TrackingReturns:
+    last_ts: int
 
 
 class CompositePortfolioModel:
@@ -1255,9 +1330,9 @@ class CompositePortfolioModel:
         self._base_sleeve_scales: frozendict[str, float] = frozendict(
             {rt.spec.name: rt.spec.weight_scale for rt in self._enabled_sleeves}
         )
-        self._alloc_started: bool = False
+        self._allocation: _AllocationPhase | _TrackingReturns = _AllocationPhase.WAITING_FOR_WEIGHTS
         self._alloc_prev_closes: dict[str, float] = {}
-        self._alloc_last_ts: int | None = None
+        self._alloc_prev_close_ts: dict[str, int] = {}
         self._latest_effective_scales: dict[str, float] = dict(self._base_sleeve_scales)
         self._cached_effective_scales: dict[str, float] | None = None
         self._paused: bool = False
@@ -1454,11 +1529,12 @@ class CompositePortfolioModel:
         self,
         rt: _SleeveRuntime,
         ctx: PortfolioContext,
+        pending: _PendingRebalance,
     ) -> PortfolioContext:
         excl = rt.exclude_symbols
         syms = tuple(s for s in ctx.symbols if s not in excl) if excl else ctx.symbols
-        closed_bars = rt.pending_bars
-        closed_aux = rt.pending_aux
+        closed_bars = pending.bars
+        closed_aux = pending.aux
 
         close_map: dict[str, float] = {}
         vol_map: dict[str, float] = {}
@@ -1538,6 +1614,47 @@ class CompositePortfolioModel:
             rt.latest_weights = sanitized
             self._weights_version += 1
 
+    def _advance_allocator(
+        self, allocator: SleeveAllocator, ts: int, bars: Mapping[str, BarSnapshot]
+    ) -> None:
+        allocation = self._allocation
+        prev_c = self._alloc_prev_closes
+        prev_ts = self._alloc_prev_close_ts
+        should_step = allocation is _AllocationPhase.ARMED or (
+            isinstance(allocation, _TrackingReturns) and ts > allocation.last_ts
+        )
+        if should_step:
+            sleeve_rets: dict[str, float] = {}
+            sleeve_w: dict[str, Mapping[str, float]] = {}
+            for rt in self._enabled_sleeves:
+                lw = rt.latest_weights
+                ret = 0.0
+                if lw and prev_c:
+                    for sym, w_val in lw.items():
+                        p0 = prev_c.get(sym)
+                        snap = bars.get(sym)
+                        if (
+                            p0 is not None
+                            and p0 > 0.0
+                            and snap is not None
+                            and _isfinite(snap.close)
+                            and snap.close > 0.0
+                        ):
+                            ret += w_val * ((snap.close - p0) / p0)
+                sleeve_rets[rt.spec.name] = ret
+                sleeve_w[rt.spec.name] = frozendict(lw) if lw else _EMPTY_FLOAT_MAP
+            allocator.update_step(ts, sleeve_rets, sleeve_weights=sleeve_w)
+            if isinstance(allocation, _TrackingReturns):
+                allocation.last_ts = ts
+            else:
+                self._allocation = _TrackingReturns(ts)
+        for sym, snap in bars.items():
+            if _isfinite(snap.close) and snap.close > 0.0:
+                last_sym_ts = prev_ts.get(sym)
+                if last_sym_ts is None or ts > last_sym_ts:
+                    prev_c[sym] = snap.close
+                    prev_ts[sym] = ts
+
     def on_bar(
         self,
         ts_event: int,
@@ -1547,32 +1664,7 @@ class CompositePortfolioModel:
         """Advance all enabled sleeves causally; roll up coarser sleeves onto UTC boundaries."""
         ts = ts_event if type(ts_event) is int else int(ts_event)
         if self._allocator is not None:
-            if self._alloc_started and (self._alloc_last_ts is None or ts > self._alloc_last_ts):
-                prev_c = self._alloc_prev_closes
-                sleeve_rets: dict[str, float] = {}
-                sleeve_w: dict[str, Mapping[str, float]] = {}
-                for rt in self._enabled_sleeves:
-                    lw = rt.latest_weights
-                    ret = 0.0
-                    if lw and prev_c:
-                        for sym, w_val in lw.items():
-                            p0 = prev_c.get(sym)
-                            snap = bars.get(sym)
-                            if (
-                                p0 is not None
-                                and p0 > 0.0
-                                and snap is not None
-                                and _isfinite(snap.close)
-                                and snap.close > 0.0
-                            ):
-                                ret += w_val * ((snap.close - p0) / p0)
-                    sleeve_rets[rt.spec.name] = ret
-                    sleeve_w[rt.spec.name] = frozendict(lw) if lw else _EMPTY_FLOAT_MAP
-                self._allocator.update_step(ts, sleeve_rets, sleeve_weights=sleeve_w)
-                self._alloc_last_ts = ts
-            for sym, snap in bars.items():
-                if _isfinite(snap.close) and snap.close > 0.0:
-                    self._alloc_prev_closes[sym] = snap.close
+            self._advance_allocator(self._allocator, ts, bars)
 
         for rt in self._base_enabled_sleeves:
             s_bars, s_aux = self._filter_bar_inputs(bars, aux, rt.exclude_symbols)
@@ -1624,10 +1716,7 @@ class CompositePortfolioModel:
                                 )
                             )
                     rt.spec.model.on_bar(bucket_end_ts, bars_proxy, aux_proxy)
-                    rt.pending_boundary_ts = ts
-                    rt.pending_bars = rt_bars
-                    rt.pending_aux = rt_aux
-                    rt.needs_rebalance = True
+                    rt.schedule_rebalance(ts, rt_bars, rt_aux)
 
     def target_weights(self, ctx: PortfolioContext) -> Mapping[str, float]:
         """Evaluate due sleeves, apply pause/caps/netting/leverage, and return target weights."""
@@ -1637,15 +1726,17 @@ class CompositePortfolioModel:
                 base_ctx = self._build_base_sleeve_context(rt, ctx)
                 raw_w = rt.spec.model.target_weights(base_ctx)
                 self._update_sleeve_weights(rt, raw_w, base_ctx.active_mask)
-            elif rt.needs_rebalance and rt.pending_boundary_ts == ts:
-                coarser_ctx = self._build_coarser_sleeve_context(rt, ctx)
+            elif isinstance(rt.rebalance, _PendingRebalance) and rt.rebalance.ts == ts:
+                coarser_ctx = self._build_coarser_sleeve_context(rt, ctx, rt.rebalance)
                 raw_w = rt.spec.model.target_weights(coarser_ctx)
                 self._update_sleeve_weights(rt, raw_w, coarser_ctx.active_mask)
-                rt.needs_rebalance = False
+                rt.rebalance = _AwaitingBoundary()
 
         if self._allocator is not None:
-            if not self._alloc_started and any(rt.latest_weights for rt in self._enabled_sleeves):
-                self._alloc_started = True
+            if self._allocation is _AllocationPhase.WAITING_FOR_WEIGHTS and any(
+                rt.latest_weights for rt in self._enabled_sleeves
+            ):
+                self._allocation = _AllocationPhase.ARMED
             raw_scales = self._allocator.sleeve_scales(
                 ts, self._enabled_sleeve_names, self._base_sleeve_scales
             )
@@ -1750,9 +1841,12 @@ class CompositePortfolioModel:
         }
         if self._allocator is not None:
             out["allocator"] = self._allocator.save_state()
-            out["alloc_started"] = self._alloc_started
+            out["alloc_started"] = self._allocation is not _AllocationPhase.WAITING_FOR_WEIGHTS
             out["alloc_prev_closes"] = _encode_finite_float_map(self._alloc_prev_closes)
-            out["alloc_last_ts"] = self._alloc_last_ts
+            out["alloc_prev_close_ts"] = dict(self._alloc_prev_close_ts)
+            out["alloc_last_ts"] = (
+                self._allocation.last_ts if isinstance(self._allocation, _TrackingReturns) else None
+            )
         return out
 
     def load_state(self, state: Mapping[str, Any]) -> None:
@@ -1785,9 +1879,26 @@ class CompositePortfolioModel:
             raw_alloc = state.get("allocator")
             if isinstance(raw_alloc, Mapping):
                 self._allocator.load_state(raw_alloc)
-            self._alloc_started = bool(state.get("alloc_started", False))
-            self._alloc_prev_closes.update(_decode_finite_float_map(state.get("alloc_prev_closes")))
-            self._alloc_last_ts = _decode_opt_int(state.get("alloc_last_ts"))
+            last_ts: int | None = None
+            if state.get("alloc_started"):
+                last_ts = _decode_opt_int(state.get("alloc_last_ts"))
+                self._allocation = (
+                    _TrackingReturns(last_ts) if last_ts is not None else _AllocationPhase.ARMED
+                )
+            restored_closes = _decode_finite_float_map(state.get("alloc_prev_closes"))
+            self._alloc_prev_closes.update(restored_closes)
+            raw_prev_ts = state.get("alloc_prev_close_ts")
+            if isinstance(raw_prev_ts, Mapping):
+                for sym, raw_ts in raw_prev_ts.items():
+                    if (
+                        isinstance(sym, str)
+                        and sym in restored_closes
+                        and (sym_ts := _decode_opt_int(raw_ts)) is not None
+                    ):
+                        self._alloc_prev_close_ts[sym] = sym_ts
+            if last_ts is not None:
+                for sym in restored_closes:
+                    self._alloc_prev_close_ts.setdefault(sym, last_ts)
         self._weights_version += 1
         self._cached_net_weights = None
         self._cached_effective_scales = None
@@ -1799,9 +1910,9 @@ class CompositePortfolioModel:
             rt.reset()
         if self._allocator is not None:
             self._allocator.reset()
-        self._alloc_started = False
+        self._allocation = _AllocationPhase.WAITING_FOR_WEIGHTS
         self._alloc_prev_closes.clear()
-        self._alloc_last_ts = None
+        self._alloc_prev_close_ts.clear()
         self._latest_effective_scales = dict(self._base_sleeve_scales)
         self._weights_version += 1
         self._cached_weights_version = -1

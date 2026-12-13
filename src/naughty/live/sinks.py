@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 type EventSeverityLiteral = Literal["info", "warning", "error", "critical"]
 type WebhookModeLiteral = Literal["auto", "json", "telegram", "discord"]
-type _QueueItem = tuple[LiveEvent, int] | None
+type _QueueItem = tuple[LiveEvent, int]
 type WebhookSender = Callable[[str, dict[str, Any]], None]
 
 _WEBHOOK_MODES: Final[frozenset[str]] = frozenset(get_args(WebhookModeLiteral.__value__))
@@ -317,6 +317,19 @@ def _build_webhook_payload(
     return {**event.to_dict(), "suppressed": suppressed}
 
 
+@dataclass(slots=True)
+class _CooldownWindow:
+    started_at: float
+    trailing: _QueueItem | None = None
+
+    @property
+    def suppressed(self) -> int:
+        return self.trailing[1] if self.trailing else 0
+
+    def suppress(self, event: LiveEvent) -> None:
+        self.trailing = (event, self.suppressed + 1)
+
+
 class _SinkState(StrEnum):
     """Explicit lifecycle FSM state of ``WebhookSink``."""
 
@@ -388,7 +401,7 @@ class WebhookSink:
 
         self._queue: queue.Queue[_QueueItem] = queue.Queue(maxsize=max_queue)
         self._cooldown_lock = threading.Lock()
-        self._cooldown_state: dict[tuple[str, str | None], list[Any]] = {}
+        self._cooldown_state: dict[tuple[str, str | None], _CooldownWindow] = {}
         self._state: _SinkState = _SinkState.RUNNING
         self._sent_count = 0
         self._dropped_count = 0
@@ -421,7 +434,6 @@ class WebhookSink:
             return
         now = self._mono_fn()
         key = (event.event, event.symbol)
-        suppressed = 0
         with self._cooldown_lock:
             if self._state is not _SinkState.RUNNING:
                 return
@@ -429,17 +441,12 @@ class WebhookSink:
             if (
                 entry is not None
                 and self._cooldown_secs > 0.0
-                and (now - entry[0]) < self._cooldown_secs
+                and (now - entry.started_at) < self._cooldown_secs
             ):
-                entry[1] += 1
-                entry[2] = event
+                entry.suppress(event)
                 return
-            if entry is not None:
-                suppressed = int(entry[1])
-                entry[:] = [now, 0, None]
-            else:
-                self._cooldown_state[key] = [now, 0, None]
-        self._enqueue(event, suppressed)
+            self._cooldown_state[key] = _CooldownWindow(now)
+            self._enqueue(event, entry.suppressed if entry else 0)
 
     def _enqueue(self, event: LiveEvent, suppressed: int) -> None:
         try:
@@ -467,8 +474,11 @@ class WebhookSink:
 
     def _worker_loop(self) -> None:
         try:
-            while (item := self._queue.get()) is not None:
-                event, suppressed = item
+            while True:
+                try:
+                    event, suppressed = self._queue.get()
+                except queue.ShutDown:
+                    return
                 try:
                     self._send_one(event, suppressed)
                 except Exception as exc:
@@ -481,34 +491,29 @@ class WebhookSink:
                     logger.warning("WebhookSink delivery failed for %s: %s", event.event, detail)
                 finally:
                     self._queue.task_done()
-            self._queue.task_done()
         finally:
             if self._client is not None:
                 with contextlib.suppress(Exception):
                     self._client.close()
                 self._client = None
+            with self._cooldown_lock:
+                self._state = _SinkState.CLOSED
 
     def close(self, *, timeout: float | None = None) -> None:
         """Flush trailing coalesced summaries and drain pending alerts within a bounded timeout."""
-        trailing: list[tuple[LiveEvent, int]] = []
         with self._cooldown_lock:
             if self._state is not _SinkState.RUNNING:
                 return
             self._state = _SinkState.DRAINING
             for entry in self._cooldown_state.values():
-                if entry[1] > 0 and entry[2] is not None:
-                    trailing.append((entry[2], int(entry[1])))
-                    entry[1], entry[2] = 0, None
-        for ev, supp in trailing:
-            self._enqueue(ev, supp)
-        with contextlib.suppress(queue.Full):
-            self._queue.put_nowait(None)
-        if self._thread.is_alive():
+                if entry.trailing is not None:
+                    self._enqueue(*entry.trailing)
+            self._cooldown_state.clear()
+            self._queue.shutdown()
+        if self._thread is not threading.current_thread():
             self._thread.join(
                 timeout=self._drain_timeout_secs if timeout is None else float(timeout)
             )
-        with self._cooldown_lock:
-            self._state = _SinkState.CLOSED
 
     def __enter__(self) -> Self:
         return self

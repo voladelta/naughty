@@ -487,7 +487,7 @@ class HyperliquidLiveTradeBarStream(_ChunkedWsStream):
 
     async def _flush_timer_loop(self) -> None:
         """Periodically flush quiet coins once wall-clock passes ``bucket_end_ns + grace``."""
-        while not self._stop_event.is_set():
+        while not self._is_stopping():
             self.flush_due()
             with self._agg_lock:
                 deadline = self._aggregator.next_flush_deadline_ns()

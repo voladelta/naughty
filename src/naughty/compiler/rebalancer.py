@@ -27,6 +27,16 @@ class RebalancePhase(StrEnum):
     PHASE2_INCREASING = "phase2_increasing"
 
 
+class RebalanceStage(StrEnum):
+    """Progress within a rebalance phase, including synchronous order callbacks."""
+
+    IDLE = "idle"
+    DISPATCHING = "dispatching"
+    WAITING = "waiting"
+    READY_FOR_INCREASES = "ready_for_increases"
+    DRAINED = "drained"
+
+
 class StopCooldownState(StrEnum):
     """Explicit per-leg Mode B emergency stop-loss cooldown state."""
 
@@ -97,6 +107,25 @@ class RebalancerContext:
     pending_p2_targets: list[tuple[int, float]] = field(default_factory=list)
     legs: list[LegStopContext] = field(default_factory=list)
 
+    def pending_for(self, phase: RebalancePhase) -> set[ClientOrderId]:
+        if phase is RebalancePhase.IDLE or self.phase is not phase:
+            raise RuntimeError(f"Cannot track {phase} orders while in {self.phase}.")
+        return (
+            self.pending_p1_ids if phase is RebalancePhase.PHASE1_REDUCING else self.pending_p2_ids
+        )
+
+    @property
+    def stage(self) -> RebalanceStage:
+        if self.phase is RebalancePhase.IDLE:
+            return RebalanceStage.IDLE
+        if self.dispatching_batch:
+            return RebalanceStage.DISPATCHING
+        if self.pending_for(self.phase):
+            return RebalanceStage.WAITING
+        if self.phase is RebalancePhase.PHASE1_REDUCING or self.pending_p2_targets:
+            return RebalanceStage.READY_FOR_INCREASES
+        return RebalanceStage.DRAINED
+
     def to_dict(self) -> dict[str, object]:
         return {
             "phase": self.phase.value,
@@ -119,6 +148,9 @@ class RebalancerContext:
     ) -> None:
         if isinstance(phase_str := raw.get("phase"), str):
             self.phase = RebalancePhase(phase_str)
+        # Dispatch scopes and local clock handles never survive a checkpoint.
+        self.dispatching_batch = False
+        self.timeout_alert_name = None
         if (cycle_ts := _parse_opt_int(raw.get("cycle_ts_event"))) is not None:
             self.cycle_ts_event = cycle_ts
         self.pending_p1_ids = _parse_cid_set(raw.get("pending_p1_ids"))
@@ -271,6 +303,8 @@ class RebalancerFSM:
         p2_targets: list[tuple[int, float]],
         alert_name: str | None,
     ) -> None:
+        if self.ctx.phase is not RebalancePhase.IDLE or not p1_ids:
+            raise RuntimeError("Phase 1 requires an idle rebalancer and reduction orders.")
         self.ctx.phase = RebalancePhase.PHASE1_REDUCING
         self.ctx.cycle_ts_event = ts_event
         self.ctx.timeout_alert_name = alert_name
@@ -279,12 +313,31 @@ class RebalancerFSM:
         self.ctx.pending_p2_targets = p2_targets
 
     def start_phase2_direct(self, *, ts_event: int, p2_targets: list[tuple[int, float]]) -> None:
+        if self.ctx.phase is not RebalancePhase.IDLE or not p2_targets:
+            raise RuntimeError("Direct Phase 2 requires an idle rebalancer and increase targets.")
         self.ctx.phase = RebalancePhase.PHASE2_INCREASING
         self.ctx.cycle_ts_event = ts_event
         self.ctx.timeout_alert_name = None
         self.ctx.pending_p1_ids.clear()
         self.ctx.pending_p2_ids.clear()
         self.ctx.pending_p2_targets = p2_targets
+
+    def take_phase2_targets(self) -> list[tuple[int, float]]:
+        """Consume the queued targets once reductions have settled, or on direct entry."""
+        ctx = self.ctx
+        if ctx.stage is not RebalanceStage.READY_FOR_INCREASES:
+            raise RuntimeError(f"Cannot begin increases from {ctx.phase}/{ctx.stage}.")
+        ctx.phase = RebalancePhase.PHASE2_INCREASING
+        ctx.timeout_alert_name = None
+        targets = ctx.pending_p2_targets
+        ctx.pending_p2_targets = []
+        return targets
+
+    def finish_phase2(self) -> None:
+        ctx = self.ctx
+        if ctx.stage is not RebalanceStage.DRAINED:
+            raise RuntimeError(f"Cannot finish increases from {ctx.phase}/{ctx.stage}.")
+        ctx.phase = RebalancePhase.IDLE
 
     def on_order_terminal(self, cid: ClientOrderId) -> bool:
         """Record terminal order event; return ``True`` iff Phase 1 just completed."""
@@ -297,13 +350,15 @@ class RebalancerFSM:
         phase = ctx.phase
         if phase is RebalancePhase.IDLE:
             return False
-        if phase is RebalancePhase.PHASE1_REDUCING:
-            ctx.pending_p1_ids.discard(cid)
-            return not ctx.pending_p1_ids and not ctx.dispatching_batch
-        # RebalancePhase.PHASE2_INCREASING
-        ctx.pending_p2_ids.discard(cid)
-        if not ctx.pending_p2_ids and not ctx.dispatching_batch:
-            ctx.phase = RebalancePhase.IDLE
+        pending = ctx.pending_for(phase)
+        if cid not in pending:
+            return False
+        pending.remove(cid)
+        stage = ctx.stage
+        if stage is RebalanceStage.READY_FOR_INCREASES:
+            return True
+        if stage is RebalanceStage.DRAINED:
+            self.finish_phase2()
         return False
 
     def reset_to_idle(self) -> list[ClientOrderId]:

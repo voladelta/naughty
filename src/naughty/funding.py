@@ -230,6 +230,16 @@ class _PendingVenueAdjustment:
     event_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class _ReadyToSettle:
+    """No venue adjustments in flight."""
+
+
+@dataclass(frozen=True, slots=True)
+class _AwaitingAcknowledgement:
+    adjustments: tuple[_PendingVenueAdjustment, ...]
+
+
 type _FundingSchedule = tuple[tuple[int, dict[InstrumentId, tuple[float, float]]], ...]
 
 
@@ -329,7 +339,7 @@ class PerpFundingModule(SimulationModule):
         self._carried_qty: dict[InstrumentId, float] = {}
         self._last_bar_close: dict[InstrumentId, float] = {}
         self._inst_meta: dict[InstrumentId, tuple[float, bool, Currency, str]] = {}
-        self._pending: list[_PendingVenueAdjustment] = []
+        self._settlement: _ReadyToSettle | _AwaitingAcknowledgement = _ReadyToSettle()
         self._total_funding_pnl: float = 0.0
         self._funding_by_instrument: dict[str, float] = {}
         self._settlement_count: int = 0
@@ -490,6 +500,10 @@ class PerpFundingModule(SimulationModule):
                 self._refresh_carried_qty(_context)
             return None
 
+        match self._settlement:
+            case _AwaitingAcknowledgement():
+                raise RuntimeError("Previous funding adjustments still await acknowledgement")
+
         ts_now = int(_ts_now)
         schedule = self._schedule
         n_sched = len(schedule)
@@ -558,20 +572,26 @@ class PerpFundingModule(SimulationModule):
 
         if not adjustments:
             return None
-        self._pending = pending
+        self._settlement = _AwaitingAcknowledgement(tuple(pending))
         return adjustments
 
     def acknowledge(self, _outcomes: object) -> None:
-        if not self._pending:
+        settlement = self._settlement
+        if isinstance(settlement, _ReadyToSettle):
             return
         if not isinstance(_outcomes, Iterable):
             logger.warning("Unexpected funding acknowledge outcomes payload: %r", _outcomes)
-            self._pending.clear()
+            self._settlement = _ReadyToSettle()
             return
+        # Resolve outcomes before committing any PnL so an interrupted iterator can be retried.
+        results = [
+            (adj, bool(getattr(outcome, "applied", False)))
+            for adj, outcome in zip(settlement.adjustments, _outcomes, strict=False)
+        ]
         batch_pnl = 0.0
         batch_ts = -1
-        for pending_adj, outcome in zip(self._pending, _outcomes, strict=False):
-            if bool(getattr(outcome, "applied", False)):
+        for pending_adj, applied in results:
+            if applied:
                 self._total_funding_pnl += pending_adj.amount
                 batch_pnl += pending_adj.amount
                 batch_ts = pending_adj.ts_ns
@@ -590,7 +610,7 @@ class PerpFundingModule(SimulationModule):
         if batch_ts >= 0:
             self._last_settled_ts_ns = batch_ts
             self._last_batch_funding_pnl = batch_pnl
-        self._pending.clear()
+        self._settlement = _ReadyToSettle()
 
     def log_diagnostics(self) -> None:
         logger.debug(

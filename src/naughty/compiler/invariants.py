@@ -210,6 +210,8 @@ def check_mode_a_lifecycle_invariant(ctx: LifecycleContext, *, symbol: str = "")
             symbol,
         )
     if ctx.sl_arm_deferred:
+        if ctx.be_moved:
+            _fail("Deferred SL cannot already be at breakeven.", symbol)
         if state is not LifecycleState.OPEN_PROTECTED:
             _fail(
                 f"sl_arm_deferred=True is only valid in OPEN_PROTECTED, got state={state.value}.",
