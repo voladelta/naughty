@@ -400,5 +400,81 @@ def test_clock_driven_position_aware_indicator_tracks_holding_bars() -> None:
     assert trades["is_closed"][0] is True
 
 
+def test_htf_clock_position_aware_exit_with_bound_filter_updates_all_symbols() -> None:
+    """An HTF clock-driven position_aware exit registers all tradable symbols on that HTF."""
+
+    @nt.indicator(stateful=True, position_aware=True)
+    @dataclass(slots=True)
+    class _HtfHoldBars:
+        value: float = field(default=0.0, init=False)
+        _pos_reader: Callable[[], PositionState] = field(
+            default=PositionState, init=False, repr=False
+        )
+
+        def bind_position(self, reader: Callable[[], PositionState]) -> None:
+            self._pos_reader = reader
+
+        def update(self, active: float) -> float:
+            pos = self._pos_reader()
+            if pos.side == OrderSide.BUY and pos.filled_qty > 0.0 and active > 0.5:
+                self.value += 1.0
+            else:
+                self.value = 0.0
+            return self.value
+
+        def reset(self) -> None:
+            self.value = 0.0
+
+        def save_state(self) -> dict[str, float]:
+            return {"value": self.value}
+
+        def load_state(self, state: dict[str, float]) -> None:
+            self.value = state["value"]
+
+    n = 24
+    btc_c = [100.0] * n
+    eth_c = [100.0] * 6 + [105.0] * (n - 6)
+    btc_df = _make_bars(btc_c, [x + 1.0 for x in btc_c], [x - 1.0 for x in btc_c], btc_c)
+    eth_df = _make_bars(eth_c, [x + 1.0 for x in eth_c], [x - 1.0 for x in eth_c], eth_c)
+
+    htf_hold = _HtfHoldBars(
+        nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0)
+    ).tf("4h")
+    btc_filter = close.on("BTCUSDT").tf("4h") > 50.0
+    strat = (
+        nt.Strategy("htf_clock_pos")
+        .long(enter=nt.all_of(close.crosses_above(102.0), btc_filter), exit=htf_hold >= 1.0)
+        .size(pct_equity=0.5)
+    )
+    res = nt.run(
+        strat,
+        data={"BTCUSDT": btc_df, "ETHUSDT": eth_df},
+        timeframe="1h",
+        capital=10_000.0,
+        venue="BINANCE_PERP",
+    )
+    trades = res.trades()
+    assert len(trades) >= 1
+    assert trades["is_closed"][0] is True
+
+
+def test_position_aware_preserves_has_unbound_leaves_and_on_validation() -> None:
+    """position_aware does not falsely report unbound leaves for bound/clock expressions."""
+    bound_multi = _HeldClearLatch(close.on("BTCUSDT") - close.on("ETHUSDT"))
+    assert bound_multi.has_unbound_leaves() is False
+    with pytest.raises(nt.InvalidExprError, match="Cannot rebind already fully bound"):
+        bound_multi.on("SOLUSDT")
+
+    clock_expr = _HeldClearLatch(
+        nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0)
+    )
+    assert clock_expr.has_unbound_leaves() is False
+    # Mode B dict weights accept clock-driven position_aware expressions without error.
+    strat = nt.Strategy("mode_b_clock_pos").weights({"BTCUSDT": clock_expr})
+    plan = strat.inspect(timeframe="1h", instruments={"BTCUSDT": "BTCUSDT-PERP.BINANCE"})
+    assert plan.leg_weight_slots["BTCUSDT"] is not None
+
+
+
 
 

@@ -2238,6 +2238,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
                 sym_sets_by_tf[tf_key].add(sym_to_idx[slot.expr.symbol])
             else:
                 sym_sets_by_tf[tf_key].update(range(num_tradable))
+        elif isinstance(slot.expr, UdfExpr) and slot.expr.position_aware and slot.is_per_symbol:
+            sym_sets_by_tf[tf_key].update(range(num_tradable))
         elif isinstance(slot.expr, UniverseSelectExpr):
             for htf in slot.expr.by_timeframes:
                 if htf in sym_sets_by_tf:
