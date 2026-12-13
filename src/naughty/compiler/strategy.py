@@ -971,9 +971,7 @@ class NaughtyStrategy(NautilusStrategy):
             row = precomp.row
             return {
                 name: src_cols[idx][row]
-                for (name, _, _), (_, src_cols) in zip(
-                    watch_items, precomp.watch_cols, strict=True
-                )
+                for (name, _, _), (_, src_cols) in zip(watch_items, precomp.watch_cols, strict=True)
             }
         fbuf = self._tape.fbuf
         bbuf = self._tape.bbuf
@@ -1032,16 +1030,12 @@ class NaughtyStrategy(NautilusStrategy):
             raise ValueError("naughty_close_position() is only supported for Mode A strategies.")
         self._validate_tradable_idx(idx)
         ctx = self._lifecycles[idx].ctx
-        if (
-            ctx.state is not LifecycleState.OPEN_PROTECTED
-            or ctx.side is None
-            or ctx.exit_order_id is not None
-        ):
+        if ctx.state is not LifecycleState.OPEN_PROTECTED or ctx.side is None:
             return False
         self._mode_a.close_position(
             idx, reverse_to=None, precomp=self._precomp, is_live=self._barrier.is_live
         )
-        if self._lifecycles[idx].ctx.exit_order_id is None:
+        if ctx.exit_order_id is None:
             return False
         if stop_hit:
             self._diagnostics["stop_hits"] += 1
@@ -1052,9 +1046,7 @@ class NaughtyStrategy(NautilusStrategy):
     ) -> ClientOrderId:
         """Submit a guarded Mode A reduce-only market scale-out (or full close) order."""
         if self._plan.mode is not StrategyMode.MODE_A:
-            raise ValueError(
-                "naughty_submit_scale_out() is only supported for Mode A strategies."
-            )
+            raise ValueError("naughty_submit_scale_out() is only supported for Mode A strategies.")
         self._validate_tradable_idx(idx)
         return self._mode_a.submit_scale_out(
             idx,

@@ -79,9 +79,7 @@ class _NanCheckpointIndicator:
         self.peak = float(state["peak"])
 
 
-def _make_bars(
-    o: list[float], h: list[float], lo: list[float], c: list[float]
-) -> pl.DataFrame:
+def _make_bars(o: list[float], h: list[float], lo: list[float], c: list[float]) -> pl.DataFrame:
     n = len(c)
     t0 = 1_704_067_200_000_000_000
     hour_ns = 3_600_000_000_000
@@ -120,11 +118,7 @@ def test_stateful_indicator_nan_inf_checkpoint_serialization() -> None:
     expr = _NanCheckpointIndicator(close, period=15)
     c = [100.0 + float(i) for i in range(25)]
     df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
-    strat = (
-        nt.Strategy("nan_ckpt")
-        .long(enter=close > expr, exit=close < expr)
-        .size(pct_equity=0.5)
-    )
+    strat = nt.Strategy("nan_ckpt").long(enter=close > expr, exit=close < expr).size(pct_equity=0.5)
     # restart_bar=5 checkpoints while value=NaN and peak=+Inf
     report = nt.verify_parity(
         strat, data={"BTCUSDT": df}, timeframe="1h", warmup_bars=3, restart_bar=5
@@ -277,23 +271,22 @@ def test_arm_on_close_explicit_lifecycle_ouo_and_fallback() -> None:
     trades = res.trades()
     assert len(trades) == 1
     assert trades["ts_opened"][0] < trades["ts_closed"][0]
-    assert any(
-        all(o.contingency_type == ContingencyType.OUO for o in ol) for ol in ouo_orders
-    )
+    assert any(all(o.contingency_type == ContingencyType.OUO for o in ol) for ol in ouo_orders)
 
 
 def test_run_observer_validation_and_hooks() -> None:
     c = [100.0, 100.0, 105.0, 105.0, 95.0, 95.0]
     df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
     strat = (
-        nt.Strategy("obs_test")
-        .long(enter=close > 102.0, exit=close < 98.0)
-        .size(pct_equity=0.5)
+        nt.Strategy("obs_test").long(enter=close > 102.0, exit=close < 98.0).size(pct_equity=0.5)
     )
 
     with pytest.raises(TypeError, match="StrategyLifecycleObserver"):
         nt.run(
-            strat, data={"BTCUSDT": df}, timeframe="1h", observer=object()  # ty: ignore[invalid-argument-type]
+            strat,
+            data={"BTCUSDT": df},
+            timeframe="1h",
+            observer=object(),  # ty: ignore[invalid-argument-type]
         )
 
     fills: list[OrderFilled] = []
@@ -327,9 +320,7 @@ def test_public_runtime_api_guards_and_scale_out() -> None:
     }
 
     class _GuardedRuntime(NaughtyStrategy):
-        def naughty_finalize_base_step(
-            self, ts_event: int, *, allow_orders: bool = True
-        ) -> None:
+        def naughty_finalize_base_step(self, ts_event: int, *, allow_orders: bool = True) -> None:
             # Read watched BEFORE super() records telemetry — must still be fresh & exclude ts/sym
             w = self.naughty_last_watched(0)
             if checks["watched_keys"] is None:
@@ -419,7 +410,6 @@ def test_legacy_plan_fingerprint_omits_new_default_fields() -> None:
 
     udf_canon = _canonicalize_expr_shallow(_plain_udf(close))
     assert "stateful" not in udf_canon["params"]
-    assert "position_aware" not in udf_canon["params"]
 
     class _CustomRT(NaughtyStrategy):
         pass
@@ -512,4 +502,3 @@ def test_stateful_indicator_optional_update_default_and_lossless_state_encoding(
     assert math.isinf(decoded["ninf"]) and decoded["ninf"] < 0
     assert decoded["literal_str"] == "__naughty_nan__"
     assert decoded["escaped"] == {"__naughty_nonfinite__": "nan"}
-

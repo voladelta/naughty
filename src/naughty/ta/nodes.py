@@ -952,19 +952,21 @@ class UdfIndicator:
                     )
             init_sig = inspect.signature(self.fn)
             for p in init_sig.parameters.values():
-                if p.kind is inspect.Parameter.VAR_POSITIONAL:
+                if p.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.VAR_POSITIONAL,
+                ):
                     raise InvalidExprError(
-                        f"@stateful_indicator class {self.__name__!r}.__init__() cannot accept "
-                        f"*{p.name}; configuration parameters must be named."
+                        f"@stateful_indicator class {self.__name__!r}.__init__() parameter "
+                        f"{p.name!r} cannot be positional-only or *args; "
+                        "configuration parameters must be named."
                     )
             overlap = {
-                p.name
-                for p in upd_params
-                if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                p.name for p in upd_params if p.kind is not inspect.Parameter.VAR_POSITIONAL
             } & {
                 p.name
                 for p in init_sig.parameters.values()
-                if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                if p.kind is not inspect.Parameter.VAR_KEYWORD
             }
             if overlap:
                 raise InvalidExprError(
@@ -1009,7 +1011,7 @@ class UdfIndicator:
         upd_param_names = {
             p.name
             for p in upd_sig.parameters.values()
-            if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            if p.kind is not inspect.Parameter.VAR_POSITIONAL
         }
         upd_kwargs: dict[str, Any] = {}
         init_kwargs: dict[str, Any] = {}
@@ -1034,9 +1036,6 @@ class UdfIndicator:
             if param_meta.kind is inspect.Parameter.VAR_POSITIONAL:
                 for idx, item in enumerate(val):
                     inputs.append(require_float_expr(item, f"{fn_name}[{idx}]"))
-            elif param_meta.kind is inspect.Parameter.VAR_KEYWORD:
-                for kw_name, kw_val in val.items():
-                    inputs.append(require_float_expr(kw_val, f"{fn_name}.{kw_name}"))
             elif (
                 param_name not in explicit_upd_params
                 and not isinstance(val, bool)
@@ -1069,11 +1068,6 @@ class UdfIndicator:
                             f"Stateful indicator {fn_name!r} param {kw_name!r} cannot be an Expr."
                         )
                     params_list.append((kw_name, kw_val))
-            elif param_meta.kind is inspect.Parameter.VAR_POSITIONAL:
-                if val:
-                    raise InvalidExprError(
-                        f"Stateful indicator {fn_name!r} __init__ does not support *args."
-                    )
             else:
                 if isinstance(val, Expr):
                     raise InvalidExprError(

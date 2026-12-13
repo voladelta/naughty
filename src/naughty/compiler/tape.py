@@ -1439,8 +1439,13 @@ class BarStateSnapshot:
     valid_bars_seen: np.ndarray
 
 
-_UDF_FLOAT_KEY = "__naughty_nonfinite__"
-_UDF_ESCAPE_KEY = "__naughty_escaped__"
+_UDF_FLOAT_KEY: Final[str] = "__naughty_nonfinite__"
+_UDF_ESCAPE_KEY: Final[str] = "__naughty_escaped__"
+_UDF_NONFINITE_DECODE: Final[dict[str, float]] = {
+    "nan": _NAN,
+    "inf": float("inf"),
+    "-inf": float("-inf"),
+}
 
 
 def _encode_udf_value(val: Any) -> Any:
@@ -1464,16 +1469,10 @@ def _encode_udf_value(val: Any) -> Any:
 def _decode_udf_value(val: Any) -> Any:
     if isinstance(val, Mapping):
         if len(val) == 1:
-            if _UDF_FLOAT_KEY in val:
-                tag = val[_UDF_FLOAT_KEY]
-                if tag == "nan":
-                    return _NAN
-                if tag == "inf":
-                    return float("inf")
-                if tag == "-inf":
-                    return float("-inf")
-            if _UDF_ESCAPE_KEY in val and isinstance(val[_UDF_ESCAPE_KEY], Mapping):
-                return {str(k): _decode_udf_value(v) for k, v in val[_UDF_ESCAPE_KEY].items()}
+            if (tag := val.get(_UDF_FLOAT_KEY)) in _UDF_NONFINITE_DECODE:
+                return _UDF_NONFINITE_DECODE[tag]
+            if isinstance(inner := val.get(_UDF_ESCAPE_KEY), Mapping):
+                return {str(k): _decode_udf_value(v) for k, v in inner.items()}
         return {str(k): _decode_udf_value(v) for k, v in val.items()}
     if isinstance(val, list):
         return [_decode_udf_value(v) for v in val]

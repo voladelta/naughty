@@ -1240,8 +1240,6 @@ class _ModeAExecutor:
                 self._check_lifecycle(self._lifecycles[idx], ctx.state)
             elif tp_px_obj is not None:
                 ctx.frozen_risk.tp_val = tp_raw
-                if self._is_open(ctx.tp_order_id):
-                    self.safe_modify_order(ctx.tp_order_id, price=tp_px_obj)
         else:
             if sl_px is not None:
                 ctx.frozen_risk.sl_val = sl_raw

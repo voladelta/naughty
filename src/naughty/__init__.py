@@ -19,7 +19,7 @@ lazy from naughty.adapters import (
     TradFi,
     YahooTradFi,
 )
-lazy from naughty.compiler import PositionState, RiskLimits
+lazy from naughty.compiler import RiskLimits
 lazy from naughty.expr import (
     CompilationError,
     Expr,
@@ -103,7 +103,6 @@ lazy from naughty.streams import (
     spread,
 )
 lazy from naughty.ta import (
-    StatefulIndicator,
     indicator,
     masked_max,
     masked_mean,
@@ -177,13 +176,11 @@ __all__ = [
     "ParityReport",
     "ParquetTradFi",
     "PortfolioModel",
-    "PositionState",
     "PriceRule",
     "Range",
     "RiskLimits",
     "SleeveSpec",
     "StaleFeedError",
-    "StatefulIndicator",
     "Strategy",
     "StrategyPlan",
     "StrategyTemplate",
