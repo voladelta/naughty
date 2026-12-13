@@ -2053,6 +2053,17 @@ class _ModeAExecutor:
         if resized:
             ctx.protected_qty = qty_f
 
+    def _dynamic_tp_price(self, ctx: LifecycleContext, inst: Any) -> Price | None:
+        frozen = ctx.frozen_risk
+        if not self._tp_dynamic or frozen.tp_kind is None or ctx.side is None:
+            return None
+        return self._make_positive_price(
+            inst,
+            _compute_tp_price(
+                frozen.tp_kind, frozen.tp_val, ctx.side, ctx.avg_entry_px, strict_side=False
+            ),
+        )
+
     def spawn_or_resize_fill_protection(self, idx: int, *, precomp: PrecomputedTapeState) -> None:
         """Spawn or resize OCO ``[sl, tp]`` and/or ``trailing_stop_market`` on fill/recovery."""
         lfsm = self._lifecycles[idx]
@@ -2091,7 +2102,9 @@ class _ModeAExecutor:
         if frozen.sl_anchor is StopAnchor.LIMIT_PRICE and (
             ctx.sl_order_id is not None or ctx.tp_order_id is not None
         ):
-            self._resize_open_sl_tp(ctx, qty_f, qty_obj, sl_px=be_px_obj)
+            self._resize_open_sl_tp(
+                ctx, qty_f, qty_obj, sl_px=be_px_obj, tp_px=self._dynamic_tp_price(ctx, inst)
+            )
         else:
             # StopAnchor.FILL_PRICE, or LIMIT_PRICE recovery when OTO legs were rejected/canceled
             prot_anchor_px = (
@@ -2118,14 +2131,14 @@ class _ModeAExecutor:
                 )
                 sl_px = self._make_positive_price(inst, sl_f)
             if frozen.tp_kind is not None:
-                tp_f = _compute_tp_price(
-                    frozen.tp_kind,
-                    frozen.tp_val,
-                    ctx.side,
-                    prot_anchor_px,
-                    strict_side=not self._tp_dynamic,
+                tp_px = (
+                    self._dynamic_tp_price(ctx, inst)
+                    if self._tp_dynamic
+                    else self._make_positive_price(
+                        inst,
+                        _compute_tp_price(frozen.tp_kind, frozen.tp_val, ctx.side, prot_anchor_px),
+                    )
                 )
-                tp_px = self._make_positive_price(inst, tp_f)
 
             sl_chk = (
                 float(sl_px.as_double())
@@ -2396,6 +2409,36 @@ class _ModeAExecutor:
             )
             if abs(expected_qty - ctx.protected_qty) > _QTY_EPS or qty_mismatch:
                 self.spawn_or_resize_fill_protection(idx, precomp=precomp)
+                ord_obj = self._host.cache.order(cid)
+                if ord_obj is not None and bool(getattr(ord_obj, "is_pending_update", False)):
+                    return
+            if self._has_dynamic_risk:
+                self._reconcile_dynamic_protection_price(idx, cid)
+
+    def _reconcile_dynamic_protection_price(self, idx: int, cid: ClientOrderId) -> None:
+        """Reconcile an accepted dynamic SL/TP order with the latest bar-close frozen level."""
+        ctx = self._lifecycles[idx].ctx
+        if ctx.side is None or not _isfinite(ctx.avg_entry_px) or not self._is_open(cid):
+            return
+        frozen = ctx.frozen_risk
+        if cid == ctx.tp_order_id and self._tp_dynamic and frozen.tp_kind is not None:
+            if (meta := self._valuation.get_inst_meta(idx, self._host.cache)) is None:
+                return
+            if (tp_px := self._dynamic_tp_price(ctx, meta.inst)) is not None:
+                self.safe_modify_order(cid, price=tp_px)
+        elif (
+            cid == ctx.sl_order_id
+            and not ctx.be_moved
+            and frozen.sl_kind is not None
+            and (self._long_risk if ctx.side is OrderSide.BUY else self._short_risk).sl_dynamic
+        ):
+            if (meta := self._valuation.get_inst_meta(idx, self._host.cache)) is None:
+                return
+            sl_f = _compute_sl_price(
+                frozen.sl_kind, frozen.sl_val, ctx.side, ctx.avg_entry_px, strict_side=False
+            )
+            if (sl_px := self._make_positive_price(meta.inst, sl_f)) is not None:
+                self.safe_modify_order(cid, trigger_price=sl_px)
 
     def handle_terminal_nonfill(
         self,
