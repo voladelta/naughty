@@ -166,6 +166,7 @@ class LifecycleContext:
     scale_out_order_id: ClientOrderId | None = None
     be_moved: bool = False
     be_price: float = math.nan
+    sl_arm_deferred: bool = False
     frozen_risk: FrozenRiskSpec = field(default_factory=FrozenRiskSpec)
 
     def clear_position_fields(self) -> None:
@@ -192,6 +193,7 @@ class LifecycleContext:
         self.scale_out_order_id = None
         self.be_moved = False
         self.be_price = math.nan
+        self.sl_arm_deferred = False
         self.frozen_risk = FrozenRiskSpec()
 
     def tracked_order_ids(self) -> tuple[ClientOrderId, ...]:
@@ -228,6 +230,7 @@ class LifecycleContext:
             "scale_out_order_id": _fmt_cid(self.scale_out_order_id),
             "be_moved": self.be_moved,
             "be_price": _encode_opt_float(self.be_price),
+            "sl_arm_deferred": self.sl_arm_deferred,
             "frozen_risk": self.frozen_risk.to_dict(),
         }
 
@@ -269,6 +272,7 @@ class LifecycleContext:
             scale_out_order_id=_parse_cid(raw.get("scale_out_order_id")),
             be_moved=bool(raw.get("be_moved", False)),
             be_price=_decode_opt_float(raw.get("be_price")),
+            sl_arm_deferred=bool(raw.get("sl_arm_deferred", False)),
             frozen_risk=(
                 FrozenRiskSpec.from_dict(fr_raw)
                 if isinstance(fr_raw, Mapping)
@@ -584,11 +588,36 @@ class LifecycleFSM:
         self.ctx.tp_order_id = None
         self.ctx.trail_order_id = None
         self.ctx.scale_out_order_id = None
+        self.ctx.sl_arm_deferred = False
         self.ctx.exit_order_id = exit_order_id
         self.ctx.pending_reverse_side = reverse_to
         self.ctx.state = (
             LifecycleState.REVERSING if reverse_to is not None else LifecycleState.EXITING
         )
+
+    def begin_scale_out(
+        self,
+        *,
+        scale_out_order_id: ClientOrderId,
+        protected_qty: float,
+    ) -> None:
+        """Record a pending reduce-only scale-out order in ``OPEN_PROTECTED``."""
+        if self.ctx.state is not LifecycleState.OPEN_PROTECTED or self.ctx.side is None:
+            raise RuntimeError(
+                f"Invalid begin_scale_out transition for {self.symbol} from {self.ctx.state}."
+            )
+        if self.ctx.entry_order_id is not None or self.ctx.oco_entry_order_id is not None:
+            raise RuntimeError(
+                f"Cannot begin_scale_out for {self.symbol} while an entry order is still open."
+            )
+        if self.ctx.scale_out_order_id is not None:
+            raise RuntimeError(
+                f"Cannot begin_scale_out for {self.symbol}: "
+                f"scale-out order {self.ctx.scale_out_order_id!s} is already pending."
+            )
+        self.ctx.scale_out_order_id = scale_out_order_id
+        self.ctx.scale_out_done = True
+        self.ctx.protected_qty = protected_qty
 
     def on_entry_fill(
         self,
@@ -597,6 +626,7 @@ class LifecycleFSM:
         fill_px: float,
         leaves_qty: float,
         ts_event: int,
+        sl_arm_on_close: bool = False,
     ) -> None:
         """Record full or partial entry fill and transition ``ENTRY_WORKING -> OPEN_PROTECTED``."""
         prev_qty = self.ctx.filled_qty
@@ -608,6 +638,8 @@ class LifecycleFSM:
                 prev_qty * self.ctx.avg_entry_px + fill_qty * fill_px
             ) / new_qty
         self.ctx.filled_qty = new_qty
+        if prev_qty <= 0.0 and sl_arm_on_close:
+            self.ctx.sl_arm_deferred = True
 
         if leaves_qty <= _QTY_EPS:
             self.ctx.entry_order_id = None

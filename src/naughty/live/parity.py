@@ -50,6 +50,7 @@ lazy from naughty.ta import (
     MacdNode,
     RmaExpr,
     RsiExpr,
+    UdfExpr,
 )
 
 logger = logging.getLogger(__name__)
@@ -318,6 +319,7 @@ def _snapshot_mode_a_lifecycles(compiled: NaughtyStrategy) -> dict[str, tuple[ob
             ctx.hold_bars_elapsed,
             ctx.scale_out_done,
             ctx.be_moved,
+            ctx.sl_arm_deferred,
             *_risk_kinds(ctx.frozen_risk),
             ctx.oco_side.name if ctx.oco_side is not None else None,
             ctx.oco_entry_order_id is not None,
@@ -484,6 +486,7 @@ def _plan_has_iir_indicator(plan: StrategyPlan) -> bool:
         isinstance(slot.expr, iir_types)
         or (isinstance(slot.expr, BBandsNode) and slot.expr.ma == "ema")
         or (isinstance(slot.expr, BarStateExpr) and slot.expr.kind is BarStateKind.LISTING_AGE)
+        or (isinstance(slot.expr, UdfExpr) and slot.expr.stateful)
         for slot in plan.slots
     )
 

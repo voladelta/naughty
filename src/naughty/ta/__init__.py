@@ -69,6 +69,7 @@ lazy from naughty.ta.nodes import (
     RollingStatExpr,
     RsiExpr,
     SmaExpr,
+    StatefulIndicator,
     StochNode,
     StochOutput,
     StreamingOpLiteral,
@@ -77,6 +78,7 @@ lazy from naughty.ta.nodes import (
     WindowSpec,
     WmaExpr,
     indicator,
+    stateful_indicator,
 )
 lazy from naughty.ta.streaming import (
     RingBuffer,
@@ -117,6 +119,7 @@ __all__ = [
     "RollingStatExpr",
     "RsiExpr",
     "SmaExpr",
+    "StatefulIndicator",
     "StochNode",
     "StochOutput",
     "StreamingAdx",
@@ -164,6 +167,7 @@ __all__ = [
     "rsi",
     "sma",
     "sma_atr",
+    "stateful_indicator",
     "std",
     "stoch",
     "sum_",

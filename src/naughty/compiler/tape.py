@@ -1439,6 +1439,54 @@ class BarStateSnapshot:
     valid_bars_seen: np.ndarray
 
 
+_UDF_FLOAT_KEY: Final[str] = "__naughty_nonfinite__"
+_UDF_ESCAPE_KEY: Final[str] = "__naughty_escaped__"
+_UDF_NONFINITE_DECODE: Final[dict[str, float]] = {
+    "nan": _NAN,
+    "inf": float("inf"),
+    "-inf": float("-inf"),
+}
+
+
+def _encode_udf_value(val: Any) -> Any:
+    if isinstance(val, (float, np.floating)):
+        fval = float(val)
+        if _isnan(fval):
+            return {_UDF_FLOAT_KEY: "nan"}
+        if not _isfinite(fval):
+            return {_UDF_FLOAT_KEY: "inf" if fval > 0.0 else "-inf"}
+        return fval
+    if isinstance(val, Mapping):
+        encoded = {str(k): _encode_udf_value(v) for k, v in val.items()}
+        if len(encoded) == 1 and (_UDF_FLOAT_KEY in encoded or _UDF_ESCAPE_KEY in encoded):
+            return {_UDF_ESCAPE_KEY: encoded}
+        return encoded
+    if isinstance(val, list | tuple):
+        return [_encode_udf_value(v) for v in val]
+    return val
+
+
+def _decode_udf_value(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        if len(val) == 1:
+            if (tag := val.get(_UDF_FLOAT_KEY)) in _UDF_NONFINITE_DECODE:
+                return _UDF_NONFINITE_DECODE[tag]
+            if isinstance(inner := val.get(_UDF_ESCAPE_KEY), Mapping):
+                return {str(k): _decode_udf_value(v) for k, v in inner.items()}
+        return {str(k): _decode_udf_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_decode_udf_value(v) for v in val]
+    return val
+
+
+def _encode_udf_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    return {str(k): _encode_udf_value(v) for k, v in state.items()}
+
+
+def _decode_udf_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    return {str(k): _decode_udf_value(v) for k, v in state.items()}
+
+
 @dataclass(slots=True)
 class CompiledTape:
     """Flat array-indexed execution tape over contiguous float64/bool_ buffers."""
@@ -1741,7 +1789,7 @@ class CompiledTape:
 
     def dump_udf_state(self) -> dict[str, list[dict[str, Any]]]:
         return {
-            str(sid): [ev.save_state() for ev in ex.evaluators]
+            str(sid): [_encode_udf_state(ev.save_state()) for ev in ex.evaluators]
             for sid, ex in self.udf_execs.items()
         }
 
@@ -1769,7 +1817,7 @@ class CompiledTape:
                         st = lane_states[src_idx]
                         if isinstance(st, Mapping):
                             ev = ex.evaluators[dst_idx]
-                            ev.load_state(st)
+                            ev.load_state(_decode_udf_state(st))
                             _write_slot(self.fbuf, sid, dst_idx, ev.value, ex.is_vec)
                 continue
             if len(lane_states) != len(ex.evaluators):
@@ -1778,7 +1826,7 @@ class CompiledTape:
                 continue
             for idx, (ev, st) in enumerate(zip(ex.evaluators, lane_states, strict=True)):
                 if isinstance(st, Mapping):
-                    ev.load_state(st)
+                    ev.load_state(_decode_udf_state(st))
                     _write_slot(self.fbuf, sid, idx, ev.value, ex.is_vec)
 
     def dump_universe_select_state(self) -> dict[str, dict[str, Any]]:

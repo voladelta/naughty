@@ -109,6 +109,7 @@ lazy from naughty.ta import (
     masked_min,
     masked_std,
     masked_sum,
+    stateful_indicator,
     weekday_mask,
 )
 lazy from naughty.validation import (
@@ -146,7 +147,7 @@ def __getattr__(name: str) -> object:
         try:
             ver: str = _pkg_version("naughty")
         except PackageNotFoundError:
-            ver = "0.14.8"
+            ver = "0.14.9"
         globals()["__version__"] = ver
         return ver
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -240,6 +241,7 @@ __all__ = [
     "signal_feed",
     "spread",
     "stale_bars",
+    "stateful_indicator",
     "strategy",
     "stream",
     "streams",

@@ -611,6 +611,7 @@ class StopLossSpec:
     cooldown: StopCooldown = StopCooldown.NEXT_REBALANCE
     dynamic: bool = False
     resting: bool = False
+    arm_on_close: bool = False
 
     def __post_init__(self) -> None:
         _require_type(self.rule, PriceRule)
@@ -620,6 +621,11 @@ class StopLossSpec:
         _require_type(self.cooldown, StopCooldown)
         require_bool_flag(self.dynamic, "stop_loss(dynamic=...)")
         require_bool_flag(self.resting, "stop_loss(resting=...)")
+        require_bool_flag(self.arm_on_close, "stop_loss(arm_on_close=...)")
+        if self.arm_on_close and (not self.dynamic or self.sl_anchor is not StopAnchor.FILL_PRICE):
+            raise InvalidExprError(
+                "stop_loss(arm_on_close=True) requires dynamic=True and sl_anchor='fill_price'."
+            )
 
 
 class SizeKind(StrEnum):

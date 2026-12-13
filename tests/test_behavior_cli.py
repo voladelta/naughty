@@ -839,11 +839,12 @@ def test_top_level_all_trimmed_to_user_facing_surface() -> None:
     live_mod = importlib.import_module("naughty.live")
     strategy_mod = importlib.import_module("naughty.strategy")
     streams_mod = importlib.import_module("naughty.streams")
+    ta_mod = importlib.import_module("naughty.ta")
     validation_mod = importlib.import_module("naughty.validation")
 
     top_all = set(nt.__all__)
     assert len(nt.__all__) == len(top_all)
-    assert len(top_all) <= 100
+    assert len(top_all) <= 105
 
     # Every exported name resolves cleanly on naughty
     for name in nt.__all__:
@@ -861,7 +862,9 @@ def test_top_level_all_trimmed_to_user_facing_surface() -> None:
         ("SessionRangeFieldExpr", expr_mod),
         ("BarStateExpr", expr_mod),
         ("NaughtyStrategy", compiler_mod),
+        ("PositionState", compiler_mod),
         ("compile_strategy", compiler_mod),
+        ("StatefulIndicator", ta_mod),
         ("AdapterCapabilities", streams_mod),
         ("LiveLedger", live_mod),
         ("StateDirLock", live_mod),

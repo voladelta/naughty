@@ -115,6 +115,7 @@ class Strategy:
     resolution_mode: ResolutionModeLiteral = "auto"
     watched: tuple[tuple[str, Expr[Any]], ...] = ()
     long_limit_levels: tuple[Expr[float], ...] = ()
+    runtime_cls: type[NaughtyStrategy] | None = None
 
     def __post_init__(self) -> None:
         _validate_strategy_name(self.name)
@@ -507,6 +508,7 @@ class Strategy:
         cooldown: StopCooldownLiteral | StopCooldown = "next_rebalance",
         dynamic: bool = False,
         resting: bool = False,
+        arm_on_close: bool = False,
     ) -> Strategy:
         """Return a new ``Strategy`` with Mode A (shared or directional) or Mode B stop-loss.
 
@@ -514,11 +516,15 @@ class Strategy:
         on each bar while open and moves the resting stop to it; a non-finite value at entry
         enters unprotected, and a non-finite value later keeps the last resting stop.
 
+        ``arm_on_close=True`` (Mode A, ``dynamic=True``) defers spawning the initial resting
+        stop on the entry fill until the fill bar closes.
+
         ``resting=True`` (Mode B) maintains venue-side reduce-only ``StopMarketOrder``s for
         each open leg rather than relying solely on bar-close emergency stop checks.
         """
         require_bool_flag(dynamic, "stop_loss(dynamic=...)")
         require_bool_flag(resting, "stop_loss(resting=...)")
+        require_bool_flag(arm_on_close, "stop_loss(arm_on_close=...)")
         shared_rule, long_rule, short_rule = _parse_directional_price_rules(
             pct=pct,
             offset=offset,
@@ -548,6 +554,7 @@ class Strategy:
                     cooldown=cooldown_enum,
                     dynamic=dynamic,
                     resting=resting,
+                    arm_on_close=arm_on_close,
                 )
             )
 
@@ -1274,6 +1281,19 @@ class Strategy:
                         f"Mode B dict weight for {sym!r} cannot contain cross-sectional (.cs) "
                         "operators."
                     )
+
+    def with_runtime(self, runtime_cls: type[NaughtyStrategy]) -> Strategy:
+        """Return a new ``Strategy`` compiled using a custom ``NaughtyStrategy`` subclass.
+
+        Note: Naughty checkpoints tape, lifecycle, and risk-guard state automatically, but
+        custom subclasses are responsible for persisting any custom mutable attributes if
+        used across live or paper restarts.
+        """
+        if not (isinstance(runtime_cls, type) and issubclass(runtime_cls, NaughtyStrategy)):
+            raise InvalidExprError(
+                f"with_runtime() expects a NaughtyStrategy subclass, got {runtime_cls!r}."
+            )
+        return replace(self, runtime_cls=runtime_cls)
 
     def compile(
         self,

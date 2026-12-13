@@ -94,11 +94,18 @@ def _canonicalize_expr_shallow(expr: Expr[Any]) -> dict[str, Any]:
     """
     fields_out: dict[str, Any] = {}
     if dataclasses.is_dataclass(expr):
+        omit_defaults = _LEGACY_DEFAULT_OMIT_FIELDS.get(type(expr).__qualname__)
         for f in dataclasses.fields(expr):
             if not f.compare:
                 continue
             fval = getattr(expr, f.name)
             if isinstance(fval, Expr):
+                continue
+            if (
+                omit_defaults is not None
+                and f.name in omit_defaults
+                and fval == omit_defaults[f.name]
+            ):
                 continue
             if isinstance(fval, tuple) and fval and all(isinstance(x, Expr) for x in fval):
                 fields_out[f.name] = f"<exprs:{len(fval)}>"
@@ -111,8 +118,10 @@ def _canonicalize_expr_shallow(expr: Expr[Any]) -> dict[str, Any]:
 
 
 _LEGACY_DEFAULT_OMIT_FIELDS: dict[str, dict[str, Any]] = {
+    "Strategy": {"runtime_cls": None},
     "WeightsSpec": {"order": OrderSpec(kind=OrderKind.MARKET), "on_timeout": "proceed"},
-    "StopLossSpec": {"resting": False},
+    "StopLossSpec": {"resting": False, "arm_on_close": False},
+    "UdfExpr": {"stateful": False},
     "OrderSpec": {
         "offset_bps": 0.0,
         "chase_interval_secs": 2.0,
@@ -139,6 +148,8 @@ def _canonicalize_spec_value(val: Any) -> Any:
         return "__expr__"
     if isinstance(val, Enum):
         return val.value
+    if isinstance(val, type):
+        return f"{val.__module__}.{val.__qualname__}"
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
         type_name = type(val).__qualname__
         omit_defaults = _LEGACY_DEFAULT_OMIT_FIELDS.get(type_name)
@@ -723,8 +734,10 @@ def reconcile_open_state(
                         _cancel_stale(cid, idx, track_oco=True)
                 elif o.order_type is OrderType.STOP_MARKET:
                     lctx.sl_order_id = cid
+                    lctx.sl_arm_deferred = False
                 elif o.order_type is OrderType.LIMIT:
                     lctx.tp_order_id = cid
+                    lctx.sl_arm_deferred = False
                 elif o.order_type is OrderType.TRAILING_STOP_MARKET:
                     lctx.trail_order_id = cid
 
