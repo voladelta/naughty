@@ -1920,7 +1920,9 @@ def evaluate_stage1_universe_mask(
 ) -> Stage1UniverseMaskResult | None:
     """Evaluate a Stage-1 universe probe ``StrategyPlan`` and return its causal membership mask."""
     u_slot = plan.universe_where_slot
-    if u_slot is None:
+    if u_slot is None or any(
+        isinstance(slot.expr, UdfExpr) and slot.expr.position_aware for slot in plan.slots
+    ):
         return None
     tape = _compile_tape(plan)
     schedule = _build_flush_schedule(tape, quantized_ohlcv_by_sym_tf)

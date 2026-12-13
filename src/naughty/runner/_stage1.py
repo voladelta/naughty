@@ -54,6 +54,7 @@ lazy from naughty.strategy import (
     Universe,
 )
 lazy from naughty.streams import AdapterDataBundle
+lazy from naughty.ta import UdfExpr
 
 
 def universe_with_common_excludes(plans: Sequence[StrategyPlan]) -> Universe:
@@ -357,7 +358,9 @@ def _evaluate_stage1_universe_plans(
             instruments=probe_insts,
             reference_only=ref_tuple,
         )
-        if probe_plan.universe_where_slot is None:
+        if probe_plan.universe_where_slot is None or any(
+            isinstance(slot.expr, UdfExpr) and slot.expr.position_aware for slot in probe_plan.slots
+        ):
             return None
         mask_res = evaluate_stage1_universe_mask(
             plan=probe_plan,

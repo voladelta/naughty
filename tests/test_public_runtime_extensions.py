@@ -267,3 +267,52 @@ def test_plan_fingerprint_omits_legacy_default_fields() -> None:
     fp_b = _canonicalize_spec_value(base.with_runtime(_RtB))["runtime_cls"]
     assert fp_a != fp_b
 
+
+def test_position_aware_universe_filter_bypasses_stage1_pruning() -> None:
+    """Position-aware universe filters must not be pruned by Stage-1 without a position reader."""
+
+    @nt.indicator(stateful=True, position_aware=True)
+    @dataclass(slots=True)
+    class _RequireReader:
+        value: float = field(default=0.0, init=False)
+        _pos_reader: Callable[[], PositionState] | None = field(
+            default=None, init=False, repr=False
+        )
+
+        def bind_position(self, reader: Callable[[], PositionState]) -> None:
+            self._pos_reader = reader
+
+        def update(self, c: float) -> float:
+            if self._pos_reader is None:
+                msg = "position reader not bound"
+                raise RuntimeError(msg)
+            self.value = 1.0 if c > 0.0 else 0.0
+            return self.value
+
+        def reset(self) -> None:
+            self.value = 0.0
+
+        def save_state(self) -> dict[str, float]:
+            return {"value": self.value}
+
+        def load_state(self, state: dict[str, float]) -> None:
+            self.value = state["value"]
+
+    c = [100.0, 100.0, 105.0, 106.0, 107.0, 108.0]
+    df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
+    strat = (
+        nt.Strategy("pos_aware_uni")
+        .universe(nt.Universe(where=_RequireReader(close) > 0.5))
+        .long(enter=close > 104.0)
+        .size(pct_equity=0.5)
+    )
+    res = nt.run(
+        strat,
+        data={"BTCUSDT": df, "ETHUSDT": df},
+        timeframe="1h",
+        capital=10_000.0,
+        venue="BINANCE_PERP",
+    )
+    assert len(res.trades()) >= 2
+
+
