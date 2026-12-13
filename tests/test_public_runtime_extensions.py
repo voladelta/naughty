@@ -19,7 +19,7 @@ import naughty as nt
 from naughty.compiler import NaughtyStrategy, PositionState
 from naughty.compiler.persistence import _canonicalize_expr_shallow, _canonicalize_spec_value
 from naughty.strategy.plan import _collect_by_timeframes
-from naughty.ta import close
+from naughty.ta import close, vwma
 
 
 @nt.indicator(stateful=True)
@@ -527,6 +527,16 @@ def test_mode_b_position_aware_weight_sees_open_position() -> None:
     vals = res.watched().get_column("w").to_list()
     assert 0.5 in vals
     assert 0.0 in vals
+
+
+def test_vwma_keeps_unbound_volume_for_per_symbol_position_aware_source() -> None:
+    """vwma on a per-symbol position_aware source with one bound ref keeps volume unbound."""
+    clock_pos = _HeldClearLatch(
+        nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0)
+    )
+    expr = vwma(clock_pos + close.on("BTCUSDT"), 3)
+    assert expr.has_unbound_leaves() is True
+
 
 
 

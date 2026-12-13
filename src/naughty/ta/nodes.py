@@ -72,7 +72,7 @@ def _has_per_symbol_position_aware(expr: Expr[Any]) -> bool:
 
 
 def _bind_if_single_symbol(leaf: BarField, ref_expr: Expr[Any]) -> Expr[float]:
-    if not ref_expr.has_unbound_leaves():
+    if not ref_expr.has_unbound_leaves() and not _has_per_symbol_position_aware(ref_expr):
         syms = ref_expr.referenced_symbols()
         if len(syms) == 1:
             return leaf.on(next(iter(syms)))
