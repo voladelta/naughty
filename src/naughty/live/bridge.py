@@ -1836,15 +1836,27 @@ class _LiveAuxBridgeActor(DataActor):
             )
         return cur
 
+    @staticmethod
+    def _bar_bucket_close_ns(bar: Any, *, bar_ts: int, bar_tf_ns: int) -> int:
+        """Map a native bar timestamp (open, close-1ms, or exact close) to its trade bucket key."""
+        if bar_tf_ns <= 0:
+            return bar_ts
+        if bar_ts % bar_tf_ns != 0:
+            return ((max(1, bar_ts) - 1) // bar_tf_ns + 1) * bar_tf_ns
+        raw_ts_init = getattr(bar, "ts_init", None)
+        if isinstance(raw_ts_init, int) and (raw_ts_init - bar_ts) >= bar_tf_ns:
+            return bar_ts + bar_tf_ns
+        return bar_ts
+
     def _resolve_bar_quote_vol(
         self,
         bar: Any,
         *,
         bucket_qv: float,
-        bar_ts: int,
+        bucket_close_ns: int,
         bar_tf_ns: int,
     ) -> float:
-        if self._started_ts_ns > 0 and (bar_ts - bar_tf_ns) < self._started_ts_ns:
+        if self._started_ts_ns > 0 and (bucket_close_ns - bar_tf_ns) < self._started_ts_ns:
             raw_vol = getattr(bar, "volume", None)
             raw_close = getattr(bar, "close", None)
             if raw_vol is not None and raw_close is not None:
@@ -2027,11 +2039,12 @@ class _LiveAuxBridgeActor(DataActor):
 
         is_synth_bar = bar_type in self._sub_minute_bar_type_set
         if self._sub_plan.trades and not is_synth_bar:
-            b_buy, b_sell = self._flow_buckets.get(sym, {}).get(bar_ts, (0.0, 0.0))
+            bucket_ts = self._bar_bucket_close_ns(bar, bar_ts=bar_ts, bar_tf_ns=self._tf_ns)
+            b_buy, b_sell = self._flow_buckets.get(sym, {}).get(bucket_ts, (0.0, 0.0))
             b_qv = self._resolve_bar_quote_vol(
                 bar,
-                bucket_qv=self._quote_vol_buckets.get(sym, {}).get(bar_ts, 0.0),
-                bar_ts=bar_ts,
+                bucket_qv=self._quote_vol_buckets.get(sym, {}).get(bucket_ts, 0.0),
+                bucket_close_ns=bucket_ts,
                 bar_tf_ns=self._tf_ns,
             )
             self._emit_aux(
@@ -2050,12 +2063,14 @@ class _LiveAuxBridgeActor(DataActor):
     def _handle_htf_bar(self, sym: str, bar: Any, *, bar_tf: str, bar_ts: int) -> None:
         self._update_last_price_from_bar(sym, bar, ts_event=bar_ts)
         if self._sub_plan.trades:
-            b_buy, b_sell = self._htf_flow_buckets.get((sym, bar_tf), {}).get(bar_ts, (0.0, 0.0))
+            htf_ns = self._htf_tf_ns_map.get(bar_tf, self._tf_ns)
+            bucket_ts = self._bar_bucket_close_ns(bar, bar_ts=bar_ts, bar_tf_ns=htf_ns)
+            b_buy, b_sell = self._htf_flow_buckets.get((sym, bar_tf), {}).get(bucket_ts, (0.0, 0.0))
             b_qv = self._resolve_bar_quote_vol(
                 bar,
-                bucket_qv=self._htf_quote_vol_buckets.get((sym, bar_tf), {}).get(bar_ts, 0.0),
-                bar_ts=bar_ts,
-                bar_tf_ns=self._htf_tf_ns_map.get(bar_tf, self._tf_ns),
+                bucket_qv=self._htf_quote_vol_buckets.get((sym, bar_tf), {}).get(bucket_ts, 0.0),
+                bucket_close_ns=bucket_ts,
+                bar_tf_ns=htf_ns,
             )
             self._dispatch_aux(
                 sym,
