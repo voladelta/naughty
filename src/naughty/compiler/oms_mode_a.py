@@ -1219,13 +1219,17 @@ class _ModeAExecutor:
         # 2. Apply resting order updates for dynamic stop-loss and take-profit
         tp_px_obj = self._make_positive_price(inst, tp_px_f)
         if ctx.sl_arm_deferred:
-            ctx.sl_arm_deferred = False
             if sl_px is not None:
+                ctx.sl_arm_deferred = False
                 ctx.frozen_risk.sl_val = sl_raw
-            if tp_px_obj is not None:
+                if tp_px_obj is not None:
+                    ctx.frozen_risk.tp_val = tp_raw
+                self.spawn_or_resize_fill_protection(idx, precomp=precomp)
+                self._check_lifecycle(self._lifecycles[idx], ctx.state)
+            elif tp_px_obj is not None:
                 ctx.frozen_risk.tp_val = tp_raw
-            self.spawn_or_resize_fill_protection(idx, precomp=precomp)
-            self._check_lifecycle(self._lifecycles[idx], ctx.state)
+                if self._is_open(ctx.tp_order_id):
+                    self.safe_modify_order(ctx.tp_order_id, price=tp_px_obj)
         else:
             if sl_px is not None:
                 ctx.frozen_risk.sl_val = sl_raw
@@ -1376,8 +1380,13 @@ class _ModeAExecutor:
         sl_f = _compute_sl_price(kind, raw, ctx.side, ctx.avg_entry_px, strict_side=False)
         if not _isfinite(sl_f):
             # When the resting stop is already open, a non-finite bar keeps it with zero work.
-            # Fall back to the last armed level only if the stop order is missing (e.g. rejected).
-            if ctx.sl_order_id is not None or not _isfinite(ctx.frozen_risk.sl_val):
+            # Fall back to the last armed level only if the stop order is missing (e.g. rejected)
+            # and stop arming is not still deferred.
+            if (
+                ctx.sl_arm_deferred
+                or ctx.sl_order_id is not None
+                or not _isfinite(ctx.frozen_risk.sl_val)
+            ):
                 return False, None, _NAN
             raw = ctx.frozen_risk.sl_val
             sl_f = _compute_sl_price(kind, raw, ctx.side, ctx.avg_entry_px, strict_side=False)
