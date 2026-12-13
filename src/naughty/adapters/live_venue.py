@@ -421,6 +421,23 @@ class NautilusVenue(BaseAdapter):
     def quote_currency(self) -> str:
         return self._quote_currency
 
+    @property
+    def bars_timestamp_on_close(self) -> bool | None:
+        """Return ``bars_timestamp_on_close`` from the Nautilus data config when exposed."""
+        if self._data_config is not None:
+            raw = getattr(self._data_config, "bars_timestamp_on_close", None)
+            return raw if isinstance(raw, bool) else None
+        if "bars_timestamp_on_close" in self._data_kwargs:
+            raw = self._data_kwargs["bars_timestamp_on_close"]
+            return raw if isinstance(raw, bool) else None
+        if self._data_config_cls is not None:
+            try:
+                raw = getattr(self._data_config_cls(), "bars_timestamp_on_close", None)
+            except Exception:
+                return None
+            return raw if isinstance(raw, bool) else None
+        return None
+
     def capabilities(self) -> AdapterCapabilities:
         norm_exchange = self._exchange.lower().replace("-", "_")
         streams = (

@@ -1059,10 +1059,11 @@ def _run_node(
                 data_cfg_kwargs["api_passphrase"] = api_passphrase
             if max_retries is not None:
                 data_cfg_kwargs["max_retries"] = max_retries
+        data_cfg = live_venue.build_data_client_config(**data_cfg_kwargs)
         builder.add_data_client(
             venue_name,
             live_venue.build_data_client_factory(),
-            live_venue.build_data_client_config(**data_cfg_kwargs),
+            data_cfg,
         )
         if mode == "paper":
             builder.add_simulated_exec_client(
@@ -1175,6 +1176,19 @@ def _run_node(
         else:
             eff_universe_refresh_secs = float(universe_refresh_secs)
 
+        raw_cfg_ts_close = getattr(data_cfg, "bars_timestamp_on_close", None)
+        bars_ts_on_close = (
+            raw_cfg_ts_close
+            if isinstance(raw_cfg_ts_close, bool)
+            else (
+                raw_venue_ts_close
+                if isinstance(
+                    raw_venue_ts_close := getattr(live_venue, "bars_timestamp_on_close", None),
+                    bool,
+                )
+                else None
+            )
+        )
         bridge.configure(
             compiled_strategy=compiled,
             symbol_by_inst_id=symbol_by_inst_id,
@@ -1208,6 +1222,7 @@ def _run_node(
             universe_exclude=_strategy_excluded_symbols(strategy),
             on_disconnect=on_disconnect,
             state_root=state_root,
+            bars_timestamp_on_close=bars_ts_on_close,
         )
         bridge.last_aux.update(seeded_aux)
         bridge.last_prices.update(seeded_prices)

@@ -610,6 +610,11 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         return "USDC"
 
     @property
+    def bars_timestamp_on_close(self) -> bool:
+        """Upstream Nautilus Hyperliquid WS candles stamp ``ts_event`` at bar open."""
+        return False
+
+    @property
     def venue_spec(self) -> VenueSpec:
         preset_key = "HYPERLIQUID_HIP3" if self.hip3 else "HYPERLIQUID_PERP"
         return PRESET_VENUES.get(preset_key, PRESET_VENUES["HYPERLIQUID_PERP"])

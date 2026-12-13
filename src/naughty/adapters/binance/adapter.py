@@ -454,6 +454,11 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
     def quote_currency(self) -> str:
         return "USDT" if self.market is not BinanceMarket.COINM else "USD"
 
+    @property
+    def bars_timestamp_on_close(self) -> bool:
+        """Upstream Nautilus Binance WS klines stamp ``ts_event`` at kline close time."""
+        return True
+
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
             name=self._name,

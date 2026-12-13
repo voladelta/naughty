@@ -423,6 +423,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._started_ts_ns: int = 0
         self._sym_started_ts_ns: dict[str, int] = {}
         self._notional_spec_cache: dict[Any, tuple[bool, float]] = {}
+        self._bars_timestamp_on_close: bool | None = None
         self._sub_plan: LiveSubscriptionPlan = _DEFAULT_FULL_SUB_PLAN
         self._funding_ledger: FundingLedgerFSM | None = None
         self._ledger: LiveLedger | None = None
@@ -532,6 +533,7 @@ class _LiveAuxBridgeActor(DataActor):
         universe_exclude: frozenset[str] = frozenset(),
         on_disconnect: Literal["restart", "flatten_and_halt"] = "restart",
         state_root: Path | None = None,
+        bars_timestamp_on_close: bool | None = None,
     ) -> None:
         del state_path  # Retained for backward compatibility with callers/tests.
         self._compiled = compiled_strategy
@@ -546,6 +548,16 @@ class _LiveAuxBridgeActor(DataActor):
             hl_adapter
             if hl_adapter is not None
             else (live_venue if isinstance(live_venue, Hyperliquid) else None)
+        )
+        raw_venue_ts_close = (
+            getattr(self._live_venue, "bars_timestamp_on_close", None)
+            if self._live_venue is not None
+            else None
+        )
+        self._bars_timestamp_on_close = (
+            bars_timestamp_on_close
+            if isinstance(bars_timestamp_on_close, bool)
+            else (raw_venue_ts_close if isinstance(raw_venue_ts_close, bool) else None)
         )
         self._ox = ox_adapter
         self._tradfi_adapters = tradfi_adapters
@@ -1838,19 +1850,23 @@ class _LiveAuxBridgeActor(DataActor):
                 del buckets[old_key]
         return updated
 
-    @staticmethod
-    def _bar_bucket_close_ns(bar: Any, *, bar_ts: int, bar_tf_ns: int) -> int:
+    def _bar_bucket_close_ns(self, bar: Any, *, bar_ts: int, bar_tf_ns: int) -> int:
         """Map a native bar timestamp (open, close-1ms, or exact close) to its trade bucket key."""
         if bar_tf_ns <= 0:
             return bar_ts
         if bar_ts % bar_tf_ns != 0:
-            return _LiveAuxBridgeActor._bucket_close_ns(bar_ts, bar_tf_ns)
+            return self._bucket_close_ns(bar_ts, bar_tf_ns)
+        if self._bars_timestamp_on_close is True:
+            return bar_ts
+        if self._bars_timestamp_on_close is False:
+            return bar_ts + bar_tf_ns
         raw_ts_init = getattr(bar, "ts_init", None)
         if isinstance(raw_ts_init, int) and raw_ts_init > 0:
             delta = raw_ts_init - bar_ts
-            # Open-timestamped bars arrive near bar_ts + bar_tf_ns (tolerate negative NTP skew
-            # down to half a bar while avoiding shifting severely delayed close-timestamped bars).
-            if (bar_tf_ns // 2) <= delta < (2 * bar_tf_ns):
+            # Unknown-venue fallback: open-ts bars arrive near bar_ts + bar_tf_ns (tolerate up to
+            # min(tf/4, 5s) negative NTP skew while avoiding shifting delayed close-ts bars).
+            skew_tol = min(bar_tf_ns // 4, 5_000_000_000)
+            if (bar_tf_ns - skew_tol) <= delta < (2 * bar_tf_ns):
                 return bar_ts + bar_tf_ns
         return bar_ts
 
@@ -2062,7 +2078,11 @@ class _LiveAuxBridgeActor(DataActor):
             self._bar_step_seen_syms.add(sym)
 
         is_synth_bar = bar_type in self._sub_minute_bar_type_set
-        bucket_ts = self._bar_bucket_close_ns(bar, bar_ts=bar_ts, bar_tf_ns=self._tf_ns)
+        bucket_ts = (
+            bar_ts
+            if is_synth_bar
+            else self._bar_bucket_close_ns(bar, bar_ts=bar_ts, bar_tf_ns=self._tf_ns)
+        )
         base_tf = self._bar_type_to_tf.get(bar_type, self._timeframe)
         if self._sub_plan.trades and not is_synth_bar:
             b_buy, b_sell, bucket_qv = self._flow_buckets.get(sym, {}).get(
