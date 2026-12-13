@@ -17,6 +17,7 @@ from nautilus_trader.model import OrderFilled, OrderSide
 
 import naughty as nt
 from naughty.compiler import NaughtyStrategy, PositionState
+from naughty.compiler.persistence import _canonicalize_expr_shallow, _canonicalize_spec_value
 from naughty.ta import close
 
 
@@ -232,3 +233,37 @@ def test_run_observer_and_public_runtime_api() -> None:
     )
     assert len(fills) >= 3  # entry + scale-out + stop close
     assert res.metrics["stop_hit_rate"] > 0.0
+
+
+def test_plan_fingerprint_omits_legacy_default_fields() -> None:
+    """Default runtime_cls/arm_on_close/stateful fields do not break pre-0.14.9 fingerprints."""
+
+    @nt.indicator(window=3)
+    def _legacy_udf(arr: Any) -> float:
+        return float(arr[-1])
+
+    class _RtA(NaughtyStrategy):
+        pass
+
+    class _RtB(NaughtyStrategy):
+        pass
+
+    base = (
+        nt.Strategy("fp_compat")
+        .long(enter=close > _legacy_udf(close))
+        .size(pct_equity=0.5)
+        .stop_loss(pct=0.02)
+    )
+    spec_payload = _canonicalize_spec_value(base)
+    assert "runtime_cls" not in spec_payload
+    assert "arm_on_close" not in spec_payload["stop_loss_spec"]
+
+    udf_expr = _legacy_udf(close)
+    expr_payload = _canonicalize_expr_shallow(udf_expr)
+    assert "stateful" not in expr_payload["params"]
+    assert "position_aware" not in expr_payload["params"]
+
+    fp_a = _canonicalize_spec_value(base.with_runtime(_RtA))["runtime_cls"]
+    fp_b = _canonicalize_spec_value(base.with_runtime(_RtB))["runtime_cls"]
+    assert fp_a != fp_b
+
