@@ -720,6 +720,95 @@ def _build_sim_strategy(
     return ex, strat
 
 
+def test_repeated_halt_preserves_flatten_and_stopped_halt_reason() -> None:
+    btc = make_linear_perp("BTCUSDT")
+    spec = Strategy("halt_gate").long(enter=close > 100.0).size(qty=1.0)
+    exchange, strategy = _build_sim_strategy(spec, {"BTCUSDT": btc})
+    strategy.naughty_emergency_flatten()
+    strategy.naughty_halt("disconnect")
+    strategy.naughty_halt("operator")
+    assert strategy._run_phase.value == "flattened_halted"
+    assert strategy.naughty_resume()
+    assert strategy.naughty_can_open_positions()
+
+    strategy.naughty_halt("operator")
+    strategy.naughty_emergency_flatten(from_stop=True)
+    assert not strategy.naughty_resume()
+    assert strategy.halt_reason == "operator"
+    strategy.naughty_emergency_flatten()
+    assert strategy.flattened_on_stop
+    restored = exchange.reload(spec, {"BTCUSDT": btc}, strategy)
+    assert restored.is_halted and restored.halt_reason == "operator"
+    assert restored.naughty_resume()
+
+
+def test_failed_start_is_retryable_and_duplicate_start_is_guarded() -> None:
+    btc = make_linear_perp("BTCUSDT")
+    spec = Strategy("start_retry").long(enter=close > 100.0).size(qty=1.0)
+    _, strategy = _build_sim_strategy(spec, {"BTCUSDT": btc}, start=False)
+    subscribe = strategy.subscribe_bars
+
+    def fail_subscription(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("feed unavailable")
+
+    strategy.subscribe_bars = fail_subscription
+    with pytest.raises(RuntimeError, match="feed unavailable"):
+        strategy.on_start()
+    strategy.subscribe_bars = subscribe
+    strategy.on_start()
+    with pytest.raises(RuntimeError, match="Cannot start strategy"):
+        strategy.on_start()
+    strategy.on_stop()
+    strategy.on_start()
+
+
+def test_historical_replay_failure_restores_checkpoint_before_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    btc = make_linear_perp("BTCUSDT")
+    spec = Strategy("warmup_retry").long(enter=close > 100.0).size(qty=1.0)
+    exchange, strategy = _build_sim_strategy(spec, {"BTCUSDT": btc})
+    ts = exchange.push_bar(strategy, 1, [(btc, 90.0)])
+    restored = exchange.reload(spec, {"BTCUSDT": btc}, strategy)
+    assert restored._tape.prev_close[0, 0] == 90.0
+    bars = make_bars(btc, [(ts, 80.0, 81.0, 79.0, 80.0, 100.0)])
+
+    def fail_step(**kwargs: Any) -> None:
+        raise RuntimeError("warmup failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("naughty.compiler.hydration._step_single_bar", fail_step)
+        with pytest.raises(RuntimeError, match="warmup failed"):
+            restored.on_historical_bars(bars)
+    assert restored._tape.prev_close[0, 0] == 90.0
+    restored.on_historical_bars(bars)
+    assert restored._tape.prev_close[0, 0] == 90.0
+    restored.on_historical_bars(make_bars(btc, [(ts + HOUR_NS, 95.0, 96.0, 94.0, 95.0, 100.0)]))
+    assert restored._tape.prev_close[0, 0] == 95.0
+
+
+def test_failed_rebalance_batch_releases_dispatch_and_cancels_submitted_orders() -> None:
+    btc, eth = make_linear_perp("BTCUSDT"), make_linear_perp("ETHUSDT")
+    weight = when(close.on("BTCUSDT") > 100.0, 0.4).otherwise(0.0)
+    spec = Strategy("dispatch_failure").weights({"BTCUSDT": weight, "ETHUSDT": weight})
+    exchange, strategy = _build_sim_strategy(spec, {"BTCUSDT": btc, "ETHUSDT": eth})
+    submit = strategy.submit_order
+
+    def fail_second_order(order: Any, *args: Any, **kwargs: Any) -> None:
+        if exchange.submitted_log:
+            raise RuntimeError("submit failed")
+        submit(order, *args, **kwargs)
+
+    strategy.submit_order = fail_second_order
+    with pytest.raises(RuntimeError, match="submit failed"):
+        exchange.push_bar(strategy, 1, [(btc, 105.0), (eth, 100.0)])
+    ctx = strategy.rebalancer_fsm.ctx
+    assert ctx.phase is RebalancePhase.IDLE
+    check_mode_b_rebalancer_invariant(ctx)
+    assert len(exchange.orders) == 1
+    assert next(iter(exchange.orders.values())).pending_cancel
+
+
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_working_limit_amends_only_while_armed(dynamic: bool) -> None:
     btc = make_linear_perp("BTCUSDT")

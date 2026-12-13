@@ -49,6 +49,8 @@ from naughty.compiler.lifecycle import (
     LifecycleFSM,
     LifecycleState,
     LifecycleStepDecision,
+    ScaleOutPhase,
+    StopPhase,
     UnfilledTerminationOutcome,
 )
 from naughty.compiler.oms_ladder import _LongLimitLadder
@@ -397,7 +399,7 @@ class _ModeAExecutor:
                 f"Cannot scale out lane {idx} ({lfsm.symbol}): "
                 "entry order is still open and may fill additional quantity."
             )
-        if ctx.scale_out_order_id is not None:
+        if ctx.scale_out_phase is ScaleOutPhase.PENDING:
             raise ValueError(
                 f"Cannot scale out lane {idx} ({lfsm.symbol}): "
                 f"scale-out order {ctx.scale_out_order_id!s} is already pending."
@@ -1162,11 +1164,11 @@ class _ModeAExecutor:
         idx: int,
         is_long: bool,
         close_px: float,
-        scale_out_done: bool,
+        scale_out_phase: ScaleOutPhase,
         precomp: PrecomputedTapeState,
     ) -> bool:
         if risk.so_be_slot is None:
-            return scale_out_done
+            return scale_out_phase is not ScaleOutPhase.READY
         be_val = self._read_float(precomp, risk.so_be_slot, idx)
         return (
             _isfinite(be_val)
@@ -1176,7 +1178,7 @@ class _ModeAExecutor:
 
     @staticmethod
     def _clamp_to_protected_qty(ctx: LifecycleContext, qty_dec: Decimal) -> Decimal:
-        if ctx.scale_out_done and ctx.protected_qty > 0.0:
+        if ctx.scale_out_phase is not ScaleOutPhase.READY and ctx.protected_qty > 0.0:
             prot_dec = _to_qty_decimal(ctx.protected_qty)
             if prot_dec is not None:
                 return min(qty_dec, prot_dec)
@@ -1230,9 +1232,9 @@ class _ModeAExecutor:
 
         # 2. Apply resting order updates for dynamic stop-loss and take-profit
         tp_px_obj = self._make_positive_price(inst, tp_px_f)
-        if ctx.sl_arm_deferred:
+        if ctx.stop_phase is StopPhase.DEFERRED:
             if sl_px is not None:
-                ctx.sl_arm_deferred = False
+                ctx.arm_deferred_stop()
                 ctx.frozen_risk.sl_val = sl_raw
                 if tp_px_obj is not None:
                     ctx.frozen_risk.tp_val = tp_raw
@@ -1270,11 +1272,7 @@ class _ModeAExecutor:
         net_qty = float(net_abs_dec)
 
         # Leg 1 partial scale-out
-        if (
-            not ctx.scale_out_done
-            and ctx.scale_out_order_id is None
-            and risk.so_t1_rule is not None
-        ):
+        if ctx.scale_out_phase is ScaleOutPhase.READY and risk.so_t1_rule is not None:
             hit_t1, _, _ = self._eval_target_hit(
                 risk.so_t1_rule,
                 risk.so_t1_slot,
@@ -1300,26 +1298,25 @@ class _ModeAExecutor:
                     quantity=trim_obj,
                     reduce_only=True,
                 )
-                ctx.scale_out_order_id = trim_ord.client_order_id
-                ctx.scale_out_done = True
+                ctx.track_scale_out(trim_ord.client_order_id, rem_f)
                 self._order_to_tradable_idx[trim_ord.client_order_id] = idx
                 self._diagnostics["scale_outs"] += 1
                 # Coalesce same-bar breakeven SL trigger update with quantity resize when SL is open
                 coalesced_be_px_obj: Price | None = None
                 if (
-                    not ctx.be_moved
+                    ctx.stop_phase is StopPhase.DEFAULT
                     and self._is_open(ctx.sl_order_id)
-                    and self._is_be_triggered(risk, idx, is_long, close_px, True, precomp)
+                    and self._is_be_triggered(
+                        risk, idx, is_long, close_px, ctx.scale_out_phase, precomp
+                    )
                 ):
                     be_px_now = self._effective_be_price(ctx)
                     if _isfinite(be_px_now):
-                        ctx.be_price = be_px_now
-                        ctx.be_moved = True
+                        ctx.move_to_breakeven(be_px_now)
                         coalesced_be_px_obj = inst.make_price(be_px_now)
                 self._resize_open_sl_tp(ctx, rem_f, rem_obj, sl_px=coalesced_be_px_obj)
                 if self._is_open(ctx.trail_order_id):
                     self.safe_modify_order(ctx.trail_order_id, quantity=rem_obj)
-                ctx.protected_qty = rem_f
                 check_order_invariants(
                     trim_ord,
                     expected_side=exit_side,
@@ -1331,16 +1328,15 @@ class _ModeAExecutor:
                 self._host.submit_order(trim_ord)
 
         # Breakeven stop adjustment
-        if not ctx.be_moved and self._is_be_triggered(
-            risk, idx, is_long, close_px, ctx.scale_out_done, precomp
+        if ctx.stop_phase is StopPhase.DEFAULT and self._is_be_triggered(
+            risk, idx, is_long, close_px, ctx.scale_out_phase, precomp
         ):
             be_px = self._effective_be_price(ctx)
             if _isfinite(be_px):
                 cur_rem_dec = self._net_abs_decimal(iid)
                 if cur_rem_dec is not None:
                     cur_rem_dec = self._clamp_to_protected_qty(ctx, cur_rem_dec)
-                ctx.be_price = be_px
-                ctx.be_moved = True
+                ctx.move_to_breakeven(be_px)
                 if cur_rem_dec is not None and float(cur_rem_dec) > _QTY_EPS:
                     cur_rem_f, cur_rem_obj = _quantize_qty_down(meta, cur_rem_dec)
                     if self._is_open(ctx.sl_order_id):
@@ -1361,7 +1357,7 @@ class _ModeAExecutor:
                         )
 
         # Leg 2 runner target
-        if ctx.scale_out_done and risk.so_runner_rule is not None:
+        if ctx.scale_out_phase is not ScaleOutPhase.READY and risk.so_runner_rule is not None:
             hit_runner, _, _ = self._eval_target_hit(
                 risk.so_runner_rule,
                 risk.so_runner_slot,
@@ -1393,7 +1389,7 @@ class _ModeAExecutor:
             # Fall back to the last armed level only if the stop order is missing (e.g. rejected)
             # and stop arming is not still deferred.
             if (
-                ctx.sl_arm_deferred
+                ctx.stop_phase is StopPhase.DEFERRED
                 or ctx.sl_order_id is not None
                 or not _isfinite(ctx.frozen_risk.sl_val)
             ):
@@ -2196,7 +2192,7 @@ class _ModeAExecutor:
 
         net_abs_dec = self._net_abs_decimal(iid)
         target_qty: float | Decimal = ctx.filled_qty
-        if ctx.scale_out_done:
+        if ctx.scale_out_phase is not ScaleOutPhase.READY:
             if net_abs_dec is None or float(net_abs_dec) <= _QTY_EPS:
                 return
             target_qty = self._clamp_to_protected_qty(ctx, net_abs_dec)
@@ -2214,9 +2210,10 @@ class _ModeAExecutor:
         anchor_px = ctx.avg_entry_px
 
         # 1. SL / TP protection (deferred until fill-bar close when arm_on_close=True)
-        be_px_f = self._effective_be_price(ctx) if ctx.be_moved else _NAN
+        stop_phase = ctx.stop_phase
+        be_px_f = self._effective_be_price(ctx) if stop_phase is StopPhase.BREAKEVEN else _NAN
         be_px_obj = inst.make_price(be_px_f) if _isfinite(be_px_f) else None
-        if ctx.sl_arm_deferred:
+        if stop_phase is StopPhase.DEFERRED:
             pass
         elif frozen.sl_anchor is StopAnchor.LIMIT_PRICE and (
             ctx.sl_order_id is not None or ctx.tp_order_id is not None
@@ -2240,7 +2237,7 @@ class _ModeAExecutor:
             ).sl_dynamic
             sl_px: Price | None = be_px_obj
             tp_px: Price | None = None
-            if not ctx.be_moved and frozen.sl_kind is not None:
+            if stop_phase is StopPhase.DEFAULT and frozen.sl_kind is not None:
                 sl_f = _compute_sl_price(
                     frozen.sl_kind,
                     frozen.sl_val,
@@ -2261,7 +2258,7 @@ class _ModeAExecutor:
 
             sl_chk = (
                 float(sl_px.as_double())
-                if (sl_px is not None and not ctx.be_moved and not sl_dynamic)
+                if (sl_px is not None and stop_phase is StopPhase.DEFAULT and not sl_dynamic)
                 else _NAN
             )
             tp_chk = (
@@ -2492,7 +2489,7 @@ class _ModeAExecutor:
                 self._stray_flatten_cids.pop(cid, None)
                 self._order_to_tradable_idx.pop(cid, None)
         elif cid == ctx.scale_out_order_id and self.is_order_fully_filled(cid):
-            ctx.scale_out_order_id = None
+            ctx.finish_scale_out(cid, filled=True)
             self._order_to_tradable_idx.pop(cid, None)
         elif cid == ctx.exit_order_id and self.is_order_fully_filled(cid):
             self._order_to_tradable_idx.pop(cid, None)
@@ -2524,7 +2521,7 @@ class _ModeAExecutor:
         ):
             expected_qty = (
                 ctx.protected_qty
-                if (ctx.scale_out_done and ctx.protected_qty > 0.0)
+                if (ctx.scale_out_phase is not ScaleOutPhase.READY and ctx.protected_qty > 0.0)
                 else ctx.filled_qty
             )
             ord_obj = self._host.cache.order(cid)
@@ -2555,7 +2552,7 @@ class _ModeAExecutor:
                 self.safe_modify_order(cid, price=tp_px)
         elif (
             cid == ctx.sl_order_id
-            and not ctx.be_moved
+            and ctx.stop_phase is StopPhase.DEFAULT
             and frozen.sl_kind is not None
             and (self._long_risk if ctx.side is OrderSide.BUY else self._short_risk).sl_dynamic
         ):

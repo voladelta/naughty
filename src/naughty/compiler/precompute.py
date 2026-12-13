@@ -1,6 +1,7 @@
 """Causal vectorized Tier-1 backtest tape precomputation engine."""
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any
@@ -151,6 +152,15 @@ class PrecompFinalSync:
     universe_select: dict[int, UniverseSelectFinalState]
 
 
+class PrecomputePhase(StrEnum):
+    """Scheduled replay can fall back to the regular barrier without losing the tape."""
+
+    DISABLED = "disabled"
+    STANDARD = "standard"
+    SCHEDULED = "scheduled"
+    COLLECTING = "collecting"
+
+
 @dataclass(slots=True)
 class PrecomputedTapeState:
     """Encapsulated Tier-1 precomputed backtest tape arrays, lookups, and barrier schedule."""
@@ -184,20 +194,68 @@ class PrecomputedTapeState:
     cur_count: int = 0
     cur_expected: int = 0
     final_sync: PrecompFinalSync | None = None
+    # Saving may sync in any replay phase, including mid-collection.
     synced: bool = False
 
-    def reset_cursors(self) -> None:
-        self.cursor = 0
-        self.row = -1
-        self.flush_cursor = 0
+    @property
+    def phase(self) -> PrecomputePhase:
+        """Interpret the existing constructor fields at a single transition boundary."""
+        if not self.active:
+            if self.fast_barrier_ready:
+                raise RuntimeError("Cannot schedule a disabled tape.")
+            return PrecomputePhase.DISABLED
+        if not self.fast_barrier_ready:
+            return PrecomputePhase.STANDARD
+        return PrecomputePhase.COLLECTING if self.cur_count else PrecomputePhase.SCHEDULED
+
+    def begin_timestamp(self, ts_event: int) -> None:
+        if self.phase is not PrecomputePhase.SCHEDULED:
+            raise RuntimeError(f"Cannot start a scheduled timestamp while {self.phase}.")
+        cursor = self.flush_cursor
+        if cursor >= len(self.all_ts) or self.all_ts[cursor] != ts_event:
+            self.use_standard_barrier()
+            return
+        expected = self.expected_counts[cursor]
+        if expected < 1:
+            raise ValueError("A scheduled timestamp requires at least one bar.")
+        self.cur_ts = ts_event
+        self.cur_expected = expected
+        self.cur_count = 1
+        self.flush_cursor += 1
+
+    def collect_bar(self, ts_event: int) -> bool:
+        """Count another bar for the current timestamp and signal when to flush."""
+        if self.phase is not PrecomputePhase.COLLECTING or self.cur_ts != ts_event:
+            raise RuntimeError(f"No scheduled collection for timestamp {ts_event}.")
+        if self.cur_count >= self.cur_expected:
+            raise RuntimeError(f"Timestamp {ts_event} is already complete.")
+        self.cur_count += 1
+        return self.cur_count == self.cur_expected
+
+    def finish_timestamp(self) -> None:
+        """Release a complete or partially collected timestamp before dispatching it."""
+        if self.phase is not PrecomputePhase.COLLECTING:
+            raise RuntimeError(f"Cannot finish a scheduled timestamp while {self.phase}.")
         self.cur_ts = -1
         self.cur_count = 0
         self.cur_expected = 0
+
+    def use_standard_barrier(self) -> None:
+        if self.phase is PrecomputePhase.COLLECTING:
+            self.finish_timestamp()
+        self.fast_barrier_ready = False
+
+    def reset_cursors(self) -> None:
+        if self.phase is PrecomputePhase.COLLECTING:
+            self.finish_timestamp()
+        self.cursor = 0
+        self.row = -1
+        self.flush_cursor = 0
         self.synced = False
 
     def disable(self) -> None:
+        self.use_standard_barrier()
         self.active = False
-        self.fast_barrier_ready = False
 
     def advance_row(self, ts_event: int) -> int | None:
         base_ts_list = self.base_ts_list

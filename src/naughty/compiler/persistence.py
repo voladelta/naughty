@@ -28,7 +28,12 @@ lazy from naughty.compiler.invariants import (
     check_mode_a_lifecycle_invariant,
     check_mode_b_rebalancer_invariant,
 )
-lazy from naughty.compiler.lifecycle import LifecycleContext, LifecycleFSM, LifecycleState
+lazy from naughty.compiler.lifecycle import (
+    LifecycleContext,
+    LifecycleFSM,
+    LifecycleState,
+    StopPhase,
+)
 lazy from naughty.compiler.precompute import PrecomputedTapeState, sync_precomp_final_state_to_tape
 lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
 lazy from naughty.compiler.risk import RiskGuard
@@ -720,11 +725,13 @@ def reconcile_open_state(
                 "sl_order_id",
                 "tp_order_id",
                 "trail_order_id",
-                "scale_out_order_id",
             ):
                 cid = getattr(lctx, attr)
                 if cid is not None and cid not in open_by_cid:
                     setattr(lctx, attr, None)
+            if (trim := lctx.scale_out_order_id) is not None and trim not in open_by_cid:
+                # Keep the checkpoint's runner sizing when the trim disappeared offline.
+                lctx.finish_scale_out(trim, filled=True)
 
             for o in open_orders:
                 cid = o.client_order_id
@@ -734,13 +741,15 @@ def reconcile_open_state(
                         _cancel_stale(cid, idx, track_oco=True)
                 elif o.order_type is OrderType.STOP_MARKET:
                     lctx.sl_order_id = cid
-                    lctx.sl_arm_deferred = False
                 elif o.order_type is OrderType.LIMIT:
                     lctx.tp_order_id = cid
-                    lctx.sl_arm_deferred = False
                 elif o.order_type is OrderType.TRAILING_STOP_MARKET:
                     lctx.trail_order_id = cid
 
+            if lctx.stop_phase is StopPhase.DEFERRED and (
+                lctx.sl_order_id is not None or lctx.tp_order_id is not None
+            ):
+                lctx.arm_deferred_stop()
             lost_protection = (
                 (had_sl and lctx.sl_order_id is None)
                 or (had_tp and lctx.tp_order_id is None)

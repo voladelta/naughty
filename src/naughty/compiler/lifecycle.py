@@ -41,6 +41,20 @@ class LifecycleState(StrEnum):
     REVERSING = "reversing"
 
 
+class ScaleOutPhase(StrEnum):
+    READY = "ready"
+    PENDING = "pending"
+    COMPLETE = "complete"
+
+
+class StopPhase(StrEnum):
+    """Which rule governs SL/TP placement, independent of exchange order status."""
+
+    DEFERRED = "deferred"
+    DEFAULT = "default"
+    BREAKEVEN = "breakeven"
+
+
 class LifecycleActionKind(StrEnum):
     """Command emitted by ``LifecycleFSM`` step evaluation."""
 
@@ -168,6 +182,59 @@ class LifecycleContext:
     be_price: float = math.nan
     sl_arm_deferred: bool = False
     frozen_risk: FrozenRiskSpec = field(default_factory=FrozenRiskSpec)
+
+    # Derive the phases from the public, checkpoint-compatible fields. Keeping a
+    # second mutable copy would let restored contexts disagree with the executor.
+    @property
+    def scale_out_phase(self) -> ScaleOutPhase:
+        if self.scale_out_order_id is not None:
+            return ScaleOutPhase.PENDING
+        return ScaleOutPhase.COMPLETE if self.scale_out_done else ScaleOutPhase.READY
+
+    @property
+    def stop_phase(self) -> StopPhase:
+        if self.sl_arm_deferred:
+            return StopPhase.DEFERRED
+        return StopPhase.BREAKEVEN if self.be_moved else StopPhase.DEFAULT
+
+    def track_scale_out(self, cid: ClientOrderId, protected_qty: float) -> None:
+        """Both automatic and manual trims reserve the runner before submitting."""
+        if self.state is not LifecycleState.OPEN_PROTECTED or self.side is None:
+            raise RuntimeError(f"Cannot scale out from {self.state}.")
+        if self.scale_out_phase is ScaleOutPhase.PENDING:
+            raise RuntimeError(f"Scale-out order {self.scale_out_order_id} is already pending.")
+        if not math.isfinite(protected_qty) or protected_qty <= 0.0:
+            raise ValueError("Scale-out requires a positive finite remaining quantity.")
+        self.scale_out_order_id = cid
+        self.scale_out_done = True
+        self.protected_qty = protected_qty
+
+    def finish_scale_out(self, cid: ClientOrderId, *, filled: bool) -> None:
+        if cid != self.scale_out_order_id:
+            raise RuntimeError(f"Cannot settle untracked scale-out order {cid}.")
+        self.scale_out_order_id = None
+        self.scale_out_done = filled
+
+    def arm_deferred_stop(self) -> None:
+        if (
+            self.state is not LifecycleState.OPEN_PROTECTED
+            or self.stop_phase is not StopPhase.DEFERRED
+        ):
+            raise RuntimeError("Expected an open position with deferred protection.")
+        self.sl_arm_deferred = False
+
+    def move_to_breakeven(self, price: float) -> None:
+        if (
+            self.state is not LifecycleState.OPEN_PROTECTED
+            or self.stop_phase is not StopPhase.DEFAULT
+        ):
+            raise RuntimeError(
+                f"Cannot move stop to breakeven from {self.state}/{self.stop_phase}."
+            )
+        if not math.isfinite(price) or price <= 0.0:
+            raise ValueError("Breakeven requires a positive finite price.")
+        self.be_price = price
+        self.be_moved = True
 
     def clear_position_fields(self) -> None:
         self.side = None
@@ -353,7 +420,10 @@ class LifecycleFSM:
             self.ctx.hold_bars_elapsed += 1
         mh = (
             self._runner_max_hold
-            if (self.ctx.scale_out_done and self._runner_max_hold is not None)
+            if (
+                self._runner_max_hold is not None
+                and self.ctx.scale_out_phase is not ScaleOutPhase.READY
+            )
             else (
                 self._long_max_hold
                 if self.ctx.side is OrderSide.BUY
@@ -564,6 +634,12 @@ class LifecycleFSM:
 
     def promote_oco_entry(self) -> ClientOrderId | None:
         """Promote the sibling OCO entry leg into the primary slot, returning old primary ID."""
+        if (
+            self.ctx.state is not LifecycleState.ENTRY_WORKING
+            or self.ctx.oco_entry_order_id is None
+            or self.ctx.oco_side is None
+        ):
+            raise RuntimeError(f"No working OCO sibling to promote for {self.symbol}.")
         old_primary = self.ctx.entry_order_id
         self.ctx.entry_order_id = self.ctx.oco_entry_order_id
         self.ctx.side = self.ctx.oco_side
@@ -610,14 +686,7 @@ class LifecycleFSM:
             raise RuntimeError(
                 f"Cannot begin_scale_out for {self.symbol} while an entry order is still open."
             )
-        if self.ctx.scale_out_order_id is not None:
-            raise RuntimeError(
-                f"Cannot begin_scale_out for {self.symbol}: "
-                f"scale-out order {self.ctx.scale_out_order_id!s} is already pending."
-            )
-        self.ctx.scale_out_order_id = scale_out_order_id
-        self.ctx.scale_out_done = True
-        self.ctx.protected_qty = protected_qty
+        self.ctx.track_scale_out(scale_out_order_id, protected_qty)
 
     def on_entry_fill(
         self,
@@ -629,7 +698,18 @@ class LifecycleFSM:
         sl_arm_on_close: bool = False,
     ) -> None:
         """Record full or partial entry fill and transition ``ENTRY_WORKING -> OPEN_PROTECTED``."""
+        if (
+            self.ctx.state not in (LifecycleState.ENTRY_WORKING, LifecycleState.OPEN_PROTECTED)
+            or self.ctx.entry_order_id is None
+        ):
+            raise RuntimeError(f"No working entry to fill for {self.symbol}.")
         prev_qty = self.ctx.filled_qty
+        if (
+            prev_qty <= 0.0
+            and sl_arm_on_close
+            and (self.ctx.sl_order_id is not None or self.ctx.tp_order_id is not None)
+        ):
+            raise RuntimeError("Cannot defer an already submitted SL/TP bracket.")
         new_qty = prev_qty + fill_qty
         if prev_qty <= 0.0 or not math.isfinite(self.ctx.avg_entry_px):
             self.ctx.avg_entry_px = fill_px
@@ -704,8 +784,7 @@ class LifecycleFSM:
                     self.ctx.entry_order_id = None
                     return UnfilledTerminationOutcome.RESIZE_PARTIAL_PROTECTION
                 if self.ctx.scale_out_order_id == cid:
-                    self.ctx.scale_out_order_id = None
-                    self.ctx.scale_out_done = False
+                    self.ctx.finish_scale_out(cid, filled=False)
                     return UnfilledTerminationOutcome.RECOVER_SCALE_OUT
                 self._clear_protection_cid(cid)
                 return UnfilledTerminationOutcome.NONE

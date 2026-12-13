@@ -73,6 +73,7 @@ lazy from naughty.compiler.persistence import (
 )
 lazy from naughty.compiler.precompute import (
     PrecomputedTapeState,
+    PrecomputePhase,
     QuantizedOhlcvTuple,
     precompute_backtest_tape,
     sync_precomp_final_state_to_tape,
@@ -137,6 +138,24 @@ class StrategyLifecycleObserver(Protocol):
     def on_position_closed(self, event: PositionClosed, *, strategy: NaughtyStrategy) -> None: ...
 
 
+class _RuntimePhase(StrEnum):
+    """Subscription lifecycle, independent of the trading gate and checkpoint provenance."""
+
+    NEW = "new"
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPED = "stopped"
+
+    @property
+    def started(self) -> bool:
+        return self in (_RuntimePhase.STARTING, _RuntimePhase.RUNNING)
+
+
+class _WarmupSource(StrEnum):
+    FRESH = "fresh"
+    CHECKPOINT = "checkpoint"
+
+
 class _RunPhase(StrEnum):
     """Explicit execution, halt, and emergency-flatten FSM state of ``NaughtyStrategy``."""
 
@@ -146,6 +165,34 @@ class _RunPhase(StrEnum):
     FLATTENED_HALTED = "flattened_halted"
     STOPPED_FLATTENED = "stopped_flattened"
     STOPPED_FLATTENED_HALTED = "stopped_flattened_halted"
+
+    @property
+    def halted(self) -> bool:
+        return self in (
+            _RunPhase.HALTED,
+            _RunPhase.FLATTENED_HALTED,
+            _RunPhase.STOPPED_FLATTENED_HALTED,
+        )
+
+    @property
+    def flattened_on_stop(self) -> bool:
+        return self in (_RunPhase.STOPPED_FLATTENED, _RunPhase.STOPPED_FLATTENED_HALTED)
+
+    def halt(self) -> _RunPhase:
+        if self.halted:
+            return self
+        if self.flattened_on_stop:
+            return _RunPhase.STOPPED_FLATTENED_HALTED
+        if self is _RunPhase.FLATTENED:
+            return _RunPhase.FLATTENED_HALTED
+        return _RunPhase.HALTED
+
+    def flatten(self, *, from_stop: bool) -> _RunPhase:
+        if from_stop or self.flattened_on_stop:
+            return (
+                _RunPhase.STOPPED_FLATTENED_HALTED if self.halted else _RunPhase.STOPPED_FLATTENED
+            )
+        return _RunPhase.FLATTENED_HALTED if self.halted else _RunPhase.FLATTENED
 
 
 class NaughtyStrategyConfig(StrategyConfig):
@@ -343,9 +390,9 @@ class NaughtyStrategy(NautilusStrategy):
             if self._model_history_window > 0
             else {}
         )
-        self._loaded_from_state = False
+        self._warmup_source = _WarmupSource.FRESH
         self._loaded_last_flushed_ts = -1
-        self._is_started = False
+        self._runtime_phase = _RuntimePhase.NEW
         self._last_model_bar_ts: int = -1
         self._last_model_bars: Mapping[str, BarSnapshot] = frozendict()
         self._last_model_aux: Mapping[str, Mapping[str, float]] = frozendict()
@@ -425,7 +472,7 @@ class NaughtyStrategy(NautilusStrategy):
             allocated_capital=self._cfg.allocated_capital,
             isolate_positions=self._cfg.isolate_positions,
         )
-        if self._is_started:
+        if self._runtime_phase.started:
             try:
                 self._valuation._strategy_id = self.strategy_id
                 self._valuation.init_runtime_caches(cache=self.cache, portfolio=self.portfolio)
@@ -488,10 +535,7 @@ class NaughtyStrategy(NautilusStrategy):
     @property
     def flattened_on_stop(self) -> bool:
         """Return ``True`` if ``on_stop()`` executed an emergency flatten."""
-        return self._run_phase in (
-            _RunPhase.STOPPED_FLATTENED,
-            _RunPhase.STOPPED_FLATTENED_HALTED,
-        )
+        return self._run_phase.flattened_on_stop
 
     def naughty_set_risk_callback(
         self, callback: Callable[[str, dict[str, Any]], None] | None
@@ -512,11 +556,7 @@ class NaughtyStrategy(NautilusStrategy):
     @property
     def is_halted(self) -> bool:
         """Return ``True`` when manually/disconnect halted (reduce-only mode)."""
-        return self._run_phase in (
-            _RunPhase.HALTED,
-            _RunPhase.FLATTENED_HALTED,
-            _RunPhase.STOPPED_FLATTENED_HALTED,
-        )
+        return self._run_phase.halted
 
     @property
     def halt_reason(self) -> str | None:
@@ -596,12 +636,7 @@ class NaughtyStrategy(NautilusStrategy):
     def naughty_halt(self, reason: str = "manual_halt") -> dict[str, Any]:
         """Enter reduce-only halt mode: cancel open entry orders, keep stops/exits active."""
         self._halt_reason = str(reason)
-        if self._run_phase is _RunPhase.FLATTENED:
-            self._run_phase = _RunPhase.FLATTENED_HALTED
-        elif self._run_phase is _RunPhase.STOPPED_FLATTENED:
-            self._run_phase = _RunPhase.STOPPED_FLATTENED_HALTED
-        elif self._run_phase is not _RunPhase.STOPPED_FLATTENED_HALTED:
-            self._run_phase = _RunPhase.HALTED
+        self._run_phase = self._run_phase.halt()
         self._cancel_open_entry_orders(reason=self._halt_reason)
         summary = {"halted": True, "reason": self._halt_reason}
         self._emit_risk_event("run_halted", **summary)
@@ -609,16 +644,12 @@ class NaughtyStrategy(NautilusStrategy):
 
     def naughty_resume(self, reason: str = "manual_resume") -> bool:
         """Clear manual/disconnect halt state so new entries may resume."""
-        was_halted = self._run_phase in (
-            _RunPhase.HALTED,
-            _RunPhase.FLATTENED,
-            _RunPhase.FLATTENED_HALTED,
-        )
+        if self._run_phase is _RunPhase.ACTIVE or self.flattened_on_stop:
+            return False
+        self._run_phase = _RunPhase.ACTIVE
         self._halt_reason = None
-        if was_halted:
-            self._run_phase = _RunPhase.ACTIVE
-            self._emit_risk_event("run_resumed", reason=str(reason))
-        return was_halted
+        self._emit_risk_event("run_resumed", reason=str(reason))
+        return True
 
     def _emit_risk_event(self, event: str, **fields: Any) -> None:
         log = logging.getLogger(__name__)
@@ -830,16 +861,7 @@ class NaughtyStrategy(NautilusStrategy):
         self, reason: str = "emergency_flatten", *, from_stop: bool = False
     ) -> dict[str, Any]:
         """Cancel open strategy orders and submit ``reduce_only`` market closes for positions."""
-        if from_stop:
-            self._run_phase = (
-                _RunPhase.STOPPED_FLATTENED_HALTED
-                if self.is_halted
-                else _RunPhase.STOPPED_FLATTENED
-            )
-        elif self.is_halted:
-            self._run_phase = _RunPhase.FLATTENED_HALTED
-        else:
-            self._run_phase = _RunPhase.FLATTENED
+        self._run_phase = self._run_phase.flatten(from_stop=from_stop)
         self._diagnostics["emergency_flattens"] += 1
         canceled_symbols: list[str] = []
         submitted_closes: list[dict[str, Any]] = []
@@ -1114,7 +1136,7 @@ class NaughtyStrategy(NautilusStrategy):
     ) -> bool:
         """Causally precompute pure ``CompiledTape`` signals over exact quantized backtest bars."""
         if (
-            self._loaded_from_state
+            self._warmup_source is _WarmupSource.CHECKPOINT
             or self._pre_hydrated_bar_types
             or self._cfg.is_live is True
             or not quantized_ohlcv_by_sym_tf
@@ -1170,7 +1192,7 @@ class NaughtyStrategy(NautilusStrategy):
             if feed is not None:
                 by_tf[feed[0]].add(feed[1])
         self._barrier.set_tf_sym_indices(tuple(tuple(sorted(s)) for s in by_tf))
-        self._precomp.fast_barrier_ready = False
+        self._precomp.use_standard_barrier()
 
     def naughty_set_live_bar_timestamp_normalization(
         self,
@@ -1182,7 +1204,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._normalize_bar_ts = True
         self._bars_timestamp_on_close = bars_timestamp_on_close
         self._exempt_bar_ts_norm_types = frozenset(exempt_bar_types)
-        self._precomp.fast_barrier_ready = False
+        self._precomp.use_standard_barrier()
 
     def _resolve_bar_ts_ns(self, bar: Bar, tf_idx: int) -> int:
         raw_ts = int(bar.ts_event)
@@ -1334,7 +1356,7 @@ class NaughtyStrategy(NautilusStrategy):
                 if new_sym_i is not None:
                     new_ohlcv[new_sym_i, :n_cols] = old_ohlcv[old_sym_i, :n_cols]
 
-        if self._is_started and subscribe:
+        if self._runtime_phase.started and subscribe:
             for bt in added_bar_types:
                 if request_warmup and was_live and bt not in self._pre_hydrated_bar_types:
                     with contextlib.suppress(RuntimeError, AttributeError):
@@ -1407,7 +1429,7 @@ class NaughtyStrategy(NautilusStrategy):
             cross_sectional=cross_sectional,
             missing_bar=self._missing_bar,
             ffill_limit=self._ffill_limit,
-            loaded_from_state=self._loaded_from_state,
+            loaded_from_state=self._warmup_source is _WarmupSource.CHECKPOINT,
             loaded_last_flushed_ts=self._loaded_last_flushed_ts,
             live_aux_by_tf_sym=self._live_aux_by_tf_sym,
             last_ref_bar_ts=self._last_ref_bar_ts,
@@ -1700,7 +1722,7 @@ class NaughtyStrategy(NautilusStrategy):
             lifecycles=self._lifecycles,
             order_to_tradable_idx=self._order_to_tradable_idx,
             rebalancer=self._rebalancer,
-            loaded_from_state=self._loaded_from_state,
+            loaded_from_state=self._warmup_source is _WarmupSource.CHECKPOINT,
             cache=self.cache,
             portfolio=self.portfolio,
             clock=self.clock,
@@ -1734,7 +1756,16 @@ class NaughtyStrategy(NautilusStrategy):
         self.request_bars(bt, start=start_dt, limit=limit)
 
     def on_start(self) -> None:
-        self._is_started = True
+        if self._runtime_phase.started:
+            raise RuntimeError(f"Cannot start strategy while {self._runtime_phase}.")
+        self._runtime_phase = _RuntimePhase.STARTING
+        try:
+            self._start_runtime()
+        except BaseException:
+            self._runtime_phase = _RuntimePhase.STOPPED
+            raise
+
+    def _start_runtime(self) -> None:
         is_live = self._detect_live_clock()
         self._barrier.set_live_mode(is_live)
         if is_live:
@@ -1747,9 +1778,13 @@ class NaughtyStrategy(NautilusStrategy):
             self._valuation.venue_meta_list = None
         self._reconcile_open_state()
         for bt in self._subscribe_bar_types:
+            if self._runtime_phase is not _RuntimePhase.STARTING:
+                return
             if is_live and bt not in self._pre_hydrated_bar_types:
                 self._request_live_warmup_bars(bt)
             self.subscribe_bars(bt)
+        if self._runtime_phase is _RuntimePhase.STARTING:
+            self._runtime_phase = _RuntimePhase.RUNNING
 
     def on_historical_bars(self, bars: Sequence[Bar]) -> None:
         ingest_historical_warmup_bars(
@@ -1760,7 +1795,7 @@ class NaughtyStrategy(NautilusStrategy):
             last_ref_bar_ts=self._last_ref_bar_ts,
             aux_series=self._aux_series,
             live_aux_by_tf_sym=self._live_aux_by_tf_sym,
-            loaded_from_state=self._loaded_from_state,
+            loaded_from_state=self._warmup_source is _WarmupSource.CHECKPOINT,
             loaded_last_flushed_ts=self._loaded_last_flushed_ts,
             portfolio_model=self._portfolio_model,
             bar_history=self._bar_history,
@@ -1773,9 +1808,9 @@ class NaughtyStrategy(NautilusStrategy):
             self.on_historical_bars((data,))
 
     def on_stop(self) -> None:
-        self._is_started = False
+        self._runtime_phase = _RuntimePhase.STOPPED
         precomp = self._precomp
-        if precomp.fast_barrier_ready and precomp.cur_count > 0:
+        if precomp.phase is PrecomputePhase.COLLECTING:
             self._flush_precomp_ts(precomp.cur_ts, allow_orders=False)
         pending = self._barrier.flush_pending(self.clock)
         if pending is not None:
@@ -1824,7 +1859,8 @@ class NaughtyStrategy(NautilusStrategy):
         if self._portfolio_model is not None:
             self._portfolio_model.reset()
         self._mode_b.next_flatten_ns = None
-        self._loaded_from_state = False
+        self._runtime_phase = _RuntimePhase.NEW
+        self._warmup_source = _WarmupSource.FRESH
         self._loaded_last_flushed_ts = -1
         self._valuation.reset()
         self._last_model_bar_ts = -1
@@ -1876,7 +1912,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._halt_reason = halt_reason if halted else None
         self._precomp.disable()
         self._valuation.invalidate_equity()
-        self._loaded_from_state = True
+        self._warmup_source = _WarmupSource.CHECKPOINT
 
     # --- Bar Ingestion & Barrier Dispatch ---
 
@@ -1892,8 +1928,7 @@ class NaughtyStrategy(NautilusStrategy):
         self.naughty_finalize_base_step(ts_event, allow_orders=allow_orders)
 
     def _flush_precomp_ts(self, ts_event: int, *, allow_orders: bool) -> None:
-        self._precomp.cur_count = 0
-        self._precomp.cur_ts = -1
+        self._precomp.finish_timestamp()
         bctx = self._barrier.ctx
         bctx.last_flushed_ts_event = ts_event
         bctx.phase = BarrierPhase.FLUSHED
@@ -1901,22 +1936,19 @@ class NaughtyStrategy(NautilusStrategy):
 
     def on_bar(self, bar: Bar) -> None:
         precomp = self._precomp
-        if precomp.fast_barrier_ready:
+        phase = precomp.phase
+        if phase in (PrecomputePhase.SCHEDULED, PrecomputePhase.COLLECTING):
             if bar.bar_type not in self._bar_type_to_feed:
                 return
             ts_event = int(bar.ts_event)
             bctx = self._barrier.ctx
             if bctx.phase is not BarrierPhase.COLLECTING:
-                if ts_event == precomp.cur_ts:
-                    cnt = precomp.cur_count + 1
-                    if cnt < precomp.cur_expected:
-                        precomp.cur_count = cnt
-                        return
-                    self._flush_precomp_ts(ts_event, allow_orders=True)
-                    return
-
                 # Flush any partially collected earlier timestamp before advancing or falling back
-                if precomp.cur_count > 0:
+                if phase is PrecomputePhase.COLLECTING:
+                    if ts_event == precomp.cur_ts:
+                        if precomp.collect_bar(ts_event):
+                            self._flush_precomp_ts(ts_event, allow_orders=True)
+                        return
                     if ts_event < precomp.cur_ts:
                         self._barrier.late_bars += 1
                         return
@@ -1925,19 +1957,11 @@ class NaughtyStrategy(NautilusStrategy):
                 if ts_event <= bctx.last_flushed_ts_event:
                     self._barrier.late_bars += 1
                     return
-                fc = precomp.flush_cursor
-                all_ts = precomp.all_ts
-                if fc < len(all_ts) and all_ts[fc] == ts_event:
-                    exp = precomp.expected_counts[fc]
-                    precomp.flush_cursor = fc + 1
-                    if exp == 1:
+                precomp.begin_timestamp(ts_event)
+                if precomp.phase is PrecomputePhase.COLLECTING:
+                    if precomp.cur_expected == 1:
                         self._flush_precomp_ts(ts_event, allow_orders=True)
-                        return
-                    precomp.cur_ts = ts_event
-                    precomp.cur_expected = exp
-                    precomp.cur_count = 1
                     return
-                precomp.fast_barrier_ready = False
 
         feed = self._bar_type_to_feed.get(bar.bar_type)
         if feed is None:
