@@ -9,7 +9,7 @@ lazy import logging
 lazy import time
 lazy from array import array
 lazy from collections import deque
-lazy from collections.abc import Callable, Mapping, Sequence
+lazy from collections.abc import Callable, Iterable, Mapping, Sequence
 lazy from datetime import UTC, datetime
 
 from nautilus_trader.trading import Strategy as NautilusStrategy
@@ -47,6 +47,7 @@ lazy from naughty.compiler._primitives import (
     _is_timeframe_boundary,
     _make_external_bar_type,
     _require_nonneg_int,
+    normalize_bar_close_ts_ns,
 )
 lazy from naughty.compiler.barrier import BarrierFSM, BarrierPhase, FlushBatch
 lazy from naughty.compiler.hydration import (
@@ -283,6 +284,9 @@ class NaughtyStrategy(NautilusStrategy):
         self._subscribe_bar_types: list[BarType] = []
         self._pre_hydrated_bar_types: set[BarType] = set()
         self._last_ref_bar_ts: dict[tuple[int, int], int] = {}
+        self._normalize_bar_ts: bool = False
+        self._bars_timestamp_on_close: bool | None = True
+        self._exempt_bar_ts_norm_types: frozenset[BarType] = frozenset()
         for tf_i, sub in enumerate(self._tape.sub_tapes):
             for sym_i in sub.sym_indices:
                 sym = self._tape.all_symbols[sym_i]
@@ -1001,6 +1005,30 @@ class NaughtyStrategy(NautilusStrategy):
         self._barrier.set_tf_sym_indices(tuple(tuple(sorted(s)) for s in by_tf))
         self._precomp.fast_barrier_ready = False
 
+    def naughty_set_live_bar_timestamp_normalization(
+        self,
+        *,
+        bars_timestamp_on_close: bool | None,
+        exempt_bar_types: Iterable[BarType] = (),
+    ) -> None:
+        """Normalize incoming live/historical native bar ``ts_event`` to exact bar-close UTC ns."""
+        self._normalize_bar_ts = True
+        self._bars_timestamp_on_close = bars_timestamp_on_close
+        self._exempt_bar_ts_norm_types = frozenset(exempt_bar_types)
+        self._precomp.fast_barrier_ready = False
+
+    def _resolve_bar_ts_ns(self, bar: Bar, tf_idx: int) -> int:
+        raw_ts = int(bar.ts_event)
+        if not self._normalize_bar_ts or bar.bar_type in self._exempt_bar_ts_norm_types:
+            return raw_ts
+        raw_ts_init = getattr(bar, "ts_init", None)
+        return normalize_bar_close_ts_ns(
+            raw_ts,
+            self._tape.sub_tapes[tf_idx].tf_ns,
+            bars_timestamp_on_close=self._bars_timestamp_on_close,
+            ts_init=raw_ts_init if isinstance(raw_ts_init, int) else None,
+        )
+
     def naughty_add_symbols(
         self,
         new_instruments: Mapping[str, InstrumentId | str],
@@ -1570,6 +1598,7 @@ class NaughtyStrategy(NautilusStrategy):
             portfolio_model=self._portfolio_model,
             bar_history=self._bar_history,
             model_history_window=self._model_history_window,
+            bar_ts_resolver=self._resolve_bar_ts_ns if self._normalize_bar_ts else None,
         )
 
     def on_historical_data(self, data: Any) -> None:
@@ -1746,7 +1775,8 @@ class NaughtyStrategy(NautilusStrategy):
         feed = self._bar_type_to_feed.get(bar.bar_type)
         if feed is None:
             return
-        ts_event = int(bar.ts_event)
+        tf_idx, sym_idx = feed
+        ts_event = self._resolve_bar_ts_ns(bar, tf_idx)
 
         if self._single_feed:
             bctx = self._barrier.ctx
@@ -1764,7 +1794,6 @@ class NaughtyStrategy(NautilusStrategy):
                 )
                 return
 
-        tf_idx, sym_idx = feed
         ohlcv = (_NAN, _NAN, _NAN, _NAN, _NAN) if precomp.active else _bar_ohlcv_tuple(bar)
         batches = self._barrier.on_bar(
             tf_idx=tf_idx,

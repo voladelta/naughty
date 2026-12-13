@@ -63,6 +63,7 @@ from conftest import (
 from naughty.adapters.base import LiquidationSide, LiquidationTick
 from naughty.adapters.hyperliquid_ws import SynthesizedBar
 from naughty.adapters.live_venue import NautilusVenue, resolve_live_venue
+from naughty.compiler._primitives import normalize_bar_close_ts_ns
 from naughty.compiler.barrier import FlushBatch
 from naughty.compiler.risk import RiskGuard, RiskLimits
 from naughty.expr import close
@@ -1900,6 +1901,173 @@ def test_bridge_quote_vol_respects_venue_bars_timestamp_on_close() -> None:
     bridge_open.on_stop()
 
 
+def test_live_bar_close_timestamp_normalization_warmup_htf_and_binance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Normalize open-ts (Hyperliquid) and close-1ms (Binance) live bars to exact bar-close."""
+    t0 = T0_NS
+    tf_15m = 15 * MIN_NS
+    ms_ns = 1_000_000
+
+    # 1. Pure helper preserves TradFi non-grid daily closes while snapping Binance close-1ms.
+    day_ns = 24 * HOUR_NS
+    nyse_close = t0 + 20 * HOUR_NS
+    assert normalize_bar_close_ts_ns(nyse_close, day_ns, bars_timestamp_on_close=True) == nyse_close
+    assert (
+        normalize_bar_close_ts_ns(t0 + HOUR_NS - ms_ns, HOUR_NS, bars_timestamp_on_close=True)
+        == t0 + HOUR_NS
+    )
+
+    # 2. Hyperliquid 15m live bar right after close-ts OxArchive warmup is NOT dropped or shifted.
+    strat_15m = nt.Strategy("hl_15m_norm").long(enter=nt.close > 0.0).size(qty=1.0)
+    compiled_15m = strat_15m.compile(instruments={"BTC": str(_BTC_IID)}, timeframe="15m")
+    bt_15m = BarType.from_str(f"{_BTC_IID}-15-MINUTE-LAST-EXTERNAL")
+    warmup_df = pl.DataFrame(
+        {
+            "ts_event": [t0 + tf_15m, t0 + 2 * tf_15m, t0 + 3 * tf_15m, t0 + 4 * tf_15m],
+            "open": [100.0, 101.0, 102.0, 103.0],
+            "high": [101.0, 102.0, 103.0, 104.0],
+            "low": [99.0, 100.0, 101.0, 102.0],
+            "close": [101.0, 102.0, 103.0, 104.0],
+            "volume": [10.0, 10.0, 10.0, 10.0],
+        }
+    )
+    assert compiled_15m.naughty_hydrate_warmup_frame("BTC", warmup_df, base_timeframe="15m") == 4
+    assert compiled_15m._barrier.ctx.last_flushed_ts_event == t0 + 4 * tf_15m
+
+    compiled_15m.naughty_set_live_bar_timestamp_normalization(bars_timestamp_on_close=False)
+    monkeypatch.setattr(compiled_15m, "naughty_finalize_base_step", lambda *_a, **_kw: None)
+    # First live HL bar [t0+1h, t0+1h15m] arrives stamped at bar open (t0+1h == last_flushed_ts).
+    first_live_hl = SimpleNamespace(
+        bar_type=bt_15m,
+        ts_event=t0 + 4 * tf_15m,
+        ts_init=t0 + 5 * tf_15m + 40 * ms_ns,
+        open=Price.from_str("104.00"),
+        high=Price.from_str("106.00"),
+        low=Price.from_str("103.50"),
+        close=Price.from_str("105.50"),
+        volume=Quantity.from_str("12.0"),
+    )
+    compiled_15m.on_bar(cast("Any", first_live_hl))
+    assert compiled_15m._barrier.late_bars == 0
+    assert compiled_15m._barrier.ctx.last_flushed_ts_event == t0 + 5 * tf_15m
+    assert int(compiled_15m._tape.ts_box[0]) == t0 + 5 * tf_15m
+
+    # Exempt synthesized bar stays unshifted even when bars_timestamp_on_close=False.
+    compiled_15m.naughty_set_live_bar_timestamp_normalization(
+        bars_timestamp_on_close=False, exempt_bar_types=(bt_15m,)
+    )
+    assert compiled_15m._resolve_bar_ts_ns(cast("Any", first_live_hl), 0) == t0 + 4 * tf_15m
+
+    # 3. Hyperliquid 15m + 1h HTF bars closing at t0+1h coalesce at exact t0+1h (HTF not dropped).
+    strat_htf = nt.Strategy("hl_htf_norm").long(enter=nt.close > nt.close.tf("1h")).size(qty=1.0)
+    compiled_htf = strat_htf.compile(instruments={"BTC": str(_BTC_IID)}, timeframe="15m")
+    bt_1h = BarType.from_str(f"{_BTC_IID}-1-HOUR-LAST-EXTERNAL")
+    compiled_htf.naughty_set_live_bar_timestamp_normalization(bars_timestamp_on_close=False)
+    flushed_ts: list[int] = []
+    monkeypatch.setattr(
+        compiled_htf,
+        "naughty_finalize_base_step",
+        lambda ts, **_kw: flushed_ts.append(int(ts)),
+    )
+    fake_clock = SimpleNamespace(
+        timestamp_ns=lambda: t0 + HOUR_NS + 50 * ms_ns,
+        timer_names=list,
+        set_time_alert_ns=lambda *_a, **_kw: None,
+        cancel_timer=lambda _name: None,
+    )
+    monkeypatch.setattr(type(compiled_htf), "clock", property(lambda _self: fake_clock))
+    # Deliver 15m [t0+45m, t0+1h] (open=t0+45m) and 1h [t0, t0+1h] (open=t0): both map to t0+1h.
+    compiled_htf.on_bar(
+        cast(
+            "Any",
+            SimpleNamespace(
+                bar_type=bt_15m,
+                ts_event=t0 + 3 * tf_15m,
+                ts_init=t0 + HOUR_NS + 20 * ms_ns,
+                open=Price.from_str("100.00"),
+                high=Price.from_str("102.00"),
+                low=Price.from_str("99.00"),
+                close=Price.from_str("101.50"),
+                volume=Quantity.from_str("5.0"),
+            ),
+        )
+    )
+    compiled_htf.on_bar(
+        cast(
+            "Any",
+            SimpleNamespace(
+                bar_type=bt_1h,
+                ts_event=t0,
+                ts_init=t0 + HOUR_NS + 30 * ms_ns,
+                open=Price.from_str("98.00"),
+                high=Price.from_str("103.00"),
+                low=Price.from_str("97.50"),
+                close=Price.from_str("101.50"),
+                volume=Quantity.from_str("20.0"),
+            ),
+        )
+    )
+    assert compiled_htf._barrier.late_bars == 0
+    assert flushed_ts == [t0 + HOUR_NS]
+    htf_idx = next(sub.tf_idx for sub in compiled_htf._tape.sub_tapes if sub.timeframe == "1h")
+    assert float(compiled_htf._tape.prev_close[htf_idx, 0]) == pytest.approx(101.50)
+
+    # 4. Binance close-1ms bars snap to exact t0+1h in both strategy barrier and bridge cutoffs.
+    bn_iid = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    compiled_bn = strat_htf.compile(instruments={"BTC": str(bn_iid)}, timeframe="15m")
+    bn_15m = BarType.from_str(f"{bn_iid}-15-MINUTE-LAST-EXTERNAL")
+    bn_1h = BarType.from_str(f"{bn_iid}-1-HOUR-LAST-EXTERNAL")
+    compiled_bn.naughty_set_live_bar_timestamp_normalization(bars_timestamp_on_close=True)
+    bn_flushed: list[int] = []
+    monkeypatch.setattr(
+        compiled_bn,
+        "naughty_finalize_base_step",
+        lambda ts, **_kw: bn_flushed.append(int(ts)),
+    )
+    monkeypatch.setattr(type(compiled_bn), "clock", property(lambda _self: fake_clock))
+    bar_steps: list[int] = []
+    bridge_bn = _BridgeTestHarness().configure_for_test(
+        strategy_name="bn_norm",
+        compiled_strategy=compiled_bn,
+        symbol_by_inst_id={bn_iid: "BTC"},
+        trader_id="NAUGHTY-BN-NORM",
+        timeframe="15m",
+        clock_ts_ns=t0,
+        live_venue=nt.Binance(),
+        on_bar_step=lambda ts, _px: bar_steps.append(ts),
+    )
+    bridge_bn.on_start()
+    bn_bar_15m = SimpleNamespace(
+        bar_type=bn_15m,
+        ts_event=t0 + HOUR_NS - ms_ns,
+        ts_init=t0 + HOUR_NS + 10 * ms_ns,
+        open=Price.from_str("200.00"),
+        high=Price.from_str("205.00"),
+        low=Price.from_str("199.00"),
+        close=Price.from_str("204.00"),
+        volume=Quantity.from_str("8.0"),
+    )
+    bn_bar_1h = SimpleNamespace(
+        bar_type=bn_1h,
+        ts_event=t0 + HOUR_NS - ms_ns,
+        ts_init=t0 + HOUR_NS + 15 * ms_ns,
+        open=Price.from_str("195.00"),
+        high=Price.from_str("205.00"),
+        low=Price.from_str("194.00"),
+        close=Price.from_str("204.00"),
+        volume=Quantity.from_str("30.0"),
+    )
+    bridge_bn.on_bar(bn_bar_15m)
+    compiled_bn.on_bar(cast("Any", bn_bar_15m))
+    bridge_bn.on_bar(bn_bar_1h)
+    compiled_bn.on_bar(cast("Any", bn_bar_1h))
+    assert compiled_bn._barrier.late_bars == 0
+    assert bn_flushed == [t0 + HOUR_NS]
+    assert bar_steps == [t0 + HOUR_NS]
+    bridge_bn.on_stop()
+
+
 def test_bridge_quote_vol_inverse_futures_uses_cached_contract_multiplier(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2678,7 +2846,8 @@ def test_live_warmup_request_bars_historical_hydration_and_strategy_on_data(
     assert req_limit >= 10
     assert subscribed == [_BTC_1H_BT]
     assert model.bars_seen == 4
-    assert model.seen_timestamps == sorted(int(b.ts_event) for b in bars)
+    # Hyperliquid HTTP/WS bars are open-stamped (bars_timestamp_on_close=False) -> close ts.
+    assert model.seen_timestamps == sorted(int(b.ts_event) + HOUR_NS for b in bars)
 
 
 def test_jsonl_event_logger_close_safety_and_warning_forwarding(
@@ -3015,8 +3184,9 @@ def test_signal_feed_zero_bar_lag_heartbeat_and_paper_ownership(
     assert math.copysign(1.0, t_close["BTC"]) == 1.0
 
     (hb1_t, hb1_p, hb1_ts), (hb2_t, hb2_p, hb2_ts) = feed.calls[3:]
-    assert (hb1_ts, hb1_t, hb1_p) == (T0_NS + 5 * HOUR_NS, {"BTC": 0.0}, {"BTC": 95.0})
-    assert (hb2_ts, hb2_t, hb2_p) == (T0_NS + 6 * HOUR_NS, {"BTC": 0.0}, {})
+    # Hyperliquid bars are open-stamped -> bridge emits heartbeats at bar-close (+1h).
+    assert (hb1_ts, hb1_t, hb1_p) == (T0_NS + 6 * HOUR_NS, {"BTC": 0.0}, {"BTC": 95.0})
+    assert (hb2_ts, hb2_t, hb2_p) == (T0_NS + 7 * HOUR_NS, {"BTC": 0.0}, {})
     assert len(hb_steps) == 2
 
     # Heartbeat publish failure is isolated without crashing bar-step callbacks
@@ -3033,7 +3203,7 @@ def test_signal_feed_zero_bar_lag_heartbeat_and_paper_ownership(
             signal_feed=_RecordingFeed(),
             on_bar_step=lambda ts, _c: iso_steps.append(ts),
         )
-    assert iso_steps == [T0_NS + HOUR_NS]
+    assert iso_steps == [T0_NS + 2 * HOUR_NS]
     assert any("signal_feed bar heartbeat publish failed" in rec.message for rec in caplog.records)
 
     # Paper ownership: non-qty rejected, caller-started stays running, auto-started stops on error

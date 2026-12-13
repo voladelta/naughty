@@ -1189,6 +1189,10 @@ def _run_node(
                 else None
             )
         )
+        compiled.naughty_set_live_bar_timestamp_normalization(
+            bars_timestamp_on_close=bars_ts_on_close,
+            exempt_bar_types=sub_minute_bar_types.values(),
+        )
         bridge.configure(
             compiled_strategy=compiled,
             symbol_by_inst_id=symbol_by_inst_id,

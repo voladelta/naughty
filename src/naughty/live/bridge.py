@@ -49,6 +49,7 @@ lazy from naughty.adapters.oxarchive import (
     OxArchiveLiveLiquidationStream,
 )
 lazy from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
+lazy from naughty.compiler._primitives import _ceil_grid_ts_ns, normalize_bar_close_ts_ns
 lazy from naughty.expr import parse_timeframe_ns
 lazy from naughty.funding import _HOUR_NS, FundingLedgerFSM, floor_hour_ns
 lazy from naughty.live.ledger import (
@@ -1824,10 +1825,6 @@ class _LiveAuxBridgeActor(DataActor):
         )
 
     @staticmethod
-    def _bucket_close_ns(ts_ns: int, tf_ns: int) -> int:
-        return ((max(1, ts_ns) - 1) // tf_ns + 1) * tf_ns
-
-    @staticmethod
     def _record_flow_bucket(
         buckets: dict[int, tuple[float, float, float]],
         *,
@@ -1837,7 +1834,7 @@ class _LiveAuxBridgeActor(DataActor):
         is_buy: bool,
         notional: float = 0.0,
     ) -> tuple[float, float, float]:
-        bucket_close_ns = _LiveAuxBridgeActor._bucket_close_ns(ts_ns, tf_ns)
+        bucket_close_ns = _ceil_grid_ts_ns(ts_ns, tf_ns)
         prev_buy, prev_sell, prev_qv = buckets.get(bucket_close_ns, (0.0, 0.0, 0.0))
         updated = (
             (prev_buy + size, prev_sell, prev_qv + notional)
@@ -1850,25 +1847,14 @@ class _LiveAuxBridgeActor(DataActor):
                 del buckets[old_key]
         return updated
 
-    def _bar_bucket_close_ns(self, bar: Any, *, bar_ts: int, bar_tf_ns: int) -> int:
-        """Map a native bar timestamp (open, close-1ms, or exact close) to its trade bucket key."""
-        if bar_tf_ns <= 0:
-            return bar_ts
-        if bar_ts % bar_tf_ns != 0:
-            return self._bucket_close_ns(bar_ts, bar_tf_ns)
-        if self._bars_timestamp_on_close is True:
-            return bar_ts
-        if self._bars_timestamp_on_close is False:
-            return bar_ts + bar_tf_ns
+    def _normalize_bar_ts(self, bar: Any, *, raw_ts: int, tf_ns: int) -> int:
         raw_ts_init = getattr(bar, "ts_init", None)
-        if isinstance(raw_ts_init, int) and raw_ts_init > 0:
-            delta = raw_ts_init - bar_ts
-            # Unknown-venue fallback: open-ts bars arrive near bar_ts + bar_tf_ns (tolerate up to
-            # min(tf/4, 5s) negative NTP skew while avoiding shifting delayed close-ts bars).
-            skew_tol = min(bar_tf_ns // 4, 5_000_000_000)
-            if (bar_tf_ns - skew_tol) <= delta < (2 * bar_tf_ns):
-                return bar_ts + bar_tf_ns
-        return bar_ts
+        return normalize_bar_close_ts_ns(
+            raw_ts,
+            tf_ns,
+            bars_timestamp_on_close=self._bars_timestamp_on_close,
+            ts_init=raw_ts_init if isinstance(raw_ts_init, int) else None,
+        )
 
     def _usd_notional(self, iid: Any, *, price: float, size: float) -> float:
         if not (math.isfinite(price) and math.isfinite(size) and price > 0.0 and size >= 0.0):
@@ -2041,10 +2027,18 @@ class _LiveAuxBridgeActor(DataActor):
         if sym is None:
             return
         self._mark_feed_active()
-        bar_ts = int(bar.ts_event)
+        raw_bar_ts = int(bar.ts_event)
+        is_synth_bar = bar_type in self._sub_minute_bar_type_set
         if (bar_tf := self._bar_type_to_tf.get(bar_type)) is not None and bar_tf != self._timeframe:
-            self._handle_htf_bar(sym, bar, bar_tf=bar_tf, bar_ts=bar_ts)
+            htf_ns = self._htf_tf_ns_map.get(bar_tf, self._tf_ns)
+            htf_ts = self._normalize_bar_ts(bar, raw_ts=raw_bar_ts, tf_ns=htf_ns)
+            self._handle_htf_bar(sym, bar, bar_tf=bar_tf, bar_ts=htf_ts, bar_tf_ns=htf_ns)
             return
+        bar_ts = (
+            raw_bar_ts
+            if is_synth_bar
+            else self._normalize_bar_ts(bar, raw_ts=raw_bar_ts, tf_ns=self._tf_ns)
+        )
 
         # Bridge runs before compiled: a newer base bar_ts means the previous timestamp's
         # rebalance has finished -> checkpoint & emit bar_step before updating last_prices.
@@ -2077,12 +2071,7 @@ class _LiveAuxBridgeActor(DataActor):
             self._last_bar_ts_seen = bar_ts
             self._bar_step_seen_syms.add(sym)
 
-        is_synth_bar = bar_type in self._sub_minute_bar_type_set
-        bucket_ts = (
-            bar_ts
-            if is_synth_bar
-            else self._bar_bucket_close_ns(bar, bar_ts=bar_ts, bar_tf_ns=self._tf_ns)
-        )
+        bucket_ts = bar_ts if is_synth_bar else _ceil_grid_ts_ns(bar_ts, self._tf_ns)
         base_tf = self._bar_type_to_tf.get(bar_type, self._timeframe)
         if self._sub_plan.trades and not is_synth_bar:
             b_buy, b_sell, bucket_qv = self._flow_buckets.get(sym, {}).get(
@@ -2116,10 +2105,11 @@ class _LiveAuxBridgeActor(DataActor):
             self._sync_ledger_mtm(bar_ts, record_snapshot=True)
             self._last_bar_mtm_flushed_ts_ns = max(self._last_bar_mtm_flushed_ts_ns, bar_ts)
 
-    def _handle_htf_bar(self, sym: str, bar: Any, *, bar_tf: str, bar_ts: int) -> None:
+    def _handle_htf_bar(
+        self, sym: str, bar: Any, *, bar_tf: str, bar_ts: int, bar_tf_ns: int
+    ) -> None:
         self._update_last_price_from_bar(sym, bar, ts_event=bar_ts)
-        htf_ns = self._htf_tf_ns_map.get(bar_tf, self._tf_ns)
-        bucket_ts = self._bar_bucket_close_ns(bar, bar_ts=bar_ts, bar_tf_ns=htf_ns)
+        bucket_ts = _ceil_grid_ts_ns(bar_ts, bar_tf_ns)
         if self._sub_plan.trades:
             b_buy, b_sell, bucket_qv = self._htf_flow_buckets.get((sym, bar_tf), {}).get(
                 bucket_ts, (0.0, 0.0, 0.0)
@@ -2129,7 +2119,7 @@ class _LiveAuxBridgeActor(DataActor):
                 bar,
                 bucket_qv=bucket_qv,
                 bucket_close_ns=bucket_ts,
-                bar_tf_ns=htf_ns,
+                bar_tf_ns=bar_tf_ns,
             )
             self._dispatch_aux(
                 sym,

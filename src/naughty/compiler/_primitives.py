@@ -261,6 +261,51 @@ def _is_timeframe_boundary(ts_event: int, tf_ns: int) -> bool:
     return ts_event % tf_ns == 0
 
 
+def _ceil_grid_ts_ns(ts_ns: int, tf_ns: int) -> int:
+    """Round ``ts_ns`` up to the smallest ``tf_ns`` grid boundary ``>= ts_ns``."""
+    if tf_ns <= 0:
+        return ts_ns
+    if tf_ns % _WEEK_NS == 0:
+        shifted = ts_ns - _MONDAY_EPOCH_OFFSET_NS
+        return ((shifted - 1) // tf_ns + 1) * tf_ns + _MONDAY_EPOCH_OFFSET_NS
+    return ((max(1, ts_ns) - 1) // tf_ns + 1) * tf_ns
+
+
+def normalize_bar_close_ts_ns(
+    bar_ts: int,
+    tf_ns: int,
+    *,
+    bars_timestamp_on_close: bool | None = True,
+    ts_init: int | None = None,
+) -> int:
+    """Normalize a native bar ``ts_event`` (open, close-1ms, or exact close) to bar-close UTC ns.
+
+    - Off-grid timestamps within ``min(tf_ns // 4, 1s)`` below a grid boundary (e.g. Binance
+      ``close_time = grid_close - 1ms``) snap up to the exact boundary; genuinely non-grid
+      session closes (e.g. NYSE 20:00 UTC daily bars) are preserved verbatim.
+    - Exact grid timestamps shift by ``+tf_ns`` when ``bars_timestamp_on_close is False``
+      (e.g. Hyperliquid), remain unchanged when ``True`` (e.g. Binance/Bybit), and use a tight
+      ``ts_init`` skew window when the venue convention is unknown (``None``).
+    """
+    if tf_ns <= 0:
+        return bar_ts
+    if not _is_timeframe_boundary(bar_ts, tf_ns):
+        grid_close = _ceil_grid_ts_ns(bar_ts, tf_ns)
+        if (grid_close - bar_ts) <= min(tf_ns // 4, _NS_PER_SEC):
+            return grid_close
+        return bar_ts
+    if bars_timestamp_on_close is True:
+        return bar_ts
+    if bars_timestamp_on_close is False:
+        return bar_ts + tf_ns
+    if isinstance(ts_init, int) and ts_init > 0:
+        delta = ts_init - bar_ts
+        skew_tol = min(tf_ns // 4, 5 * _NS_PER_SEC)
+        if (tf_ns - skew_tol) <= delta < (2 * tf_ns):
+            return bar_ts + tf_ns
+    return bar_ts
+
+
 def _next_flatten_ts_ns(after_ts_ns: int, spec: SessionFlattenSpec) -> int:
     """Compute the next DST-aware flatten bell UTC timestamp strictly after ``after_ts_ns``."""
     zone = resolve_zoneinfo(spec.tz)

@@ -601,12 +601,24 @@ def ingest_historical_warmup_bars(
     portfolio_model: PortfolioModel | None,
     bar_history: dict[str, deque[BarHistoryEntry]],
     model_history_window: int,
+    bar_ts_resolver: Callable[[Bar, int], int] | None = None,
 ) -> None:
     if not bars:
         return
     restore_checkpoint = _prepare_checkpoint_restore(tape, loaded_from_state)
 
-    sorted_bars = sorted(bars, key=lambda b: int(b.ts_event))
+    resolved: list[tuple[int, int, int, Bar]] = []
+    for bar in bars:
+        if bar.bar_type in pre_hydrated_bar_types:
+            continue
+        feed = bar_type_to_feed.get(bar.bar_type)
+        if feed is None:
+            continue
+        tf_idx, sym_idx = feed
+        bar_ts = bar_ts_resolver(bar, tf_idx) if bar_ts_resolver is not None else int(bar.ts_event)
+        resolved.append((bar_ts, tf_idx, sym_idx, bar))
+    resolved.sort(key=lambda item: item[0])
+
     pending_model_ts: int | None = None
     pending_model_bars: dict[str, BarSnapshot] = {}
     pending_model_aux: dict[str, Mapping[str, float]] = {}
@@ -633,14 +645,7 @@ def ingest_historical_warmup_bars(
             pending_model_aux.clear()
             pending_model_ts = None
 
-    for bar in sorted_bars:
-        if bar.bar_type in pre_hydrated_bar_types:
-            continue
-        feed = bar_type_to_feed.get(bar.bar_type)
-        if feed is None:
-            continue
-        tf_idx, sym_idx = feed
-        bar_ts = int(bar.ts_event)
+    for bar_ts, tf_idx, sym_idx, bar in resolved:
         last_ts = last_ref_bar_ts.get((tf_idx, sym_idx))
         if last_ts is not None and bar_ts <= last_ts:
             continue
