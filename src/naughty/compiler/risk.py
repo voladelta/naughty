@@ -246,7 +246,7 @@ class RiskGuard:
             self.high_water_mark = eq
 
         day_ord = int(ts_event) // _DAY_NS if ts_event > 0 else -1
-        if day_ord >= 0 and day_ord != self.daily_anchor_day:
+        if day_ord >= 0 and day_ord > self.daily_anchor_day:
             self.daily_anchor_day = day_ord
             self.daily_anchor_equity = eq
         elif not math.isfinite(self.daily_anchor_equity) and eq > 0.0:

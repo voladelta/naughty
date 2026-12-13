@@ -3894,16 +3894,18 @@ def _build_parser() -> argparse.ArgumentParser:
     report_p = _add_subparser(
         subparsers,
         "report",
-        help_text="Display live/stopped PnL summary, open positions, and closed trades.",
+        help_text="Display live/stopped PnL summary, open positions, closed trades, and fills.",
         description=(
             "Read a run's SQLite WAL ledger (`<state_dir>/ledger.db`) concurrently without "
-            "blocking live execution and render summary, positions, and closed trades tables."
+            "blocking live execution and render summary, positions, closed trades, and fills "
+            "tables."
         ),
         epilog=(
             "Examples:\n"
             "  `naughty report ema-cross-paper`\n"
             "  `naughty report ema-cross-paper --duration 24h`\n"
             "  `naughty report /path/to/state_dir --section trades --limit 50`\n"
+            "  `naughty report /path/to/state_dir --section fills --limit 20`\n"
             "  `naughty report ema-cross-paper --export-csv ./out_csv --json`\n"
         ),
         handler=_cmd_report,
@@ -3923,7 +3925,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--limit",
         type=int,
         default=20,
-        help="Maximum closed trades to display (default: `20`; `0` = all).",
+        help="Maximum closed trades or fills to display (default: `20`; `0` = all).",
     )
     report_p.add_argument(
         "--export-csv",
