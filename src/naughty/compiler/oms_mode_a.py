@@ -2420,21 +2420,12 @@ class _ModeAExecutor:
             return
         inst = meta.inst
         frozen = ctx.frozen_risk
-        prot_anchor_px = (
-            frozen.limit_anchor_px
-            if (
-                frozen.sl_anchor is StopAnchor.LIMIT_PRICE
-                and _isfinite(frozen.limit_anchor_px)
-                and frozen.limit_anchor_px > 0.0
-            )
-            else ctx.avg_entry_px
-        )
         if cid == ctx.tp_order_id and self._tp_dynamic and frozen.tp_kind is not None:
             tp_f = _compute_tp_price(
                 frozen.tp_kind,
                 frozen.tp_val,
                 ctx.side,
-                prot_anchor_px,
+                ctx.avg_entry_px,
                 strict_side=False,
             )
             if (tp_px := self._make_positive_price(inst, tp_f)) is not None:
@@ -2448,7 +2439,7 @@ class _ModeAExecutor:
                     frozen.sl_kind,
                     frozen.sl_val,
                     ctx.side,
-                    prot_anchor_px,
+                    ctx.avg_entry_px,
                     strict_side=False,
                 )
                 if (sl_px := self._make_positive_price(inst, sl_f)) is not None:
