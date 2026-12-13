@@ -144,13 +144,14 @@ wheels = [
 
 [[package]]
 name = "naughty"
-version = "0.14.4"
+version = "0.14.5"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
     { name = "nautilus-trader" },
     { name = "numpy" },
     { name = "polars" },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
     { name = "websockets" },
 ]
 
@@ -179,6 +180,7 @@ requires-dist = [
     { name = "pandas", marker = "extra == 'pandas'", specifier = ">=3.1.2" },
     { name = "polars", specifier = ">=2.2.0" },
     { name = "pyarrow", marker = "extra == 'pandas'", specifier = ">=20.0" },
+    { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2025.2" },
     { name = "websockets", specifier = ">=15.0" },
 ]
 provides-extras = ["pandas"]

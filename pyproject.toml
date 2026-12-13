@@ -1,6 +1,6 @@
 [project]
 name = "naughty"
-version = "0.14.4"
+version = "0.14.5"
 description = "Declarative DSL and compiler for NautilusTrader"
 readme = "README.md"
 license = "MIT"
@@ -28,6 +28,7 @@ dependencies = [
     "nautilus-trader>=2.0.0rc10",
     "numpy>=2.5.5",
     "polars>=2.2.0",
+    "tzdata>=2025.2; sys_platform == 'win32'",
     "websockets>=15.0",
 ]
 

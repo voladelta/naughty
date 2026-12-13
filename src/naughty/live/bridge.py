@@ -73,7 +73,7 @@ lazy from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate, LiveAuxP
 logger = logging.getLogger(__name__)
 
 _QUOTE_STREAMS: Final[frozenset[str]] = frozenset({"spread", "bid_sz", "ask_sz", "l1_depth_usd"})
-_TRADE_STREAMS: Final[frozenset[str]] = frozenset({"buy_vol", "sell_vol"})
+_TRADE_STREAMS: Final[frozenset[str]] = frozenset({"buy_vol", "sell_vol", "quote_vol"})
 _ASSET_CTX_POLL_STREAMS: Final[frozenset[str]] = frozenset({"oi", "premium"})
 _MARK_PRICE_STREAMS: Final[frozenset[str]] = frozenset({"mark_px", "premium"})
 _INDEX_PRICE_STREAMS: Final[frozenset[str]] = frozenset({"oracle_px", "premium"})
@@ -419,6 +419,8 @@ class _LiveAuxBridgeActor(DataActor):
         self._subscribe_bar_types: tuple[Any, ...] = ()
         self._bar_type_to_tf: dict[Any, str] = {}
         self._htf_tf_specs: tuple[tuple[str, int], ...] = ()
+        self._htf_tf_ns_map: dict[str, int] = {}
+        self._started_ts_ns: int = 0
         self._sub_plan: LiveSubscriptionPlan = _DEFAULT_FULL_SUB_PLAN
         self._funding_ledger: FundingLedgerFSM | None = None
         self._ledger: LiveLedger | None = None
@@ -462,6 +464,8 @@ class _LiveAuxBridgeActor(DataActor):
         self.last_aux: dict[str, dict[str, float]] = {}
         self._flow_buckets: dict[str, dict[int, tuple[float, float]]] = {}
         self._htf_flow_buckets: dict[tuple[str, str], dict[int, tuple[float, float]]] = {}
+        self._quote_vol_buckets: dict[str, dict[int, float]] = {}
+        self._htf_quote_vol_buckets: dict[tuple[str, str], dict[int, float]] = {}
         self._liq_buckets: dict[str, dict[int, tuple[float, float]]] = {}
         self._htf_liq_buckets: dict[tuple[str, str], dict[int, tuple[float, float]]] = {}
         self._liq_stream: OxArchiveLiveLiquidationStream | None = None
@@ -646,6 +650,8 @@ class _LiveAuxBridgeActor(DataActor):
             for sub in sub_tapes
             if int(sub.tf_ns) != self._tf_ns
         )
+        self._htf_tf_ns_map = dict(self._htf_tf_specs)
+        self._started_ts_ns = 0
         if sub_tapes and isinstance(
             bt_to_feed := getattr(compiled_strategy, "_bar_type_to_feed", None), Mapping
         ):
@@ -1345,7 +1351,8 @@ class _LiveAuxBridgeActor(DataActor):
             reference_symbols=list(self._reference_symbols),
             subscriptions=asdict(self._sub_plan),
         )
-        self._audit_startup_account_state(self._resolve_dispatch_ts_ns(None))
+        self._started_ts_ns = self._resolve_dispatch_ts_ns(None)
+        self._audit_startup_account_state(self._started_ts_ns)
         inst_subs = [
             fn
             for enabled, fn in (
@@ -1797,6 +1804,62 @@ class _LiveAuxBridgeActor(DataActor):
                 del buckets[old_key]
         return updated
 
+    @staticmethod
+    def _record_quote_vol_bucket(
+        buckets: dict[int, float],
+        *,
+        ts_ns: int,
+        tf_ns: int,
+        notional: float,
+    ) -> float:
+        bucket_close_ns = ((max(1, ts_ns) - 1) // tf_ns + 1) * tf_ns
+        updated = buckets.get(bucket_close_ns, 0.0) + notional
+        buckets[bucket_close_ns] = updated
+        if len(buckets) > _FLOW_BUCKET_CAP:
+            for old_key in sorted(buckets)[:-_FLOW_BUCKET_CAP]:
+                del buckets[old_key]
+        return updated
+
+    def _record_multi_tf_quote_vol(self, *, sym: str, ts_ns: int, notional: float) -> float:
+        cur = self._record_quote_vol_bucket(
+            self._quote_vol_buckets.setdefault(sym, {}),
+            ts_ns=ts_ns,
+            tf_ns=self._tf_ns,
+            notional=notional,
+        )
+        for htf_str, htf_ns in self._htf_tf_specs:
+            self._record_quote_vol_bucket(
+                self._htf_quote_vol_buckets.setdefault((sym, htf_str), {}),
+                ts_ns=ts_ns,
+                tf_ns=htf_ns,
+                notional=notional,
+            )
+        return cur
+
+    def _resolve_bar_quote_vol(
+        self,
+        bar: Any,
+        *,
+        bucket_qv: float,
+        bar_ts: int,
+        bar_tf_ns: int,
+    ) -> float:
+        if self._started_ts_ns > 0 and (bar_ts - bar_tf_ns) < self._started_ts_ns:
+            raw_vol = getattr(bar, "volume", None)
+            raw_close = getattr(bar, "close", None)
+            if raw_vol is not None and raw_close is not None:
+                vol = (
+                    float(raw_vol.as_double()) if hasattr(raw_vol, "as_double") else float(raw_vol)
+                )
+                c_px = (
+                    float(raw_close.as_double())
+                    if hasattr(raw_close, "as_double")
+                    else float(raw_close)
+                )
+                if math.isfinite(vol) and math.isfinite(c_px) and vol >= 0.0 and c_px > 0.0:
+                    return max(bucket_qv, vol * c_px)
+        return bucket_qv
+
     def on_trade(self, trade: Any) -> None:
         if (sym := self._resolve_event_symbol(trade)) is None:
             return
@@ -1815,9 +1878,17 @@ class _LiveAuxBridgeActor(DataActor):
             size=sz,
             is_buy=trade.aggressor_side == AggressorSide.BUY,
         )
+        notional = (
+            px * sz if (math.isfinite(px) and math.isfinite(sz) and px > 0.0 and sz >= 0.0) else 0.0
+        )
+        cur_qv = self._record_multi_tf_quote_vol(sym=sym, ts_ns=ts_ns, notional=notional)
         self._record_last_price(sym, px, ts_ns)
         if sym not in self._sub_minute_bar_types:
-            self._emit_aux(sym, {"buy_vol": cur_buy, "sell_vol": cur_sell}, ts_event=ts_ns)
+            self._emit_aux(
+                sym,
+                {"buy_vol": cur_buy, "sell_vol": cur_sell, "quote_vol": cur_qv},
+                ts_event=ts_ns,
+            )
         self._log_sampled(
             self.trades_received,
             "trade",
@@ -1957,7 +2028,15 @@ class _LiveAuxBridgeActor(DataActor):
         is_synth_bar = bar_type in self._sub_minute_bar_type_set
         if self._sub_plan.trades and not is_synth_bar:
             b_buy, b_sell = self._flow_buckets.get(sym, {}).get(bar_ts, (0.0, 0.0))
-            self._emit_aux(sym, {"buy_vol": b_buy, "sell_vol": b_sell}, ts_event=bar_ts)
+            b_qv = self._resolve_bar_quote_vol(
+                bar,
+                bucket_qv=self._quote_vol_buckets.get(sym, {}).get(bar_ts, 0.0),
+                bar_ts=bar_ts,
+                bar_tf_ns=self._tf_ns,
+            )
+            self._emit_aux(
+                sym, {"buy_vol": b_buy, "sell_vol": b_sell, "quote_vol": b_qv}, ts_event=bar_ts
+            )
         if self._sub_plan.liquidations:
             l_buy, l_sell = self._pop_flow_bucket_up_to(self._liq_buckets.get(sym), bar_ts)
             self._emit_aux(sym, {"liq_buy_usd": l_buy, "liq_sell_usd": l_sell}, ts_event=bar_ts)
@@ -1972,8 +2051,17 @@ class _LiveAuxBridgeActor(DataActor):
         self._update_last_price_from_bar(sym, bar, ts_event=bar_ts)
         if self._sub_plan.trades:
             b_buy, b_sell = self._htf_flow_buckets.get((sym, bar_tf), {}).get(bar_ts, (0.0, 0.0))
+            b_qv = self._resolve_bar_quote_vol(
+                bar,
+                bucket_qv=self._htf_quote_vol_buckets.get((sym, bar_tf), {}).get(bar_ts, 0.0),
+                bar_ts=bar_ts,
+                bar_tf_ns=self._htf_tf_ns_map.get(bar_tf, self._tf_ns),
+            )
             self._dispatch_aux(
-                sym, {"buy_vol": b_buy, "sell_vol": b_sell}, timeframe=bar_tf, ts_event=bar_ts
+                sym,
+                {"buy_vol": b_buy, "sell_vol": b_sell, "quote_vol": b_qv},
+                timeframe=bar_tf,
+                ts_event=bar_ts,
             )
         if self._sub_plan.liquidations:
             l_buy, l_sell = self._pop_flow_bucket_up_to(
