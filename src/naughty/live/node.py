@@ -19,7 +19,7 @@ lazy from pathlib import Path
 lazy from typing import Unpack
 
 lazy from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
-lazy from nautilus_trader.common import DataActorConfig, Environment
+lazy from nautilus_trader.common import DataActorConfig, Environment, LoggerConfig, LogLevel
 lazy from nautilus_trader.execution import FeeModel
 lazy from nautilus_trader.infrastructure import PostgresCacheConfig, RedisCacheConfig
 lazy from nautilus_trader.live import (
@@ -128,6 +128,7 @@ class _PaperKwargs(TypedDict, total=False, closed=True):
     timeout_connection_secs: int
     stop_event: threading.Event | None
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None
+    log_level: str | None
     stale_stream_recovery: bool | None
     stale_feed_timeout: StaleFeedTimeoutInput
     equity_snapshot_interval_secs: EquitySnapshotIntervalInput
@@ -631,6 +632,18 @@ def _wire_signal_feed(
     return _step
 
 
+def _resolve_log_level(log_level: str | None) -> LogLevel | None:
+    if log_level is None:
+        return None
+    if not isinstance(log_level, str) or not log_level.strip():
+        raise ValueError(f"log_level must be a non-empty level string or None, got {log_level!r}")
+    try:
+        return LogLevel(log_level.strip().upper())
+    except ValueError as exc:
+        valid = ", ".join(str(v) for v in LogLevel.variants())
+        raise ValueError(f"Invalid log_level {log_level!r}; expected one of: {valid}") from exc
+
+
 def _run_node(
     strategy: Strategy,
     *,
@@ -684,6 +697,7 @@ def _run_node(
     event_sink: EventSinkProtocol | None = None,
     allocated_capital: float | None = None,
     isolate_positions: bool = False,
+    log_level: str | None = None,
     _manifest_target: str | None = None,
     signal_feed: SignalFeedProtocol | None = None,
 ) -> LiveResult:
@@ -745,6 +759,7 @@ def _run_node(
         raise ValueError(
             f"events_backup_count must be a non-negative integer, got {events_backup_count!r}"
         )
+    eff_log_level = _resolve_log_level(log_level)
     # Eagerly validate non-'auto' stale_feed_timeout syntax before acquiring locks or adapters.
     if not (isinstance(stale_feed_timeout, str) and stale_feed_timeout.strip().lower() == "auto"):
         resolve_stale_feed_timeout_secs(
@@ -1090,6 +1105,8 @@ def _run_node(
         builder.with_delay_post_stop_secs(
             2 if (mode == "live" or flatten_on_stop or on_disconnect == "flatten_and_halt") else 1
         )
+        if eff_log_level is not None:
+            builder.with_logging(LoggerConfig(stdout_level=eff_log_level, print_config=False))
         node = builder.build()
 
         handle = node.handle()
@@ -1348,6 +1365,7 @@ def paper(
     event_sink: EventSinkProtocol | None = None,
     allocated_capital: float | None = None,
     isolate_positions: bool = False,
+    log_level: str | None = None,
     _manifest_target: str | None = None,
     signal_feed: SignalFeedProtocol | None = None,
 ) -> LiveResult:
@@ -1410,6 +1428,7 @@ def paper(
         event_sink=event_sink,
         allocated_capital=allocated_capital,
         isolate_positions=isolate_positions,
+        log_level=log_level,
         _manifest_target=_manifest_target,
         signal_feed=signal_feed,
     )
@@ -1508,6 +1527,7 @@ def live(
     event_sink: EventSinkProtocol | None = None,
     allocated_capital: float | None = None,
     isolate_positions: bool = False,
+    log_level: str | None = None,
     _manifest_target: str | None = None,
 ) -> LiveResult:
     """Run ``strategy`` live with real capital on the configured NautilusTrader v2 venue.
@@ -1569,6 +1589,7 @@ def live(
         event_sink=event_sink,
         allocated_capital=allocated_capital,
         isolate_positions=isolate_positions,
+        log_level=log_level,
         _manifest_target=_manifest_target,
     )
 
