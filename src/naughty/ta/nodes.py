@@ -16,7 +16,7 @@ from naughty.expr import (
     TimeframeExpr,
     close,
 )
-from naughty.expr.ast import _rebind_projected_fields, require_float_expr
+from naughty.expr.ast import LiteralExpr, _rebind_projected_fields, require_float_expr
 from naughty.expr.validation import (
     require_bool_flag,
     require_ddof,
@@ -1012,6 +1012,7 @@ class UdfIndicator:
             raise InvalidExprError(
                 f"Invalid series inputs to stateful indicator {fn_name!r}: {exc}"
             ) from exc
+        explicit_upd_params = set(bound_upd.arguments)
         bound_upd.apply_defaults()
 
         inputs: list[Expr[float]] = []
@@ -1023,6 +1024,12 @@ class UdfIndicator:
             elif param_meta.kind is inspect.Parameter.VAR_KEYWORD:
                 for kw_name, kw_val in val.items():
                     inputs.append(require_float_expr(kw_val, f"{fn_name}.{kw_name}"))
+            elif (
+                param_name not in explicit_upd_params
+                and not isinstance(val, bool)
+                and isinstance(val, int | float)
+            ):
+                inputs.append(LiteralExpr(float(val), ExprDType.FLOAT))
             else:
                 inputs.append(require_float_expr(val, f"{fn_name}.{param_name}"))
 
