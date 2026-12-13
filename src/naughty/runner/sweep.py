@@ -593,6 +593,7 @@ def run(
     rebalance_timeout_ms: int = 5_000,
     bar_timestamps: BarTimestampAlignment = "close",
     fill_model: Any | None = None,
+    observer: Any | None = None,
 ) -> BacktestResult:
     """Validate, compile, and backtest an immutable ``Strategy`` on ``BacktestEngine``."""
     if not isinstance(strategy, Strategy):
@@ -646,6 +647,8 @@ def run(
         reference_only=ref_only,
         _plan=bound_plan,
     )
+    if observer is not None:
+        compiled.naughty_set_observer(observer)
     if dataset.stage1_universe_overrides:
         override = dataset.stage1_universe_overrides.get(bound_plan.universe_spec.cse_key())
         if override is not None:

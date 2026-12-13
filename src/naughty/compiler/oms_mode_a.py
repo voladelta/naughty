@@ -124,6 +124,7 @@ class _SideRiskBindings:
     sl_spec: StopLossSpec | None
     sl_slot: int | None
     sl_dynamic: bool
+    sl_arm_on_close: bool
     tp_rule: PriceRule | None
     tp_slot: int | None
     so_t1_rule: PriceRule | None
@@ -198,6 +199,7 @@ def _build_side_risk(spec: Strategy, plan: StrategyPlan, *, is_long: bool) -> _S
         sl_spec=sl_spec,
         sl_slot=pick(plan.stop_loss_slot, plan.stop_loss_long_slot, plan.stop_loss_short_slot),
         sl_dynamic=sl_spec is not None and sl_spec.dynamic,
+        sl_arm_on_close=sl_spec is not None and sl_spec.arm_on_close,
         tp_rule=pick(
             spec.take_profit_rule, spec.long_take_profit_rule, spec.short_take_profit_rule
         ),
@@ -2320,6 +2322,7 @@ class _ModeAExecutor:
             )
             ord_obj = self._host.cache.order(cid)
             leaves = float(ord_obj.leaves_qty.as_double()) if ord_obj is not None else 0.0
+            prev_filled_qty = ctx.filled_qty
             prev_state = ctx.state
             lfsm.on_entry_fill(
                 fill_qty=float(event.last_qty.as_double()),
@@ -2327,6 +2330,10 @@ class _ModeAExecutor:
                 leaves_qty=leaves,
                 ts_event=int(event.ts_event),
             )
+            if prev_filled_qty <= 0.0 and ctx.side is not None:
+                risk = self._long_risk if ctx.side is OrderSide.BUY else self._short_risk
+                if risk.sl_arm_on_close:
+                    ctx.frozen_risk.sl_val = _NAN
             self._check_lifecycle(lfsm, prev_state)
             if leaves <= _QTY_EPS:
                 self._order_to_tradable_idx.pop(cid, None)

@@ -19,7 +19,7 @@ lazy from naughty.adapters import (
     TradFi,
     YahooTradFi,
 )
-lazy from naughty.compiler import RiskLimits
+lazy from naughty.compiler import PositionState, RiskLimits
 lazy from naughty.expr import (
     CompilationError,
     Expr,
@@ -146,7 +146,7 @@ def __getattr__(name: str) -> object:
         try:
             ver: str = _pkg_version("naughty")
         except PackageNotFoundError:
-            ver = "0.14.8"
+            ver = "0.14.9"
         globals()["__version__"] = ver
         return ver
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -175,6 +175,7 @@ __all__ = [
     "ParityReport",
     "ParquetTradFi",
     "PortfolioModel",
+    "PositionState",
     "PriceRule",
     "Range",
     "RiskLimits",

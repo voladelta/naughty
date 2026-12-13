@@ -795,6 +795,8 @@ def _make_streaming_evaluator(expr: Any) -> Any:
     if isinstance(expr, RollingBetaExpr):
         return StreamingRollingBeta.from_expr(expr)
     if isinstance(expr, UdfExpr):
+        if expr.stateful:
+            return expr.fn(**dict(expr.params))
         return StreamingUdf.from_expr(expr)
     if isinstance(expr, (RetExpr, RetVolExpr, RollingStatExpr)):
         return StreamingRollingStats.from_expr(expr)

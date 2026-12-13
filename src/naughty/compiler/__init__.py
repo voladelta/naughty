@@ -36,6 +36,7 @@ lazy from naughty.compiler.risk import (
 lazy from naughty.compiler.strategy import (
     NaughtyStrategy,
     NaughtyStrategyConfig,
+    PositionState,
     StrategyLifecycleObserver,
     compile_strategy,
 )
@@ -60,6 +61,7 @@ __all__ = [
     "LifecycleStepDecision",
     "NaughtyStrategy",
     "NaughtyStrategyConfig",
+    "PositionState",
     "RebalancePhase",
     "RebalancerContext",
     "RebalancerFSM",
