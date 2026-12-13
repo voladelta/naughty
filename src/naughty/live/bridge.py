@@ -652,14 +652,7 @@ class _LiveAuxBridgeActor(DataActor):
         )
         self._htf_tf_ns_map = dict(self._htf_tf_specs)
         self._started_ts_ns = 0
-        if sub_tapes and isinstance(
-            bt_to_feed := getattr(compiled_strategy, "_bar_type_to_feed", None), Mapping
-        ):
-            self._bar_type_to_tf = {
-                bt: str(sub_tapes[int(tf_idx)].timeframe)
-                for bt, (tf_idx, _sym_idx) in bt_to_feed.items()
-                if 0 <= int(tf_idx) < len(sub_tapes)
-            }
+        self._sync_bar_type_to_tf()
 
         if subscription_plan is not None:
             self._sub_plan = subscription_plan
@@ -1166,6 +1159,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._traded_symbols = (*self._traded_symbols, *added)
         if new_bts:
             self._subscribe_bar_types = (*self._subscribe_bar_types, *new_bts)
+            self._sync_bar_type_to_tf()
             for bt in new_bts:
                 with contextlib.suppress(RuntimeError, AttributeError):
                     self.subscribe_bars(bt)
@@ -1176,6 +1170,17 @@ class _LiveAuxBridgeActor(DataActor):
             total_symbols=len(self._traded_symbols),
         )
         return added
+
+    def _sync_bar_type_to_tf(self) -> None:
+        sub_tapes = getattr(getattr(self._compiled, "_tape", None), "sub_tapes", ())
+        if sub_tapes and isinstance(
+            bt_to_feed := getattr(self._compiled, "_bar_type_to_feed", None), Mapping
+        ):
+            self._bar_type_to_tf = {
+                bt: str(sub_tapes[int(tf_idx)].timeframe)
+                for bt, (tf_idx, _sym_idx) in bt_to_feed.items()
+                if 0 <= int(tf_idx) < len(sub_tapes)
+            }
 
     def poll_universe_once(self) -> tuple[str, ...]:
         """Synchronously discover and hot-add any newly listed venue contracts."""

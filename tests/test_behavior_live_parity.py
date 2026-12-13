@@ -1855,6 +1855,77 @@ def test_bridge_quote_vol_inverse_futures_uses_contract_multiplier(
     bridge.on_stop()
 
 
+def test_bridge_new_universe_listing_routes_htf_quote_vol() -> None:
+    """Hot-added universe symbols refresh _bar_type_to_tf so HTF bars dispatch HTF quote_vol."""
+    t0 = T0_NS
+    sol_iid = InstrumentId.from_str("SOL-USD-PERP.HYPERLIQUID")
+    strat = (
+        nt.Strategy("qv_hot_add").long(enter=nt.stream("quote_vol").tf("5m") > 0.0).size(qty=1.0)
+    )
+    compiled = strat.compile(instruments={"BTC": str(_BTC_IID)}, timeframe="1m")
+    fake_venue = SimpleNamespace(
+        environment_label="mainnet",
+        resolve_instrument_id=lambda sym: f"{sym}-USD-PERP.HYPERLIQUID",
+        canonical_symbol=lambda sym: sym,
+    )
+    bridge = _BridgeTestHarness().configure_for_test(
+        strategy_name="qv_hot_add",
+        compiled_strategy=compiled,
+        symbol_by_inst_id={_BTC_IID: "BTC"},
+        trader_id="NAUGHTY-QV-HOT",
+        timeframe="1m",
+        clock_ts_ns=t0,
+        live_venue=fake_venue,
+    )
+    bridge.on_start()
+
+    added = bridge._apply_new_universe_symbols(("SOL",))
+    assert added == ("SOL",)
+
+    sol_htf_bt = BarType.from_str(f"{sol_iid}-5-MINUTE-LAST-EXTERNAL")
+    assert bridge._bar_type_to_tf.get(sol_htf_bt) == "5m"
+
+    # Two 1m trades for SOL: $400 in bar 1 and $600 in bar 2 -> 5m HTF quote_vol == $1,000
+    bridge.on_trade(
+        SimpleNamespace(
+            instrument_id=sol_iid,
+            price=Price.from_str("200.00"),
+            size=Quantity.from_str("2.0"),
+            aggressor_side=AggressorSide.BUY,
+            ts_event=t0 + 20 * _NS_PER_SEC,
+        )
+    )
+    bridge.on_trade(
+        SimpleNamespace(
+            instrument_id=sol_iid,
+            price=Price.from_str("200.00"),
+            size=Quantity.from_str("3.0"),
+            aggressor_side=AggressorSide.BUY,
+            ts_event=t0 + MIN_NS + 20 * _NS_PER_SEC,
+        )
+    )
+    bridge.published.clear()
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=sol_htf_bt,
+            ts_event=t0 + 5 * MIN_NS,
+            close=Price.from_str("200.00"),
+            volume=Quantity.from_str("5.0"),
+        )
+    )
+    htf_updates = [
+        data.data
+        for _, data in bridge.published
+        if isinstance(data, CustomData)
+        and isinstance(data.data, AuxStreamUpdate)
+        and data.data.symbol == "SOL"
+        and data.data.timeframe == "5m"
+    ]
+    assert len(htf_updates) == 1
+    assert htf_updates[0].values["quote_vol"] == pytest.approx(1_000.0)
+    bridge.on_stop()
+
+
 def test_bridge_bar_completion_and_mark_price_mtm_snapshots_and_risk(tmp_path: Path) -> None:
     """Bar completion flushes MTM immediately (no 1-bar lag) and mark ticks sync equity + risk."""
     t0 = T0_NS
