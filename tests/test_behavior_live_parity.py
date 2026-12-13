@@ -106,7 +106,8 @@ from naughty.live import (
     supports_unicode,
     use_color,
 )
-from naughty.live.bridge import venue_supports_live_mark_prices
+from naughty.live.bridge import _BridgeState, venue_supports_live_mark_prices
+from naughty.live.feed import _Serving
 from naughty.strategy import StrategyMode
 from naughty.streams import (
     AUX_STREAM_DATA_TYPE,
@@ -1188,6 +1189,7 @@ def test_paper_lifecycle_warmup_reload_and_lock_preservation(
     )
     stopper.join(timeout=2.0)
 
+    assert inspect_run_status(state_dir).status is RunStatus.STOPPED
     assert res1.traded_symbols == ("BTC", "ETH")
     assert (res1.warmup_bars_loaded, res1.bars_received) == (12, 4)
     assert [c for _, c in captured_steps] == [
@@ -1225,6 +1227,17 @@ def test_paper_lifecycle_warmup_reload_and_lock_preservation(
         preserved = load_run_manifest(locked_dir)
         assert preserved is not None
         assert (preserved.name, preserved.pid) == ("active-owner", 424242)
+
+
+def test_paper_crash_leaves_stale_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def crash(*_args: Any) -> None:
+        raise RuntimeError("node failed")
+
+    _patch_live_node(monkeypatch, on_run=crash)
+    strategy = nt.Strategy("crash").use(nt.Hyperliquid(hip3=False)).weights(close * 0.0)
+    with pytest.raises(RuntimeError, match="node failed"):
+        nt.paper(strategy, timeframe="1h", symbol="BTC", state_dir=tmp_path, run_name="crash")
+    assert inspect_run_status(tmp_path).status is RunStatus.STALE
 
 
 def test_live_node_guards_builder_knobs_and_universe_exclusion(
@@ -2866,7 +2879,7 @@ def test_bridge_subminute_synth_drain_cache_error_and_partial_start_cleanup(
     )
     with pytest.raises(RuntimeError, match="liq stream init failed"):
         fail_bridge.on_start()
-    assert fail_bridge._shutdown_done is True
+    assert fail_bridge._bridge_state is _BridgeState.STOPPED
     assert fail_bridge._poller_thread is not None
     assert not fail_bridge._poller_thread.is_alive()
 
@@ -2946,6 +2959,49 @@ def test_live_warmup_request_bars_historical_hydration_and_strategy_on_data(
     assert model.seen_timestamps == sorted(int(b.ts_event) + HOUR_NS for b in bars)
 
 
+def test_bridge_shutdown_during_start_cannot_resume_running() -> None:
+    class StopOnSubscribe(_BridgeTestHarness):
+        def subscribe_quotes(self, instrument_id: Any, *_a: Any, **_kw: Any) -> None:
+            self.shutdown()
+
+    bridge = StopOnSubscribe().configure_for_test(
+        subscription_plan=LiveSubscriptionPlan(quotes=True, funding_rates=False),
+        max_seconds=1,
+        stop_callback=lambda: None,
+    )
+    bridge.on_start()
+    assert bridge._bridge_state is _BridgeState.STOPPED
+    assert bridge.alerts == []
+
+
+def test_bridge_guards_start_and_ignores_late_timers(tmp_path: Path) -> None:
+    bridge = _BridgeTestHarness()
+    with pytest.raises(RuntimeError, match="unconfigured"):
+        bridge.on_start()
+
+    stops: list[str] = []
+    bridge.configure_for_test(
+        max_seconds=1,
+        stop_callback=lambda: stops.append("stop"),
+        state_root=tmp_path,
+        subscription_plan=LiveSubscriptionPlan(funding_rates=False),
+    )
+    bridge.on_start()
+    with pytest.raises(RuntimeError, match="running"):
+        bridge.on_start()
+    with pytest.raises(RuntimeError, match="running"):
+        bridge.configure_for_test()
+    bridge.shutdown()
+    bridge.shutdown()
+    assert len(bridge.canceled_timers) == 2
+    bridge.poll_control_files = lambda: stops.append("control")
+    for _, _, callback in bridge.timers + bridge.alerts:
+        callback(None)
+    assert stops == []
+    with pytest.raises(RuntimeError, match="stopped"):
+        bridge.on_start()
+
+
 def test_jsonl_event_logger_close_safety_and_warning_forwarding(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2959,6 +3015,8 @@ def test_jsonl_event_logger_close_safety_and_warning_forwarding(
         assert ev_log.closed is True
         ev_log.close()  # idempotent
         ev_log.log("after_close_ignored", count=2)
+        with pytest.raises(RuntimeError, match="closed"):
+            ev_log._open_handle_locked()
 
     lines = log_path.read_text(encoding="utf-8").splitlines()
     assert [json.loads(ln)["event"] for ln in lines] == [
@@ -3194,9 +3252,9 @@ async def test_signal_feed_ws_replay_concurrency_auth_backpressure_and_fanout() 
             assert await asyncio.to_thread(first_send_paused.wait, 3.0)
             for idx in range(2, 11):
                 qfeed.publish("BTC", float(idx), ts_ns=idx)
-            assert qfeed._loop is not None
+            assert isinstance(qfeed._state, _Serving)
             await asyncio.wrap_future(
-                asyncio.run_coroutine_threadsafe(asyncio.sleep(0), qfeed._loop)
+                asyncio.run_coroutine_threadsafe(asyncio.sleep(0), qfeed._state.loop)
             )
             release_send.set()
             got: list[int] = []

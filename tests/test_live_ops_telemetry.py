@@ -1,9 +1,12 @@
 """Tests for live ops telemetry, schema v3 TCA/SQL, sinks, Mode B, halt/resume, and OpsServer."""
 
+import errno
 import gc
 import json
 import os
+import socket
 import sqlite3
+import threading
 import time
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -302,6 +305,30 @@ def test_event_bus_fanout_and_noise_filtering(tmp_path: Path) -> None:
     assert infer_event_severity("order_rejected", {"reduce_only": False}) is EventSeverity.ERROR
 
 
+def test_webhook_sink_drains_full_queue_after_close_timeout() -> None:
+    sending = threading.Event()
+    release = threading.Event()
+    delivered: list[str] = []
+
+    def sender(_url: str, payload: dict[str, Any]) -> None:
+        sending.set()
+        release.wait(timeout=5)
+        delivered.append(payload["event"])
+
+    sink = WebhookSink("https://hooks.example.test/alert", max_queue=1, sender=sender)
+    try:
+        sink.emit(make_live_event("first", severity="critical"))
+        assert sending.wait(timeout=2)
+        sink.emit(make_live_event("second", severity="critical"))
+        sink.close(timeout=0)
+        sink.emit(make_live_event("late", severity="critical"))
+    finally:
+        release.set()
+    sink._thread.join(timeout=2)
+    assert not sink._thread.is_alive()
+    assert delivered == ["first", "second"]
+
+
 def test_webhook_sink_coalescing_and_formatters(monkeypatch: pytest.MonkeyPatch) -> None:
     delivered: list[tuple[str, dict[str, Any]]] = []
     now = [100.0]
@@ -329,12 +356,15 @@ def test_webhook_sink_coalescing_and_formatters(monkeypatch: pytest.MonkeyPatch)
     now[0] = 115.0
     ev4 = make_live_event("order_rejected", severity="error", symbol="BTC", fields={"reason": "r4"})
     sink.emit(ev4)  # cooldown expired -> delivered with suppressed_count=1
+    sink.emit(ev1)
+    sink.emit(ev2)
     sink.close()
 
-    assert len(delivered) == 3
+    assert len(delivered) == 4
     assert delivered[0][1]["symbol"] == "BTC"
     assert delivered[1][1]["symbol"] == "ETH"
     assert delivered[2][1]["suppressed"] == 1
+    assert delivered[3][1] == {**ev2.to_dict(), "suppressed": 2}
 
     # Telegram & Discord constructors + env auto-discovery
     tg = TelegramSink("123:ABC", "-100999", sender=_sender)
@@ -727,6 +757,19 @@ def test_systemd_secret_guardrails_reject_ops_and_webhook_secrets(tmp_path: Path
 # ---------------------------------------------------------------------------
 # 6. Fleet OpsServer HTTP API, Auth, Exposure, Watcher, & CLI
 # ---------------------------------------------------------------------------
+
+
+def test_ops_bind_failure_leaves_no_watcher_and_allows_retry(tmp_path: Path) -> None:
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        server = OpsServer(OpsServerConfig(runs_dir=tmp_path, port=busy.getsockname()[1]))
+        with pytest.raises(OSError, check=lambda exc: exc.errno == errno.EADDRINUSE):
+            server.start()
+        assert server.server_address is None
+        assert server._watcher_thread is None
+    with server:
+        assert server.server_address is not None
 
 
 def test_ops_server_auth_exposure_sql_events_control_and_watcher(tmp_path: Path) -> None:

@@ -895,12 +895,7 @@ def _run_node(
         ledger: LiveLedger | None = None
         eff_run_name = run_name or (state_root.name if state_root is not None else strategy.name)
         eff_manifest_mode = "signal-feed" if signal_feed is not None else mode
-        manifest_started = False
-        unhandled_crash = False
-
-        def _maybe_mark_manifest_stopped() -> None:
-            if manifest_started and not unhandled_crash and state_root is not None:
-                mark_manifest_stopped(state_root)
+        manifest_cleanup = contextlib.ExitStack()
 
         if state_root is not None:
             stack.enter_context(StateDirLock(state_root))
@@ -928,8 +923,8 @@ def _run_node(
                     timeframe=timeframe,
                     symbols=traded_syms,
                 )
-                manifest_started = True
-                stack.callback(_maybe_mark_manifest_stopped)
+                manifest_cleanup.callback(mark_manifest_stopped, state_root)
+                stack.enter_context(manifest_cleanup)
             ledger = LiveLedger.for_state_dir(state_root)
             stack.callback(ledger.close)
             ledger_path = ledger.path
@@ -1278,7 +1273,8 @@ def _run_node(
         try:
             node.run()
         except Exception as exc:
-            unhandled_crash = True
+            # Leave a crashed run detectable as STALE once the directory lock is released.
+            manifest_cleanup.pop_all()
             event_logger.log(
                 "session_error",
                 severity="critical",

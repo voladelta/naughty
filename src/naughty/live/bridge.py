@@ -385,6 +385,19 @@ class _CapitalFlowTracker:
                 return (inferred_flow, prev_cash) if abs(inferred_flow) > tol else None
 
 
+class _BridgeState(StrEnum):
+    UNCONFIGURED = "unconfigured"
+    CONFIGURED = "configured"
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPED = "stopped"
+
+
+@dataclass(frozen=True, slots=True)
+class _Stopping:
+    reason: str
+
+
 class _LiveAuxBridgeActor(DataActor):
     """Lightweight Nautilus v2 ``DataActor`` bridging live HL/TradFi aux feeds into NaughtyStrategy.
 
@@ -457,7 +470,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._last_bar_step_emitted_ts: int = -1
         self._bar_step_seen_syms: set[str] = set()
         self._aux_poll_events: int = 0
-        self._shutdown_done: bool = False
+        self._bridge_state: _BridgeState | _Stopping = _BridgeState.UNCONFIGURED
 
         self.quotes_received: int = 0
         self.trades_received: int = 0
@@ -544,6 +557,18 @@ class _LiveAuxBridgeActor(DataActor):
         bars_timestamp_on_close: bool | None = None,
     ) -> None:
         del state_path  # Retained for backward compatibility with callers/tests.
+        if self._bridge_state not in (
+            _BridgeState.UNCONFIGURED,
+            _BridgeState.CONFIGURED,
+            _BridgeState.STOPPED,
+        ):
+            raise RuntimeError(f"Cannot configure bridge while {self._bridge_state}.")
+        if self._poller_thread is not None and self._poller_thread.is_alive():
+            raise RuntimeError("Cannot configure bridge while previous poller is still running.")
+        # A failed configuration must never be startable with partially replaced inputs.
+        self._bridge_state = _BridgeState.UNCONFIGURED
+        self._poller_thread = None
+        self._liq_stream = None
         self._compiled = compiled_strategy
         set_aux = getattr(compiled_strategy, "naughty_set_aux", None)
         self._set_aux_fn = set_aux if callable(set_aux) else None
@@ -640,7 +665,6 @@ class _LiveAuxBridgeActor(DataActor):
         self._max_seconds = require_finite_secs(max_seconds, "max_seconds", allow_none=True)
         self._stop_callback = stop_callback
         self._max_seconds_alert_name = None
-        self._shutdown_done = False
         self._sub_minute_bar_types = dict(sub_minute_bar_types) if sub_minute_bar_types else {}
         self._sub_minute_bar_type_set = frozenset(self._sub_minute_bar_types.values())
         self._trade_bar_stream = None
@@ -708,6 +732,7 @@ class _LiveAuxBridgeActor(DataActor):
                 poll_custom_aux=bool(self._custom_aux_pollers),
                 synthesize_sub_minute_bars=is_sub_minute_timeframe(timeframe),
             )
+        self._bridge_state = _BridgeState.CONFIGURED
 
     def _log_sampled(self, count: int, event: str, **fields: Any) -> None:
         if count <= _LOG_SAMPLE_INITIAL or count % _LOG_SAMPLE_EVERY == 0:
@@ -1374,7 +1399,7 @@ class _LiveAuxBridgeActor(DataActor):
             if wait_secs > 0.0:
                 self._stop_event.wait(wait_secs)
 
-    def on_start(self) -> None:
+    def _subscribe_on_start(self) -> None:
         self._logger.log(
             "session_start",
             mode=self._mode,
@@ -1415,7 +1440,14 @@ class _LiveAuxBridgeActor(DataActor):
         for bt in self._subscribe_bar_types:
             self.subscribe_bars(bt)
 
+    def on_start(self) -> None:
+        if self._bridge_state is not _BridgeState.CONFIGURED:
+            raise RuntimeError(f"Cannot start bridge while {self._bridge_state}.")
+        self._bridge_state = _BridgeState.STARTING
         try:
+            self._subscribe_on_start()
+            if isinstance(self._bridge_state, _Stopping):
+                return
             if self._max_seconds is not None and self._stop_callback is not None:
                 alert_name = f"naughty-max-seconds-{self._trader_id}"
                 with contextlib.suppress(RuntimeError):
@@ -1490,13 +1522,20 @@ class _LiveAuxBridgeActor(DataActor):
                             callback=self._on_synth_bar_timer,
                         )
                         self._trade_bar_timer_name = timer_name
+            if isinstance(self._bridge_state, _Stopping):
+                return
             self._liveness.start(
                 time.monotonic(),
                 status=f"Running {self._strategy_name} ({self._timeframe})",
             )
         except BaseException:
-            self.shutdown(reason="start_failure")
+            self._bridge_state = _Stopping("start_failure")
             raise
+        finally:
+            if isinstance(self._bridge_state, _Stopping):
+                self._finish_shutdown(self._bridge_state.reason)
+            else:
+                self._bridge_state = _BridgeState.RUNNING
 
     @property
     def stale_feed_tripped(self) -> bool:
@@ -1607,10 +1646,12 @@ class _LiveAuxBridgeActor(DataActor):
             )
 
     def _on_control_file_timer(self, _event: Any) -> None:
-        self.poll_control_files()
+        if self._bridge_state is _BridgeState.RUNNING:
+            self.poll_control_files()
 
     def _on_liveness_timer(self, _event: Any) -> None:
-        self.check_liveness()
+        if self._bridge_state is _BridgeState.RUNNING:
+            self.check_liveness()
 
     def _build_nautilus_bar(self, bar_type: BarType, sbar: SynthesizedBar) -> Bar:
         inst: Any = None
@@ -1654,12 +1695,12 @@ class _LiveAuxBridgeActor(DataActor):
         return dispatched
 
     def _on_synth_bar_timer(self, _event: Any) -> None:
-        if not self._shutdown_done:
+        if self._bridge_state is _BridgeState.RUNNING:
             self.drain_synthesized_bars()
 
     def _on_max_seconds_alert(self, _event: Any) -> None:
         self._max_seconds_alert_name = None
-        if not self._shutdown_done and self._stop_callback is not None:
+        if self._bridge_state is _BridgeState.RUNNING and self._stop_callback is not None:
             self._stop_callback()
 
     def on_data(self, data: Any) -> None:
@@ -2151,9 +2192,22 @@ class _LiveAuxBridgeActor(DataActor):
 
     def shutdown(self, *, reason: str = "shutdown") -> None:
         """Idempotently stop background pollers/streams, drain queues, and checkpoint state."""
-        if self._shutdown_done:
+        state = self._bridge_state
+        if isinstance(state, _Stopping) or state is _BridgeState.STOPPED:
             return
-        self._shutdown_done = True
+        self._bridge_state = _Stopping(reason)
+        # A synchronous start hook may request shutdown before handing us its stream.
+        # Let on_start unwind first so cleanup owns every acquired resource.
+        if state is not _BridgeState.STARTING:
+            self._finish_shutdown(reason)
+
+    def _finish_shutdown(self, reason: str) -> None:
+        try:
+            self._stop_resources(reason)
+        finally:
+            self._bridge_state = _BridgeState.STOPPED
+
+    def _stop_resources(self, reason: str) -> None:
         self._stop_event.set()
         self._liveness.stop(reason=reason)
         for attr in (

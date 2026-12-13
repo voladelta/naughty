@@ -2,11 +2,13 @@ import asyncio
 import base64
 import json
 import logging
+import threading
 from typing import Any
 
 import pytest
 from websockets.asyncio.client import connect
 
+from naughty.live import feed as feed_module
 from naughty.live.feed import TradeGwSignalFeed
 
 
@@ -33,6 +35,32 @@ def test_import_mapping_hook_customizes_import_token() -> None:
     bundle = _decode_token(feed.import_token())
     assert bundle["mapping"]["intent_type"] == "custom_quote"
     assert bundle["mapping"]["symbol_pointer"] == "/symbol"
+
+
+def test_signal_feed_cannot_restart_while_worker_is_stopping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+
+    class SlowExitFeed(TradeGwSignalFeed):
+        async def _serve(self, started: Any) -> None:
+            await super()._serve(started)
+            await asyncio.to_thread(release.wait, 5)
+
+    feed = SlowExitFeed(port=0, announce=False)
+    feed.start()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(feed_module, "_LIFECYCLE_TIMEOUT_SECS", 0.05)
+            feed.stop()
+        assert not feed.is_running
+        with pytest.raises(RuntimeError, match="stopping"):
+            feed.start()
+    finally:
+        release.set()
+        feed.stop()
+    with feed:
+        assert feed.is_running
 
 
 def test_publish_frame_hook_stamps_without_aliasing_caller_dict() -> None:
