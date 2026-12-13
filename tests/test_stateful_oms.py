@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, Decimal
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -69,7 +70,7 @@ from naughty.compiler import (
     StopCooldownState,
     compile_strategy,
 )
-from naughty.compiler._primitives import _build_inst_meta, _quantize_qty_down
+from naughty.compiler._primitives import _build_inst_meta, _InstMeta, _quantize_qty_down
 from naughty.compiler.invariants import (
     OmsInvariantError,
     check_mode_a_entry_notional,
@@ -85,11 +86,13 @@ from naughty.compiler.invariants import (
     check_oco_entry_pair,
     check_order_invariants,
 )
-from naughty.compiler.lifecycle import LifecycleContext
+from naughty.compiler.lifecycle import FrozenRiskSpec, LifecycleContext
+from naughty.compiler.oms_mode_a import _ModeAExecutor
 from naughty.compiler.rebalancer import LegStopContext, RebalancerContext
 from naughty.expr import close, cooldown, in_session, when
 from naughty.runner.venues import resolve_venue_spec
 from naughty.strategy import Order, Strategy
+from naughty.strategy.specs import PriceRuleKind, StopAnchor
 from naughty.streams import AdapterDataBundle
 from naughty.ta import indicator, sma
 
@@ -2645,17 +2648,20 @@ def test_dynamic_tp_and_sl_reconcile_when_accepted_after_bar_close() -> None:
         assert (int(first["ts_closed"]) - t0) // hour_ns == 41
         assert float(first["avg_px_close"]) == pytest.approx(expected_tp, abs=1e-3)
 
-        rep = nt.verify_parity(
-            spec,
-            data={"BTCUSDT": df},
-            timeframe="1h",
-            warmup_bars=15,
-            restart_bar=35,
-            capital=10_000.0,
-            venue="BINANCE_PERP",
-            bar_timestamps="close",
-        )
-        assert rep.passed, f"Parity failed for {label}: {rep.mismatches}"
+        for restart_bar in (35, 40):
+            rep = nt.verify_parity(
+                spec,
+                data={"BTCUSDT": df},
+                timeframe="1h",
+                warmup_bars=15,
+                restart_bar=restart_bar,
+                capital=10_000.0,
+                venue="BINANCE_PERP",
+                bar_timestamps="close",
+            )
+            assert rep.passed, (
+                f"Parity failed for {label} (restart_bar={restart_bar}): {rep.mismatches}"
+            )
 
     # Symmetric check for dynamic SL tightening on the fill bar while pending acceptance
     o_sl = np.full(n, 100.0)
@@ -2699,3 +2705,244 @@ def test_dynamic_tp_and_sl_reconcile_when_accepted_after_bar_close() -> None:
     assert (int(first_sl["ts_opened"]) - t0) // hour_ns == 40
     assert (int(first_sl["ts_closed"]) - t0) // hour_ns == 41
     assert float(first_sl["avg_px_close"]) == pytest.approx(100.0, abs=1e-3)
+    for restart_bar in (35, 40):
+        rep_sl = nt.verify_parity(
+            spec_sl,
+            data={"BTCUSDT": df_sl},
+            timeframe="1h",
+            warmup_bars=15,
+            restart_bar=restart_bar,
+            capital=10_000.0,
+            venue="BINANCE_PERP",
+            bar_timestamps="close",
+        )
+        assert rep_sl.passed, f"SL parity failed (restart_bar={restart_bar}): {rep_sl.mismatches}"
+
+
+def test_dynamic_tp_reconciles_on_qty_mismatch_with_limit_price_anchor() -> None:
+    """LIMIT_PRICE OTO dynamic TP updates price alongside qty resize when qty_mismatch occurs."""
+    iid = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    tp_cid = ClientOrderId("O-TP-1")
+    sl_cid = ClientOrderId("O-SL-1")
+    inst = SimpleNamespace(
+        id=iid,
+        size_increment=Quantity.from_str("0.001"),
+        price_increment=Price.from_str("0.01"),
+        size_precision=3,
+        price_precision=2,
+        make_qty=lambda v: Quantity.from_str(f"{v:.3f}"),
+        make_price=lambda v: Price.from_str(f"{v:.2f}"),
+    )
+    tp_order = SimpleNamespace(
+        client_order_id=tp_cid,
+        quantity=Quantity.from_str("2.000"),
+        price=Price.from_str("100.00"),
+        trigger_price=None,
+        is_pending_update=False,
+        is_open=True,
+    )
+    sl_order = SimpleNamespace(
+        client_order_id=sl_cid,
+        quantity=Quantity.from_str("2.000"),
+        price=None,
+        trigger_price=Price.from_str("90.00"),
+        is_pending_update=False,
+        is_open=True,
+    )
+    orders = {tp_cid: tp_order, sl_cid: sl_order}
+    modified: list[tuple[ClientOrderId, Any, Any, Any]] = []
+
+    class FakeHost:
+        def __init__(self) -> None:
+            self.cache = SimpleNamespace(
+                order=orders.get,
+                instrument=lambda _iid: inst,
+            )
+            self.portfolio = SimpleNamespace(net_position=lambda _iid: 1.0)
+
+        def modify_order(
+            self,
+            cid: ClientOrderId,
+            *,
+            quantity: Any = None,
+            price: Any = None,
+            trigger_price: Any = None,
+        ) -> None:
+            modified.append((cid, quantity, price, trigger_price))
+            orders[cid].is_pending_update = True
+
+    ctx = SimpleNamespace(
+        state=LifecycleState.OPEN_PROTECTED,
+        side=OrderSide.BUY,
+        avg_entry_px=96.0,
+        filled_qty=1.0,
+        protected_qty=2.0,
+        scale_out_done=False,
+        be_moved=False,
+        sl_order_id=sl_cid,
+        tp_order_id=tp_cid,
+        trail_order_id=None,
+        frozen_risk=FrozenRiskSpec(
+            sl_anchor=StopAnchor.LIMIT_PRICE,
+            limit_anchor_px=98.0,
+            sl_kind=PriceRuleKind.PCT,
+            sl_val=0.10,
+            tp_kind=PriceRuleKind.OFFSET,
+            tp_val=3.0,
+        ),
+    )
+
+    class _TestExec(_ModeAExecutor):
+        pass
+
+    ctrl: Any = _TestExec.__new__(_TestExec)
+    ctrl._ladder = None
+    ctrl._host = FakeHost()
+    ctrl._order_to_tradable_idx = {tp_cid: 0, sl_cid: 0}
+    ctrl._lifecycles = (SimpleNamespace(ctx=ctx, symbol="BTCUSDT"),)
+    ctrl._tradable_inst_ids = (iid,)
+    ctrl._tp_dynamic = True
+    ctrl._long_risk = SimpleNamespace(sl_dynamic=False)
+    ctrl._short_risk = SimpleNamespace(sl_dynamic=False)
+    ctrl._scale_out_spec = None
+    ctrl._spec = SimpleNamespace(trail_spec=None)
+    ctrl._diagnostics = {}
+    meta = _InstMeta(
+        inst=inst,
+        multiplier=1.0,
+        is_inverse=False,
+        size_inc_dec=Decimal("0.001"),
+        size_precision=3,
+        is_pow10_size_inc=False,
+        size_scale=1000.0,
+        size_raw_mult=0,
+        min_qty=0.001,
+        has_min_qty=True,
+        min_notional=0.0,
+        has_min_notional=False,
+    )
+    ctrl._valuation = SimpleNamespace(get_inst_meta=lambda _idx, _cache: meta)
+    ctrl._pending_modify_req = {}
+    ctrl._is_open = lambda cid: cid in orders and bool(orders[cid].is_open)
+    ctrl.safe_modify_order = (
+        lambda cid, *, quantity=None, price=None, trigger_price=None: ctrl._host.modify_order(
+            cid, quantity=quantity, price=price, trigger_price=trigger_price
+        )
+        or True
+    )
+
+    event = SimpleNamespace(client_order_id=tp_cid)
+    ctrl.on_order_accepted(event, precomp=SimpleNamespace())
+
+    # Dynamic TP offset=3.0 anchored to avg_entry_px=96.0 (not limit_anchor_px=98.0) -> 99.00,
+    # coalesced into the qty=1.000 resize modify.
+    tp_mods = [m for m in modified if m[0] == tp_cid]
+    assert len(tp_mods) == 1
+    assert float(tp_mods[0][1].as_double()) == pytest.approx(1.0)
+    assert float(tp_mods[0][2].as_double()) == pytest.approx(99.0)
+
+
+def test_short_and_relative_dynamic_protection_reconcile_after_gap_fill() -> None:
+    """Short-side relative (pct/offset) dynamic TP and SL anchor to gap avg_entry_px on accept."""
+    n = 46
+    t0 = 1_704_067_200_000_000_000
+    hour_ns = 3_600_000_000_000
+    ts = np.arange(n, dtype=np.int64) * hour_ns + t0
+
+    # Short-side dynamic relative TP (offset) after a gap-DOWN fill on bar 40:
+    # Resting short stop at 98.0; bar 40 gaps down to open=94.0 (avg_entry_px=94.0), closes 96.0.
+    # Bar 39 offset = 7.0 (stale TP = 87.0); bar 40 offset = 3.0.
+    # Anchored to avg_entry_px=94.0 -> TP = 94.0 - 3.0 = 91.0 (vs stop trigger 98.0 - 3.0 = 95.0).
+    o_tp = np.full(n, 100.0)
+    h_tp = np.full(n, 100.0)
+    l_tp = np.full(n, 100.0)
+    c_tp = np.full(n, 100.0)
+    o_tp[40], h_tp[40], l_tp[40], c_tp[40] = 94.0, 96.5, 93.5, 96.0
+    # Bar 41 dips to 90.5 (hits reconciled TP=91.0; would NOT hit stale TP=87.0)
+    o_tp[41], h_tp[41], l_tp[41], c_tp[41] = 96.0, 96.5, 90.5, 92.0
+    for i in range(42, n):
+        o_tp[i], h_tp[i], l_tp[i], c_tp[i] = 95.0, 95.5, 94.5, 95.0
+
+    df_tp = pl.DataFrame(
+        {
+            "ts_event": ts,
+            "open": o_tp,
+            "high": h_tp,
+            "low": l_tp,
+            "close": c_tp,
+            "volume": np.full(n, 1000.0),
+        }
+    )
+    ma_tp = nt.ta.sma(close, 5)
+    spec_short_tp = (
+        Strategy("short_rel_dyn_tp_gap")
+        .short(
+            enter=ma_tp > 0.0,
+            order=Order.stop(at=ma_tp * 0.98),
+        )
+        .size(pct_equity=0.5)
+        .take_profit(offset=nt.when(close < 98.0, 3.0).otherwise(7.0), dynamic=True)
+    )
+    res_tp = nt.run(
+        spec_short_tp,
+        data=df_tp,
+        timeframe="1h",
+        capital=10_000.0,
+        venue="BINANCE_PERP",
+        bar_timestamps="close",
+    )
+    trade_tp = res_tp.trades().row(0, named=True)
+    assert trade_tp["side"] == "SELL"
+    assert trade_tp["is_closed"] is True
+    assert float(trade_tp["avg_px_open"]) == pytest.approx(94.0, abs=1e-3)
+    assert (int(trade_tp["ts_closed"]) - t0) // hour_ns == 41
+    assert float(trade_tp["avg_px_close"]) == pytest.approx(91.0, abs=1e-3)
+
+    # Short-side dynamic relative SL (pct) after a gap-DOWN fill on bar 40:
+    # Bar 39 pct = 0.08 (stale SL = 94 * 1.08 = 101.52).
+    # Bar 40 closes 95 -> pct = 0.02 (reconciled SL = 94 * 1.02 = 95.88 vs 98 * 1.02 = 99.96).
+    # Bar 41 rallies to 97.0 (hits reconciled SL=95.88, below stale 101.52 and 99.96).
+    o_sl = np.full(n, 100.0)
+    h_sl = np.full(n, 100.0)
+    l_sl = np.full(n, 100.0)
+    c_sl = np.full(n, 100.0)
+    o_sl[40], h_sl[40], l_sl[40], c_sl[40] = 94.0, 95.5, 93.5, 95.0
+    o_sl[41], h_sl[41], l_sl[41], c_sl[41] = 95.0, 97.0, 94.5, 96.0
+    for i in range(42, n):
+        o_sl[i], h_sl[i], l_sl[i], c_sl[i] = 95.0, 95.5, 94.5, 95.0
+
+    df_sl = pl.DataFrame(
+        {
+            "ts_event": ts,
+            "open": o_sl,
+            "high": h_sl,
+            "low": l_sl,
+            "close": c_sl,
+            "volume": np.full(n, 1000.0),
+        }
+    )
+    ma_sl = nt.ta.sma(close, 5)
+    sl_pct = nt.when(close < 98.0, 0.02).otherwise(0.08)
+    spec_short_sl = (
+        Strategy("short_rel_dyn_sl_gap")
+        .short(
+            enter=ma_sl > 0.0,
+            order=Order.stop(at=ma_sl * 0.98),
+        )
+        .size(pct_equity=0.5)
+        .stop_loss(pct=sl_pct, dynamic=True)
+    )
+    res_sl = nt.run(
+        spec_short_sl,
+        data=df_sl,
+        timeframe="1h",
+        capital=10_000.0,
+        venue="BINANCE_PERP",
+        bar_timestamps="close",
+    )
+    trade_sl = res_sl.trades().row(0, named=True)
+    assert trade_sl["side"] == "SELL"
+    assert trade_sl["is_closed"] is True
+    assert float(trade_sl["avg_px_open"]) == pytest.approx(94.0, abs=1e-3)
+    assert (int(trade_sl["ts_closed"]) - t0) // hour_ns == 41
+    assert float(trade_sl["avg_px_close"]) == pytest.approx(94.0 * 1.02, abs=1e-2)

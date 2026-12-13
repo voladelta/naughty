@@ -2091,7 +2091,17 @@ class _ModeAExecutor:
         if frozen.sl_anchor is StopAnchor.LIMIT_PRICE and (
             ctx.sl_order_id is not None or ctx.tp_order_id is not None
         ):
-            self._resize_open_sl_tp(ctx, qty_f, qty_obj, sl_px=be_px_obj)
+            tp_px: Price | None = None
+            if self._tp_dynamic and frozen.tp_kind is not None:
+                tp_f = _compute_tp_price(
+                    frozen.tp_kind,
+                    frozen.tp_val,
+                    ctx.side,
+                    anchor_px,
+                    strict_side=False,
+                )
+                tp_px = self._make_positive_price(inst, tp_f)
+            self._resize_open_sl_tp(ctx, qty_f, qty_obj, sl_px=be_px_obj, tp_px=tp_px)
         else:
             # StopAnchor.FILL_PRICE, or LIMIT_PRICE recovery when OTO legs were rejected/canceled
             prot_anchor_px = (
@@ -2107,7 +2117,7 @@ class _ModeAExecutor:
                 self._long_risk if ctx.side is OrderSide.BUY else self._short_risk
             ).sl_dynamic
             sl_px: Price | None = be_px_obj
-            tp_px: Price | None = None
+            tp_px = None
             if not ctx.be_moved and frozen.sl_kind is not None:
                 sl_f = _compute_sl_price(
                     frozen.sl_kind,
@@ -2122,7 +2132,7 @@ class _ModeAExecutor:
                     frozen.tp_kind,
                     frozen.tp_val,
                     ctx.side,
-                    prot_anchor_px,
+                    anchor_px if self._tp_dynamic else prot_anchor_px,
                     strict_side=not self._tp_dynamic,
                 )
                 tp_px = self._make_positive_price(inst, tp_f)
@@ -2399,11 +2409,9 @@ class _ModeAExecutor:
                 ord_obj = self._host.cache.order(cid)
                 if ord_obj is not None and bool(getattr(ord_obj, "is_pending_update", False)):
                     return
-            self._reconcile_dynamic_protection_price(idx, cid, ord_obj)
+            self._reconcile_dynamic_protection_price(idx, cid)
 
-    def _reconcile_dynamic_protection_price(
-        self, idx: int, cid: ClientOrderId, ord_obj: Any | None
-    ) -> None:
+    def _reconcile_dynamic_protection_price(self, idx: int, cid: ClientOrderId) -> None:
         """Reconcile a newly accepted dynamic SL/TP order with the latest frozen risk value.
 
         When an entry fills intrabar, protection is submitted before bar-close dynamic
@@ -2413,7 +2421,7 @@ class _ModeAExecutor:
         dynamic level before the next bar trades.
         """
         ctx = self._lifecycles[idx].ctx
-        if ctx.side is None or not _isfinite(ctx.avg_entry_px) or ord_obj is None:
+        if ctx.side is None or not _isfinite(ctx.avg_entry_px) or not self._is_open(cid):
             return
         meta = self._valuation.get_inst_meta(idx, self._host.cache)
         if meta is None:
