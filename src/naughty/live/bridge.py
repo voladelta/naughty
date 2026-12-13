@@ -850,20 +850,22 @@ class _LiveAuxBridgeActor(DataActor):
             },
         }
 
+    def _advance_mtm_ts(self, ts_event: int) -> int:
+        eff_ts = max(int(ts_event), self._max_mtm_ts_ns)
+        self._max_mtm_ts_ns = eff_ts
+        return eff_ts
+
     def _record_equity_snapshot_and_risk(
         self,
         ts_event: int,
         *,
-        record_snapshot: bool = True,
         force_snapshot: bool = False,
     ) -> None:
-        eff_ts = max(int(ts_event), self._max_mtm_ts_ns)
-        self._max_mtm_ts_ns = eff_ts
+        eff_ts = self._advance_mtm_ts(ts_event)
         ledger = self._ledger
         ret = self._equity_retention
         should_record_snapshot = bool(
-            record_snapshot
-            and ledger is not None
+            ledger is not None
             and (
                 force_snapshot
                 or ret.snapshot_interval_ns <= 0
@@ -940,8 +942,7 @@ class _LiveAuxBridgeActor(DataActor):
         record_snapshot: bool = False,
         force_snapshot: bool = False,
     ) -> None:
-        eff_ts = max(int(ts_event), self._max_mtm_ts_ns)
-        self._max_mtm_ts_ns = eff_ts
+        eff_ts = self._advance_mtm_ts(ts_event)
         ledger = self._ledger
         if ledger is not None:
             effective_marks = self._effective_marks()
@@ -954,11 +955,7 @@ class _LiveAuxBridgeActor(DataActor):
                     self._logger.log("ledger_mtm_warning", error=str(exc))
         if not record_snapshot:
             return
-        self._record_equity_snapshot_and_risk(
-            eff_ts,
-            record_snapshot=True,
-            force_snapshot=force_snapshot,
-        )
+        self._record_equity_snapshot_and_risk(eff_ts, force_snapshot=force_snapshot)
 
     def _checkpoint_state(self, *, reason: str) -> None:
         if self._strategy_state_path is None or self._compiled is None:
@@ -1737,6 +1734,13 @@ class _LiveAuxBridgeActor(DataActor):
             self._drain_poll_queue()
         return self._symbol_by_inst_id.get(event.instrument_id)
 
+    def _record_last_price(self, sym: str, px: float, ts_event: int | None) -> None:
+        if ts_event is None:
+            self.last_prices[sym] = px
+        elif ts_event >= self._last_price_ts.get(sym, -1):
+            self.last_prices[sym] = px
+            self._last_price_ts[sym] = ts_event
+
     def _update_last_price_from_bar(
         self, sym: str, bar: Any, *, ts_event: int | None = None
     ) -> None:
@@ -1746,11 +1750,7 @@ class _LiveAuxBridgeActor(DataActor):
             float(raw_close.as_double()) if hasattr(raw_close, "as_double") else float(raw_close)
         )
         if math.isfinite(close_px) and close_px > 0.0:
-            if ts_event is None:
-                self.last_prices[sym] = close_px
-            elif ts_event >= self._last_price_ts.get(sym, -1):
-                self.last_prices[sym] = close_px
-                self._last_price_ts[sym] = ts_event
+            self._record_last_price(sym, close_px, ts_event)
 
     def on_quote(self, quote: Any) -> None:
         if (sym := self._resolve_event_symbol(quote)) is None:
@@ -1763,9 +1763,7 @@ class _LiveAuxBridgeActor(DataActor):
         spread = max(0.0, ask - bid)
         depth = (bid_sz + ask_sz) * mid
         ts_ns = int(quote.ts_event)
-        if ts_ns >= self._last_price_ts.get(sym, -1):
-            self.last_prices[sym] = mid
-            self._last_price_ts[sym] = ts_ns
+        self._record_last_price(sym, mid, ts_ns)
         self._emit_aux(
             sym,
             {"spread": spread, "bid_sz": bid_sz, "ask_sz": ask_sz, "l1_depth_usd": depth},
@@ -1817,9 +1815,7 @@ class _LiveAuxBridgeActor(DataActor):
             size=sz,
             is_buy=trade.aggressor_side == AggressorSide.BUY,
         )
-        if ts_ns >= self._last_price_ts.get(sym, -1):
-            self.last_prices[sym] = px
-            self._last_price_ts[sym] = ts_ns
+        self._record_last_price(sym, px, ts_ns)
         if sym not in self._sub_minute_bar_types:
             self._emit_aux(sym, {"buy_vol": cur_buy, "sell_vol": cur_sell}, ts_event=ts_ns)
         self._log_sampled(
@@ -1846,21 +1842,20 @@ class _LiveAuxBridgeActor(DataActor):
         if is_fresh_mark:
             self._latest_marks[sym] = px
             self._latest_mark_ts[sym] = ts_ev
-            self._max_mtm_ts_ns = max(self._max_mtm_ts_ns, ts_ev)
+            self._advance_mtm_ts(ts_ev)
         self._emit_aux(sym, {"mark_px": px}, ts_event=ts_ev)
         if is_fresh_mark and (self._ledger is not None or self._compiled is not None):
-            self._dirty_marks[sym] = px
+            if self._ledger is not None:
+                self._dirty_marks[sym] = px
             now_mono = time.monotonic()
             if (now_mono - self._last_mark_sync_mono) >= 1.0:
                 self._last_mark_sync_mono = now_mono
-                batch = dict(self._dirty_marks)
-                self._dirty_marks.clear()
-                if self._ledger is not None:
+                if self._ledger is not None and self._dirty_marks:
+                    batch = dict(self._dirty_marks)
+                    self._dirty_marks.clear()
                     with contextlib.suppress(Exception):
                         self._ledger.update_mark_prices(batch, ts_updated=ts_ev)
-                self._record_equity_snapshot_and_risk(
-                    ts_ev, record_snapshot=True, force_snapshot=False
-                )
+                self._record_equity_snapshot_and_risk(ts_ev, force_snapshot=False)
 
     def on_index_price(self, index_price: Any) -> None:
         if (sym := self._resolve_event_symbol(index_price)) is None:

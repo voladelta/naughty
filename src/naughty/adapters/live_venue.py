@@ -422,8 +422,9 @@ class NautilusVenue(BaseAdapter):
         return self._quote_currency
 
     def capabilities(self) -> AdapterCapabilities:
+        norm_exchange = self._exchange.lower().replace("-", "_")
         streams = (
-            _SPOT_LIVE_STREAMS if self._exchange in _SPOT_ONLY_EXCHANGES else _STANDARD_LIVE_STREAMS
+            _SPOT_LIVE_STREAMS if norm_exchange in _SPOT_ONLY_EXCHANGES else _STANDARD_LIVE_STREAMS
         )
         return AdapterCapabilities(
             name=self._name,

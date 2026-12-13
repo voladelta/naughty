@@ -454,6 +454,10 @@ def _format_positions_section(
     return f"{heading}\n{table}"
 
 
+def _recent_fills(fills: Sequence[FillRecord], limit: int) -> Sequence[FillRecord]:
+    return fills[-limit:][::-1] if limit > 0 else fills[::-1]
+
+
 def _format_fills_section(
     fills: Sequence[FillRecord],
     *,
@@ -462,8 +466,7 @@ def _format_fills_section(
     color: bool,
 ) -> str:
     total = len(fills)
-    ordered = list(reversed(fills))
-    shown = ordered[:limit] if limit > 0 else ordered
+    shown = _recent_fills(fills, limit)
     heading = _paint(f"Recent Fills ({total})", _ANSI_BOLD, color=color)
     if not shown:
         return f"{heading}\n{_paint('  (no fills)', _ANSI_DIM, color=color)}"
@@ -597,9 +600,6 @@ def report_to_json_payload(
     """Serialize ``RunReportData`` into a JSON-ready dictionary."""
     insp = data.inspection
     src = data.ledger.meta or insp.manifest
-    shown_trades = data.ledger.trades[:limit] if limit > 0 else data.ledger.trades
-    ordered_fills = list(reversed(data.ledger.fills))
-    shown_fills = ordered_fills[:limit] if limit > 0 else ordered_fills
     payload: dict[str, Any] = {
         "run": {
             "name": insp.name,
@@ -621,9 +621,11 @@ def report_to_json_payload(
     if section in ("all", "positions"):
         payload["positions"] = [asdict(p) for p in data.ledger.positions]
     if section in ("all", "trades"):
+        shown_trades = data.ledger.trades[:limit] if limit > 0 else data.ledger.trades
         payload["trades"] = [asdict(t) for t in shown_trades]
         payload["total_trades"] = len(data.ledger.trades)
     if section in ("all", "fills"):
+        shown_fills = _recent_fills(data.ledger.fills, limit)
         payload["fills"] = [asdict(f) for f in shown_fills]
         payload["total_fills"] = len(data.ledger.fills)
     if data.exported_csv is not None:

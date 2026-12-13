@@ -1730,7 +1730,7 @@ def test_spot_venues_disable_mark_prices_and_preserve_bar_stale_timeout(
     assert venue_supports_live_mark_prices(nt.Binance(market="coinm")) is True
     assert venue_supports_live_mark_prices(nt.Binance(market="spot")) is False
     assert venue_supports_live_mark_prices(resolve_live_venue("okx")) is True
-    for spot_ex in ("coinbase", "polymarket", "kalshi"):
+    for spot_ex in ("coinbase", "COINBASE", "Interactive-Brokers", "polymarket", "kalshi"):
         venue = NautilusVenue(
             spot_ex,
             data_factory=SimpleNamespace(),
