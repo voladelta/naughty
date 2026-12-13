@@ -2613,8 +2613,7 @@ class _ModeAExecutor:
         if outcome is UnfilledTerminationOutcome.RECOVER_SCALE_OUT and not is_flat:
             live_abs = abs(net_qty)
             lfsm.ctx.protected_qty = live_abs
-            if live_abs < lfsm.ctx.filled_qty - _QTY_EPS:
-                lfsm.ctx.scale_out_done = True
+            lfsm.ctx.filled_qty = min(lfsm.ctx.filled_qty, live_abs)
         self._check_lifecycle(lfsm, prev_state)
         match outcome:
             case UnfilledTerminationOutcome.NONE:
