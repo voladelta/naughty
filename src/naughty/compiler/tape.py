@@ -1439,35 +1439,40 @@ class BarStateSnapshot:
     valid_bars_seen: np.ndarray
 
 
-_UDF_NAN_TAG = "__naughty_nan__"
-_UDF_INF_TAG = "__naughty_inf__"
-_UDF_NINF_TAG = "__naughty_ninf__"
+_UDF_FLOAT_KEY = "__naughty_nonfinite__"
+_UDF_ESCAPE_KEY = "__naughty_escaped__"
 
 
 def _encode_udf_value(val: Any) -> Any:
     if isinstance(val, float):
         if _isnan(val):
-            return _UDF_NAN_TAG
+            return {_UDF_FLOAT_KEY: "nan"}
         if not _isfinite(val):
-            return _UDF_INF_TAG if val > 0.0 else _UDF_NINF_TAG
+            return {_UDF_FLOAT_KEY: "inf" if val > 0.0 else "-inf"}
         return val
     if isinstance(val, Mapping):
-        return {str(k): _encode_udf_value(v) for k, v in val.items()}
+        encoded = {str(k): _encode_udf_value(v) for k, v in val.items()}
+        if len(encoded) == 1 and (_UDF_FLOAT_KEY in encoded or _UDF_ESCAPE_KEY in encoded):
+            return {_UDF_ESCAPE_KEY: encoded}
+        return encoded
     if isinstance(val, list | tuple):
         return [_encode_udf_value(v) for v in val]
     return val
 
 
 def _decode_udf_value(val: Any) -> Any:
-    if isinstance(val, str):
-        if val == _UDF_NAN_TAG:
-            return _NAN
-        if val == _UDF_INF_TAG:
-            return float("inf")
-        if val == _UDF_NINF_TAG:
-            return float("-inf")
-        return val
     if isinstance(val, Mapping):
+        if len(val) == 1:
+            if _UDF_FLOAT_KEY in val:
+                tag = val[_UDF_FLOAT_KEY]
+                if tag == "nan":
+                    return _NAN
+                if tag == "inf":
+                    return float("inf")
+                if tag == "-inf":
+                    return float("-inf")
+            if _UDF_ESCAPE_KEY in val and isinstance(val[_UDF_ESCAPE_KEY], Mapping):
+                return {str(k): _decode_udf_value(v) for k, v in val[_UDF_ESCAPE_KEY].items()}
         return {str(k): _decode_udf_value(v) for k, v in val.items()}
     if isinstance(val, list):
         return [_decode_udf_value(v) for v in val]
