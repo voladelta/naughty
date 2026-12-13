@@ -2075,6 +2075,48 @@ def test_ox_local_flat_collision_safety_and_bulk_warmup(tmp_path: Path) -> None:
     assert {"BTC", "ETH"}.issubset(warmed)
 
 
+def test_ws_stop_during_startup_then_restart_and_stop_from_callback() -> None:
+    starting, release, stopped = threading.Event(), threading.Event(), threading.Event()
+    prepared: list[str] = []
+
+    class DelayedStream(ox.OxArchiveLiveLiquidationStream):
+        def _run_loop(self) -> None:
+            starting.set()
+            release.wait(timeout=5.0)
+            super()._run_loop()
+
+        def _prepare_session(self) -> tuple[dict[str, Any], str]:
+            prepared.append(threading.current_thread().name)
+            return super()._prepare_session()
+
+    def _connect(_url: str, **_kwargs: Any) -> _RoutedFakeWs:
+        subscribed = json.dumps({"type": "subscribed"})
+        return _RoutedFakeWs([], {"BTC": [[subscribed]]}, lambda msg: msg.get("symbol"))
+
+    def _status(_conn: str, event: dict[str, Any]) -> None:
+        if event["type"] == "subscribed":
+            stream.stop()
+            stopped.set()
+
+    stream = DelayedStream(["BTC"], api_key="k", on_status=_status, ws_connect=_connect)
+    stream.start()
+    try:
+        assert starting.wait(timeout=2.0)
+        stream.stop(timeout=0)
+        assert stream.is_running
+        stream.start()
+    finally:
+        release.set()
+        stream.stop()
+    assert not stream.is_running
+    assert not prepared
+
+    with stream:
+        assert stopped.wait(timeout=2.0)
+    assert not stream.is_running
+    assert len(prepared) == 1
+
+
 def test_ox_live_liq_ws_chunking_redaction_and_stop() -> None:
     sent: list[dict[str, Any]] = []
     statuses: list[tuple[str, dict[str, Any]]] = []

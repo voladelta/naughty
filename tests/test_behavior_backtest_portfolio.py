@@ -27,6 +27,7 @@ from naughty.expr import (
     parse_wall_duration_ns,
     resolve_ffill_limit,
 )
+from naughty.funding import PerpFundingModule
 from naughty.portfolio import (
     BarSnapshot,
     CausalBarRollup,
@@ -1693,6 +1694,78 @@ def test_causal_bar_rollup_ohlcv_ffill_gap_flush_and_json_checkpoint() -> None:
     assert pend[0] == h22 + HOUR_NS
 
 
+def test_rollup_restore_cannot_reopen_closed_bucket() -> None:
+    rollup = CausalBarRollup("1h")
+    bars = {"BTC": BarSnapshot(100.0, 100.0, 100.0, 100.0, 1.0)}
+    rollup.ingest(_T0_NS + MIN_NS, bars)
+    partial = rollup.save_state()
+    rollup.ingest(_T0_NS + HOUR_NS, bars)
+    rollup.merge_accumulators(partial["accumulators"])
+    assert rollup.flush_pending(_T0_NS + HOUR_NS) is None
+    rollup.load_state({**partial, "last_flushed_ts": _T0_NS + HOUR_NS})
+    assert rollup.flush_pending(_T0_NS + HOUR_NS) is None
+    assert rollup.save_state()["accumulators"] == {}
+
+
+def test_composite_pending_rebalance_and_allocator_checkpoint() -> None:
+    sleeve = _StatefulTestSleeve([{"BTC": 1.0}])
+    model = CompositePortfolioModel(
+        [SleeveSpec("hourly", sleeve, timeframe="1h")],
+        base_timeframe="1m",
+        allocator=EwmaVolTargetAllocator(target_vol=0.2),
+    )
+    ctx = PortfolioContext(
+        ts_event=_T0_NS,
+        symbols=("BTC",),
+        close={"BTC": 100.0},
+        volume={"BTC": 1.0},
+        aux={},
+        positions={},
+        actual_weights={},
+        equity=100_000.0,
+        active_mask={"BTC": True},
+    )
+    bars = {"BTC": BarSnapshot(100.0, 100.0, 100.0, 100.0, 1.0)}
+    model.on_bar(_T0_NS, bars, {"BTC": {"oi": 5.0}})
+    pending = json.loads(json.dumps(model.save_state()))
+    assert not pending["alloc_started"]
+    model.load_state(pending)
+    assert model.target_weights(ctx) == {"BTC": 1.0}
+    assert sleeve.contexts[0].aux["BTC"]["oi"] == 5.0
+    armed = model.save_state()
+    assert armed["alloc_started"] and armed["alloc_last_ts"] is None
+    model.load_state(armed)
+    model.target_weights(ctx)
+    assert sleeve.rebalance_count == 1
+    model.on_bar(_T0_NS + MIN_NS, {"BTC": BarSnapshot(110, 110, 110, 110, 1)}, {})
+    tracking = model.save_state()
+    assert tracking["alloc_last_ts"] == _T0_NS + MIN_NS
+    model.load_state(tracking)
+    model.on_bar(_T0_NS, bars, {})
+    model.on_bar(_T0_NS + 2 * MIN_NS, bars, {})
+    assert model.save_state()["allocator"]["cur_day_gross"]["hourly"] == pytest.approx(1.0)
+
+    pending["sleeves"]["hourly"]["pending_bars"] = {}
+    model.load_state(pending)
+    model.target_weights(ctx)
+    assert sleeve.rebalance_count == 0
+
+
+def test_allocator_day_close_cannot_be_finalized_twice_on_restore() -> None:
+    allocator = EwmaVolTargetAllocator(target_vol=0.2)
+    allocator.update_step(_T0_NS - MIN_NS, {"a": 0.1})
+    partial = allocator.save_state()
+    allocator.load_state(partial)
+    allocator.update_step(_T0_NS, {"a": -0.05})
+    closed = allocator.save_state()
+    assert closed["completed_days"] == 1
+    closed["cur_day_id"] = partial["cur_day_id"]
+    closed["cur_day_gross"] = partial["cur_day_gross"]
+    allocator.load_state(closed)
+    allocator.update_step(_T0_NS + MIN_NS, {"a": 0.1})
+    assert allocator.completed_days == 1
+
+
 def test_composite_portfolio_mixed_tf_backtest_caps_and_pause() -> None:
     """Mixed-TF CompositePortfolioModel enforces caps, exclusions, and exit-only pause."""
     n_bars = 121  # 00:00..02:00 UTC -> 3 exact hourly boundaries
@@ -1865,6 +1938,31 @@ def test_composite_portfolio_ewma_vol_allocator_3way_parity() -> None:
     res_alloc = nt.run(alloc_strat, data=alloc_data, timeframe="1h", capital=100_000.0)
     assert res_alloc.equity_curve().height == n_h
     assert allocator.completed_days >= 6
+
+
+def test_funding_batch_requires_acknowledgement_before_next_settlement() -> None:
+    iid = InstrumentId.from_str("BTC-PERP.HYPERLIQUID")
+    module = PerpFundingModule(
+        {iid: (np.array([1, 2]), np.array([0.01, 0.02]), np.array([100.0, 100.0]))},
+        settle_on_carried_position=False,
+    )
+    position = SimpleNamespace(is_open=True, signed_qty=1.0, instrument_id=iid)
+    context: Any = SimpleNamespace(positions=[position], instruments=[], base_currency=None)
+    applied = [SimpleNamespace(applied=True)]
+    assert module.process(1, context)
+    with pytest.raises(RuntimeError, match="acknowledgement"):
+        module.process(2, context)
+    module.acknowledge(applied)
+    module.acknowledge(applied)
+    assert module.total_funding_pnl == -1.0
+    assert module.process(2, context)
+    module.acknowledge(applied)
+    assert module.total_funding_pnl == -3.0
+    module.reset()
+    assert module.process(1, context)
+    module.reset()
+    module.acknowledge(applied)
+    assert module.total_funding_pnl == 0.0
 
 
 def test_subhourly_funding_live_guard_missing_boundary_and_spot_zero() -> None:

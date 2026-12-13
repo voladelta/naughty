@@ -4,6 +4,7 @@ import contextlib
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
+from enum import StrEnum
 from typing import Any, Self
 lazy import asyncio
 lazy import json
@@ -20,6 +21,13 @@ def _format_ws_error(exc: BaseException, secret: str = "") -> str:
         exc = exc.exceptions[0]
     msg = repr(exc)
     return msg.replace(secret, "<redacted>") if secret else msg
+
+
+class _WorkerPhase(StrEnum):
+    STOPPED = "stopped"
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPING = "stopping"
 
 
 class _ChunkedWsStream(ABC):
@@ -69,49 +77,60 @@ class _ChunkedWsStream(ABC):
         self._reconnect_max_secs: float = reconn_max
         self._on_status = on_status
 
-        self._stop_event = threading.Event()
+        self._lifecycle_lock = threading.Lock()
+        self._phase = _WorkerPhase.STOPPED
         self._thread: threading.Thread | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
         self._main_task: asyncio.Task[None] | None = None
         self._reconnect_count: int = 0
 
     @property
     def is_running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        with self._lifecycle_lock:
+            return self._phase is not _WorkerPhase.STOPPED
+
+    def _is_stopping(self) -> bool:
+        with self._lifecycle_lock:
+            return self._phase is _WorkerPhase.STOPPING
 
     def start(self) -> None:
         """Start the background WebSocket worker thread streaming all configured chunks."""
-        if not self.chunks or self.is_running:
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._run_loop,
-            name=self._thread_name(),
-            daemon=True,
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if not self.chunks or self._phase is not _WorkerPhase.STOPPED:
+                return
+            thread = threading.Thread(target=self._run_loop, name=self._thread_name(), daemon=True)
+            self._phase = _WorkerPhase.STARTING
+            try:
+                thread.start()
+            except BaseException:
+                self._phase = _WorkerPhase.STOPPED
+                raise
+            self._thread = thread
 
     def stop(self, *, timeout: float = 2.0) -> None:
         """Signal the background stream to stop and join its worker thread."""
-        self._stop_event.set()
-        loop = self._loop
-        main_task = self._main_task
-        if loop is not None and main_task is not None and not loop.is_closed():
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(main_task.cancel)
-        thread = self._thread
-        if thread is not None:
-            if thread.is_alive():
-                thread.join(timeout=timeout)
-            if not thread.is_alive():
-                self._thread = None
-            else:
-                self._logger.warning(
-                    "%s worker thread %r did not exit within %.2fs",
-                    type(self).__name__,
-                    thread.name,
-                    timeout,
-                )
+        with self._lifecycle_lock:
+            if self._phase is _WorkerPhase.STOPPED:
+                return
+            thread = self._thread
+            assert thread is not None
+            if self._phase is _WorkerPhase.RUNNING:
+                task = self._main_task
+                assert task is not None
+                with contextlib.suppress(RuntimeError):
+                    task.get_loop().call_soon_threadsafe(task.cancel)
+            self._phase = _WorkerPhase.STOPPING
+
+        # Callbacks can stop their own worker. Only the worker publishes STOPPED.
+        if thread is threading.current_thread():
+            return
+        thread.join(timeout=timeout)
+        if thread.is_alive():
+            self._logger.warning(
+                "%s worker thread %r did not exit within %.2fs",
+                type(self).__name__,
+                thread.name,
+                timeout,
+            )
 
     def __enter__(self) -> Self:
         self.start()
@@ -139,17 +158,24 @@ class _ChunkedWsStream(ABC):
         del stream_tg
 
     def _run_loop(self) -> None:
-        with contextlib.suppress(asyncio.CancelledError):
-            asyncio.run(self._run_main())
+        try:
+            with contextlib.suppress(asyncio.CancelledError):
+                asyncio.run(self._run_main())
+        finally:
+            with self._lifecycle_lock:
+                self._main_task = None
+                self._thread = None
+                self._phase = _WorkerPhase.STOPPED
 
     async def _run_main(self) -> None:
-        self._loop = asyncio.get_running_loop()
-        self._main_task = asyncio.current_task()
-        try:
-            await self._stream_all()
-        finally:
-            self._main_task = None
-            self._loop = None
+        with self._lifecycle_lock:
+            if self._phase is _WorkerPhase.STOPPING:
+                return
+            if self._phase is not _WorkerPhase.STARTING:
+                raise RuntimeError("WebSocket worker must be started before streaming")
+            self._main_task = asyncio.current_task()
+            self._phase = _WorkerPhase.RUNNING
+        await self._stream_all()
 
     async def _stream_all(self) -> None:
         connect_fn = self._ws_connect if self._ws_connect is not None else websockets.connect
@@ -159,7 +185,7 @@ class _ChunkedWsStream(ABC):
 
         async def _one_conn(group: tuple[str, ...], conn_name: str) -> None:
             backoff = self._reconnect_initial_secs
-            while not self._stop_event.is_set():
+            while not self._is_stopping():
                 try:
                     async with connect_fn(
                         self._ws_url,
@@ -168,7 +194,7 @@ class _ChunkedWsStream(ABC):
                         **connect_kwargs,
                     ) as ws:
                         for sym in group:
-                            if self._stop_event.is_set():
+                            if self._is_stopping():
                                 return
                             await ws.send(json.dumps(self._subscribe_payload(sym)))
                             if self._subscribe_delay_secs > 0.0:
@@ -178,15 +204,15 @@ class _ChunkedWsStream(ABC):
                         self._on_subscribed(conn_name, group)
 
                         async def _ping(conn: Any) -> None:
-                            while not self._stop_event.is_set():
+                            while not self._is_stopping():
                                 await asyncio.sleep(self._ping_interval_secs)
-                                if self._stop_event.is_set():
+                                if self._is_stopping():
                                     return
                                 await conn.send(ping_msg)
 
                         async with asyncio.TaskGroup() as conn_tg:
                             conn_tg.create_task(_ping(ws))
-                            while not self._stop_event.is_set():
+                            while not self._is_stopping():
                                 try:
                                     async with asyncio.timeout(0.5):
                                         raw_msg = await ws.recv()
@@ -200,7 +226,7 @@ class _ChunkedWsStream(ABC):
                                     self._handle_message(conn_name, msg)
                             conn_tg.cancel()
                 except asyncio.CancelledError:
-                    if self._stop_event.is_set():
+                    if self._is_stopping():
                         return
                     raise
                 except Exception as exc:
@@ -210,7 +236,7 @@ class _ChunkedWsStream(ABC):
                     if self._on_status is not None:
                         self._on_status(conn_name, {"type": "disconnected", "error": err_text})
 
-                if not self._stop_event.is_set():
+                if not self._is_stopping():
                     jitter = random.uniform(0.0, min(backoff * 0.25, 0.5))
                     await asyncio.sleep(backoff + jitter)
                     backoff = min(backoff * 2.0, self._reconnect_max_secs)

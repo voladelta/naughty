@@ -11,6 +11,7 @@ lazy from collections.abc import Callable
 import numpy as np
 import polars as pl
 import pytest
+from nautilus_trader.trading import Strategy as NautilusStrategy
 
 import naughty as nt
 import naughty.validation.runner as val_runner
@@ -1341,6 +1342,30 @@ def test_lazy_import_hygiene_permute_and_runner(stmt: str, forbidden: tuple[str,
     assert proc.returncode == 0, f"{stmt} failed: {proc.stderr}"
 
 
+def test_reusable_session_guards_reentry_and_disposal() -> None:
+    dataset = _prep_ds(_make_ohlcv_df())
+    session = _ReusableBacktestSession(dataset=dataset, run_analysis=False)
+
+    class ReentrantStrategy(NautilusStrategy):
+        def naughty_precompute_backtest_tape(self, *_args: Any, **_kwargs: Any) -> None:
+            session.reload_dataset(dataset)
+
+    strategy = _EMA.compile(instruments=dataset.instrument_id_strs, timeframe="1h")
+    try:
+        session.reload_dataset(dataset)
+        with pytest.raises(RuntimeError, match="session is preparing"):
+            session.run_strategy(ReentrantStrategy())
+        result = session.run_strategy(strategy)
+        assert math.isfinite(result.final_equity)
+    finally:
+        session.dispose()
+    session.dispose()
+    with pytest.raises(RuntimeError, match="session is disposed"):
+        session.reload_dataset(dataset)
+    with pytest.raises(RuntimeError, match="session is disposed"):
+        session.run_strategy(strategy)
+
+
 def test_reusable_session_reload_dataset_bit_identical_parity() -> None:
     rng = np.random.default_rng(99)
     base_df = _make_ohlcv_df(160, seed=99)
@@ -1374,12 +1399,15 @@ def test_reusable_session_reload_dataset_bit_identical_parity() -> None:
         sess.reload_dataset(ds2, keep_strategies=True, cse_cache={})
         reused_keep = sess.run_strategy(c1, strategy_name=_EMA.name)
 
+        sess.reload_dataset(ds2, keep_strategies=True, cse_cache={})
+        reused_replace = sess.run_strategy(_compile(ds2), strategy_name=_EMA.name)
+
         sess.reload_dataset(ds2, keep_strategies=False, cse_cache={})
         reused_fresh_strat = sess.run_strategy(_compile(ds2), strategy_name=_EMA.name)
     finally:
         sess.dispose()
 
-    for reused in (reused_keep, reused_fresh_strat):
+    for reused in (reused_keep, reused_replace, reused_fresh_strat):
         assert reused.final_equity == ref_r2.final_equity
         assert reused.metrics == ref_r2.metrics
         assert reused == ref_r2

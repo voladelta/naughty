@@ -2,6 +2,7 @@
 
 import logging
 import math
+from enum import StrEnum
 from typing import Any
 lazy from collections.abc import Mapping, Sequence
 lazy from decimal import Decimal
@@ -143,6 +144,15 @@ def _build_funding_series_by_venue(
     return funding_series_by_venue
 
 
+class _SessionPhase(StrEnum):
+    READY = "ready"
+    PREPARING = "preparing"
+    RUNNING = "running"
+    NEEDS_RESET = "needs_reset"
+    RELOADING = "reloading"
+    DISPOSED = "disposed"
+
+
 class _ReusableBacktestSession:
     """Reusable ``BacktestEngine`` + pre-built ``Bar``/funding session for single runs & sweeps.
 
@@ -164,11 +174,11 @@ class _ReusableBacktestSession:
         "_fill_model_arg",
         "_funding_modules",
         "_funding_modules_by_venue",
-        "_has_run",
         "_has_ticks",
         "_init_cap",
         "_instruments",
         "_per_venue_cap",
+        "_phase",
         "_quantized_ohlcv",
         "_ref_set",
         "_resolved_fee_model",
@@ -205,7 +215,6 @@ class _ReusableBacktestSession:
         self._dataset = dataset
         self._ref_set = dataset.reference_symbols
         self._active_strategy: NautilusStrategy | None = None
-        self._has_run = False
 
         venue_spec = dataset.venue_spec
         iids = {a: InstrumentId.from_str(s) for a, s in dataset.instrument_id_strs.items()}
@@ -258,6 +267,26 @@ class _ReusableBacktestSession:
         except BaseException:
             self._engine.dispose()
             raise
+        self._phase = _SessionPhase.READY
+
+    def _require_idle(self) -> None:
+        if self._phase not in (_SessionPhase.READY, _SessionPhase.NEEDS_RESET):
+            raise RuntimeError(f"Backtest session is {self._phase}")
+
+    def _begin(self, phase: _SessionPhase) -> None:
+        # Nautilus cannot reset an engine that has never entered run().
+        self._require_idle()
+        previous = self._phase
+        self._phase = phase
+        if previous is _SessionPhase.NEEDS_RESET:
+            try:
+                self._engine.reset()
+                if phase is _SessionPhase.PREPARING:
+                    for mod in self._funding_modules:
+                        mod.reset()
+            except BaseException:
+                self._dispose_engine()
+                raise
 
     def _register_venues(
         self,
@@ -407,6 +436,7 @@ class _ReusableBacktestSession:
         Falls back transparently to rebuilding the engine only if venue specs, instruments, or
         active funding venues changed.
         """
+        self._require_idle()
         new_funding = _build_funding_series_by_venue(dataset, settle_funding=self._settle_funding)
         if cse_cache is not None:
             self._cse_cache = cse_cache
@@ -423,17 +453,31 @@ class _ReusableBacktestSession:
             and dataset.instrument_specs == prev.instrument_specs
             and set(new_funding).issubset(self._funding_modules_by_venue)
         ):
-            self._engine.dispose()
+            self.dispose()
             self._init_engine_for_dataset(dataset)
             return
 
+        self._begin(_SessionPhase.RELOADING)
+        try:
+            self._reload_in_place(dataset, new_funding, keep_strategies=keep_strategies)
+        except BaseException:
+            # A partially reloaded engine no longer represents either dataset.
+            self._dispose_engine()
+            raise
+        self._phase = _SessionPhase.READY
+
+    def _reload_in_place(
+        self,
+        dataset: _PreparedDataset,
+        new_funding: dict[Venue, dict[InstrumentId, InstrumentFundingSeries]],
+        *,
+        keep_strategies: bool,
+    ) -> None:
         engine = self._engine
-        engine.reset()
         if not keep_strategies:
             engine.clear_strategies()
             self._active_strategy = None
         engine.clear_data()
-        self._has_run = False
         self._dataset = dataset
 
         if self._fee_model_arg is None and isinstance(
@@ -620,17 +664,24 @@ class _ReusableBacktestSession:
         params: Mapping[str, Any] | None = None,
     ) -> BacktestResult:
         """Execute ``nautilus_strategy`` on this session, resetting cleanly if previously run."""
-        engine = self._engine
-        same_strategy = nautilus_strategy is self._active_strategy
-        if self._has_run:
-            engine.reset()
-            if not same_strategy:
-                engine.clear_strategies()
+        self._begin(_SessionPhase.PREPARING)
+        try:
+            # A reload may leave a registered strategy even on a freshly reset engine.
+            if self._active_strategy is not None and self._active_strategy is not nautilus_strategy:
+                self._engine.clear_strategies()
                 self._active_strategy = None
-            for mod in self._funding_modules:
-                mod.reset()
-        self._has_run = True
+            self._prepare_strategy(nautilus_strategy)
+        except BaseException:
+            self._phase = _SessionPhase.READY
+            raise
+        self._phase = _SessionPhase.RUNNING
+        try:
+            self._engine.run()
+            return self._collect_result(nautilus_strategy, strategy_name, params)
+        finally:
+            self._phase = _SessionPhase.NEEDS_RESET
 
+    def _prepare_strategy(self, nautilus_strategy: NautilusStrategy) -> None:
         if self._aux_payload:
             _call_hook(nautilus_strategy, "naughty_ingest_aux_series", self._aux_payload)
         _call_hook(
@@ -642,11 +693,17 @@ class _ReusableBacktestSession:
         if self._has_ticks:
             _call_hook(nautilus_strategy, "naughty_set_has_ticks", True)
 
-        if not same_strategy:
-            engine.add_strategy(nautilus_strategy)
+        if self._active_strategy is None:
+            self._engine.add_strategy(nautilus_strategy)
             self._active_strategy = nautilus_strategy
-        engine.run()
 
+    def _collect_result(
+        self,
+        nautilus_strategy: NautilusStrategy,
+        strategy_name: str,
+        params: Mapping[str, Any] | None,
+    ) -> BacktestResult:
+        engine = self._engine
         final_equity = self._compute_final_equity()
         (
             n_stats_pnls,
@@ -691,6 +748,13 @@ class _ReusableBacktestSession:
         )
 
     def dispose(self) -> None:
+        if self._phase is _SessionPhase.DISPOSED:
+            return
+        self._require_idle()
+        self._dispose_engine()
+
+    def _dispose_engine(self) -> None:
+        self._phase = _SessionPhase.DISPOSED
         self._active_strategy = None
         self._engine.dispose()
 
