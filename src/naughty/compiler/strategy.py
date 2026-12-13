@@ -959,15 +959,26 @@ class NaughtyStrategy(NautilusStrategy):
         return {k: v[lane] for k, v in self._watched_cols.items() if len(v) >= n}
 
     def naughty_position_state(self, idx: int) -> PositionState:
-        """Return a read-only Mode A lifecycle snapshot for tradable lane ``idx``."""
-        ctx = self._lifecycles[idx].ctx
-        return PositionState(
-            side=ctx.side,
-            filled_qty=ctx.filled_qty,
-            avg_entry_px=ctx.avg_entry_px,
-            has_pending_exit=ctx.exit_order_id is not None,
-            has_pending_scale_out=ctx.scale_out_order_id is not None,
-        )
+        """Return a read-only position snapshot for tradable lane ``idx``."""
+        if self._plan.mode is StrategyMode.MODE_A:
+            ctx = self._lifecycles[idx].ctx
+            return PositionState(
+                side=ctx.side,
+                filled_qty=ctx.filled_qty,
+                avg_entry_px=ctx.avg_entry_px,
+                has_pending_exit=ctx.exit_order_id is not None,
+                has_pending_scale_out=ctx.scale_out_order_id is not None,
+            )
+        iid = self._tradable_inst_ids[idx]
+        net = float(self.portfolio.net_position(iid))
+        if abs(net) <= 1e-12:
+            return PositionState()
+        side = OrderSide.BUY if net > 0.0 else OrderSide.SELL
+        avg_px = _NAN
+        open_pos = self.cache.positions_open(instrument_id=iid)
+        if open_pos:
+            avg_px = float(open_pos[0].avg_px_open)
+        return PositionState(side=side, filled_qty=abs(net), avg_entry_px=avg_px)
 
     def naughty_close_position(self, idx: int, *, stop_hit: bool = False) -> None:
         """Submit a Mode A reduce-only market close for tradable lane ``idx``."""

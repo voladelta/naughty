@@ -484,6 +484,52 @@ def test_collect_by_timeframes_includes_clock_position_aware_htf() -> None:
     assert _collect_by_timeframes(clock_htf) == ("4h",)
 
 
+def test_mode_b_position_aware_weight_sees_open_position() -> None:
+    """Mode B position_aware indicators read live portfolio positions instead of Mode A ctx."""
+
+    @nt.indicator(stateful=True, position_aware=True)
+    @dataclass(slots=True)
+    class _FlattenAfterHeld:
+        value: float = field(default=0.5, init=False)
+        _pos_reader: Callable[[], PositionState] = field(
+            default=PositionState, init=False, repr=False
+        )
+
+        def bind_position(self, reader: Callable[[], PositionState]) -> None:
+            self._pos_reader = reader
+
+        def update(self, active: float) -> float:
+            pos = self._pos_reader()
+            held = pos.side == OrderSide.BUY and pos.filled_qty > 0.0
+            self.value = 0.0 if held else (0.5 if active > 0.5 else 0.0)
+            return self.value
+
+        def reset(self) -> None:
+            self.value = 0.5
+
+        def save_state(self) -> dict[str, float]:
+            return {"value": self.value}
+
+        def load_state(self, state: dict[str, float]) -> None:
+            self.value = state["value"]
+
+    c = [100.0] * 10
+    df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
+    w = _FlattenAfterHeld(nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0))
+    strat = nt.Strategy("mode_b_pos_toggle").weights({"BTCUSDT": w}).watch(w=w)
+    res = nt.run(
+        strat,
+        data={"BTCUSDT": df},
+        timeframe="1h",
+        capital=10_000.0,
+        venue="BINANCE_PERP",
+    )
+    vals = res.watched().get_column("w").to_list()
+    assert 0.5 in vals
+    assert 0.0 in vals
+
+
+
 
 
 
