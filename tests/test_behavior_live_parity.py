@@ -63,6 +63,7 @@ from conftest import (
 from naughty.adapters.base import LiquidationSide, LiquidationTick
 from naughty.adapters.hyperliquid_ws import SynthesizedBar
 from naughty.adapters.live_venue import NautilusVenue, resolve_live_venue
+from naughty.compiler.barrier import FlushBatch
 from naughty.compiler.risk import RiskGuard, RiskLimits
 from naughty.expr import close
 from naughty.funding import FundingLedgerFSM, FundingLedgerPhase, FundingSettlementRecord
@@ -1097,6 +1098,13 @@ def test_capability_gated_subscription_plan_matrix() -> None:
     assert sub_htf.synthesize_sub_minute_bars
     assert sub_htf.trades
 
+    qv_4h = plan(frozenset({"quote_vol"}), settle_funding=False, timeframe="4h", has_htf_bars=True)
+    qv_15s = plan(
+        frozenset({"quote_vol"}), settle_funding=False, timeframe="15s", has_htf_bars=False
+    )
+    assert qv_4h.trades
+    assert not qv_15s.trades
+
 
 @pytest.mark.usefixtures("_collect_pyo3_before_threads")
 def test_paper_lifecycle_warmup_reload_and_lock_preservation(
@@ -1569,15 +1577,17 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
         assert bridge.liquidations_received == 2
         assert bridge.last_aux["BTC"]["buy_vol"] == pytest.approx(2.5)
         assert bridge.last_aux["BTC"]["sell_vol"] == pytest.approx(1.0)
+        assert bridge.last_aux["BTC"]["quote_vol"] == pytest.approx(3.5 * 101.0)
         assert bridge.last_aux["BTC"]["liq_buy_usd"] == pytest.approx(400.0)
         assert bridge.last_aux["BTC"]["liq_sell_usd"] == pytest.approx(150.0)
 
         bridge.on_bar(_bar_ev(base_bt, t0 + 2 * MIN_NS, 102.0))
         assert bridge.last_aux["BTC"]["buy_vol"] == pytest.approx(3.0)
+        assert bridge.last_aux["BTC"]["quote_vol"] == pytest.approx(3.0 * 101.0)
         assert bridge.last_aux["BTC"]["liq_buy_usd"] == pytest.approx(0.0)
         assert bridge.last_aux["BTC"]["liq_sell_usd"] == pytest.approx(0.0)
 
-        # 5m HTF bar dispatches cumulative 5m flow & liquidation buckets via _handle_htf_bar
+        # 5m HTF bar dispatches cumulative 5m flow, exact USD quote_vol & liquidation buckets
         bridge.published.clear()
         bridge.on_bar(_bar_ev(htf_bt, t0 + 5 * MIN_NS, 102.5))
         htf_updates = [
@@ -1588,6 +1598,7 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
             and data.data.timeframe == "5m"
         ]
         assert any(u.values.get("buy_vol") == pytest.approx(5.5) for u in htf_updates)
+        assert any(u.values.get("quote_vol") == pytest.approx(6.5 * 101.0) for u in htf_updates)
         assert any(u.values.get("liq_buy_usd") == pytest.approx(400.0) for u in htf_updates)
 
         # Multi-symbol MTM marks flush without starving the second symbol
@@ -1599,6 +1610,421 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
     with LiveLedgerReader(db_path) as rdr:
         by_sym = {p.symbol: p.mark_px for p in rdr.query_report().positions}
         assert by_sym == pytest.approx({"BTC": 110.0, "ETH": 60.0})
+
+
+def _trade_ev(
+    iid: InstrumentId,
+    price: str,
+    size: str,
+    side: AggressorSide,
+    ts_event: int,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        instrument_id=iid,
+        price=Price.from_str(price),
+        size=Quantity.from_str(size),
+        aggressor_side=side,
+        ts_event=ts_event,
+    )
+
+
+def _published_aux(
+    bridge: _BridgeTestHarness, *, timeframe: str, symbol: str | None = None
+) -> list[AuxStreamUpdate]:
+    return [
+        data.data
+        for _, data in bridge.published
+        if isinstance(data, CustomData)
+        and isinstance(data.data, AuxStreamUpdate)
+        and data.data.timeframe == timeframe
+        and (symbol is None or data.data.symbol == symbol)
+    ]
+
+
+def test_bridge_quote_vol_partial_startup_and_zero_trade_fallback() -> None:
+    """Partial startup bars and zero-trade feed-gap bars fall back to bar.volume * bar.close."""
+    t0 = T0_NS
+    strat = (
+        nt.Strategy("qv_partial").long(enter=nt.stream("quote_vol").tf("5m") > 0.0).size(qty=1.0)
+    )
+    compiled = strat.compile(instruments={"BTC": str(_BTC_IID)}, timeframe="1m")
+    base_bt = BarType.from_str(f"{_BTC_IID}-1-MINUTE-LAST-EXTERNAL")
+    htf_bt = BarType.from_str(f"{_BTC_IID}-5-MINUTE-LAST-EXTERNAL")
+
+    # Start mid-bar at t0 + 30s: both the 1m bar [t0, t0+1m] and 5m bar [t0, t0+5m] opened early.
+    bridge = _BridgeTestHarness().configure_for_test(
+        strategy_name="qv_partial",
+        compiled_strategy=compiled,
+        symbol_by_inst_id={_BTC_IID: "BTC"},
+        trader_id="NAUGHTY-QV",
+        timeframe="1m",
+        clock_ts_ns=t0 + 30 * _NS_PER_SEC,
+    )
+    bridge.on_start()
+    assert bridge.subscription_plan.trades
+
+    # Only 1 trade ($100) observed live after startup, while the full bar carries volume=25 @ 100.
+    bridge.on_trade(_trade_ev(_BTC_IID, "100.00", "1.0", AggressorSide.BUY, t0 + 40 * _NS_PER_SEC))
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=base_bt,
+            ts_event=t0 + MIN_NS,
+            close=Price.from_str("100.00"),
+            volume=Quantity.from_str("25.0"),
+        )
+    )
+    assert bridge.last_aux["BTC"]["quote_vol"] == pytest.approx(2_500.0)
+
+    # Full subsequent bar [t0+1m, t0+2m] opened after on_start() -> exact trade notional ($204).
+    bridge.on_trade(_trade_ev(_BTC_IID, "102.00", "2.0", AggressorSide.BUY, t0 + 80 * _NS_PER_SEC))
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=base_bt,
+            ts_event=t0 + 2 * MIN_NS,
+            close=Price.from_str("105.00"),
+            volume=Quantity.from_str("2.0"),
+        )
+    )
+    assert bridge.last_aux["BTC"]["quote_vol"] == pytest.approx(204.0)
+
+    # Post-startup bar [t0+2m, t0+3m] with zero trades (WS drop) and volume > 0 -> fallback.
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=base_bt,
+            ts_event=t0 + 3 * MIN_NS,
+            close=Price.from_str("100.00"),
+            volume=Quantity.from_str("12.0"),
+        )
+    )
+    assert bridge.last_aux["BTC"]["quote_vol"] == pytest.approx(1_200.0)
+
+    # Post-startup quiet bar [t0+3m, t0+4m] with zero trades and volume == 0 -> exact 0.0.
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=base_bt,
+            ts_event=t0 + 4 * MIN_NS,
+            close=Price.from_str("100.00"),
+            volume=Quantity.from_str("0.0"),
+        )
+    )
+    assert bridge.last_aux["BTC"]["quote_vol"] == pytest.approx(0.0)
+
+    # Partial 5m HTF bar [t0, t0+5m] also falls back to bar.volume * bar.close.
+    bridge.published.clear()
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=htf_bt,
+            ts_event=t0 + 5 * MIN_NS,
+            close=Price.from_str("105.00"),
+            volume=Quantity.from_str("100.0"),
+        )
+    )
+    assert any(
+        u.values.get("quote_vol") == pytest.approx(10_500.0)
+        for u in _published_aux(bridge, timeframe="5m")
+    )
+    bridge.on_stop()
+
+
+def test_bridge_quote_vol_native_bar_timestamp_conventions() -> None:
+    """Open-ts (incl. negative NTP skew), close-1ms, and delayed close-ts bars map cleanly."""
+    t0 = T0_NS
+    ms_ns = 1_000_000
+    strat = (
+        nt.Strategy("qv_native_ts").long(enter=nt.stream("quote_vol").tf("5m") > 0.0).size(qty=1.0)
+    )
+    compiled = strat.compile(instruments={"BTC": str(_BTC_IID)}, timeframe="1m")
+    base_bt = BarType.from_str(f"{_BTC_IID}-1-MINUTE-LAST-EXTERNAL")
+    htf_bt = BarType.from_str(f"{_BTC_IID}-5-MINUTE-LAST-EXTERNAL")
+
+    bridge = _BridgeTestHarness().configure_for_test(
+        strategy_name="qv_native_ts",
+        compiled_strategy=compiled,
+        symbol_by_inst_id={_BTC_IID: "BTC"},
+        trader_id="NAUGHTY-QV-TS",
+        timeframe="1m",
+        clock_ts_ns=t0,
+    )
+    bridge.on_start()
+
+    # Bar 1 [t0, t0+1m]: $500 notional; Bar 2 [t0+1m, t0+2m]: $900 notional
+    bridge.on_trade(_trade_ev(_BTC_IID, "100.00", "5.0", AggressorSide.BUY, t0 + 20 * _NS_PER_SEC))
+    bridge.on_trade(
+        _trade_ev(_BTC_IID, "150.00", "6.0", AggressorSide.SELL, t0 + MIN_NS + 15 * _NS_PER_SEC)
+    )
+
+    # Hyperliquid open-ts bar for [t0+1m, t0+2m], including -20ms local NTP clock skew
+    for ts_init in (t0 + 2 * MIN_NS + 50 * ms_ns, t0 + 2 * MIN_NS - 20 * ms_ns):
+        bridge.on_bar(
+            SimpleNamespace(
+                bar_type=base_bt,
+                ts_event=t0 + MIN_NS,
+                ts_init=ts_init,
+                close=Price.from_str("150.00"),
+                volume=Quantity.from_str("6.0"),
+            )
+        )
+        assert bridge.last_aux["BTC"]["quote_vol"] == pytest.approx(900.0)
+        assert bridge.last_aux["BTC"]["sell_vol"] == pytest.approx(6.0)
+
+    # Binance close-1ms bar for [t0, t0+1m]: ts_event=t0+1m-1ms
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=base_bt,
+            ts_event=t0 + MIN_NS - ms_ns,
+            ts_init=t0 + MIN_NS + 10 * ms_ns,
+            close=Price.from_str("100.00"),
+            volume=Quantity.from_str("5.0"),
+        )
+    )
+    assert bridge.last_aux["BTC"]["quote_vol"] == pytest.approx(500.0)
+    assert bridge.last_aux["BTC"]["buy_vol"] == pytest.approx(5.0)
+
+    # Delayed close-ts bar [t0, t0+1m] arriving 3m late must NOT shift into [t0+1m, t0+2m]
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=base_bt,
+            ts_event=t0 + MIN_NS,
+            ts_init=t0 + 4 * MIN_NS,
+            close=Price.from_str("100.00"),
+            volume=Quantity.from_str("5.0"),
+        )
+    )
+    assert bridge.last_aux["BTC"]["quote_vol"] == pytest.approx(500.0)
+    assert bridge.last_aux["BTC"]["buy_vol"] == pytest.approx(5.0)
+
+    # HTF 5m bar [t0, t0+5m] with both Hyperliquid open-ts and Binance close-1ms conventions
+    for htf_ts_ev, htf_ts_init in (
+        (t0, t0 + 5 * MIN_NS + 50 * ms_ns),
+        (t0 + 5 * MIN_NS - ms_ns, t0 + 5 * MIN_NS + 10 * ms_ns),
+    ):
+        bridge.published.clear()
+        bridge.on_bar(
+            SimpleNamespace(
+                bar_type=htf_bt,
+                ts_event=htf_ts_ev,
+                ts_init=htf_ts_init,
+                close=Price.from_str("150.00"),
+                volume=Quantity.from_str("11.0"),
+            )
+        )
+        assert any(
+            u.values.get("quote_vol") == pytest.approx(1_400.0)
+            for u in _published_aux(bridge, timeframe="5m")
+        )
+    bridge.on_stop()
+
+
+def test_bridge_quote_vol_inverse_futures_uses_cached_contract_multiplier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inverse futures compute USD quote_vol as contracts * multiplier and cache instrument spec."""
+    t0 = T0_NS
+    coinm_iid = InstrumentId.from_str("BTCUSD_PERP.BINANCE")
+    strat = nt.Strategy("qv_inv").long(enter=nt.stream("quote_vol") > 0.0).size(qty=1.0)
+    compiled = strat.compile(instruments={"BTCUSD_PERP": str(coinm_iid)}, timeframe="1m")
+    base_bt = BarType.from_str(f"{coinm_iid}-1-MINUTE-LAST-EXTERNAL")
+
+    bridge = _BridgeTestHarness().configure_for_test(
+        strategy_name="qv_inv",
+        compiled_strategy=compiled,
+        symbol_by_inst_id={coinm_iid: "BTCUSD_PERP"},
+        trader_id="NAUGHTY-QV-INV",
+        timeframe="1m",
+        clock_ts_ns=t0 + 30 * _NS_PER_SEC,
+    )
+    inv_inst = SimpleNamespace(is_inverse=True, multiplier=Quantity.from_str("100"))
+    lookup_calls = 0
+
+    def _lookup_instrument(iid: InstrumentId) -> Any:
+        nonlocal lookup_calls
+        lookup_calls += 1
+        return inv_inst
+
+    monkeypatch.setattr(
+        type(bridge),
+        "cache",
+        property(lambda self: SimpleNamespace(instrument=_lookup_instrument)),
+        raising=False,
+    )
+    bridge.on_start()
+    lookup_calls = 0  # Ignore on_start instrument existence check.
+
+    # Partial startup bar: 1 trade of 2 contracts @ $50,000 -> $200; bar has 10 contracts -> $1,000
+    bridge.on_trade(_trade_ev(coinm_iid, "50000.00", "2", AggressorSide.BUY, t0 + 40 * _NS_PER_SEC))
+    assert bridge.last_aux["BTCUSD_PERP"]["quote_vol"] == pytest.approx(200.0)
+
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=base_bt,
+            ts_event=t0 + MIN_NS,
+            close=Price.from_str("50000.00"),
+            volume=Quantity.from_str("10"),
+        )
+    )
+    assert bridge.last_aux["BTCUSD_PERP"]["quote_vol"] == pytest.approx(1_000.0)
+
+    # Full post-startup bar: 3 contracts @ $51,000 -> $300 (NOT 3 * 51,000), spec cached (1 lookup).
+    bridge.on_trade(
+        _trade_ev(coinm_iid, "51000.00", "3", AggressorSide.SELL, t0 + MIN_NS + 10 * _NS_PER_SEC)
+    )
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=base_bt,
+            ts_event=t0 + 2 * MIN_NS,
+            close=Price.from_str("51000.00"),
+            volume=Quantity.from_str("3"),
+        )
+    )
+    assert bridge.last_aux["BTCUSD_PERP"]["quote_vol"] == pytest.approx(300.0)
+    assert lookup_calls == 1
+    bridge.on_stop()
+
+
+def test_bridge_new_universe_listing_routes_htf_and_partial_fallback() -> None:
+    """Hot-added symbols refresh _bar_type_to_tf and trigger per-symbol partial-bar fallback."""
+    t0 = T0_NS
+    sol_iid = InstrumentId.from_str("SOL-USD-PERP.HYPERLIQUID")
+    strat = (
+        nt.Strategy("qv_hot_add").long(enter=nt.stream("quote_vol").tf("5m") > 0.0).size(qty=1.0)
+    )
+    compiled = strat.compile(instruments={"BTC": str(_BTC_IID)}, timeframe="1m")
+    fake_venue = SimpleNamespace(
+        environment_label="mainnet",
+        resolve_instrument_id=lambda sym: f"{sym}-USD-PERP.HYPERLIQUID",
+        canonical_symbol=lambda sym: sym,
+    )
+    bridge = _BridgeTestHarness().configure_for_test(
+        strategy_name="qv_hot_add",
+        compiled_strategy=compiled,
+        symbol_by_inst_id={_BTC_IID: "BTC"},
+        trader_id="NAUGHTY-QV-HOT",
+        timeframe="1m",
+        clock_ts_ns=t0,
+        live_venue=fake_venue,
+    )
+    bridge.on_start()
+
+    # Hot-add SOL mid-bar at t0 + 2m30s (well after actor on_start at t0).
+    bridge.clock_ts_ns = t0 + 2 * MIN_NS + 30 * _NS_PER_SEC
+    added = bridge._apply_new_universe_symbols(("SOL",))
+    assert added == ("SOL",)
+
+    sol_htf_bt = BarType.from_str(f"{sol_iid}-5-MINUTE-LAST-EXTERNAL")
+    assert bridge._bar_type_to_tf.get(sol_htf_bt) == "5m"
+
+    # Only 1 live trade ($400) observed in SOL's first partial 5m bar [t0, t0+5m] (volume=50 @ 200).
+    bridge.on_trade(
+        _trade_ev(sol_iid, "200.00", "2.0", AggressorSide.BUY, t0 + 3 * MIN_NS + 10 * _NS_PER_SEC)
+    )
+    bridge.published.clear()
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=sol_htf_bt,
+            ts_event=t0 + 5 * MIN_NS,
+            close=Price.from_str("200.00"),
+            volume=Quantity.from_str("50.0"),
+        )
+    )
+    htf_updates = _published_aux(bridge, timeframe="5m", symbol="SOL")
+    assert len(htf_updates) == 1
+    assert htf_updates[0].values["quote_vol"] == pytest.approx(10_000.0)
+
+    # Subsequent full 5m bar [t0+5m, t0+10m] opened after hot-add -> exact trade notional ($1,000).
+    bridge.on_trade(
+        _trade_ev(sol_iid, "200.00", "2.0", AggressorSide.BUY, t0 + 5 * MIN_NS + 20 * _NS_PER_SEC)
+    )
+    bridge.on_trade(
+        _trade_ev(sol_iid, "200.00", "3.0", AggressorSide.BUY, t0 + 6 * MIN_NS + 20 * _NS_PER_SEC)
+    )
+    bridge.published.clear()
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=sol_htf_bt,
+            ts_event=t0 + 10 * MIN_NS,
+            close=Price.from_str("210.00"),
+            volume=Quantity.from_str("5.0"),
+        )
+    )
+    htf_updates = _published_aux(bridge, timeframe="5m", symbol="SOL")
+    assert len(htf_updates) == 1
+    assert htf_updates[0].values["quote_vol"] == pytest.approx(1_000.0)
+    bridge.on_stop()
+
+
+def test_bridge_quote_vol_next_bar_trade_does_not_clobber_buffered_base_bar() -> None:
+    """Next-bar trade ticks arriving before barrier flush must not overwrite closed base-bar aux."""
+    t0 = T0_NS
+    strat = nt.Strategy("qv_barrier").weights(
+        nt.when(nt.stream("quote_vol") > 5_000.0, 0.5).otherwise(0.0)
+    )
+    compiled = strat.compile(
+        instruments={"BTC": str(_BTC_IID), "ETH": str(_ETH_IID)},
+        timeframe="1m",
+    )
+    btc_bt = BarType.from_str(f"{_BTC_IID}-1-MINUTE-LAST-EXTERNAL")
+    eth_bt = BarType.from_str(f"{_ETH_IID}-1-MINUTE-LAST-EXTERNAL")
+
+    bridge = _BridgeTestHarness().configure_for_test(
+        strategy_name="qv_barrier",
+        compiled_strategy=compiled,
+        symbol_by_inst_id={_BTC_IID: "BTC", _ETH_IID: "ETH"},
+        trader_id="NAUGHTY-QV-BARRIER",
+        timeframe="1m",
+        clock_ts_ns=t0,
+    )
+    bridge.on_start()
+
+    # Bar [t0, t0+1m]: BTC trades $10,000, ETH trades $8,000.
+    bridge.on_trade(
+        _trade_ev(_BTC_IID, "100.00", "100.0", AggressorSide.BUY, t0 + 20 * _NS_PER_SEC)
+    )
+    bridge.on_trade(
+        _trade_ev(_ETH_IID, "50.00", "160.0", AggressorSide.SELL, t0 + 25 * _NS_PER_SEC)
+    )
+
+    # BTC's closed bar arrives first (buffered in strategy barrier while waiting for ETH).
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=btc_bt,
+            ts_event=t0 + MIN_NS,
+            close=Price.from_str("100.00"),
+            volume=Quantity.from_str("100.0"),
+        )
+    )
+
+    # Next-bar BTC trade ($50) arrives BEFORE ETH's closed bar flushes the t0+1m barrier!
+    bridge.on_trade(
+        _trade_ev(_BTC_IID, "100.00", "0.5", AggressorSide.BUY, t0 + MIN_NS + 5 * _NS_PER_SEC)
+    )
+
+    # ETH's closed bar arrives and the barrier flushes t0+1m for both symbols.
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=eth_bt,
+            ts_event=t0 + MIN_NS,
+            close=Price.from_str("50.00"),
+            volume=Quantity.from_str("160.0"),
+        )
+    )
+
+    tape = compiled._tape
+    btc_i = tape.sym_to_idx["BTC"]
+    eth_i = tape.sym_to_idx["ETH"]
+    qv_col = tape.aux_name_to_col["quote_vol"]
+    compiled.naughty_step_timeframe(
+        tape.base_tf_idx,
+        FlushBatch(
+            ts_event=t0 + MIN_NS,
+            bars={
+                (tape.base_tf_idx, btc_i): (100.0, 100.0, 100.0, 100.0, 100.0),
+                (tape.base_tf_idx, eth_i): (50.0, 50.0, 50.0, 50.0, 160.0),
+            },
+        ),
+    )
+    assert tape.ohlcv[tape.base_tf_idx][btc_i, qv_col] == pytest.approx(10_000.0)
+    assert tape.ohlcv[tape.base_tf_idx][eth_i, qv_col] == pytest.approx(8_000.0)
+    bridge.on_stop()
 
 
 def test_bridge_bar_completion_and_mark_price_mtm_snapshots_and_risk(tmp_path: Path) -> None:
