@@ -1784,6 +1784,77 @@ def test_bridge_quote_vol_native_bar_timestamp_conventions() -> None:
     bridge.on_stop()
 
 
+def test_bridge_quote_vol_inverse_futures_uses_contract_multiplier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inverse futures (e.g. Binance COIN-M) compute USD quote_vol as contracts * multiplier."""
+    t0 = T0_NS
+    coinm_iid = InstrumentId.from_str("BTCUSD_PERP.BINANCE")
+    strat = nt.Strategy("qv_inv").long(enter=nt.stream("quote_vol") > 0.0).size(qty=1.0)
+    compiled = strat.compile(instruments={"BTCUSD_PERP": str(coinm_iid)}, timeframe="1m")
+    base_bt = BarType.from_str(f"{coinm_iid}-1-MINUTE-LAST-EXTERNAL")
+
+    bridge = _BridgeTestHarness().configure_for_test(
+        strategy_name="qv_inv",
+        compiled_strategy=compiled,
+        symbol_by_inst_id={coinm_iid: "BTCUSD_PERP"},
+        trader_id="NAUGHTY-QV-INV",
+        timeframe="1m",
+        clock_ts_ns=t0 + 30 * _NS_PER_SEC,
+    )
+    inv_inst = SimpleNamespace(is_inverse=True, multiplier=Quantity.from_str("100"))
+    monkeypatch.setattr(
+        type(bridge),
+        "cache",
+        property(lambda self: SimpleNamespace(instrument=lambda iid: inv_inst)),
+        raising=False,
+    )
+    bridge.on_start()
+
+    # Partial startup bar: 1 trade of 2 contracts @ $50,000 -> $200; bar has 10 contracts -> $1,000
+    bridge.on_trade(
+        SimpleNamespace(
+            instrument_id=coinm_iid,
+            price=Price.from_str("50000.00"),
+            size=Quantity.from_str("2"),
+            aggressor_side=AggressorSide.BUY,
+            ts_event=t0 + 40 * _NS_PER_SEC,
+        )
+    )
+    assert bridge.last_aux["BTCUSD_PERP"]["quote_vol"] == pytest.approx(200.0)
+
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=base_bt,
+            ts_event=t0 + MIN_NS,
+            close=Price.from_str("50000.00"),
+            volume=Quantity.from_str("10"),
+        )
+    )
+    assert bridge.last_aux["BTCUSD_PERP"]["quote_vol"] == pytest.approx(1_000.0)
+
+    # Full post-startup bar: 3 contracts @ $51,000 -> $300 (NOT 3 * 51,000)
+    bridge.on_trade(
+        SimpleNamespace(
+            instrument_id=coinm_iid,
+            price=Price.from_str("51000.00"),
+            size=Quantity.from_str("3"),
+            aggressor_side=AggressorSide.SELL,
+            ts_event=t0 + MIN_NS + 10 * _NS_PER_SEC,
+        )
+    )
+    bridge.on_bar(
+        SimpleNamespace(
+            bar_type=base_bt,
+            ts_event=t0 + 2 * MIN_NS,
+            close=Price.from_str("51000.00"),
+            volume=Quantity.from_str("3"),
+        )
+    )
+    assert bridge.last_aux["BTCUSD_PERP"]["quote_vol"] == pytest.approx(300.0)
+    bridge.on_stop()
+
+
 def test_bridge_bar_completion_and_mark_price_mtm_snapshots_and_risk(tmp_path: Path) -> None:
     """Bar completion flushes MTM immediately (no 1-bar lag) and mark ticks sync equity + risk."""
     t0 = T0_NS

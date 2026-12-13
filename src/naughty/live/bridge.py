@@ -1848,6 +1848,28 @@ class _LiveAuxBridgeActor(DataActor):
             return bar_ts + bar_tf_ns
         return bar_ts
 
+    def _usd_notional(self, iid: Any, *, price: float, size: float) -> float:
+        if not (math.isfinite(price) and math.isfinite(size) and price > 0.0 and size >= 0.0):
+            return 0.0
+        inst = None
+        if iid is not None:
+            with contextlib.suppress(RuntimeError, AttributeError):
+                inst = self.cache.instrument(iid)
+        mult = 1.0
+        if inst is not None:
+            raw_mult = getattr(inst, "multiplier", None)
+            if raw_mult is not None:
+                val = (
+                    float(raw_mult.as_double())
+                    if hasattr(raw_mult, "as_double")
+                    else float(raw_mult)
+                )
+                if math.isfinite(val) and val > 0.0:
+                    mult = val
+            if bool(getattr(inst, "is_inverse", False)):
+                return size * mult
+        return price * size * mult
+
     def _resolve_bar_quote_vol(
         self,
         bar: Any,
@@ -1868,8 +1890,11 @@ class _LiveAuxBridgeActor(DataActor):
                     if hasattr(raw_close, "as_double")
                     else float(raw_close)
                 )
-                if math.isfinite(vol) and math.isfinite(c_px) and vol >= 0.0 and c_px > 0.0:
-                    return max(bucket_qv, vol * c_px)
+                bar_type = getattr(bar, "bar_type", None)
+                iid = getattr(bar_type, "instrument_id", None)
+                fallback_qv = self._usd_notional(iid, price=c_px, size=vol)
+                if fallback_qv > 0.0 or (math.isfinite(vol) and vol == 0.0):
+                    return max(bucket_qv, fallback_qv)
         return bucket_qv
 
     def on_trade(self, trade: Any) -> None:
@@ -1890,9 +1915,7 @@ class _LiveAuxBridgeActor(DataActor):
             size=sz,
             is_buy=trade.aggressor_side == AggressorSide.BUY,
         )
-        notional = (
-            px * sz if (math.isfinite(px) and math.isfinite(sz) and px > 0.0 and sz >= 0.0) else 0.0
-        )
+        notional = self._usd_notional(getattr(trade, "instrument_id", None), price=px, size=sz)
         cur_qv = self._record_multi_tf_quote_vol(sym=sym, ts_ns=ts_ns, notional=notional)
         self._record_last_price(sym, px, ts_ns)
         if sym not in self._sub_minute_bar_types:
