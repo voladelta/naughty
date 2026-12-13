@@ -121,7 +121,7 @@ _LEGACY_DEFAULT_OMIT_FIELDS: dict[str, dict[str, Any]] = {
     "Strategy": {"runtime_cls": None},
     "WeightsSpec": {"order": OrderSpec(kind=OrderKind.MARKET), "on_timeout": "proceed"},
     "StopLossSpec": {"resting": False, "arm_on_close": False},
-    "UdfExpr": {"stateful": False, "position_aware": False},
+    "UdfExpr": {"stateful": False},
     "OrderSpec": {
         "offset_bps": 0.0,
         "chase_interval_secs": 2.0,

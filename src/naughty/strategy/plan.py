@@ -22,8 +22,6 @@ from naughty.expr import (
 from naughty.strategy.specs import EntryConflictPolicy, Universe
 lazy from naughty.strategy.specs import InstrumentsInput, PriceRule, StrategyMode
 lazy from naughty.streams import ResolutionLiteral
-lazy from naughty.ta import UdfExpr
-lazy from naughty.ta.nodes import _has_per_symbol_position_aware
 
 
 @lru_cache(maxsize=4096)
@@ -143,7 +141,7 @@ def _collect_by_timeframes(expr: Expr[Any] | None) -> tuple[str, ...]:
             continue
         seen.add(nid)
         if isinstance(node, TimeframeExpr):
-            if node.has_unbound_leaves() or _has_per_symbol_position_aware(node):
+            if node.has_unbound_leaves():
                 found.add(node.timeframe)
         elif node.has_tf_node():
             stack.extend(node.children())
@@ -372,7 +370,7 @@ class _SlotBuilder:
     def __init__(self, base_tf: str | None) -> None:
         self._base_tf = base_tf
         self._base_ns = parse_timeframe_ns(base_tf) if base_tf is not None else None
-        self._key_to_id: dict[tuple[ExprKey, str | None, int | None], int] = {}
+        self._key_to_id: dict[tuple[ExprKey, str | None, str | None, int | None], int] = {}
         self._slots: list[SlotSpec] = []
         self._tf_set: set[str] = {base_tf} if base_tf is not None else set()
         self.has_any_cs = False
@@ -426,9 +424,11 @@ class _SlotBuilder:
                 f"(expr.cs.<op>(...)).tf({tf_scope!r})."
             )
 
+        is_per_sym = expr.has_unbound_leaves() or expr.has_cs_node()
         ref_syms = expr.referenced_symbols()
+        sym_scope = next(iter(ref_syms)) if (not is_per_sym and len(ref_syms) == 1) else None
         effective_uni_mask = uni_mask_slot if expr.has_cs_node() else None
-        key = (ExprKey(expr), tf_scope, effective_uni_mask)
+        key = (ExprKey(expr), sym_scope, tf_scope, effective_uni_mask)
         existing = self._key_to_id.get(key)
         if existing is not None:
             return existing
@@ -465,14 +465,6 @@ class _SlotBuilder:
                 )
             child_max = max((self._slots[cid].warmup_bars for cid in child_slots), default=0)
             warmup_bars = child_max + expr.intrinsic_warmup()
-
-        is_per_sym = (
-            expr.has_unbound_leaves()
-            or expr.has_cs_node()
-            or (isinstance(expr, UdfExpr) and expr.position_aware and len(ref_syms) != 1)
-            or any(self._slots[cid].is_per_symbol for cid in child_slots)
-        )
-        sym_scope = next(iter(ref_syms)) if (not is_per_sym and len(ref_syms) == 1) else None
 
         is_cs = expr.is_cs_node()
         if is_cs:

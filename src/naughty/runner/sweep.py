@@ -18,6 +18,7 @@ lazy import numpy as np
 lazy import polars as pl
 lazy from nautilus_trader.execution import FeeModel
 
+lazy from naughty.compiler.strategy import StrategyLifecycleObserver
 lazy from naughty.expr import (
     FfillLimitInput,
     InvalidExprError,
@@ -593,9 +594,14 @@ def run(
     rebalance_timeout_ms: int = 5_000,
     bar_timestamps: BarTimestampAlignment = "close",
     fill_model: Any | None = None,
-    observer: Any | None = None,
+    observer: StrategyLifecycleObserver | None = None,
 ) -> BacktestResult:
     """Validate, compile, and backtest an immutable ``Strategy`` on ``BacktestEngine``."""
+    if observer is not None and not isinstance(observer, StrategyLifecycleObserver):
+        raise TypeError(
+            f"run() observer must implement StrategyLifecycleObserver, "
+            f"got {type(observer).__name__!r}."
+        )
     if not isinstance(strategy, Strategy):
         if isinstance(strategy, StrategyTemplate):
             raise InvalidExprError(

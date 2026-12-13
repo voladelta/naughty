@@ -1439,6 +1439,49 @@ class BarStateSnapshot:
     valid_bars_seen: np.ndarray
 
 
+_UDF_NAN_TAG = "__naughty_nan__"
+_UDF_INF_TAG = "__naughty_inf__"
+_UDF_NINF_TAG = "__naughty_ninf__"
+
+
+def _encode_udf_value(val: Any) -> Any:
+    if isinstance(val, float):
+        if _isnan(val):
+            return _UDF_NAN_TAG
+        if not _isfinite(val):
+            return _UDF_INF_TAG if val > 0.0 else _UDF_NINF_TAG
+        return val
+    if isinstance(val, Mapping):
+        return {str(k): _encode_udf_value(v) for k, v in val.items()}
+    if isinstance(val, list | tuple):
+        return [_encode_udf_value(v) for v in val]
+    return val
+
+
+def _decode_udf_value(val: Any) -> Any:
+    if isinstance(val, str):
+        if val == _UDF_NAN_TAG:
+            return _NAN
+        if val == _UDF_INF_TAG:
+            return float("inf")
+        if val == _UDF_NINF_TAG:
+            return float("-inf")
+        return val
+    if isinstance(val, Mapping):
+        return {str(k): _decode_udf_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_decode_udf_value(v) for v in val]
+    return val
+
+
+def _encode_udf_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    return {str(k): _encode_udf_value(v) for k, v in state.items()}
+
+
+def _decode_udf_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    return {str(k): _decode_udf_value(v) for k, v in state.items()}
+
+
 @dataclass(slots=True)
 class CompiledTape:
     """Flat array-indexed execution tape over contiguous float64/bool_ buffers."""
@@ -1741,7 +1784,7 @@ class CompiledTape:
 
     def dump_udf_state(self) -> dict[str, list[dict[str, Any]]]:
         return {
-            str(sid): [ev.save_state() for ev in ex.evaluators]
+            str(sid): [_encode_udf_state(ev.save_state()) for ev in ex.evaluators]
             for sid, ex in self.udf_execs.items()
         }
 
@@ -1769,7 +1812,7 @@ class CompiledTape:
                         st = lane_states[src_idx]
                         if isinstance(st, Mapping):
                             ev = ex.evaluators[dst_idx]
-                            ev.load_state(st)
+                            ev.load_state(_decode_udf_state(st))
                             _write_slot(self.fbuf, sid, dst_idx, ev.value, ex.is_vec)
                 continue
             if len(lane_states) != len(ex.evaluators):
@@ -1778,7 +1821,7 @@ class CompiledTape:
                 continue
             for idx, (ev, st) in enumerate(zip(ex.evaluators, lane_states, strict=True)):
                 if isinstance(st, Mapping):
-                    ev.load_state(st)
+                    ev.load_state(_decode_udf_state(st))
                     _write_slot(self.fbuf, sid, idx, ev.value, ex.is_vec)
 
     def dump_universe_select_state(self) -> dict[str, dict[str, Any]]:
@@ -2238,8 +2281,6 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
                 sym_sets_by_tf[tf_key].add(sym_to_idx[slot.expr.symbol])
             else:
                 sym_sets_by_tf[tf_key].update(range(num_tradable))
-        elif isinstance(slot.expr, UdfExpr) and slot.expr.position_aware and slot.is_per_symbol:
-            sym_sets_by_tf[tf_key].update(range(num_tradable))
         elif isinstance(slot.expr, UniverseSelectExpr):
             for htf in slot.expr.by_timeframes:
                 if htf in sym_sets_by_tf:

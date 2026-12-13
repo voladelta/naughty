@@ -209,6 +209,17 @@ def check_mode_a_lifecycle_invariant(ctx: LifecycleContext, *, symbol: str = "")
             f"got state={state.value}.",
             symbol,
         )
+    if ctx.sl_arm_deferred:
+        if state is not LifecycleState.OPEN_PROTECTED:
+            _fail(
+                f"sl_arm_deferred=True is only valid in OPEN_PROTECTED, got state={state.value}.",
+                symbol,
+            )
+        if ctx.sl_order_id is not None:
+            _fail(
+                f"sl_arm_deferred=True cannot coexist with sl_order_id={ctx.sl_order_id!r}.",
+                symbol,
+            )
 
     slots = (
         ctx.entry_order_id,

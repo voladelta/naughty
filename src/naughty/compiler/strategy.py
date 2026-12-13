@@ -106,18 +106,22 @@ lazy from naughty.strategy import (
     StrategyPlan,
 )
 lazy from naughty.streams import AuxStreamUpdate
-lazy from naughty.ta.nodes import UdfExpr
 
 
 @dataclass(frozen=True, slots=True)
 class PositionState:
-    """Read-only snapshot of a tradable instrument's Mode A lifecycle state."""
+    """Read-only snapshot of a tradable lane's open position and lifecycle state."""
 
+    state: LifecycleState = LifecycleState.FLAT_READY
     side: OrderSide | None = None
     filled_qty: float = 0.0
+    protected_qty: float = 0.0
     avg_entry_px: float = _NAN
+    has_pending_entry: bool = False
     has_pending_exit: bool = False
     has_pending_scale_out: bool = False
+    scale_out_done: bool = False
+    sl_arm_deferred: bool = False
 
 
 @runtime_checkable
@@ -459,21 +463,6 @@ class NaughtyStrategy(NautilusStrategy):
             stale_position=self._cfg.stale_position,
             max_stale_bars=resolve_ffill_limit(self._plan.universe_spec.max_stale, base_timeframe),
         )
-        self._has_position_aware_udf = False
-        for slot in self._plan.slots:
-            if isinstance(slot.expr, UdfExpr) and slot.expr.position_aware:
-                self._has_position_aware_udf = True
-                ex = self._tape.udf_execs.get(slot.slot_id)
-                if ex is not None:
-                    for lane_idx, ev in enumerate(ex.evaluators):
-                        bind_fn = getattr(ev, "bind_position", None)
-                        if callable(bind_fn):
-                            target_idx = lane_idx if ex.is_vec else ex.sym_idx
-                            bind_fn(
-                                (lambda i=target_idx: self.naughty_position_state(i))
-                                if target_idx is not None and target_idx < len(self._lifecycles)
-                                else PositionState
-                            )
 
     # --- Public Introspection, Risk & Emergency Flatten Hooks ---
 
@@ -939,9 +928,25 @@ class NaughtyStrategy(NautilusStrategy):
         """Return active ``RiskLimits`` configured on this strategy, if any."""
         return self._risk_guard.limits if self._risk_guard is not None else None
 
+    def _validate_tradable_idx(self, idx: int) -> None:
+        if not (0 <= idx < len(self._tradable_inst_ids)):
+            raise IndexError(
+                f"Tradable lane index {idx} out of range for "
+                f"{len(self._tradable_inst_ids)} tradable symbol(s)."
+            )
+
     def naughty_current_equity(self) -> float:
-        """Return the most recently recorded portfolio equity value."""
-        return self._equity_vals[-1] if self._equity_vals else 0.0
+        """Return live mark-to-market portfolio equity (or last recorded value before start)."""
+        try:
+            return self._valuation.compute_portfolio_equity(
+                portfolio=self.portfolio,
+                cache=self.cache,
+                is_live=self._barrier.is_live,
+                tape=self._tape,
+                precomp=self._precomp,
+            )
+        except RuntimeError:
+            return self._equity_vals[-1] if self._equity_vals else 0.0
 
     def naughty_current_gross_notional(self) -> float:
         """Return current gross notional exposure across all open tradable positions."""
@@ -953,63 +958,112 @@ class NaughtyStrategy(NautilusStrategy):
         )
 
     def naughty_last_watched(self, idx: int) -> dict[str, Any]:
-        """Return the latest bar's watched column values for tradable lane ``idx``."""
-        n = len(self._tradable_inst_ids)
-        lane = idx - n
-        return {k: v[lane] for k, v in self._watched_cols.items() if len(v) >= n}
+        """Return the current bar's watched expression values for tradable lane ``idx``."""
+        self._validate_tradable_idx(idx)
+        watch_items = self._watch_items
+        if not watch_items:
+            return {}
+        precomp = self._precomp
+        if precomp.active and precomp.row >= 0:
+            row = precomp.row
+            return {
+                name: src_cols[idx][row]
+                for (name, _, _), (_, src_cols) in zip(
+                    watch_items, precomp.watch_cols, strict=True
+                )
+            }
+        fbuf = self._tape.fbuf
+        bbuf = self._tape.bbuf
+        return {
+            name: (bool(bbuf[sid, idx]) if is_bool else float(fbuf[sid, idx]))
+            for name, sid, is_bool in watch_items
+        }
 
     def naughty_position_state(self, idx: int) -> PositionState:
-        """Return a read-only position snapshot for tradable lane ``idx``."""
+        """Return a read-only position and lifecycle snapshot for tradable lane ``idx``."""
+        self._validate_tradable_idx(idx)
         if self._plan.mode is StrategyMode.MODE_A:
             ctx = self._lifecycles[idx].ctx
             return PositionState(
+                state=ctx.state,
                 side=ctx.side,
                 filled_qty=ctx.filled_qty,
+                protected_qty=ctx.protected_qty,
                 avg_entry_px=ctx.avg_entry_px,
+                has_pending_entry=(
+                    ctx.entry_order_id is not None or ctx.oco_entry_order_id is not None
+                ),
                 has_pending_exit=ctx.exit_order_id is not None,
                 has_pending_scale_out=ctx.scale_out_order_id is not None,
+                scale_out_done=ctx.scale_out_done,
+                sl_arm_deferred=ctx.sl_arm_deferred,
             )
         iid = self._tradable_inst_ids[idx]
-        net = float(self.portfolio.net_position(iid))
-        if abs(net) <= 1e-12:
+        try:
+            portfolio = self.portfolio
+            cache = self.cache
+        except RuntimeError:
+            return PositionState()
+        if self._cfg.isolate_positions:
+            open_pos = cache.positions_open(instrument_id=iid, strategy_id=self.strategy_id)
+            net = sum(float(p.signed_qty) for p in open_pos)
+        else:
+            net = float(portfolio.net_position(iid))
+            open_pos = cache.positions_open(instrument_id=iid) if abs(net) > _QTY_EPS else []
+        if abs(net) <= _QTY_EPS:
             return PositionState()
         side = OrderSide.BUY if net > 0.0 else OrderSide.SELL
-        avg_px = _NAN
-        open_pos = self.cache.positions_open(instrument_id=iid)
-        if open_pos:
-            avg_px = float(open_pos[0].avg_px_open)
-        return PositionState(side=side, filled_qty=abs(net), avg_entry_px=avg_px)
+        avg_px = float(open_pos[0].avg_px_open) if open_pos else _NAN
+        qty = abs(net)
+        return PositionState(
+            state=LifecycleState.OPEN_PROTECTED,
+            side=side,
+            filled_qty=qty,
+            protected_qty=qty,
+            avg_entry_px=avg_px,
+        )
 
-    def naughty_close_position(self, idx: int, *, stop_hit: bool = False) -> None:
-        """Submit a Mode A reduce-only market close for tradable lane ``idx``."""
-        if stop_hit:
-            self._diagnostics["stop_hits"] += 1
+    def naughty_close_position(self, idx: int, *, stop_hit: bool = False) -> bool:
+        """Submit a Mode A reduce-only market close for tradable lane ``idx`` if open."""
+        if self._plan.mode is not StrategyMode.MODE_A:
+            raise ValueError("naughty_close_position() is only supported for Mode A strategies.")
+        self._validate_tradable_idx(idx)
+        ctx = self._lifecycles[idx].ctx
+        if (
+            ctx.state is not LifecycleState.OPEN_PROTECTED
+            or ctx.side is None
+            or ctx.exit_order_id is not None
+        ):
+            return False
         self._mode_a.close_position(
             idx, reverse_to=None, precomp=self._precomp, is_live=self._barrier.is_live
         )
+        if self._lifecycles[idx].ctx.exit_order_id is None:
+            return False
+        if stop_hit:
+            self._diagnostics["stop_hits"] += 1
+        return True
 
     def naughty_submit_scale_out(
         self, idx: int, *, side: OrderSide, quantity: Quantity
     ) -> ClientOrderId:
-        """Submit a Mode A reduce-only market scale-out order and track it on the lifecycle."""
-        iid = self._tradable_inst_ids[idx]
-        ctx = self._lifecycles[idx].ctx
-        order = self.order_factory.market(
-            instrument_id=iid,
-            order_side=side,
+        """Submit a guarded Mode A reduce-only market scale-out (or full close) order."""
+        if self._plan.mode is not StrategyMode.MODE_A:
+            raise ValueError(
+                "naughty_submit_scale_out() is only supported for Mode A strategies."
+            )
+        self._validate_tradable_idx(idx)
+        return self._mode_a.submit_scale_out(
+            idx,
+            side=side,
             quantity=quantity,
-            reduce_only=True,
+            precomp=self._precomp,
+            is_live=self._barrier.is_live,
         )
-        ctx.scale_out_order_id = order.client_order_id
-        ctx.scale_out_done = True
-        self._order_to_tradable_idx[order.client_order_id] = idx
-        self._diagnostics["scale_outs"] += 1
-        self.submit_order(order)
-        return order.client_order_id
 
     def naughty_cancel_order(self, client_order_id: ClientOrderId) -> None:
         """Safely cancel an open or pending order by ``client_order_id``."""
-        self._mode_a.safe_cancel_order(client_order_id)
+        self._mode_a.safe_cancel_tracked_order(client_order_id)
 
     def naughty_watched_records(self) -> list[dict[str, Any]]:
         """Return aligned ``.watch(...)`` records collected across base-timeframe flushes."""
@@ -1068,7 +1122,6 @@ class NaughtyStrategy(NautilusStrategy):
             self._loaded_from_state
             or self._pre_hydrated_bar_types
             or self._cfg.is_live is True
-            or self._has_position_aware_udf
             or not quantized_ohlcv_by_sym_tf
         ):
             return False

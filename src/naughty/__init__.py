@@ -103,12 +103,14 @@ lazy from naughty.streams import (
     spread,
 )
 lazy from naughty.ta import (
+    StatefulIndicator,
     indicator,
     masked_max,
     masked_mean,
     masked_min,
     masked_std,
     masked_sum,
+    stateful_indicator,
     weekday_mask,
 )
 lazy from naughty.validation import (
@@ -181,6 +183,7 @@ __all__ = [
     "RiskLimits",
     "SleeveSpec",
     "StaleFeedError",
+    "StatefulIndicator",
     "Strategy",
     "StrategyPlan",
     "StrategyTemplate",
@@ -241,6 +244,7 @@ __all__ = [
     "signal_feed",
     "spread",
     "stale_bars",
+    "stateful_indicator",
     "strategy",
     "stream",
     "streams",

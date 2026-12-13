@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, ClassVar, Literal, NamedTuple, cast
+from typing import Any, ClassVar, Literal, NamedTuple, Protocol, cast, overload, runtime_checkable
 lazy import importlib
 lazy import inspect
 lazy import sys
@@ -51,28 +51,8 @@ def _validate_ohlc(h: Expr[float], l_: Expr[float], c: Expr[float], name: str) -
     require_float_expr(c, f"{name}.close")
 
 
-def _has_per_symbol_position_aware(expr: Expr[Any]) -> bool:
-    """Return ``True`` if ``expr`` contains a ``position_aware`` UDF not bound to one symbol."""
-    seen: set[int] = set()
-    stack: list[Expr[Any]] = [expr]
-    while stack:
-        node = stack.pop()
-        nid = id(node)
-        if nid in seen:
-            continue
-        seen.add(nid)
-        if (
-            isinstance(node, UdfExpr)
-            and node.position_aware
-            and len(node.referenced_symbols()) != 1
-        ):
-            return True
-        stack.extend(node.children())
-    return False
-
-
 def _bind_if_single_symbol(leaf: BarField, ref_expr: Expr[Any]) -> Expr[float]:
-    if not ref_expr.has_unbound_leaves() and not _has_per_symbol_position_aware(ref_expr):
+    if not ref_expr.has_unbound_leaves():
         syms = ref_expr.referenced_symbols()
         if len(syms) == 1:
             return leaf.on(next(iter(syms)))
@@ -760,6 +740,41 @@ def _unpickle_udf_fn(module_name: str, qualname: str) -> Callable[..., float]:
     raise TypeError(f"Resolved UDF target {module_name}.{qualname} is not callable: {obj!r}")
 
 
+@runtime_checkable
+class StatefulIndicator(Protocol):
+    """Protocol for O(N) causal streaming indicators decorated with ``@stateful_indicator``."""
+
+    value: float
+
+    def update(self, *args: float) -> float: ...
+    def reset(self) -> None: ...
+    def save_state(self) -> dict[str, Any]: ...
+    def load_state(self, state: Mapping[str, Any]) -> None: ...
+
+
+def _validate_stateful_indicator_class(cls: object) -> None:
+    if not inspect.isclass(cls):
+        raise InvalidExprError(
+            f"@stateful_indicator target must be a class implementing StatefulIndicator, "
+            f"got {cls!r}."
+        )
+    name = cls.__name__
+    for method in ("update", "reset", "save_state", "load_state"):
+        if not callable(getattr(cls, method, None)):
+            raise InvalidExprError(
+                f"@stateful_indicator class {name!r} must define callable method {method}()."
+            )
+    has_value = hasattr(cls, "value") or any(
+        "value" in getattr(base, "__annotations__", {})
+        or "value" in getattr(base, "__dataclass_fields__", {})
+        for base in cls.__mro__
+    )
+    if not has_value:
+        raise InvalidExprError(
+            f"@stateful_indicator class {name!r} must declare a 'value' float attribute/field."
+        )
+
+
 def _unpickle_udf_expr(
     fn_or_ref: Callable[..., Any] | tuple[str, str],
     fn_is_ref: bool,
@@ -769,7 +784,6 @@ def _unpickle_udf_expr(
     warmup: int,
     min_periods: int | None,
     stateful: bool = False,
-    position_aware: bool = False,
 ) -> UdfExpr:
     fn = (
         _unpickle_udf_fn(*cast("tuple[str, str]", fn_or_ref))
@@ -784,7 +798,6 @@ def _unpickle_udf_expr(
         warmup=warmup,
         min_periods=min_periods,
         stateful=stateful,
-        position_aware=position_aware,
     )
 
 
@@ -799,7 +812,6 @@ class UdfExpr(_FloatTaExpr):
     warmup: int
     min_periods: int | None = None
     stateful: bool = False
-    position_aware: bool = False
 
     def __post_init__(self) -> None:
         if not callable(self.fn):
@@ -818,12 +830,8 @@ class UdfExpr(_FloatTaExpr):
             _ensure_hashable_scalar(item[1], item[0])
         if not isinstance(self.stateful, bool):
             raise InvalidExprError(f"UdfExpr.stateful must be bool, got {self.stateful!r}.")
-        if not isinstance(self.position_aware, bool):
-            raise InvalidExprError(
-                f"UdfExpr.position_aware must be bool, got {self.position_aware!r}."
-            )
-        if self.position_aware and not self.stateful:
-            raise InvalidExprError("UdfExpr(position_aware=True) requires stateful=True.")
+        if self.stateful:
+            _validate_stateful_indicator_class(self.fn)
         _require_param_int_ge(self.window, 1, "window", "UdfExpr")
         _resolve_udf_warmup(
             self.window, self.warmup, self.min_periods, "UdfExpr", clamp_warmup=False
@@ -849,7 +857,6 @@ class UdfExpr(_FloatTaExpr):
                 self.warmup,
                 self.min_periods,
                 self.stateful,
-                self.position_aware,
             ),
         )
 
@@ -911,39 +918,51 @@ def _resolve_window_spec(
 
 @dataclass(frozen=True, slots=True)
 class UdfIndicator:
-    """Immutable callable wrapper produced by ``@indicator(window=..., min_periods=...)``."""
+    """Immutable callable wrapper produced by ``@indicator`` or ``@stateful_indicator``."""
 
     fn: Callable[..., Any]
     window: WindowSpec
     warmup: WindowSpec | None = None
     min_periods: WindowSpec | None = None
     stateful: bool = False
-    position_aware: bool = False
     _signature: inspect.Signature = field(init=False, repr=False, compare=False)
+    _init_signature: inspect.Signature | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not callable(self.fn):
             raise InvalidExprError(f"@indicator target must be callable, got {self.fn!r}.")
         if not isinstance(self.stateful, bool):
             raise InvalidExprError(f"@indicator stateful must be bool, got {self.stateful!r}.")
-        if not isinstance(self.position_aware, bool):
-            raise InvalidExprError(
-                f"@indicator position_aware must be bool, got {self.position_aware!r}."
-            )
-        if self.position_aware and not self.stateful:
-            raise InvalidExprError("@indicator(position_aware=True) requires stateful=True.")
         _validate_udf_specs(self.window, self.warmup, self.min_periods)
-        if self.stateful and inspect.isclass(self.fn):
-            upd = getattr(self.fn, "update", None)
-            if not callable(upd):
+        if self.stateful:
+            _validate_stateful_indicator_class(self.fn)
+            upd: Any = cast("Any", self.fn).update
+            raw_upd_params = list(inspect.signature(upd).parameters.values())
+            if not raw_upd_params:
                 raise InvalidExprError(
-                    f"Stateful @indicator class {self.fn.__name__!r} must define update()."
+                    f"@stateful_indicator class {self.__name__!r}.update() must accept self."
                 )
-            upd_params = list(inspect.signature(upd).parameters.values())[1:]
-            init_params = list(inspect.signature(self.fn).parameters.values())
-            object.__setattr__(self, "_signature", inspect.Signature(upd_params + init_params))
+            upd_params = raw_upd_params[1:]
+            init_sig = inspect.signature(self.fn)
+            overlap = {
+                p.name
+                for p in upd_params
+                if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            } & {
+                p.name
+                for p in init_sig.parameters.values()
+                if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            }
+            if overlap:
+                raise InvalidExprError(
+                    f"@stateful_indicator class {self.__name__!r} has overlapping parameter "
+                    f"names between update() and __init__(): {sorted(overlap)}."
+                )
+            object.__setattr__(self, "_signature", inspect.Signature(upd_params))
+            object.__setattr__(self, "_init_signature", init_sig)
         else:
             object.__setattr__(self, "_signature", inspect.signature(self.fn))
+            object.__setattr__(self, "_init_signature", None)
 
     @property
     def __name__(self) -> str:
@@ -965,11 +984,102 @@ class UdfIndicator:
                 self.warmup,
                 self.min_periods,
                 self.stateful,
-                self.position_aware,
             ),
         )
 
+    def _call_stateful(self, *args: Any, **kwargs: Any) -> UdfExpr:
+        fn_name = self.__name__
+        upd_sig = self._signature
+        init_sig = self._init_signature
+        assert init_sig is not None
+
+        upd_param_names = {
+            p.name
+            for p in upd_sig.parameters.values()
+            if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        }
+        upd_kwargs: dict[str, Any] = {}
+        init_kwargs: dict[str, Any] = {}
+        for k, v in kwargs.items():
+            if k in upd_param_names:
+                upd_kwargs[k] = v
+            else:
+                init_kwargs[k] = v
+
+        try:
+            bound_upd = upd_sig.bind(*args, **upd_kwargs)
+        except TypeError as exc:
+            raise InvalidExprError(
+                f"Invalid series inputs to stateful indicator {fn_name!r}: {exc}"
+            ) from exc
+        bound_upd.apply_defaults()
+
+        inputs: list[Expr[float]] = []
+        for param_name, param_meta in upd_sig.parameters.items():
+            val = bound_upd.arguments[param_name]
+            if param_meta.kind is inspect.Parameter.VAR_POSITIONAL:
+                for idx, item in enumerate(val):
+                    inputs.append(require_float_expr(item, f"{fn_name}[{idx}]"))
+            elif param_meta.kind is inspect.Parameter.VAR_KEYWORD:
+                for kw_name, kw_val in val.items():
+                    inputs.append(require_float_expr(kw_val, f"{fn_name}.{kw_name}"))
+            else:
+                inputs.append(require_float_expr(val, f"{fn_name}.{param_name}"))
+
+        if not inputs:
+            raise InvalidExprError(
+                f"Stateful indicator {fn_name!r} requires at least one Expr[float] input series."
+            )
+
+        try:
+            bound_init = init_sig.bind(**init_kwargs)
+        except TypeError as exc:
+            raise InvalidExprError(
+                f"Invalid configuration parameters to stateful indicator {fn_name!r}: {exc}"
+            ) from exc
+        bound_init.apply_defaults()
+
+        params_list: list[tuple[str, Any]] = []
+        for param_name, param_meta in init_sig.parameters.items():
+            val = bound_init.arguments[param_name]
+            if param_meta.kind is inspect.Parameter.VAR_KEYWORD:
+                for kw_name, kw_val in val.items():
+                    if isinstance(kw_val, Expr):
+                        raise InvalidExprError(
+                            f"Stateful indicator {fn_name!r} param {kw_name!r} cannot be an Expr."
+                        )
+                    params_list.append((kw_name, kw_val))
+            elif param_meta.kind is inspect.Parameter.VAR_POSITIONAL:
+                if val:
+                    raise InvalidExprError(
+                        f"Stateful indicator {fn_name!r} __init__ does not support *args."
+                    )
+            else:
+                if isinstance(val, Expr):
+                    raise InvalidExprError(
+                        f"Stateful indicator {fn_name!r} param {param_name!r} cannot be an Expr."
+                    )
+                params_list.append((param_name, val))
+
+        params_dict = dict(params_list)
+        warm_val = (
+            1
+            if self.warmup is None
+            else _resolve_window_spec(self.warmup, params_dict, label="warmup", fn_name=fn_name)
+        )
+        return UdfExpr(
+            fn=self.fn,
+            inputs=tuple(inputs),
+            params=tuple(params_list),
+            window=1,
+            warmup=warm_val,
+            min_periods=None,
+            stateful=True,
+        )
+
     def __call__(self, *args: Any, **kwargs: Any) -> UdfExpr:
+        if self.stateful:
+            return self._call_stateful(*args, **kwargs)
         fn_name = self.__name__
         sig = self._signature
         try:
@@ -1048,29 +1158,18 @@ class UdfIndicator:
             window=win_val,
             warmup=warm_val,
             min_periods=resolved_mp,
-            stateful=self.stateful,
-            position_aware=self.position_aware,
+            stateful=False,
         )
 
 
 def indicator(
-    window: WindowSpec = 1,
+    window: WindowSpec,
     warmup: WindowSpec | None = None,
     *,
     min_periods: WindowSpec | None = None,
-    stateful: bool = False,
-    position_aware: bool = False,
 ) -> Callable[[Callable[..., Any]], UdfIndicator]:
-    """Decorate a rolling NumPy function or stateful streaming class into a ``UdfIndicator``."""
+    """Decorate a rolling NumPy function into a strictly causal ``UdfIndicator``."""
     _validate_udf_specs(window, warmup, min_periods)
-    if not isinstance(stateful, bool):
-        raise InvalidExprError(f"@indicator stateful must be bool, got {stateful!r}.")
-    if not isinstance(position_aware, bool):
-        raise InvalidExprError(
-            f"@indicator position_aware must be bool, got {position_aware!r}."
-        )
-    if position_aware and not stateful:
-        raise InvalidExprError("@indicator(position_aware=True) requires stateful=True.")
 
     def _decorator(fn: Callable[..., Any]) -> UdfIndicator:
         return UdfIndicator(
@@ -1078,10 +1177,38 @@ def indicator(
             window=window,
             warmup=warmup,
             min_periods=min_periods,
-            stateful=stateful,
-            position_aware=position_aware,
+            stateful=False,
         )
 
+    return _decorator
+
+
+@overload
+def stateful_indicator(cls: type[Any], /) -> UdfIndicator: ...
+@overload
+def stateful_indicator(
+    *, warmup: WindowSpec | None = None
+) -> Callable[[type[Any]], UdfIndicator]: ...
+def stateful_indicator(
+    cls: type[Any] | None = None,
+    *,
+    warmup: WindowSpec | None = None,
+) -> UdfIndicator | Callable[[type[Any]], UdfIndicator]:
+    """Decorate a ``StatefulIndicator`` class into an O(N) causal streaming ``UdfIndicator``."""
+    if warmup is not None:
+        _validate_window_spec(warmup, "warmup")
+
+    def _decorator(target: type[Any]) -> UdfIndicator:
+        return UdfIndicator(
+            fn=target,
+            window=1,
+            warmup=warmup,
+            min_periods=None,
+            stateful=True,
+        )
+
+    if cls is not None:
+        return _decorator(cls)
     return _decorator
 
 
@@ -1113,6 +1240,7 @@ __all__ = [
     "RollingStatExpr",
     "RsiExpr",
     "SmaExpr",
+    "StatefulIndicator",
     "StochNode",
     "StochOutput",
     "StreamingOpLiteral",
@@ -1121,4 +1249,5 @@ __all__ = [
     "WindowSpec",
     "WmaExpr",
     "indicator",
+    "stateful_indicator",
 ]

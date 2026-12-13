@@ -50,6 +50,7 @@ lazy from naughty.ta import (
     MacdNode,
     RmaExpr,
     RsiExpr,
+    UdfExpr,
 )
 
 logger = logging.getLogger(__name__)
@@ -484,6 +485,7 @@ def _plan_has_iir_indicator(plan: StrategyPlan) -> bool:
         isinstance(slot.expr, iir_types)
         or (isinstance(slot.expr, BBandsNode) and slot.expr.ma == "ema")
         or (isinstance(slot.expr, BarStateExpr) and slot.expr.kind is BarStateKind.LISTING_AGE)
+        or (isinstance(slot.expr, UdfExpr) and slot.expr.stateful)
         for slot in plan.slots
     )
 

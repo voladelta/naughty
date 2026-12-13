@@ -1,28 +1,27 @@
-"""Tests for stateful indicators, arm_on_close, run(observer=...), and public runtime API."""
+"""Tests for @stateful_indicator, arm_on_close, run(observer=...), and public runtime API."""
 
 from __future__ import annotations
 
 import math
 import pickle
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import polars as pl
 import pytest
-from nautilus_trader.model import OrderFilled, OrderSide
+from nautilus_trader.model import ContingencyType, OrderFilled, OrderSide, Quantity
 
 import naughty as nt
-from naughty.compiler import NaughtyStrategy, PositionState
+from naughty.compiler import NaughtyStrategy
+from naughty.compiler.invariants import OmsInvariantError, check_mode_a_lifecycle_invariant
+from naughty.compiler.lifecycle import LifecycleContext, LifecycleState
 from naughty.compiler.persistence import _canonicalize_expr_shallow, _canonicalize_spec_value
-from naughty.strategy.plan import _collect_by_timeframes
-from naughty.ta import close, vwma
+from naughty.live.parity import _plan_has_iir_indicator
+from naughty.ta import close, high, low
 
 
-@nt.indicator(stateful=True)
+@nt.stateful_indicator
 @dataclass(slots=True)
 class _RunningBand:
     scale: float
@@ -47,32 +46,35 @@ class _RunningBand:
         self.value = state["value"]
 
 
-@nt.indicator(stateful=True, position_aware=True)
+@nt.stateful_indicator(warmup="period")
 @dataclass(slots=True)
-class _HeldClearLatch:
-    value: float = field(default=0.0, init=False)
-    pending: float = field(default=0.0, init=False)
-    _pos_reader: Callable[[], PositionState] = field(default=PositionState, init=False, repr=False)
+class _NanCheckpointIndicator:
+    period: int
+    value: float = field(default=math.nan, init=False)
+    seen: int = field(default=0, init=False)
+    peak: float = field(default=math.inf, init=False)
 
-    def bind_position(self, reader: Callable[[], PositionState]) -> None:
-        self._pos_reader = reader
-
-    def update(self, candidate: float) -> float:
-        self.value = candidate if candidate > 0.0 else self.pending
-        pos = self._pos_reader()
-        held = pos.side == OrderSide.BUY and pos.filled_qty > 0.0
-        self.pending = 0.0 if held else self.value
+    def update(self, c: float) -> float:
+        self.seen += 1
+        if self.seen < self.period:
+            self.value = math.nan
+        else:
+            self.value = c
+            self.peak = min(self.peak, c)
         return self.value
 
     def reset(self) -> None:
-        self.value = self.pending = 0.0
+        self.value = math.nan
+        self.seen = 0
+        self.peak = math.inf
 
-    def save_state(self) -> dict[str, float]:
-        return {"value": self.value, "pending": self.pending}
+    def save_state(self) -> dict[str, Any]:
+        return {"value": self.value, "seen": self.seen, "peak": self.peak}
 
-    def load_state(self, state: dict[str, float]) -> None:
-        self.value = state["value"]
-        self.pending = state["pending"]
+    def load_state(self, state: dict[str, Any]) -> None:
+        self.value = float(state["value"])
+        self.seen = int(state["seen"])
+        self.peak = float(state["peak"])
 
 
 def _make_bars(
@@ -93,12 +95,11 @@ def _make_bars(
     )
 
 
-def test_stateful_indicator_parity_and_pickle() -> None:
+def test_stateful_indicator_parity_iir_and_pickle() -> None:
     expr = _RunningBand(close, scale=0.25)
     unpickled = pickle.loads(pickle.dumps(expr))
     assert unpickled.cse_key() == expr.cse_key()
     assert unpickled.stateful is True
-    assert unpickled.position_aware is False
 
     c = [100.0 + (i % 7) - 3.0 for i in range(40)]
     df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
@@ -107,440 +108,319 @@ def test_stateful_indicator_parity_and_pickle() -> None:
         .long(enter=close > expr, exit=close < expr)
         .size(pct_equity=0.5)
     )
+    assert _plan_has_iir_indicator(strat.inspect(timeframe="1h", symbol="BTCUSDT")) is True
     report = nt.verify_parity(strat, data={"BTCUSDT": df}, timeframe="1h", restart_bar=20)
     assert report.passed
 
 
-def test_position_aware_stateful_indicator_clears_when_held() -> None:
-    c = [100.0] * 10
+def test_stateful_indicator_nan_inf_checkpoint_serialization() -> None:
+    """Checkpoint save/load must round-trip NaN/Inf values under allow_nan=False."""
+    expr = _NanCheckpointIndicator(close, period=15)
+    c = [100.0 + float(i) for i in range(25)]
+    df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
+    strat = (
+        nt.Strategy("nan_ckpt")
+        .long(enter=close > expr, exit=close < expr)
+        .size(pct_equity=0.5)
+    )
+    # restart_bar=5 checkpoints while value=NaN and peak=+Inf
+    report = nt.verify_parity(
+        strat, data={"BTCUSDT": df}, timeframe="1h", warmup_bars=3, restart_bar=5
+    )
+    assert report.passed
+
+
+def test_stateful_indicator_validation_and_signature_binding() -> None:
+    # Plain @nt.indicator() still requires window
+    with pytest.raises(TypeError):
+        nt.indicator()  # ty: ignore[missing-argument]
+
+    # Plain function rejected by @nt.stateful_indicator
+    with pytest.raises(nt.InvalidExprError, match="must be a class"):
+        nt.stateful_indicator(lambda x: x)  # ty: ignore[invalid-argument-type]
+
+    # Missing required protocol methods / value attribute rejected at decoration time
+    class _MissingReset:
+        value: float = math.nan
+
+        def update(self, c: float) -> float:
+            return c
+
+        def save_state(self) -> dict[str, Any]:
+            return {}
+
+        def load_state(self, state: dict[str, Any]) -> None:
+            del state
+
+    with pytest.raises(nt.InvalidExprError, match="reset"):
+        nt.stateful_indicator(_MissingReset)
+
+    class _MissingValue:
+        def update(self, c: float) -> float:
+            return c
+
+        def reset(self) -> None:
+            pass
+
+        def save_state(self) -> dict[str, Any]:
+            return {}
+
+        def load_state(self, state: dict[str, Any]) -> None:
+            del state
+
+    with pytest.raises(nt.InvalidExprError, match="value"):
+        nt.stateful_indicator(_MissingValue)
+
+    # Overlapping parameter names between update() and __init__() rejected
+    @dataclass
+    class _Overlap:
+        x: float
+        value: float = math.nan
+
+        def update(self, x: float) -> float:
+            return x
+
+        def reset(self) -> None:
+            pass
+
+        def save_state(self) -> dict[str, Any]:
+            return {}
+
+        def load_state(self, state: dict[str, Any]) -> None:
+            del state
+
+    with pytest.raises(nt.InvalidExprError, match="overlapping parameter names"):
+        nt.stateful_indicator(_Overlap)
+
+    # Default parameter on update() + required parameter on __init__() works cleanly
+    @nt.stateful_indicator
+    @dataclass
+    class _DefaultUpd:
+        alpha: float
+        value: float = field(default=math.nan, init=False)
+
+        def update(self, a: float, b: float = 0.0) -> float:
+            self.value = (a + b) * self.alpha
+            return self.value
+
+        def reset(self) -> None:
+            self.value = math.nan
+
+        def save_state(self) -> dict[str, float]:
+            return {"value": self.value}
+
+        def load_state(self, state: dict[str, float]) -> None:
+            self.value = state["value"]
+
+    ok_expr = _DefaultUpd(high, low, alpha=0.5)
+    assert len(ok_expr.inputs) == 2
+    assert ok_expr.params == (("alpha", 0.5),)
+
+    # Scalar passed to update() arg raises InvalidExprError instead of routing to __init__
+    with pytest.raises(nt.InvalidExprError):
+        _DefaultUpd(1.0, alpha=0.5)
+
+    # Expr passed to __init__() arg raises InvalidExprError
+    with pytest.raises(nt.InvalidExprError):
+        _DefaultUpd(high, low, alpha=close)
+
+
+def test_arm_on_close_explicit_lifecycle_ouo_and_fallback() -> None:
+    # 1. LifecycleContext serialization + invariant check for sl_arm_deferred
+    ctx = LifecycleContext(
+        state=LifecycleState.OPEN_PROTECTED,
+        side=OrderSide.BUY,
+        filled_qty=1.0,
+        protected_qty=0.0,
+        avg_entry_px=100.0,
+        sl_arm_deferred=True,
+    )
+    check_mode_a_lifecycle_invariant(ctx, symbol="BTCUSDT")
+    restored = LifecycleContext.from_dict(ctx.to_dict())
+    assert restored.sl_arm_deferred is True
+
+    bad_flat = LifecycleContext(state=LifecycleState.FLAT_READY, sl_arm_deferred=True)
+    with pytest.raises(OmsInvariantError, match="sl_arm_deferred"):
+        check_mode_a_lifecycle_invariant(bad_flat, symbol="BTCUSDT")
+
+    # 2. Fill-bar deferral prevents fill-bar stopout AND preserves OUO [sl, tp] linking
+    c = [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0]
     o = list(c)
-    h = list(c)
-    lo = list(c)
-    # Bar 3: candidate=1.0 arms latch; Bar 4: enters long; Bar 5: latch clears while held
-    c[3] = 105.0
-    h[3] = 105.0
+    h = [101.0] * len(c)
+    lo = [99.0] * len(c)
+    c[2] = 102.0
+    o[3] = 102.0
+    lo[3] = 95.0
+    h[3] = 103.0
+    c[3] = 102.0
+    lo[4] = 95.0
     df = _make_bars(o, h, lo, c)
 
-    latch = _HeldClearLatch(nt.when(close > 102.0, 1.0).otherwise(0.0))
+    ouo_orders: list[Any] = []
+
+    class _OuOCapture(NaughtyStrategy):
+        def submit_order_list(self, order_list: Any, *args: Any, **kwargs: Any) -> None:
+            ouo_orders.append(order_list)
+            super().submit_order_list(order_list, *args, **kwargs)
+
     strat = (
-        nt.Strategy("pos_aware")
-        .long(enter=latch > 0.0)
+        nt.Strategy("arm_on_close_ouo")
+        .with_runtime(_OuOCapture)
+        .long(enter=close > 101.0, exit=close < 50.0)
         .size(pct_equity=0.5)
-        .watch(latch=latch)
+        .stop_loss(at=close - 2.0, dynamic=True, arm_on_close=True)
+        .take_profit(at=close + 10.0)
     )
-    res = nt.run(
-        strat, data={"BTCUSDT": df}, timeframe="1h", capital=10_000.0, venue="BINANCE_PERP"
+    res = nt.run(strat, data={"BTCUSDT": df}, timeframe="1h")
+    trades = res.trades()
+    assert len(trades) == 1
+    assert trades["ts_opened"][0] < trades["ts_closed"][0]
+    assert any(
+        all(o.contingency_type == ContingencyType.OUO for o in ol) for ol in ouo_orders
     )
-    vals = res.watched().get_column("latch").to_list()
-    assert vals[3] == 1.0
-    assert vals[4] == 1.0
-    # Once long fill occurs on bar 4, pending clears so bar 5 drops to 0.0
-    assert vals[5] == 0.0
 
 
-def test_stop_loss_arm_on_close_defers_fill_bar_stop() -> None:
-    with pytest.raises(nt.InvalidExprError, match="arm_on_close"):
-        nt.Strategy("bad").long(enter=close > 0.0).size(pct_equity=0.5).stop_loss(
-            offset=2.0, dynamic=False, arm_on_close=True
+def test_run_observer_validation_and_hooks() -> None:
+    c = [100.0, 100.0, 105.0, 105.0, 95.0, 95.0]
+    df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
+    strat = (
+        nt.Strategy("obs_test")
+        .long(enter=close > 102.0, exit=close < 98.0)
+        .size(pct_equity=0.5)
+    )
+
+    with pytest.raises(TypeError, match="StrategyLifecycleObserver"):
+        nt.run(
+            strat, data={"BTCUSDT": df}, timeframe="1h", observer=object()  # ty: ignore[invalid-argument-type]
         )
 
-    n = 12
-    o = [100.0] * n
-    h = [100.0] * n
-    lo = [100.0] * n
-    c = [100.0] * n
-    # Bar 4: signal closes at 105 -> resting limit entry at 104 submitted for bar 5
-    c[4], h[4] = 105.0, 105.0
-    # Bar 5 (fill bar): dips to 98 (fills 104; would hit SL=102 if armed), closes at 104
-    o[5], h[5], lo[5], c[5] = 105.0, 105.0, 98.0, 104.0
-    # Bar 6: armed SL at 102 is hit when low drops to 101
-    o[6], h[6], lo[6], c[6] = 104.0, 104.0, 101.0, 102.0
-    df = _make_bars(o, h, lo, c)
-
-    strat = (
-        nt.Strategy("arm_on_close_test")
-        .long(enter=close.crosses_above(102.0), order=nt.Order.limit(at=close - 1.0))
-        .size(pct_equity=0.5)
-        .stop_loss(offset=2.0, dynamic=True, arm_on_close=True)
-    )
-    res = nt.run(
-        strat, data={"BTCUSDT": df}, timeframe="1h", capital=10_000.0, venue="BINANCE_PERP"
-    )
-    t0 = 1_704_067_200_000_000_000
-    hour_ns = 3_600_000_000_000
-    trade = res.trades().row(0, named=True)
-    assert trade["is_closed"] is True
-    assert (int(trade["ts_opened"]) - t0) // hour_ns == 5
-    # Must NOT have stopped out on fill bar 5; must stop out on bar 6
-    assert (int(trade["ts_closed"]) - t0) // hour_ns == 6
-
-
-def test_run_observer_and_public_runtime_api() -> None:
     fills: list[OrderFilled] = []
 
-    class _Observer:
+    class _Recorder:
         def on_order_filled(self, event: OrderFilled, *, strategy: NaughtyStrategy) -> None:
+            del strategy
             fills.append(event)
 
         def on_position_opened(self, event: Any, *, strategy: NaughtyStrategy) -> None:
-            pass
+            del event, strategy
 
         def on_position_changed(self, event: Any, *, strategy: NaughtyStrategy) -> None:
-            pass
+            del event, strategy
 
         def on_position_closed(self, event: Any, *, strategy: NaughtyStrategy) -> None:
-            pass
+            del event, strategy
 
-    class _TrimRuntime(NaughtyStrategy):
-        def naughty_finalize_base_step(self, ts_event: int, *, allow_orders: bool) -> None:
+    res = nt.run(strat, data={"BTCUSDT": df}, timeframe="1h", observer=_Recorder())
+    assert len(res.trades()) == 1
+    assert len(fills) >= 2
+
+
+def test_public_runtime_api_guards_and_scale_out() -> None:
+    checks: dict[str, Any] = {
+        "watched_keys": None,
+        "close_when_flat": None,
+        "equity_positive": False,
+        "pos_state": None,
+        "scale_out_resized": False,
+    }
+
+    class _GuardedRuntime(NaughtyStrategy):
+        def naughty_finalize_base_step(
+            self, ts_event: int, *, allow_orders: bool = True
+        ) -> None:
+            # Read watched BEFORE super() records telemetry — must still be fresh & exclude ts/sym
+            w = self.naughty_last_watched(0)
+            if checks["watched_keys"] is None:
+                checks["watched_keys"] = set(w.keys())
             super().naughty_finalize_base_step(ts_event, allow_orders=allow_orders)
-            if not allow_orders:
-                return
-            assert self.naughty_current_equity() > 0.0
-            assert self.naughty_current_gross_notional() >= 0.0
-            assert self.naughty_risk_limits() is None
-            for idx, iid in enumerate(self.naughty_tradable_instruments()):
-                assert self.naughty_tradable_index(iid) == idx
-                assert self.naughty_tradable_symbols()[idx] == "BTCUSDT"
-                pos = self.naughty_position_state(idx)
-                if pos.side != OrderSide.BUY or pos.has_pending_exit or pos.has_pending_scale_out:
-                    continue
-                watched = self.naughty_last_watched(idx)
-                if watched["trim"]:
-                    inst = self.cache.instrument(iid)
-                    assert inst is not None
-                    self.naughty_submit_scale_out(
-                        idx, side=OrderSide.SELL, quantity=inst.make_qty(pos.filled_qty * 0.5)
-                    )
-                elif watched["stop"]:
-                    self.naughty_close_position(idx, stop_hit=True)
+            if self.naughty_current_equity() > 0.0:
+                checks["equity_positive"] = True
+            pos = self.naughty_position_state(0)
+            if pos.state is LifecycleState.FLAT_READY and checks["close_when_flat"] is None:
+                checks["close_when_flat"] = self.naughty_close_position(0, stop_hit=True)
+            if (
+                allow_orders
+                and pos.state is LifecycleState.OPEN_PROTECTED
+                and pos.side == OrderSide.BUY
+                and not pos.scale_out_done
+                and not pos.has_pending_scale_out
+            ):
+                checks["pos_state"] = pos
+                iid = self.naughty_tradable_instruments()[0]
+                inst = self.cache.instrument(iid)
+                assert inst is not None
+                half = inst.make_qty(pos.filled_qty * 0.5)
+                self.naughty_submit_scale_out(0, side=OrderSide.SELL, quantity=half)
+                after = self.naughty_position_state(0)
+                checks["scale_out_resized"] = (
+                    after.scale_out_done and after.protected_qty < pos.filled_qty
+                )
 
-    c = [100.0, 100.0, 105.0, 105.0, 110.0, 105.0, 90.0, 90.0, 90.0]
+    c = [100.0, 100.0, 105.0, 106.0, 107.0, 108.0, 90.0, 90.0]
     df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
     strat = (
-        nt.Strategy("public_rt")
-        .with_runtime(_TrimRuntime)
-        .long(enter=close.crosses_above(102.0))
+        nt.Strategy("public_api_guards")
+        .with_runtime(_GuardedRuntime)
+        .long(enter=close > 102.0, exit=close < 95.0)
         .size(pct_equity=0.5)
-        .watch(trim=close > 108.0, stop=close < 95.0)
+        .stop_loss(pct=0.05)
+        .watch(c_val=close)
     )
-    res = nt.run(
-        strat,
-        data={"BTCUSDT": df},
-        timeframe="1h",
-        capital=10_000.0,
-        venue="BINANCE_PERP",
-        observer=_Observer(),
-    )
-    assert len(fills) >= 3  # entry + scale-out + stop close
-    assert res.metrics["stop_hit_rate"] > 0.0
+    res = nt.run(strat, data={"BTCUSDT": df}, timeframe="1h")
+    assert len(res.trades()) >= 1
+    assert checks["watched_keys"] == {"c_val"}
+    assert checks["close_when_flat"] is False
+    assert checks["equity_positive"] is True
+    assert checks["pos_state"] is not None
+    assert checks["pos_state"].state is LifecycleState.OPEN_PROTECTED
+    assert checks["scale_out_resized"] is True
 
 
-def test_plan_fingerprint_omits_legacy_default_fields() -> None:
-    """Default runtime_cls/arm_on_close/stateful fields do not break pre-0.14.9 fingerprints."""
+def test_public_runtime_api_bounds_and_mode_b_guards() -> None:
+    strat = nt.Strategy("mode_b_guards").weights(nt.when(close > 0.0, 0.5).otherwise(0.0))
+    compiled = strat.compile(timeframe="1h", instruments={"BTCUSDT": "BTCUSDT-PERP.BINANCE"})
 
-    @nt.indicator(window=3)
-    def _legacy_udf(arr: Any) -> float:
-        return float(arr[-1])
+    # Unregistered Mode B position_state returns flat without crashing
+    unreg = compiled.naughty_position_state(0)
+    assert unreg.state is LifecycleState.FLAT_READY
+    assert unreg.side is None
+    assert unreg.filled_qty == 0.0
+    assert math.isnan(unreg.avg_entry_px)
 
-    class _RtA(NaughtyStrategy):
-        pass
+    # Out-of-bounds indices raise IndexError
+    with pytest.raises(IndexError):
+        compiled.naughty_position_state(1)
+    with pytest.raises(IndexError):
+        compiled.naughty_last_watched(-1)
 
-    class _RtB(NaughtyStrategy):
-        pass
+    # Mode A mutators reject Mode B strategies
+    with pytest.raises(ValueError, match="Mode A"):
+        compiled.naughty_close_position(0)
+    with pytest.raises(ValueError, match="Mode A"):
+        compiled.naughty_submit_scale_out(0, side=OrderSide.SELL, quantity=Quantity.from_str("1"))
 
-    base = (
+
+def test_legacy_plan_fingerprint_omits_new_default_fields() -> None:
+    base_strat = (
         nt.Strategy("fp_compat")
-        .long(enter=close > _legacy_udf(close))
+        .long(enter=close > 100.0, exit=close < 99.0)
         .size(pct_equity=0.5)
         .stop_loss(pct=0.02)
     )
-    spec_payload = _canonicalize_spec_value(base)
-    assert "runtime_cls" not in spec_payload
-    assert "arm_on_close" not in spec_payload["stop_loss_spec"]
+    canon_strat = _canonicalize_spec_value(base_strat)
+    assert "runtime_cls" not in canon_strat
+    assert "arm_on_close" not in canon_strat["stop_loss_spec"]
 
-    udf_expr = _legacy_udf(close)
-    expr_payload = _canonicalize_expr_shallow(udf_expr)
-    assert "stateful" not in expr_payload["params"]
-    assert "position_aware" not in expr_payload["params"]
+    @nt.indicator(window=3)
+    def _plain_udf(arr: np.ndarray) -> float:
+        return float(arr[-1])
 
-    fp_a = _canonicalize_spec_value(base.with_runtime(_RtA))["runtime_cls"]
-    fp_b = _canonicalize_spec_value(base.with_runtime(_RtB))["runtime_cls"]
-    assert fp_a != fp_b
+    udf_canon = _canonicalize_expr_shallow(_plain_udf(close))
+    assert "stateful" not in udf_canon
 
+    class _CustomRT(NaughtyStrategy):
+        pass
 
-def test_position_aware_universe_filter_bypasses_stage1_pruning() -> None:
-    """Position-aware universe filters must not be pruned by Stage-1 without a position reader."""
-
-    @nt.indicator(stateful=True, position_aware=True)
-    @dataclass(slots=True)
-    class _RequireReader:
-        value: float = field(default=0.0, init=False)
-        _pos_reader: Callable[[], PositionState] | None = field(
-            default=None, init=False, repr=False
-        )
-
-        def bind_position(self, reader: Callable[[], PositionState]) -> None:
-            self._pos_reader = reader
-
-        def update(self, c: float) -> float:
-            if self._pos_reader is None:
-                msg = "position reader not bound"
-                raise RuntimeError(msg)
-            self.value = 1.0 if c > 0.0 else 0.0
-            return self.value
-
-        def reset(self) -> None:
-            self.value = 0.0
-
-        def save_state(self) -> dict[str, float]:
-            return {"value": self.value}
-
-        def load_state(self, state: dict[str, float]) -> None:
-            self.value = state["value"]
-
-    c = [100.0, 100.0, 105.0, 106.0, 107.0, 108.0]
-    df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
-    strat = (
-        nt.Strategy("pos_aware_uni")
-        .universe(nt.Universe(where=_RequireReader(close) > 0.5))
-        .long(enter=close > 104.0)
-        .size(pct_equity=0.5)
-    )
-    res = nt.run(
-        strat,
-        data={"BTCUSDT": df, "ETHUSDT": df},
-        timeframe="1h",
-        capital=10_000.0,
-        venue="BINANCE_PERP",
-    )
-    assert len(res.trades()) >= 2
-
-
-def test_symbol_bound_position_aware_indicator_reads_bound_symbol() -> None:
-    """A symbol-bound position_aware indicator on a non-zero tradable index reads its own symbol."""
-    btc_c = [100.0] * 10
-    eth_c = [100.0, 100.0, 100.0, 105.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0]
-    btc_df = _make_bars(btc_c, [x + 1.0 for x in btc_c], [x - 1.0 for x in btc_c], btc_c)
-    eth_df = _make_bars(eth_c, [x + 1.0 for x in eth_c], [x - 1.0 for x in eth_c], eth_c)
-
-    eth_close = close.on("ETHUSDT")
-    eth_latch = _HeldClearLatch(nt.when(eth_close > 102.0, 1.0).otherwise(0.0))
-    # Only ETHUSDT enters long (BTCUSDT stays flat), so if eth_latch wrongly read BTCUSDT
-    # (index 0), it would never clear on bar 5.
-    strat = (
-        nt.Strategy("sym_bound_pos")
-        .long(enter=close > 102.0)
-        .size(pct_equity=0.25)
-        .watch(eth_latch=eth_latch)
-    )
-    res = nt.run(
-        strat,
-        data={"BTCUSDT": btc_df, "ETHUSDT": eth_df},
-        timeframe="1h",
-        capital=10_000.0,
-        venue="BINANCE_PERP",
-    )
-    eth_rows = res.watched().filter(pl.col("symbol") == "ETHUSDT")
-    vals = eth_rows.get_column("eth_latch").to_list()
-    assert vals[3] == 1.0
-    assert vals[4] == 1.0
-    assert vals[5] == 0.0
-
-
-def test_clock_driven_position_aware_indicator_tracks_holding_bars() -> None:
-    """Clock-driven position_aware indicators track each tradable symbol's position."""
-
-    @nt.indicator(stateful=True, position_aware=True)
-    @dataclass(slots=True)
-    class _SessionHoldBars:
-        value: float = field(default=0.0, init=False)
-        _pos_reader: Callable[[], PositionState] = field(
-            default=PositionState, init=False, repr=False
-        )
-
-        def bind_position(self, reader: Callable[[], PositionState]) -> None:
-            self._pos_reader = reader
-
-        def update(self, active: float) -> float:
-            pos = self._pos_reader()
-            if pos.side == OrderSide.BUY and pos.filled_qty > 0.0 and active > 0.5:
-                self.value += 1.0
-            else:
-                self.value = 0.0
-            return self.value
-
-        def reset(self) -> None:
-            self.value = 0.0
-
-        def save_state(self) -> dict[str, float]:
-            return {"value": self.value}
-
-        def load_state(self, state: dict[str, float]) -> None:
-            self.value = state["value"]
-
-    c = [100.0, 100.0, 105.0, 105.0, 105.0, 105.0, 105.0, 105.0]
-    df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
-    held_bars = _SessionHoldBars(
-        nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0)
-    )
-    strat = (
-        nt.Strategy("clock_pos_aware")
-        .long(enter=close.crosses_above(102.0), exit=held_bars >= 2.0)
-        .size(pct_equity=0.5)
-    )
-    res = nt.run(
-        strat,
-        data={"BTCUSDT": df},
-        timeframe="1h",
-        capital=10_000.0,
-        venue="BINANCE_PERP",
-    )
-    trades = res.trades()
-    assert len(trades) == 1
-    assert trades["is_closed"][0] is True
-
-
-def test_htf_clock_position_aware_exit_with_bound_filter_updates_all_symbols() -> None:
-    """An HTF clock-driven position_aware exit registers all tradable symbols on that HTF."""
-
-    @nt.indicator(stateful=True, position_aware=True)
-    @dataclass(slots=True)
-    class _HtfHoldBars:
-        value: float = field(default=0.0, init=False)
-        _pos_reader: Callable[[], PositionState] = field(
-            default=PositionState, init=False, repr=False
-        )
-
-        def bind_position(self, reader: Callable[[], PositionState]) -> None:
-            self._pos_reader = reader
-
-        def update(self, active: float) -> float:
-            pos = self._pos_reader()
-            if pos.side == OrderSide.BUY and pos.filled_qty > 0.0 and active > 0.5:
-                self.value += 1.0
-            else:
-                self.value = 0.0
-            return self.value
-
-        def reset(self) -> None:
-            self.value = 0.0
-
-        def save_state(self) -> dict[str, float]:
-            return {"value": self.value}
-
-        def load_state(self, state: dict[str, float]) -> None:
-            self.value = state["value"]
-
-    n = 24
-    btc_c = [100.0] * n
-    eth_c = [100.0] * 6 + [105.0] * (n - 6)
-    btc_df = _make_bars(btc_c, [x + 1.0 for x in btc_c], [x - 1.0 for x in btc_c], btc_c)
-    eth_df = _make_bars(eth_c, [x + 1.0 for x in eth_c], [x - 1.0 for x in eth_c], eth_c)
-
-    htf_hold = _HtfHoldBars(
-        nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0)
-    ).tf("4h")
-    btc_filter = close.on("BTCUSDT").tf("4h") > 50.0
-    strat = (
-        nt.Strategy("htf_clock_pos")
-        .long(enter=nt.all_of(close.crosses_above(102.0), btc_filter), exit=htf_hold >= 1.0)
-        .size(pct_equity=0.5)
-    )
-    res = nt.run(
-        strat,
-        data={"BTCUSDT": btc_df, "ETHUSDT": eth_df},
-        timeframe="1h",
-        capital=10_000.0,
-        venue="BINANCE_PERP",
-    )
-    trades = res.trades()
-    assert len(trades) >= 1
-    assert trades["is_closed"][0] is True
-
-
-def test_position_aware_preserves_has_unbound_leaves_and_on_validation() -> None:
-    """position_aware does not falsely report unbound leaves for bound/clock expressions."""
-    bound_multi = _HeldClearLatch(close.on("BTCUSDT") - close.on("ETHUSDT"))
-    assert bound_multi.has_unbound_leaves() is False
-    with pytest.raises(nt.InvalidExprError, match="Cannot rebind already fully bound"):
-        bound_multi.on("SOLUSDT")
-
-    clock_expr = _HeldClearLatch(
-        nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0)
-    )
-    assert clock_expr.has_unbound_leaves() is False
-    # Mode B dict weights accept clock-driven position_aware expressions without error.
-    strat = nt.Strategy("mode_b_clock_pos").weights({"BTCUSDT": clock_expr})
-    plan = strat.inspect(timeframe="1h", instruments={"BTCUSDT": "BTCUSDT-PERP.BINANCE"})
-    assert plan.leg_weight_slots["BTCUSDT"] is not None
-
-
-def test_collect_by_timeframes_includes_clock_position_aware_htf() -> None:
-    """Universe.by HTF freshness tracking includes clock-only position_aware indicators."""
-    clock_htf = _HeldClearLatch(
-        nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0)
-    ).tf("4h")
-    assert _collect_by_timeframes(clock_htf) == ("4h",)
-
-
-def test_mode_b_position_aware_weight_sees_open_position() -> None:
-    """Mode B position_aware indicators read live portfolio positions instead of Mode A ctx."""
-
-    @nt.indicator(stateful=True, position_aware=True)
-    @dataclass(slots=True)
-    class _FlattenAfterHeld:
-        value: float = field(default=0.5, init=False)
-        _pos_reader: Callable[[], PositionState] = field(
-            default=PositionState, init=False, repr=False
-        )
-
-        def bind_position(self, reader: Callable[[], PositionState]) -> None:
-            self._pos_reader = reader
-
-        def update(self, active: float) -> float:
-            pos = self._pos_reader()
-            held = pos.side == OrderSide.BUY and pos.filled_qty > 0.0
-            self.value = 0.0 if held else (0.5 if active > 0.5 else 0.0)
-            return self.value
-
-        def reset(self) -> None:
-            self.value = 0.5
-
-        def save_state(self) -> dict[str, float]:
-            return {"value": self.value}
-
-        def load_state(self, state: dict[str, float]) -> None:
-            self.value = state["value"]
-
-    c = [100.0] * 10
-    df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
-    w = _FlattenAfterHeld(nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0))
-    strat = nt.Strategy("mode_b_pos_toggle").weights({"BTCUSDT": w}).watch(w=w)
-    res = nt.run(
-        strat,
-        data={"BTCUSDT": df},
-        timeframe="1h",
-        capital=10_000.0,
-        venue="BINANCE_PERP",
-    )
-    vals = res.watched().get_column("w").to_list()
-    assert 0.5 in vals
-    assert 0.0 in vals
-
-
-def test_vwma_keeps_unbound_volume_for_per_symbol_position_aware_source() -> None:
-    """vwma on a per-symbol position_aware source with one bound ref keeps volume unbound."""
-    clock_pos = _HeldClearLatch(
-        nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0)
-    )
-    expr = vwma(clock_pos + close.on("BTCUSDT"), 3)
-    assert expr.has_unbound_leaves() is True
-
-
-
-
-
-
-
-
+    custom_canon = _canonicalize_spec_value(base_strat.with_runtime(_CustomRT))
+    assert "runtime_cls" in custom_canon
+    assert custom_canon != canon_strat

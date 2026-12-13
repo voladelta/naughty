@@ -376,6 +376,90 @@ class _ModeAExecutor:
         self._diagnostics[diag_key] += 1
         self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
 
+    def submit_scale_out(
+        self,
+        idx: int,
+        *,
+        side: OrderSide,
+        quantity: Quantity,
+        precomp: PrecomputedTapeState,
+        is_live: bool,
+    ) -> ClientOrderId:
+        """Submit an invariant-checked Mode A reduce-only market scale-out (or full close)."""
+        lfsm = self._lifecycles[idx]
+        ctx = lfsm.ctx
+        if ctx.state is not LifecycleState.OPEN_PROTECTED or ctx.side is None:
+            raise ValueError(
+                f"Cannot scale out lane {idx} ({lfsm.symbol}): state is {ctx.state.value}."
+            )
+        if ctx.scale_out_order_id is not None:
+            raise ValueError(
+                f"Cannot scale out lane {idx} ({lfsm.symbol}): "
+                f"scale-out order {ctx.scale_out_order_id!s} is already pending."
+            )
+        exit_side = _opposite_side(ctx.side)
+        if side is not exit_side:
+            raise ValueError(
+                f"Invalid scale-out side {side!r} for {ctx.side!r} position on {lfsm.symbol}; "
+                f"expected {exit_side!r}."
+            )
+        qty_f = float(quantity.as_double())
+        if not (_isfinite(qty_f) and qty_f > _QTY_EPS):
+            raise ValueError(f"Scale-out quantity must be finite and positive, got {qty_f!r}.")
+
+        iid = self._tradable_inst_ids[idx]
+        meta = self._valuation.get_inst_meta(idx, self._host.cache)
+        if meta is None:
+            raise ValueError(f"Instrument metadata unavailable for lane {idx} ({lfsm.symbol}).")
+        net_abs_dec = self._net_abs_decimal(iid)
+        if net_abs_dec is None or float(net_abs_dec) <= _QTY_EPS:
+            raise ValueError(f"Cannot scale out lane {idx} ({lfsm.symbol}): no open net position.")
+        rem_f, rem_obj = _quantize_qty_down(meta, net_abs_dec - quantity.as_decimal())
+        if rem_obj is None or rem_f <= _QTY_EPS:
+            self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+            if ctx.exit_order_id is None:
+                raise ValueError(f"Failed to submit full close for lane {idx} ({lfsm.symbol}).")
+            return ctx.exit_order_id
+
+        trim_ord = self._host.order_factory.market(
+            instrument_id=iid,
+            order_side=exit_side,
+            quantity=quantity,
+            reduce_only=True,
+        )
+        check_order_invariants(
+            trim_ord,
+            expected_side=exit_side,
+            expected_reduce_only=True,
+            context=lfsm.symbol,
+            detail="scale_out",
+        )
+        self._valuation.invalidate_step_equity()
+        ctx.scale_out_order_id = trim_ord.client_order_id
+        ctx.scale_out_done = True
+        self._order_to_tradable_idx[trim_ord.client_order_id] = idx
+        self._diagnostics["scale_outs"] += 1
+        self._resize_open_sl_tp(ctx, rem_f, rem_obj)
+        if self._is_open(ctx.trail_order_id):
+            self.safe_modify_order(ctx.trail_order_id, quantity=rem_obj)
+        ctx.protected_qty = rem_f
+        self._check_lifecycle(lfsm, ctx.state)
+        self._host.submit_order(trim_ord)
+        return trim_ord.client_order_id
+
+    def safe_cancel_tracked_order(self, cid: ClientOrderId) -> None:
+        """Cancel ``cid`` while preserving partial-entry cancellation tracking."""
+        idx = self._order_to_tradable_idx.get(cid)
+        if idx is not None and 0 <= idx < len(self._lifecycles):
+            ctx = self._lifecycles[idx].ctx
+            if (
+                cid in (ctx.entry_order_id, ctx.oco_entry_order_id)
+                and ctx.filled_qty > _QTY_EPS
+                and self._is_open(cid)
+            ):
+                self._canceling_partial_entries[cid] = idx
+        self.safe_cancel_order(cid)
+
     def _submit_stray_flatten(
         self,
         idx: int,
@@ -1133,21 +1217,33 @@ class _ModeAExecutor:
                 return
 
         # 2. Apply resting order updates for dynamic stop-loss and take-profit
-        if sl_px is not None:
-            ctx.frozen_risk.sl_val = sl_raw
-            if self._is_open(ctx.sl_order_id):
-                self.safe_modify_order(ctx.sl_order_id, trigger_price=sl_px)
-            elif ctx.sl_order_id is None:
-                net_abs_dec = self._net_abs_decimal(iid)
-                if net_abs_dec is not None and float(net_abs_dec) > _QTY_EPS:
-                    qty_f, qty_obj = _quantize_qty_down(meta, net_abs_dec)
-                    if qty_obj is not None:
-                        self._submit_sl_or_tp(idx, ProtectionSlot.STOP_LOSS, qty_obj, qty_f, sl_px)
+        tp_px_obj = self._make_positive_price(inst, tp_px_f)
+        if ctx.sl_arm_deferred:
+            ctx.sl_arm_deferred = False
+            if sl_px is not None:
+                ctx.frozen_risk.sl_val = sl_raw
+            if tp_px_obj is not None:
+                ctx.frozen_risk.tp_val = tp_raw
+            self.spawn_or_resize_fill_protection(idx, precomp=precomp)
+            self._check_lifecycle(self._lifecycles[idx], ctx.state)
+        else:
+            if sl_px is not None:
+                ctx.frozen_risk.sl_val = sl_raw
+                if self._is_open(ctx.sl_order_id):
+                    self.safe_modify_order(ctx.sl_order_id, trigger_price=sl_px)
+                elif ctx.sl_order_id is None:
+                    net_abs_dec = self._net_abs_decimal(iid)
+                    if net_abs_dec is not None and float(net_abs_dec) > _QTY_EPS:
+                        qty_f, qty_obj = _quantize_qty_down(meta, net_abs_dec)
+                        if qty_obj is not None:
+                            self._submit_sl_or_tp(
+                                idx, ProtectionSlot.STOP_LOSS, qty_obj, qty_f, sl_px
+                            )
 
-        if (tp_px_obj := self._make_positive_price(inst, tp_px_f)) is not None:
-            ctx.frozen_risk.tp_val = tp_raw
-            if self._is_open(ctx.tp_order_id):
-                self.safe_modify_order(ctx.tp_order_id, price=tp_px_obj)
+            if tp_px_obj is not None:
+                ctx.frozen_risk.tp_val = tp_raw
+                if self._is_open(ctx.tp_order_id):
+                    self.safe_modify_order(ctx.tp_order_id, price=tp_px_obj)
 
         # 3. Optional 2-leg scale_out
         so: ScaleOutSpec | None = self._scale_out_spec
@@ -2098,10 +2194,12 @@ class _ModeAExecutor:
         frozen = ctx.frozen_risk
         anchor_px = ctx.avg_entry_px
 
-        # 1. SL / TP protection
+        # 1. SL / TP protection (deferred until fill-bar close when arm_on_close=True)
         be_px_f = self._effective_be_price(ctx) if ctx.be_moved else _NAN
         be_px_obj = inst.make_price(be_px_f) if _isfinite(be_px_f) else None
-        if frozen.sl_anchor is StopAnchor.LIMIT_PRICE and (
+        if ctx.sl_arm_deferred:
+            pass
+        elif frozen.sl_anchor is StopAnchor.LIMIT_PRICE and (
             ctx.sl_order_id is not None or ctx.tp_order_id is not None
         ):
             self._resize_open_sl_tp(
@@ -2322,18 +2420,21 @@ class _ModeAExecutor:
             )
             ord_obj = self._host.cache.order(cid)
             leaves = float(ord_obj.leaves_qty.as_double()) if ord_obj is not None else 0.0
-            prev_filled_qty = ctx.filled_qty
             prev_state = ctx.state
+            entry_risk = (
+                (self._long_risk if ctx.side is OrderSide.BUY else self._short_risk)
+                if ctx.side is not None
+                else None
+            )
             lfsm.on_entry_fill(
                 fill_qty=float(event.last_qty.as_double()),
                 fill_px=float(event.last_px.as_double()),
                 leaves_qty=leaves,
                 ts_event=int(event.ts_event),
+                sl_arm_on_close=(
+                    bool(entry_risk.sl_arm_on_close) if entry_risk is not None else False
+                ),
             )
-            if prev_filled_qty <= 0.0 and ctx.side is not None:
-                risk = self._long_risk if ctx.side is OrderSide.BUY else self._short_risk
-                if risk.sl_arm_on_close:
-                    ctx.frozen_risk.sl_val = _NAN
             self._check_lifecycle(lfsm, prev_state)
             if leaves <= _QTY_EPS:
                 self._order_to_tradable_idx.pop(cid, None)
