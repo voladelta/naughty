@@ -468,9 +468,10 @@ class NaughtyStrategy(NautilusStrategy):
                     for lane_idx, ev in enumerate(ex.evaluators):
                         bind_fn = getattr(ev, "bind_position", None)
                         if callable(bind_fn):
+                            target_idx = lane_idx if ex.is_vec else ex.sym_idx
                             bind_fn(
-                                (lambda i=lane_idx: self.naughty_position_state(i))
-                                if lane_idx < len(self._lifecycles)
+                                (lambda i=target_idx: self.naughty_position_state(i))
+                                if target_idx is not None and target_idx < len(self._lifecycles)
                                 else PositionState
                             )
 

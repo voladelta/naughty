@@ -316,3 +316,35 @@ def test_position_aware_universe_filter_bypasses_stage1_pruning() -> None:
     assert len(res.trades()) >= 2
 
 
+def test_symbol_bound_position_aware_indicator_reads_bound_symbol() -> None:
+    """A symbol-bound position_aware indicator on a non-zero tradable index reads its own symbol."""
+    btc_c = [100.0] * 10
+    eth_c = [100.0, 100.0, 100.0, 105.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0]
+    btc_df = _make_bars(btc_c, [x + 1.0 for x in btc_c], [x - 1.0 for x in btc_c], btc_c)
+    eth_df = _make_bars(eth_c, [x + 1.0 for x in eth_c], [x - 1.0 for x in eth_c], eth_c)
+
+    eth_close = close.on("ETHUSDT")
+    eth_latch = _HeldClearLatch(nt.when(eth_close > 102.0, 1.0).otherwise(0.0))
+    # Only ETHUSDT enters long (BTCUSDT stays flat), so if eth_latch wrongly read BTCUSDT
+    # (index 0), it would never clear on bar 5.
+    strat = (
+        nt.Strategy("sym_bound_pos")
+        .long(enter=close > 102.0)
+        .size(pct_equity=0.25)
+        .watch(eth_latch=eth_latch)
+    )
+    res = nt.run(
+        strat,
+        data={"BTCUSDT": btc_df, "ETHUSDT": eth_df},
+        timeframe="1h",
+        capital=10_000.0,
+        venue="BINANCE_PERP",
+    )
+    eth_rows = res.watched().filter(pl.col("symbol") == "ETHUSDT")
+    vals = eth_rows.get_column("eth_latch").to_list()
+    assert vals[3] == 1.0
+    assert vals[4] == 1.0
+    assert vals[5] == 0.0
+
+
+
