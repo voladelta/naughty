@@ -392,6 +392,11 @@ class _ModeAExecutor:
             raise ValueError(
                 f"Cannot scale out lane {idx} ({lfsm.symbol}): state is {ctx.state.value}."
             )
+        if ctx.entry_order_id is not None or ctx.oco_entry_order_id is not None:
+            raise ValueError(
+                f"Cannot scale out lane {idx} ({lfsm.symbol}): "
+                "entry order is still open and may fill additional quantity."
+            )
         if ctx.scale_out_order_id is not None:
             raise ValueError(
                 f"Cannot scale out lane {idx} ({lfsm.symbol}): "
