@@ -347,4 +347,58 @@ def test_symbol_bound_position_aware_indicator_reads_bound_symbol() -> None:
     assert vals[5] == 0.0
 
 
+def test_clock_driven_position_aware_indicator_tracks_holding_bars() -> None:
+    """Clock-driven position_aware indicators track each tradable symbol's position."""
+
+    @nt.indicator(stateful=True, position_aware=True)
+    @dataclass(slots=True)
+    class _SessionHoldBars:
+        value: float = field(default=0.0, init=False)
+        _pos_reader: Callable[[], PositionState] = field(
+            default=PositionState, init=False, repr=False
+        )
+
+        def bind_position(self, reader: Callable[[], PositionState]) -> None:
+            self._pos_reader = reader
+
+        def update(self, active: float) -> float:
+            pos = self._pos_reader()
+            if pos.side == OrderSide.BUY and pos.filled_qty > 0.0 and active > 0.5:
+                self.value += 1.0
+            else:
+                self.value = 0.0
+            return self.value
+
+        def reset(self) -> None:
+            self.value = 0.0
+
+        def save_state(self) -> dict[str, float]:
+            return {"value": self.value}
+
+        def load_state(self, state: dict[str, float]) -> None:
+            self.value = state["value"]
+
+    c = [100.0, 100.0, 105.0, 105.0, 105.0, 105.0, 105.0, 105.0]
+    df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
+    held_bars = _SessionHoldBars(
+        nt.when(nt.in_session("UTC", "00:00", "23:59"), 1.0).otherwise(0.0)
+    )
+    strat = (
+        nt.Strategy("clock_pos_aware")
+        .long(enter=close.crosses_above(102.0), exit=held_bars >= 2.0)
+        .size(pct_equity=0.5)
+    )
+    res = nt.run(
+        strat,
+        data={"BTCUSDT": df},
+        timeframe="1h",
+        capital=10_000.0,
+        venue="BINANCE_PERP",
+    )
+    trades = res.trades()
+    assert len(trades) == 1
+    assert trades["is_closed"][0] is True
+
+
+
 

@@ -815,6 +815,11 @@ class UdfExpr(_FloatTaExpr):
     def intrinsic_warmup(self) -> int:
         return self.warmup
 
+    def has_unbound_leaves(self) -> bool:
+        if self.position_aware and len(self.referenced_symbols()) != 1:
+            return True
+        return super().has_unbound_leaves()
+
     def __reduce__(self) -> tuple[Any, ...]:
         ref = _find_decorated_ref(self.fn, UdfIndicator)
         fn_payload: Any = ref if ref is not None else self.fn
