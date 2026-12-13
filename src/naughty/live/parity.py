@@ -319,6 +319,7 @@ def _snapshot_mode_a_lifecycles(compiled: NaughtyStrategy) -> dict[str, tuple[ob
             ctx.hold_bars_elapsed,
             ctx.scale_out_done,
             ctx.be_moved,
+            ctx.sl_arm_deferred,
             *_risk_kinds(ctx.frozen_risk),
             ctx.oco_side.name if ctx.oco_side is not None else None,
             ctx.oco_entry_order_id is not None,

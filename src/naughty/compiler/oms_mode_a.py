@@ -419,7 +419,13 @@ class _ModeAExecutor:
         net_abs_dec = self._net_abs_decimal(iid)
         if net_abs_dec is None or float(net_abs_dec) <= _QTY_EPS:
             raise ValueError(f"Cannot scale out lane {idx} ({lfsm.symbol}): no open net position.")
-        rem_f, rem_obj = _quantize_qty_down(meta, net_abs_dec - quantity.as_decimal())
+        trim_f, trim_obj = _quantize_qty_down(meta, quantity.as_decimal())
+        if trim_obj is None or trim_f <= _QTY_EPS:
+            raise ValueError(
+                f"Scale-out quantity {qty_f!r} is below minimum tradable quantity "
+                f"{meta.min_qty!r} for lane {idx} ({lfsm.symbol})."
+            )
+        rem_f, rem_obj = _quantize_qty_down(meta, net_abs_dec - trim_obj.as_decimal())
         if rem_obj is None or rem_f <= _QTY_EPS:
             self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
             if ctx.exit_order_id is None:
@@ -429,7 +435,7 @@ class _ModeAExecutor:
         trim_ord = self._host.order_factory.market(
             instrument_id=iid,
             order_side=exit_side,
-            quantity=quantity,
+            quantity=trim_obj,
             reduce_only=True,
         )
         check_order_invariants(
@@ -440,14 +446,15 @@ class _ModeAExecutor:
             detail="scale_out",
         )
         self._valuation.invalidate_step_equity()
-        ctx.scale_out_order_id = trim_ord.client_order_id
-        ctx.scale_out_done = True
+        lfsm.begin_scale_out(
+            scale_out_order_id=trim_ord.client_order_id,
+            protected_qty=rem_f,
+        )
         self._order_to_tradable_idx[trim_ord.client_order_id] = idx
         self._diagnostics["scale_outs"] += 1
         self._resize_open_sl_tp(ctx, rem_f, rem_obj)
         if self._is_open(ctx.trail_order_id):
             self.safe_modify_order(ctx.trail_order_id, quantity=rem_obj)
-        ctx.protected_qty = rem_f
         self._check_lifecycle(lfsm, ctx.state)
         self._host.submit_order(trim_ord)
         return trim_ord.client_order_id
@@ -2603,6 +2610,11 @@ class _ModeAExecutor:
         if outcome is UnfilledTerminationOutcome.RECOVER_OPEN_POSITION and not is_flat:
             lfsm.ctx.side = OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL
             lfsm.ctx.filled_qty = abs(net_qty)
+        if outcome is UnfilledTerminationOutcome.RECOVER_SCALE_OUT and not is_flat:
+            live_abs = abs(net_qty)
+            lfsm.ctx.protected_qty = live_abs
+            if live_abs < lfsm.ctx.filled_qty - _QTY_EPS:
+                lfsm.ctx.scale_out_done = True
         self._check_lifecycle(lfsm, prev_state)
         match outcome:
             case UnfilledTerminationOutcome.NONE:

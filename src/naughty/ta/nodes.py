@@ -943,7 +943,20 @@ class UdfIndicator:
                     f"@stateful_indicator class {self.__name__!r}.update() must accept self."
                 )
             upd_params = raw_upd_params[1:]
+            for p in upd_params:
+                if p.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.VAR_KEYWORD):
+                    raise InvalidExprError(
+                        f"@stateful_indicator class {self.__name__!r}.update() parameter "
+                        f"{p.name!r} cannot be keyword-only or **kwargs because update() is "
+                        "invoked positionally on each bar."
+                    )
             init_sig = inspect.signature(self.fn)
+            for p in init_sig.parameters.values():
+                if p.kind is inspect.Parameter.VAR_POSITIONAL:
+                    raise InvalidExprError(
+                        f"@stateful_indicator class {self.__name__!r}.__init__() cannot accept "
+                        f"*{p.name}; configuration parameters must be named."
+                    )
             overlap = {
                 p.name
                 for p in upd_params

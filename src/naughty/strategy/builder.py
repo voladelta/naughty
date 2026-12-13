@@ -1283,7 +1283,12 @@ class Strategy:
                     )
 
     def with_runtime(self, runtime_cls: type[NaughtyStrategy]) -> Strategy:
-        """Return a new ``Strategy`` compiled using a custom ``NaughtyStrategy`` subclass."""
+        """Return a new ``Strategy`` compiled using a custom ``NaughtyStrategy`` subclass.
+
+        Note: Naughty checkpoints tape, lifecycle, and risk-guard state automatically, but
+        custom subclasses are responsible for persisting any custom mutable attributes if
+        used across live or paper restarts.
+        """
         if not (isinstance(runtime_cls, type) and issubclass(runtime_cls, NaughtyStrategy)):
             raise InvalidExprError(
                 f"with_runtime() expects a NaughtyStrategy subclass, got {runtime_cls!r}."

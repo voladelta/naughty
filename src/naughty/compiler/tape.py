@@ -1444,12 +1444,13 @@ _UDF_ESCAPE_KEY = "__naughty_escaped__"
 
 
 def _encode_udf_value(val: Any) -> Any:
-    if isinstance(val, float):
-        if _isnan(val):
+    if isinstance(val, (float, np.floating)):
+        fval = float(val)
+        if _isnan(fval):
             return {_UDF_FLOAT_KEY: "nan"}
-        if not _isfinite(val):
-            return {_UDF_FLOAT_KEY: "inf" if val > 0.0 else "-inf"}
-        return val
+        if not _isfinite(fval):
+            return {_UDF_FLOAT_KEY: "inf" if fval > 0.0 else "-inf"}
+        return fval
     if isinstance(val, Mapping):
         encoded = {str(k): _encode_udf_value(v) for k, v in val.items()}
         if len(encoded) == 1 and (_UDF_FLOAT_KEY in encoded or _UDF_ESCAPE_KEY in encoded):

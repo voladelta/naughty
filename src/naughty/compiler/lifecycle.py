@@ -595,6 +595,30 @@ class LifecycleFSM:
             LifecycleState.REVERSING if reverse_to is not None else LifecycleState.EXITING
         )
 
+    def begin_scale_out(
+        self,
+        *,
+        scale_out_order_id: ClientOrderId,
+        protected_qty: float,
+    ) -> None:
+        """Record a pending reduce-only scale-out order in ``OPEN_PROTECTED``."""
+        if self.ctx.state is not LifecycleState.OPEN_PROTECTED or self.ctx.side is None:
+            raise RuntimeError(
+                f"Invalid begin_scale_out transition for {self.symbol} from {self.ctx.state}."
+            )
+        if self.ctx.entry_order_id is not None or self.ctx.oco_entry_order_id is not None:
+            raise RuntimeError(
+                f"Cannot begin_scale_out for {self.symbol} while an entry order is still open."
+            )
+        if self.ctx.scale_out_order_id is not None:
+            raise RuntimeError(
+                f"Cannot begin_scale_out for {self.symbol}: "
+                f"scale-out order {self.ctx.scale_out_order_id!s} is already pending."
+            )
+        self.ctx.scale_out_order_id = scale_out_order_id
+        self.ctx.scale_out_done = True
+        self.ctx.protected_qty = protected_qty
+
     def on_entry_fill(
         self,
         *,

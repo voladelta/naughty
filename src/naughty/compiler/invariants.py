@@ -220,6 +220,12 @@ def check_mode_a_lifecycle_invariant(ctx: LifecycleContext, *, symbol: str = "")
                 f"sl_arm_deferred=True cannot coexist with sl_order_id={ctx.sl_order_id!r}.",
                 symbol,
             )
+        if ctx.tp_order_id is not None:
+            _fail(
+                f"sl_arm_deferred=True cannot coexist with tp_order_id={ctx.tp_order_id!r} "
+                "(arm_on_close defers the SL/TP bracket together to preserve OUO linkage).",
+                symbol,
+            )
 
     slots = (
         ctx.entry_order_id,

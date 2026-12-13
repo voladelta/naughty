@@ -950,12 +950,15 @@ class NaughtyStrategy(NautilusStrategy):
 
     def naughty_current_gross_notional(self) -> float:
         """Return current gross notional exposure across all open tradable positions."""
-        return self._valuation.current_gross_notional(
-            portfolio=self.portfolio,
-            cache=self.cache,
-            tape=self._tape,
-            precomp=self._precomp,
-        )
+        try:
+            return self._valuation.current_gross_notional(
+                portfolio=self.portfolio,
+                cache=self.cache,
+                tape=self._tape,
+                precomp=self._precomp,
+            )
+        except RuntimeError:
+            return 0.0
 
     def naughty_last_watched(self, idx: int) -> dict[str, Any]:
         """Return the current bar's watched expression values for tradable lane ``idx``."""

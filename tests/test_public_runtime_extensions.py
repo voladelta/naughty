@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import pickle
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from naughty.compiler import NaughtyStrategy
 from naughty.compiler.invariants import OmsInvariantError, check_mode_a_lifecycle_invariant
 from naughty.compiler.lifecycle import LifecycleContext, LifecycleState
 from naughty.compiler.persistence import _canonicalize_expr_shallow, _canonicalize_spec_value
+from naughty.compiler.tape import _decode_udf_state, _encode_udf_state
 from naughty.live.parity import _plan_has_iir_indicator
 from naughty.ta import close, high, low
 
@@ -416,7 +418,8 @@ def test_legacy_plan_fingerprint_omits_new_default_fields() -> None:
         return float(arr[-1])
 
     udf_canon = _canonicalize_expr_shallow(_plain_udf(close))
-    assert "stateful" not in udf_canon
+    assert "stateful" not in udf_canon["params"]
+    assert "position_aware" not in udf_canon["params"]
 
     class _CustomRT(NaughtyStrategy):
         pass
@@ -424,3 +427,89 @@ def test_legacy_plan_fingerprint_omits_new_default_fields() -> None:
     custom_canon = _canonicalize_spec_value(base_strat.with_runtime(_CustomRT))
     assert "runtime_cls" in custom_canon
     assert custom_canon != canon_strat
+
+
+def test_stateful_indicator_optional_update_default_and_lossless_state_encoding() -> None:
+    """Optional update() defaults, kw-only rejection, and lossless UDF state encoding."""
+
+    @nt.stateful_indicator
+    @dataclass(slots=True)
+    class _OptionalWeight:
+        value: float = field(default=math.nan, init=False)
+
+        def update(self, x: float, weight: float = 2.0) -> float:
+            self.value = x * weight
+            return self.value
+
+        def reset(self) -> None:
+            self.value = math.nan
+
+        def save_state(self) -> dict[str, Any]:
+            return {"value": self.value}
+
+        def load_state(self, state: dict[str, Any]) -> None:
+            self.value = float(state["value"])
+
+    expr = _OptionalWeight(close)
+    assert len(expr.inputs) == 2
+
+    with pytest.raises(nt.InvalidExprError, match="keyword-only"):
+
+        @nt.stateful_indicator
+        class _KwOnlyUpdate:
+            value: float = math.nan
+
+            def update(self, x: float, *, y: float) -> float:
+                return x + y
+
+            def reset(self) -> None:
+                pass
+
+            def save_state(self) -> dict[str, Any]:
+                return {}
+
+            def load_state(self, state: dict[str, Any]) -> None:
+                pass
+
+    with pytest.raises(nt.InvalidExprError, match="configuration parameters must be named"):
+
+        @nt.stateful_indicator
+        class _VarPosInit:
+            value: float = math.nan
+
+            def __init__(self, *args: float) -> None:
+                self.args = args
+
+            def update(self, x: float) -> float:
+                return x
+
+            def reset(self) -> None:
+                pass
+
+            def save_state(self) -> dict[str, Any]:
+                return {}
+
+            def load_state(self, state: dict[str, Any]) -> None:
+                pass
+
+    raw = {
+        "nan": math.nan,
+        "np_nan": np.float32(np.nan),
+        "np_inf": np.float32(np.inf),
+        "np_fin": np.float32(1.5),
+        "inf": math.inf,
+        "ninf": -math.inf,
+        "literal_str": "__naughty_nan__",
+        "escaped": {"__naughty_nonfinite__": "nan"},
+    }
+    encoded = json.loads(json.dumps(_encode_udf_state(raw), allow_nan=False))
+    decoded = _decode_udf_state(encoded)
+    assert math.isnan(decoded["nan"])
+    assert math.isnan(decoded["np_nan"])
+    assert math.isinf(decoded["np_inf"]) and decoded["np_inf"] > 0
+    assert decoded["np_fin"] == pytest.approx(1.5)
+    assert math.isinf(decoded["inf"]) and decoded["inf"] > 0
+    assert math.isinf(decoded["ninf"]) and decoded["ninf"] < 0
+    assert decoded["literal_str"] == "__naughty_nan__"
+    assert decoded["escaped"] == {"__naughty_nonfinite__": "nan"}
+

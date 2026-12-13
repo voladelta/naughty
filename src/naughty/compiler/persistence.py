@@ -734,8 +734,10 @@ def reconcile_open_state(
                         _cancel_stale(cid, idx, track_oco=True)
                 elif o.order_type is OrderType.STOP_MARKET:
                     lctx.sl_order_id = cid
+                    lctx.sl_arm_deferred = False
                 elif o.order_type is OrderType.LIMIT:
                     lctx.tp_order_id = cid
+                    lctx.sl_arm_deferred = False
                 elif o.order_type is OrderType.TRAILING_STOP_MARKET:
                     lctx.trail_order_id = cid
 
