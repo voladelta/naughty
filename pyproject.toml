@@ -25,7 +25,7 @@ classifiers = [
 ]
 dependencies = [
     "httpx>=0.28.1,<1.0",
-    "nautilus-trader>=2.0.0rc10",
+    "nautilus-trader>=2.0.0rc11",
     "numpy>=2.5.5",
     "polars>=2.2.0",
     "tzdata>=2025.2; sys_platform == 'win32'",

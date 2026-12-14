@@ -242,14 +242,13 @@ class NaughtyStrategyConfig(StrategyConfig):
             allocated_capital,
             isolate_positions,
         )
-        # Upstream NautilusTrader PyO3 stub omits kwargs on StrategyConfig.__new__
         return StrategyConfig.__new__(
             cls,
-            strategy_id=strategy_id,  # ty: ignore[unknown-argument]
-            order_id_tag=order_id_tag,  # ty: ignore[unknown-argument]
-            oms_type=oms_type,  # ty: ignore[unknown-argument]
-            manage_contingent_orders=manage_contingent_orders,  # ty: ignore[unknown-argument]
-            manage_gtd_expiry=manage_gtd_expiry,  # ty: ignore[unknown-argument]
+            strategy_id=strategy_id,
+            order_id_tag=order_id_tag,
+            oms_type=oms_type,
+            manage_contingent_orders=manage_contingent_orders,
+            manage_gtd_expiry=manage_gtd_expiry,
         )
 
     def __init__(
@@ -295,8 +294,7 @@ class NaughtyStrategy(NautilusStrategy):
         **kwargs: object,
     ) -> Self:
         del args, kwargs
-        # Upstream NautilusTrader PyO3 stub signature omits config argument on __new__
-        return NautilusStrategy.__new__(cls, config)  # ty: ignore[too-many-positional-arguments]
+        return NautilusStrategy.__new__(cls, config)
 
     def __init__(
         self,

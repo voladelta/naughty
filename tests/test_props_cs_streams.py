@@ -1212,7 +1212,9 @@ def test_aux_stream_update_roundtrips_catalog_and_optional_lazy_pyarrow(tmp_path
         AuxStreamUpdate(symbol="SOL", ts_event=100, values={}, ts_init=100)
     )
 
-    cd_rt = CustomData.from_json_bytes(CustomData(AUX_STREAM_DATA_TYPE, u_nan).to_json_bytes())
+    cd_rt = CustomData.from_json_bytes(
+        bytes(CustomData(AUX_STREAM_DATA_TYPE, u_nan).to_json_bytes())
+    )
     assert math.isnan(cd_rt.data.values["nan_v"])
     assert cd_rt.ts_event == u_nan.ts_event
     assert (

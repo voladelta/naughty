@@ -332,6 +332,12 @@ def test_public_runtime_api_guards_and_scale_out() -> None:
             if pos.state is LifecycleState.FLAT_READY and checks["close_when_flat"] is None:
                 checks["close_when_flat"] = self.naughty_close_position(0, stop_hit=True)
             if (
+                checks["pos_state"] is not None
+                and pos.scale_out_done
+                and pos.protected_qty < checks["pos_state"].filled_qty
+            ):
+                checks["scale_out_resized"] = True
+            if (
                 allow_orders
                 and pos.state is LifecycleState.OPEN_PROTECTED
                 and pos.side == OrderSide.BUY
@@ -345,9 +351,9 @@ def test_public_runtime_api_guards_and_scale_out() -> None:
                 half = inst.make_qty(pos.filled_qty * 0.5)
                 self.naughty_submit_scale_out(0, side=OrderSide.SELL, quantity=half)
                 after = self.naughty_position_state(0)
-                checks["scale_out_resized"] = (
-                    after.scale_out_done and after.protected_qty < pos.filled_qty
-                )
+                assert (
+                    after.has_pending_scale_out or after.scale_out_done
+                ) and after.protected_qty < pos.filled_qty
 
     c = [100.0, 100.0, 105.0, 106.0, 107.0, 108.0, 90.0, 90.0]
     df = _make_bars(c, [x + 1.0 for x in c], [x - 1.0 for x in c], c)
