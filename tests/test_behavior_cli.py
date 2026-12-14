@@ -262,6 +262,12 @@ def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
         "README.md",
         "strategies/ema_cross.py",
         ".agents/skills/naughty/SKILL.md",
+        ".agents/skills/naughty/references/trader-to-quant.md",
+        ".agents/skills/naughty/references/dsl-and-streams.md",
+        ".agents/skills/naughty/references/strategy-and-pit.md",
+        ".agents/skills/naughty/references/adapters-backtest-validation.md",
+        ".agents/skills/naughty/references/live-and-cli.md",
+        ".agents/skills/naughty/references/blueprints.md",
     ):
         assert (target / rel).is_file(), f"Missing scaffolded file: {rel}"
 
@@ -300,6 +306,9 @@ def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
     assert cli.main(["init", "--skill-only"]) == 0
     assert "Updated" in capsys.readouterr().out
     assert (skill_dir / ".agents" / "skills" / "naughty" / "SKILL.md").is_file()
+    assert (
+        skill_dir / ".agents" / "skills" / "naughty" / "references" / "dsl-and-streams.md"
+    ).is_file()
     assert custom_readme.read_text(encoding="utf-8") == "# Keep me intact\n"
     assert not (skill_dir / "pyproject.toml").exists()
 

@@ -1,0 +1,25 @@
+# Adapters, Backtesting & Validation Gotchas
+
+Read canonical docs for full adapter parameters, data preparation, metrics, and validation math:
+- Adapters: `docs/5-data-adapters.md` (`5.1` base, `5.2` Hyperliquid, `5.3` Binance, `5.4` OxArchive, `5.5` TradFi)
+- Backtesting, fees, tearsheets & sweeps: `docs/6-backtesting-and-results.md` (`6.1`–`6.3`)
+- Validation & robustness: `docs/7-validation-and-robustness.md` (`7.1` Layer 1, `7.2` Layer 2)
+
+## Adapter Contracts
+
+- **Auto-loading:** omit `data=` in `nt.run` / `nt.sweep` to load from `.use(...)` adapters automatically.
+- **Survivorship-free pool discovery:** omit `symbol=` / `symbols=` on PIT/CS strategies so `nt.Binance.discover_symbols()` or `nt.OxArchive.discover_symbols()` loads the full historical listed + delisted pool.
+- **TradFi reference feeds (`ParquetTradFi`, `YahooTradFi`, `TradFi`):** always `tradeable=False` (`plan.reference_symbols`) and causally backward-aligned (`ref_ts <= bar_ts`). Pass an explicit dict map to `ParquetTradFi` when mixing `1h` futures (`NQ=F`) with `1d` indices (`^VIX`, `^VXN`).
+- **Generic live venues:** `NautilusVenue(venue, ...)` / `list_supported_nautilus_venues()` support installed Nautilus venues (`"okx"`, `"bybit"`, `"kraken"`, etc.) alongside `nt.Hyperliquid` and `nt.Binance`.
+
+## Backtest, Slicing & Fee Contracts
+
+- **`start` / `end` / `duration`:** date-only `"YYYY-MM-DD"` spans the full UTC day; wall-clock `duration` (`"24h"`, `"7d"`, `"1d12h"`, `timedelta`) rejects bar counts (`"10b"`) and passing all three bounds. Explicit `data=` is causally sliced before HTF resampling.
+- **Fees & annualization:** `nt.Fees` supports negative maker rebates; for dynamic/tiered fees use `nt.TieredFeeModel` (CLI auto-discovers module-level `FEE_MODEL` or `build_fee_model(strategy, **params)`). Sharpe/Sortino auto-annualize `252d x 6.5h` RTH for `AssetClass.EQUITY` vs `365.25d` for crypto.
+
+## Validation Workflow
+
+- **Layer 1 (instant, zero re-runs; `.summary()` and JSON-safe `.to_dict()`):**
+  - Single run: `res.validate(n_trials=..., seed=42)` (PSR, DSR, block bootstrap, trade MC, LOBO stability).
+  - Sweep / multi-sweep campaign: `grid.dsr()`, `grid.rademacher()`, `grid.pbo(n_partitions=16)`, `grid.plateau("sharpe")`. Persist and combine separate sweeps (including losers) with `nt.validation.ReturnLedger`.
+- **Layer 2 (engine re-simulation):** `nt.mcpt(...)` (Masters OHLCV permutation: fixed, in-sample, or OOS via `oos_start=`), `nt.walk_forward(...)` (rolling/anchored with `embargo_bars` and `warmup_bars`), and `nt.stress_test(...)` (fee/slippage multipliers, `breakeven_multiplier`, `survives_2x`).
