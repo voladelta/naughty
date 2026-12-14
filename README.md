@@ -1,17 +1,22 @@
 # naughty
 
-**A declarative, strictly causal Python 3.15 DSL that compiles trading strategies into native [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) v2 (`Rust/PyO3`) strategies.**
+**You bring the thesis. Your agent compiles it to Rust.**
 
-Define a strategy once as an immutable `nt.Strategy` AST and run the exact same object across historical backtests, parallel parameter sweeps, statistical validation, paper trading, `trade-gw` signal feeds, and live execution—with pluggable Hyperliquid, Binance, 0xArchive, and TradFi adapters.
+`naughty` is a post-AGI quant library built for agents to automate trading from raw idea to live execution, with zero rewrite in between.
+
+Author a strategy once as an immutable, strictly causal Python 3.15 `nt.Strategy` AST. `naughty` compiles that exact object into a native [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) v2 (`Rust/PyO3`) strategy across backtests, parallel sweeps, overfitting gates, paper trading, and live execution, backed by pluggable Hyperliquid, Binance, 0xArchive, and TradFi adapters.
+
+Look-ahead bias fails at AST construction; missing streams and resolution gaps fail at `strat.inspect()`. Bugs die before a single bar loads, and before a dollar hits the book.
 
 ## Why `naughty`
 
-- **One strictly causal AST, research to live** — immutable `Expr` DAGs with zero look-ahead compile into native NautilusTrader v2 strategies, supporting both discrete Mode A entries/brackets and continuous Mode B portfolio weights ([Core Concepts](./docs/1.3-core-concepts-causality-mode-a-vs-mode-b.md)).
-- **Pluggable, capability-driven adapters** — attach Hyperliquid (Perps + HIP-3), Binance (Vision + Nautilus), 0xArchive microstructure streams, or data-only TradFi reference feeds via `.use(...)`; `strat.inspect()` verifies stream and resolution coverage before loading data ([Data Adapters](./docs/5-data-adapters.md)).
-- **Survivorship-free PIT universes & cross-sectional portfolios** — separate Stage-1 Point-in-Time universe selection (`nt.Universe`, seasoning, hysteresis, delisting flattens, 0-ULP coarse pruning) from Stage-2 cross-sectional alpha (`.cs.*`, `.cs.long_short`, `.cs.neutralize`) ([PIT Universe & Portfolios](./docs/3.2-pit-universe-and-portfolio-models.md)).
-- **Built-in overfitting & robustness validation** — Layer-1 tests (PSR, DSR, stationary/circular block bootstrap, trade MC, LOBO stability, CSCV/PBO, plateau checks) and Layer-2 engine validators (MCPT, walk-forward, friction stress) with zero extra dependencies ([Validation](./docs/7-validation-and-robustness.md)).
-- **Hardened live execution & operations** — hard risk circuit breakers (`nt.RiskLimits`), atomic checkpoints with plan-fingerprint validation, SQLite WAL ledger with hourly funding attribution, systemd `--user` supervision, HTTP ops/Prometheus endpoint, `trade-gw` signal feed, and 3-way backtest/live parity verification ([Live & Paper Trading](./docs/8-live-and-paper-trading.md)).
-- **Fast Python 3.15 ergonomics** — PEP 810 lazy imports keep startup cheap, zero-dependency quant tearsheets render to terminal Braille, Markdown, or uPlot HTML, and the codebase is 100% typed (`ruff` + `ty`) ([Package Layout](./docs/1.2-package-layout-and-public-api.md)).
+- **Built for agents, not notebook copy-paste:** `naughty init` ships `AGENTS.md` and a bundled agent `SKILL.md` runbook, while every CLI command speaks `--json` so agents drive `backtest`, `sweep`, `validate`, `run`, `report`, `halt`, and `flatten` directly ([Agent Skill & Templates](./docs/9.3-agent-skill-and-project-templates.md)).
+- **One strictly causal AST, idea to execution:** immutable `Expr` DAGs lock out look-ahead by construction and compile straight to native NautilusTrader v2 (`Rust/PyO3`), covering discrete Mode A entries/brackets and continuous Mode B portfolio weights ([Core Concepts](./docs/1.3-core-concepts-causality-mode-a-vs-mode-b.md)).
+- **Compile-time data checks, pluggable venues:** attach Hyperliquid (Perps + HIP-3), Binance (Vision + Nautilus), 0xArchive microstructure streams, or data-only TradFi feeds with `.use(...)`; `strat.inspect()` catches missing streams and resolution gaps before loading data ([Data Adapters](./docs/5-data-adapters.md)).
+- **Survivorship-free PIT universes & cross-sectional alpha:** split Stage-1 Point-in-Time selection (`nt.Universe`, seasoning, hysteresis, mid-cycle delisting flattens, 0-ULP coarse pruning) from Stage-2 cross-sectional weights (`.cs.*`, `.cs.long_short`, `.cs.neutralize`) ([PIT Universe & Portfolios](./docs/3.2-pit-universe-and-portfolio-models.md)).
+- **Overfitting killed before deployment:** Layer-1 tests (PSR, DSR, stationary/circular block bootstrap, trade MC, LOBO stability, CSCV/PBO, plateau checks) and Layer-2 engine validators (MCPT, walk-forward, friction stress) run with zero extra dependencies ([Validation](./docs/7-validation-and-robustness.md)).
+- **Live ops that survive the night:** hard `nt.RiskLimits` circuit breakers, atomic checkpoints with plan-fingerprint validation, SQLite WAL ledger with hourly funding attribution, systemd `--user` supervision, HTTP/Prometheus ops, and 3-way backtest/live parity checks ([Live & Paper Trading](./docs/8-live-and-paper-trading.md)).
+- **Cheap startup, zero-fluff Python 3.15:** PEP 810 lazy imports keep `import naughty` fast, zero-dependency tearsheets render to terminal Braille, Markdown, or uPlot HTML, and the codebase is 100% typed (`ruff` + `ty`) ([Package Layout](./docs/1.2-package-layout-and-public-api.md)).
 
 ## Requirements & Installation
 
