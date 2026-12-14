@@ -1231,6 +1231,59 @@ def test_binance_symbols_presets_and_us_spot_regression() -> None:
         )
 
 
+def test_binance_isolated_margin_default_and_percent_price_bounds() -> None:
+    """Binance Futures defaults to Isolated Margin per symbol and parses PERCENT_PRICE bounds."""
+    usdm = bn.Binance(market="usdm")
+    exec_cfg = usdm.build_live_exec_config(symbols=["BTCUSDT-PERP.BINANCE", "ETHUSDT"])
+    assert exec_cfg.futures_margin_types == {
+        "BTCUSDT": BinanceMarginType.ISOLATED,
+        "ETHUSDT": BinanceMarginType.ISOLATED,
+    }
+
+    cross_cfg = bn.Binance(market="usdm", margin_type="cross").build_live_exec_config(
+        symbols=["BTCUSDT"]
+    )
+    assert cross_cfg.futures_margin_types == {"BTCUSDT": BinanceMarginType.CROSS}
+
+    override_cfg = bn.Binance(
+        market="usdm", futures_margin_types={"BTCUSDT": BinanceMarginType.CROSS}
+    ).build_live_exec_config(symbols=["BTCUSDT", "ETHUSDT"])
+    assert override_cfg.futures_margin_types == {"BTCUSDT": BinanceMarginType.CROSS}
+
+    spot_cfg = bn.Binance(market="spot").build_live_exec_config(symbols=["BTCUSDT"])
+    assert spot_cfg.futures_margin_types is None
+
+    payload = {
+        "symbols": [
+            {
+                "symbol": "BTCUSDT",
+                "filters": [
+                    {
+                        "filterType": "PERCENT_PRICE",
+                        "multiplierDown": "0.95",
+                        "multiplierUp": "1.05",
+                    }
+                ],
+            },
+            {
+                "symbol": "ETHUSDT",
+                "filters": [
+                    {
+                        "filterType": "PERCENT_PRICE",
+                        "multiplierDown": "0.90",
+                        "multiplierUp": "1.10",
+                    }
+                ],
+            },
+        ]
+    }
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=payload))
+    bounds = bn.Binance(market="usdm", transport=transport).fetch_percent_price_bounds(["BTCUSDT"])
+    assert bounds == {"BTCUSDT": (0.95, 1.05)}
+    assert bn.is_within_percent_price(96.0, 100.0, bounds["BTCUSDT"]) is True
+    assert bn.is_within_percent_price(90.0, 100.0, bounds["BTCUSDT"]) is False
+
+
 @pytest.mark.parametrize(
     ("kwargs", "exc_cls", "match"),
     [

@@ -149,6 +149,73 @@ def build_binance_fee_presets() -> dict[str, Fees]:
     return dict(BINANCE_FEE_PRESETS)
 
 
+BinanceMarginTypeLiteral = Literal["isolated", "cross"]
+
+_BINANCE_EXCHANGE_INFO_URLS: Final[dict[BinanceMarket, str]] = {
+    BinanceMarket.SPOT: "https://api.binance.com/api/v3/exchangeInfo",
+    BinanceMarket.USDM: "https://fapi.binance.com/fapi/v1/exchangeInfo",
+    BinanceMarket.COINM: "https://dapi.binance.com/dapi/v1/exchangeInfo",
+}
+
+
+def _normalize_binance_margin_type(
+    margin_type: BinanceMarginType | BinanceMarginTypeLiteral | None,
+) -> BinanceMarginType | None:
+    if margin_type is None or isinstance(margin_type, BinanceMarginType):
+        return margin_type
+    key = margin_type.strip().lower()
+    if key == "isolated":
+        return BinanceMarginType.ISOLATED
+    if key == "cross":
+        return BinanceMarginType.CROSS
+    raise ValueError(
+        f"Invalid Binance margin_type {margin_type!r}. Expected 'isolated', 'cross', or None."
+    )
+
+
+def parse_binance_percent_price_bounds(
+    exchange_info: Mapping[str, Any],
+    *,
+    symbols: Sequence[str] | None = None,
+) -> dict[str, tuple[float, float]]:
+    """Extract ``{symbol: (multiplierDown, multiplierUp)}`` from Binance ``exchangeInfo`` JSON."""
+    wanted = {canonical_binance_symbol(s) for s in symbols} if symbols is not None else None
+    raw_syms = exchange_info.get("symbols")
+    if not isinstance(raw_syms, list):
+        return {}
+    out: dict[str, tuple[float, float]] = {}
+    for entry in raw_syms:
+        if not isinstance(entry, Mapping):
+            continue
+        sym = entry.get("symbol")
+        if not isinstance(sym, str):
+            continue
+        canon = sym.upper()
+        if wanted is not None and canon not in wanted:
+            continue
+        filters = entry.get("filters")
+        if not isinstance(filters, list):
+            continue
+        for flt in filters:
+            if not isinstance(flt, Mapping) or flt.get("filterType") != "PERCENT_PRICE":
+                continue
+            try:
+                mult_down = float(flt["multiplierDown"])
+                mult_up = float(flt["multiplierUp"])
+            except KeyError, TypeError, ValueError:
+                continue
+            if 0.0 < mult_down <= mult_up:
+                out[canon] = (mult_down, mult_up)
+                break
+    return out
+
+
+def is_within_percent_price(price: float, ref_price: float, bounds: tuple[float, float]) -> bool:
+    """Return True when ``price`` lies within ``[ref_price * mult_down, ref_price * mult_up]``."""
+    mult_down, mult_up = bounds
+    return ref_price > 0.0 and (ref_price * mult_down <= price <= ref_price * mult_up)
+
+
 def _normalize_binance_market(market: BinanceMarketLiteral) -> BinanceMarket:
     if isinstance(market, BinanceMarket):
         return market
@@ -357,6 +424,11 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         environment: BinanceEnvironment | BinanceEnvironmentLiteral = "live",
         us: bool = False,
         account_id: AccountId | str = "BINANCE-001",
+        margin_type: BinanceMarginType | BinanceMarginTypeLiteral | None = (
+            BinanceMarginType.ISOLATED
+        ),
+        futures_leverages: Mapping[str, int] | None = None,
+        futures_margin_types: Mapping[str, BinanceMarginType] | None = None,
     ) -> None:
         self.market: BinanceMarket = _normalize_binance_market(market)
         self._name = f"binance_{self.market.value}"
@@ -368,6 +440,17 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         )
         self._us: bool = bool(us)
         self._account_id: AccountId | str = account_id
+        self._margin_type: BinanceMarginType | None = (
+            None
+            if self.market is BinanceMarket.SPOT
+            else _normalize_binance_margin_type(margin_type)
+        )
+        self._futures_leverages: dict[str, int] | None = (
+            dict(futures_leverages) if futures_leverages is not None else None
+        )
+        self._futures_margin_types: dict[str, BinanceMarginType] | None = (
+            dict(futures_margin_types) if futures_margin_types is not None else None
+        )
 
         self.timeout_s = require_finite_float(timeout_s, "timeout_s", strict=True)
 
@@ -568,10 +651,23 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         max_retries: int | None = None,
         futures_leverages: Mapping[str, int] | None = None,
         futures_margin_types: Mapping[str, BinanceMarginType] | None = None,
+        symbols: Sequence[str] | None = None,
         **ignored: Any,
     ) -> BinanceExecutionClientConfig:
         """Build Nautilus v2 ``BinanceExecutionClientConfig`` for live execution on BINANCE."""
         del ignored
+        eff_leverages = (
+            futures_leverages if futures_leverages is not None else self._futures_leverages
+        )
+        eff_margin_types: Mapping[str, BinanceMarginType] | None
+        if futures_margin_types is not None:
+            eff_margin_types = futures_margin_types
+        elif self._futures_margin_types is not None:
+            eff_margin_types = self._futures_margin_types
+        elif self.market is not BinanceMarket.SPOT and self._margin_type is not None and symbols:
+            eff_margin_types = {canonical_binance_symbol(s): self._margin_type for s in symbols}
+        else:
+            eff_margin_types = None
         return self.build_nautilus_configs(
             environment=self._environment if environment is None else environment,
             account_id=self._account_id if account_id is None else account_id,
@@ -585,9 +681,36 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             default_taker_fee=default_taker_fee,
             instrument_provider=instrument_provider,
             max_retries=max_retries,
-            futures_leverages=futures_leverages,
-            futures_margin_types=futures_margin_types,
+            futures_leverages=eff_leverages,
+            futures_margin_types=eff_margin_types,
         ).execution
+
+    def fetch_percent_price_bounds(
+        self,
+        symbols: Sequence[str] | None = None,
+        *,
+        base_url_http: str | None = None,
+    ) -> dict[str, tuple[float, float]]:
+        """Fetch per-symbol ``PERCENT_PRICE`` ``(multiplierDown, multiplierUp)`` from Binance."""
+        if base_url_http is not None:
+            suffix = (
+                "/fapi/v1/exchangeInfo"
+                if self.market is BinanceMarket.USDM
+                else "/dapi/v1/exchangeInfo"
+                if self.market is BinanceMarket.COINM
+                else "/api/v3/exchangeInfo"
+            )
+            url = f"{base_url_http.rstrip('/')}{suffix}"
+        else:
+            url = _BINANCE_EXCHANGE_INFO_URLS[self.market]
+        resp = request_with_retry(
+            self._get_http_client(),
+            "GET",
+            url,
+            policy=self._retry_policy,
+            sleeper=self._sleeper,
+        )
+        return parse_binance_percent_price_bounds(resp.json(), symbols=symbols)
 
     def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
         """Discover live tradeable Binance symbols via NautilusTrader's instrument loader."""

@@ -35,6 +35,8 @@ from nautilus_trader.model import (
     OrderExpired,
     OrderFilled,
     OrderListId,
+    OrderModifyDenied,
+    OrderModifyRejected,
     OrderRejected,
     OrderSide,
     OrderStatus,
@@ -564,7 +566,12 @@ class _SimExchange:
         return True
 
     def deliver_terminal_nonfill(
-        self, strat: _SimStrategy, cid: ClientOrderId, *, kind: str
+        self,
+        strat: _SimStrategy,
+        cid: ClientOrderId,
+        *,
+        kind: str,
+        reason: str = "SIM_REJECT",
     ) -> bool:
         rec = self.orders.get(cid)
         if rec is None or not rec.is_open:
@@ -577,12 +584,42 @@ class _SimExchange:
             strat.on_order_canceled(OrderCanceled(*base, UUID4(), ts, ts, False))
         elif kind == "reject":
             strat.on_order_rejected(
-                OrderRejected(*base, self.account_id, "SIM_REJECT", UUID4(), ts, ts, False)
+                OrderRejected(*base, self.account_id, reason, UUID4(), ts, ts, False)
             )
         elif kind == "deny":
-            strat.on_order_denied(OrderDenied(*base, "SIM_DENY", UUID4(), ts, ts))
+            strat.on_order_denied(OrderDenied(*base, reason, UUID4(), ts, ts))
         else:
             strat.on_order_expired(OrderExpired(*base, UUID4(), ts, ts, False))
+        return True
+
+    def deliver_modify_failed(
+        self,
+        strat: _SimStrategy,
+        cid: ClientOrderId,
+        *,
+        kind: str = "reject",
+        reason: str = "SIM_MODIFY_REJECT",
+    ) -> bool:
+        rec = self.orders.get(cid)
+        if rec is None or not rec.is_open:
+            return False
+        ts = int(self.clock.timestamp_ns())
+        base = (self.trader_id, self.strategy_id, rec.iid, cid)
+        if kind == "deny":
+            strat.on_order_modify_denied(OrderModifyDenied(*base, reason, UUID4(), ts, ts))
+        else:
+            strat.on_order_modify_rejected(
+                OrderModifyRejected(
+                    *base,
+                    reason,
+                    UUID4(),
+                    ts,
+                    ts,
+                    False,
+                    VenueOrderId(f"V-{cid}"),
+                    self.account_id,
+                )
+            )
         return True
 
 
@@ -2497,9 +2534,13 @@ def test_mode_a_dynamic_stop_loss_restart_partial_expiry_and_edge_cases() -> Non
     restored_sl_cid = fresh.lifecycle_fsms[0].ctx.sl_order_id
     assert restored_sl_cid is not None
     assert _open_stops(ex) == [pytest.approx(103.0)]
-    # If that restored stop is rejected, bar 4 (lock=NaN) re-rests from the stored level
+    # If that restored stop is rejected, Mode A immediately re-arms from the stored level
+    # (zero unprotected bar) and bar 4 (lock=NaN) keeps it armed.
     ex.deliver_terminal_nonfill(fresh, restored_sl_cid, kind="reject")
-    assert _open_stops(ex) == []
+    rearmed_sl_cid = fresh.lifecycle_fsms[0].ctx.sl_order_id
+    assert rearmed_sl_cid is not None
+    assert rearmed_sl_cid != restored_sl_cid
+    assert _open_stops(ex) == [pytest.approx(103.0)]
     ex.push_bar(fresh, 4, [(btc, 103.5)])
     assert _open_stops(ex) == [pytest.approx(103.0)]
 
@@ -2858,3 +2899,258 @@ def test_short_and_relative_dynamic_protection_reconcile_after_gap_fill() -> Non
         assert float(trade["avg_px_open"]) == pytest.approx(94.0, abs=1e-3)
         assert (int(trade["ts_closed"]) - T0_NS) // HOUR_NS == 41
         assert float(trade["avg_px_close"]) == pytest.approx(expected_close_px, abs=tol)
+
+
+def test_partial_fill_stop_loss_cancel_replaces_on_live_binance_and_modify_reject() -> None:
+    """Partial-fill SL resize cancel-replaces on live Binance and on modify denial/rejection."""
+    btc = make_linear_perp("BTCUSDT")
+    spec = (
+        Strategy("partial_sl_cancel_replace")
+        .long(enter=close > 100.0, order=Order.limit(at=500.0))
+        .size(qty=10.0)
+        .stop_loss(pct=0.20, sl_anchor="fill_price")
+    )
+
+    # 1. Proactive live Binance: STOP_MARKET resize cancels old 1-unit SL and submits 10-unit SL
+    ex_live, strat_live = _build_sim_strategy(spec, {"BTCUSDT": btc})
+    strat_live._barrier._is_live = True
+    ex_live.push_bar(strat_live, 1, [(btc, 500.0)])
+    entry_cid = ex_live.open_cids()[0]
+    ex_live.deliver_fill(strat_live, entry_cid, fraction=0.1, fill_px=500.0)
+    ctx_live = strat_live.lifecycle_fsms[0].ctx
+    sl1_cid = ctx_live.sl_order_id
+    assert sl1_cid is not None
+    assert float(ex_live.orders[sl1_cid].quantity) == pytest.approx(1.0)
+    assert ctx_live.protected_qty == pytest.approx(1.0)
+
+    mark = len(ex_live.submitted_log)
+    ex_live.deliver_fill(strat_live, entry_cid, fill_px=500.0)
+    sl2_cid = ctx_live.sl_order_id
+    assert sl2_cid is not None
+    assert sl2_cid != sl1_cid
+    assert ex_live.orders[sl1_cid].pending_cancel is True
+    assert float(ex_live.orders[sl2_cid].quantity) == pytest.approx(10.0)
+    assert ctx_live.protected_qty == pytest.approx(10.0)
+    assert any(
+        kind == "submit" and getattr(o, "client_order_id", None) == sl2_cid
+        for kind, o in ex_live.submitted_log[mark:]
+    )
+
+    # 2. Reactive modify-denied path: protected_qty is not inflated prematurely, and
+    #    on_order_modify_denied triggers cancel-replace to full 10-unit STOP_MARKET.
+    ex_sim, strat_sim = _build_sim_strategy(spec, {"BTCUSDT": btc})
+    orig_modify = strat_sim.modify_order
+    denied_calls: list[tuple[ClientOrderId, dict[str, Any]]] = []
+
+    def _deny_modify(
+        client_order_id: ClientOrderId,
+        quantity: Quantity | None = None,
+        price: Price | None = None,
+        trigger_price: Price | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        del args, kwargs
+        denied_calls.append(
+            (
+                client_order_id,
+                {"quantity": quantity, "price": price, "trigger_price": trigger_price},
+            )
+        )
+
+    strat_sim.modify_order = _deny_modify  # type: ignore[invalid-assignment]
+    ex_sim.push_bar(strat_sim, 1, [(btc, 500.0)])
+    entry_sim = ex_sim.open_cids()[0]
+    ex_sim.deliver_fill(strat_sim, entry_sim, fraction=0.1, fill_px=500.0)
+    ctx_sim = strat_sim.lifecycle_fsms[0].ctx
+    sim_sl1 = ctx_sim.sl_order_id
+    assert sim_sl1 is not None
+    assert ctx_sim.protected_qty == pytest.approx(1.0)
+
+    ex_sim.deliver_fill(strat_sim, entry_sim, fill_px=500.0)
+    assert len(denied_calls) == 1
+    assert ctx_sim.protected_qty == pytest.approx(1.0)  # not optimistically inflated!
+
+    ex_sim.deliver_modify_failed(
+        strat_sim, sim_sl1, kind="deny", reason="Price required for order modification"
+    )
+    sim_sl2 = ctx_sim.sl_order_id
+    assert sim_sl2 is not None
+    assert sim_sl2 != sim_sl1
+    assert ex_sim.orders[sim_sl1].pending_cancel is True
+    assert float(ex_sim.orders[sim_sl2].quantity) == pytest.approx(10.0)
+    assert ctx_sim.protected_qty == pytest.approx(10.0)
+    assert sim_sl1 not in strat_sim._mode_a._pending_modify_req
+    strat_sim.modify_order = orig_modify  # type: ignore[invalid-assignment]
+
+
+def test_catastrophe_sl_reject_2021_immediately_closes_or_rearms() -> None:
+    """Static SL rejected with -2021 closes immediately; transient rejects re-arm then close."""
+    btc = make_linear_perp("BTCUSDT")
+    spec = (
+        Strategy("catastrophe_sl_2021")
+        .long(enter=close > 100.0)
+        .size(qty=1.0)
+        .stop_loss(pct=0.20, sl_anchor="fill_price")
+    )
+
+    # 1. Immediate trigger (-2021) during fast crash -> immediate reduce-only MARKET close
+    ex, strat = _build_sim_strategy(spec, {"BTCUSDT": btc})
+    ex.push_bar(strat, 1, [(btc, 500.0)])
+    ex.fill_all(strat)
+    ctx = strat.lifecycle_fsms[0].ctx
+    sl_cid = ctx.sl_order_id
+    assert sl_cid is not None
+    mark = len(ex.submitted_log)
+    ex.deliver_terminal_nonfill(
+        strat,
+        sl_cid,
+        kind="reject",
+        reason="Binance error -2021: Order would immediately trigger.",
+    )
+    assert ctx.state is LifecycleState.EXITING
+    assert strat._diagnostics["stop_hits"] == 1
+    new_orders = [o for kind, o in ex.submitted_log[mark:] if kind == "submit"]
+    assert any(o.order_type is OrderType.MARKET and bool(o.is_reduce_only) for o in new_orders)
+
+    # 2. Transient rejects re-arm up to 2 times, then emergency-close on 3rd failure (never naked)
+    ex2, strat2 = _build_sim_strategy(spec, {"BTCUSDT": btc})
+    ex2.push_bar(strat2, 1, [(btc, 500.0)])
+    ex2.fill_all(strat2)
+    ctx2 = strat2.lifecycle_fsms[0].ctx
+    for _ in range(2):
+        prev_sl = ctx2.sl_order_id
+        assert prev_sl is not None
+        ex2.deliver_terminal_nonfill(strat2, prev_sl, kind="reject", reason="TRANSIENT_ERR")
+        assert ctx2.state is LifecycleState.OPEN_PROTECTED
+        assert ctx2.sl_order_id is not None and ctx2.sl_order_id != prev_sl
+    last_sl = ctx2.sl_order_id
+    assert last_sl is not None
+    ex2.deliver_terminal_nonfill(strat2, last_sl, kind="reject", reason="TRANSIENT_ERR")
+    assert ctx2.state is LifecycleState.EXITING
+    assert strat2._diagnostics["stop_hits"] == 1
+
+
+def test_modify_rejected_cancels_stale_entry_bid_and_gross_cap_counts_partial_remainder() -> None:
+    """Modify rejection cancels stale bids; OPEN_PROTECTED remainder counts in gross cap."""
+    btc = make_linear_perp("BTCUSDT")
+    eth = make_linear_perp("ETHUSDT")
+
+    # 1. Stale dynamic entry bid canceled on on_order_modify_rejected
+    spec_dyn = (
+        Strategy("stale_bid_modify_reject")
+        .long(enter=close > 100.0, order=Order.limit(at=close - 5.0, dynamic=True))
+        .size(qty=1.0)
+    )
+    ex_dyn, strat_dyn = _build_sim_strategy(spec_dyn, {"BTCUSDT": btc})
+    ex_dyn.push_bar(strat_dyn, 1, [(btc, 200.0)])
+    entry_cid = ex_dyn.open_cids()[0]
+    ex_dyn.push_bar(strat_dyn, 2, [(btc, 180.0)])
+    ex_dyn.deliver_modify_failed(strat_dyn, entry_cid, kind="reject", reason="POST_ONLY_REJECT")
+    assert ex_dyn.orders[entry_cid].pending_cancel is True
+    assert entry_cid not in strat_dyn._mode_a._pending_modify_req
+
+    # 2. Gross-cap accounting includes OPEN_PROTECTED partial-fill remainder ($50k cap)
+    spec_cap = (
+        Strategy("partial_gross_cap")
+        .long(enter=close > 100.0, order=Order.limit(at=500.0))
+        .size(pct_equity=0.50, max_gross=0.50)
+        .stop_loss(pct=0.20, sl_anchor="fill_price")
+    )
+    ex_cap, strat_cap = _build_sim_strategy(spec_cap, {"BTCUSDT": btc, "ETHUSDT": eth})
+    # Bar 1: BTC enters ($50,000 limit order on $100k equity); ETH below threshold
+    ex_cap.push_bar(strat_cap, 1, [(btc, 500.0), (eth, 50.0)])
+    btc_entry = ex_cap.open_cids()[0]
+    assert float(ex_cap.orders[btc_entry].quantity) == pytest.approx(100.0)
+    # Partial fill 1/10 on BTC: $5,000 filled + $45,000 leaves resting, state=OPEN_PROTECTED
+    ex_cap.deliver_fill(strat_cap, btc_entry, fraction=0.1, fill_px=500.0)
+    assert strat_cap.lifecycle_fsms[0].ctx.state is LifecycleState.OPEN_PROTECTED
+    resting = strat_cap._mode_a._resting_entry_notional(strat_cap._precomp)
+    assert resting == pytest.approx(45_000.0)
+    # Bar 2: ETH signals entry; gross_now = $500 + $4,500 = $5,000 == cap -> ETH must NOT enter
+    mark = len(ex_cap.submitted_log)
+    ex_cap.push_bar(strat_cap, 2, [(btc, 500.0), (eth, 500.0)])
+    eth_submits = [
+        o
+        for kind, o in ex_cap.submitted_log[mark:]
+        if kind == "submit" and o.instrument_id == eth.id
+    ]
+    assert eth_submits == []
+
+
+def test_modify_deadband_and_percent_price_guard() -> None:
+    """Dynamic limit modify deadband preserves queue priority; PERCENT_PRICE skips OOB bids."""
+    btc = make_linear_perp("BTCUSDT")
+    spec_db = (
+        Strategy("modify_deadband")
+        .long(
+            enter=close > 100.0,
+            order=Order.limit(
+                at=close * 0.99,
+                dynamic=True,
+                modify_deadband_bps=15.0,
+                modify_qty_deadband_pct=0.02,
+            ),
+        )
+        .size(qty=1.0)
+    )
+    ex_db, strat_db = _build_sim_strategy(spec_db, {"BTCUSDT": btc})
+    mod_count = 0
+    orig_mod = strat_db.modify_order
+
+    def _counting_mod(*args: Any, **kwargs: Any) -> None:
+        nonlocal mod_count
+        mod_count += 1
+        orig_mod(*args, **kwargs)
+
+    strat_db.modify_order = _counting_mod  # type: ignore[invalid-assignment]
+    ex_db.push_bar(strat_db, 1, [(btc, 1000.0)])
+    assert mod_count == 0
+    # 5 bps move (< 15 bps deadband) -> no modify!
+    ex_db.push_bar(strat_db, 2, [(btc, 1000.5)])
+    assert mod_count == 0
+    # 50 bps move (> 15 bps deadband) -> modify fires!
+    ex_db.push_bar(strat_db, 3, [(btc, 1005.0)])
+    assert mod_count == 1
+
+    # PERCENT_PRICE guard: instrument with [0.95, 1.05] filter skips -10% bid, admits -2% bid
+    pp_inst = CryptoPerpetual(
+        instrument_id=btc.id,
+        raw_symbol=btc.raw_symbol,
+        base_currency=btc.base_currency,
+        quote_currency=btc.quote_currency,
+        settlement_currency=btc.settlement_currency,
+        is_inverse=False,
+        price_precision=btc.price_precision,
+        size_precision=btc.size_precision,
+        price_increment=btc.price_increment,
+        size_increment=btc.size_increment,
+        ts_event=0,
+        ts_init=0,
+        info={
+            "filters": [
+                {
+                    "filterType": "PERCENT_PRICE",
+                    "multiplierDown": "0.95",
+                    "multiplierUp": "1.05",
+                }
+            ]
+        },
+    )
+    spec_oob = (
+        Strategy("pp_oob")
+        .long(enter=close > 100.0, order=Order.limit(at=close * 0.90))
+        .size(qty=1.0)
+    )
+    ex_oob, strat_oob = _build_sim_strategy(spec_oob, {"BTCUSDT": pp_inst})
+    ex_oob.push_bar(strat_oob, 1, [(pp_inst, 1000.0)])
+    assert ex_oob.open_cids() == []
+
+    spec_ok = (
+        Strategy("pp_ok")
+        .long(enter=close > 100.0, order=Order.limit(at=close * 0.98))
+        .size(qty=1.0)
+    )
+    ex_ok, strat_ok = _build_sim_strategy(spec_ok, {"BTCUSDT": pp_inst})
+    ex_ok.push_bar(strat_ok, 1, [(pp_inst, 1000.0)])
+    assert len(ex_ok.open_cids()) == 1

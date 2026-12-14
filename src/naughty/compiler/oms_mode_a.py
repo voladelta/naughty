@@ -19,6 +19,7 @@ lazy from nautilus_trader.model import (
     OrderFilled,
     OrderSide,
     OrderType,
+    OrderUpdated,
     Price,
     Quantity,
     StopMarketOrder,
@@ -237,6 +238,7 @@ class _ModeAExecutor:
         "_canceling_oco_siblings",
         "_canceling_partial_entries",
         "_diagnostics",
+        "_expected_protection_cancels",
         "_has_dynamic_limit",
         "_has_dynamic_risk",
         "_host",
@@ -247,6 +249,7 @@ class _ModeAExecutor:
         "_order_to_tradable_idx",
         "_pending_modify_req",
         "_plan",
+        "_protection_rearm_attempts",
         "_scale_out_spec",
         "_short_risk",
         "_spec",
@@ -292,6 +295,8 @@ class _ModeAExecutor:
         self._order_to_tradable_idx = order_to_tradable_idx
         self._canceling_oco_siblings: dict[ClientOrderId, int] = {}
         self._canceling_partial_entries: dict[ClientOrderId, int] = {}
+        self._expected_protection_cancels: set[ClientOrderId] = set()
+        self._protection_rearm_attempts: dict[int, int] = {}
         self._stray_flatten_cids: dict[ClientOrderId, int] = {}
         self._stray_flatten_retry_idxs: set[int] = set()
         self._pending_modify_req: dict[
@@ -318,6 +323,8 @@ class _ModeAExecutor:
         """Reset transient runtime tracking state between strategy runs."""
         self._canceling_oco_siblings.clear()
         self._canceling_partial_entries.clear()
+        self._expected_protection_cancels.clear()
+        self._protection_rearm_attempts.clear()
         self._stray_flatten_cids.clear()
         self._stray_flatten_retry_idxs.clear()
         self._pending_modify_req.clear()
@@ -454,9 +461,15 @@ class _ModeAExecutor:
         )
         self._order_to_tradable_idx[trim_ord.client_order_id] = idx
         self._diagnostics["scale_outs"] += 1
-        self._resize_open_sl_tp(ctx, rem_f, rem_obj)
+        self._resize_open_sl_tp(idx, ctx, rem_f, rem_obj)
         if self._is_open(ctx.trail_order_id):
-            self.safe_modify_order(ctx.trail_order_id, quantity=rem_obj)
+            self._modify_or_replace_protection(
+                idx,
+                ProtectionSlot.TRAILING_STOP,
+                ctx.trail_order_id,
+                quantity=rem_obj,
+                qty_f=rem_f,
+            )
         self._check_lifecycle(lfsm, ctx.state)
         self._host.submit_order(trim_ord)
         return trim_ord.client_order_id
@@ -682,8 +695,10 @@ class _ModeAExecutor:
         quantity: Quantity | None = None,
         price: Price | None = None,
         trigger_price: Price | None = None,
+        price_deadband_bps: float = 0.0,
+        qty_deadband_pct: float = 0.0,
     ) -> bool:
-        """Issue ``modify_order`` only when at least one requested field actually changes."""
+        """Issue ``modify_order`` only when requested fields change beyond any deadband."""
         kwargs: dict[str, Any] = {
             k: v
             for k, v in (("quantity", quantity), ("price", price), ("trigger_price", trigger_price))
@@ -696,6 +711,17 @@ class _ModeAExecutor:
             if self._host.cache.is_order_pending_cancel_local(cid):
                 return False
             if all(getattr(ord_obj, k, None) == v for k, v in kwargs.items()):
+                return False
+            if (price_deadband_bps > 0.0 or qty_deadband_pct > 0.0) and (
+                self._within_modify_deadband(
+                    ord_obj,
+                    quantity=quantity,
+                    price=price,
+                    trigger_price=trigger_price,
+                    price_deadband_bps=price_deadband_bps,
+                    qty_deadband_pct=qty_deadband_pct,
+                )
+            ):
                 return False
             if bool(getattr(ord_obj, "is_pending_update", False)):
                 if self._pending_modify_req.get(cid) == req:
@@ -714,11 +740,201 @@ class _ModeAExecutor:
         self._host.modify_order(cid, **kwargs)
         return True
 
+    @staticmethod
+    def _within_modify_deadband(
+        ord_obj: Any,
+        *,
+        quantity: Quantity | None,
+        price: Price | None,
+        trigger_price: Price | None,
+        price_deadband_bps: float,
+        qty_deadband_pct: float,
+    ) -> bool:
+        if price is not None:
+            cur_px = getattr(ord_obj, "price", None)
+            if cur_px is None:
+                return False
+            cur_px_f = float(cur_px.as_double() if hasattr(cur_px, "as_double") else cur_px)
+            new_px_f = float(price.as_double())
+            if cur_px_f > 0.0:
+                if abs(new_px_f - cur_px_f) / cur_px_f * 10_000.0 > price_deadband_bps:
+                    return False
+            elif cur_px != price:
+                return False
+        if quantity is not None:
+            cur_qty = getattr(ord_obj, "quantity", None)
+            if cur_qty is None:
+                return False
+            cur_qty_f = float(cur_qty.as_double() if hasattr(cur_qty, "as_double") else cur_qty)
+            new_qty_f = float(quantity.as_double())
+            if cur_qty_f > 0.0:
+                if abs(new_qty_f - cur_qty_f) / cur_qty_f > qty_deadband_pct:
+                    return False
+            elif cur_qty != quantity:
+                return False
+        return trigger_price is None or getattr(ord_obj, "trigger_price", None) == trigger_price
+
+    def _is_live_host(self) -> bool:
+        barrier = getattr(self._host, "_barrier", None)
+        return bool(getattr(barrier, "is_live", False))
+
+    def _must_cancel_replace_protection(self, idx: int, cid: ClientOrderId | None) -> bool:
+        """Binance Futures only amends LIMIT orders; non-LIMIT stops must cancel-replace live."""
+        if cid is None or not self._is_live_host():
+            return False
+        ord_obj = self._cache_order(cid)
+        if ord_obj is None:
+            return False
+        iid = getattr(ord_obj, "instrument_id", None) or self._tradable_inst_ids[idx]
+        if str(getattr(iid, "venue", "")).upper() != "BINANCE":
+            return False
+        return getattr(ord_obj, "order_type", None) != OrderType.LIMIT
+
+    @staticmethod
+    def _extract_percent_price_bounds(inst: Any) -> tuple[float, float] | None:
+        info = getattr(inst, "info", None)
+        if not isinstance(info, dict):
+            return None
+        filters = info.get("filters")
+        if not isinstance(filters, list):
+            return None
+        for flt in filters:
+            if not isinstance(flt, dict) or flt.get("filterType") != "PERCENT_PRICE":
+                continue
+            try:
+                mult_down = float(flt["multiplierDown"])
+                mult_up = float(flt["multiplierUp"])
+            except KeyError, TypeError, ValueError:
+                continue
+            if _isfinite(mult_down) and _isfinite(mult_up) and 0.0 < mult_down <= mult_up:
+                return (mult_down, mult_up)
+        return None
+
+    def _violates_percent_price_bounds(self, inst: Any, price: float, ref_price: float) -> bool:
+        if not _isfinite(price) or not _isfinite(ref_price) or ref_price <= 0.0:
+            return False
+        bounds = self._extract_percent_price_bounds(inst)
+        if bounds is None:
+            return False
+        mult_down, mult_up = bounds
+        return price < ref_price * mult_down or price > ref_price * mult_up
+
+    def _cancel_replace_protection_order(
+        self,
+        idx: int,
+        slot: ProtectionSlot,
+        old_cid: ClientOrderId,
+        *,
+        quantity: Quantity | None = None,
+        qty_f: float | None = None,
+        price: Price | None = None,
+        trigger_price: Price | None = None,
+    ) -> bool:
+        old_ord = self._cache_order(old_cid)
+        if old_ord is None or old_ord.is_closed:
+            return False
+        if self._host.cache.is_order_pending_cancel_local(old_cid):
+            return False
+        ctx = self._lifecycles[idx].ctx
+        if ctx.side is None:
+            return False
+        cur_qty = getattr(old_ord, "quantity", None)
+        cur_px = getattr(old_ord, "price", None)
+        cur_trig = getattr(old_ord, "trigger_price", None)
+        target_qty = quantity if quantity is not None else cur_qty
+        if target_qty is None:
+            return False
+        target_px = price if price is not None else cur_px
+        target_trig = trigger_price if trigger_price is not None else cur_trig
+        if target_qty == cur_qty and target_px == cur_px and target_trig == cur_trig:
+            return False
+        target_qty_f = (
+            qty_f
+            if qty_f is not None
+            else float(target_qty.as_double() if hasattr(target_qty, "as_double") else target_qty)
+        )
+        iid = self._tradable_inst_ids[idx]
+        exit_side = _opposite_side(ctx.side)
+        factory = self._host.order_factory
+        match slot:
+            case ProtectionSlot.STOP_LOSS:
+                if target_trig is None:
+                    return False
+                new_order = factory.stop_market(
+                    instrument_id=iid,
+                    order_side=exit_side,
+                    quantity=target_qty,
+                    trigger_price=target_trig,
+                    reduce_only=True,
+                )
+            case ProtectionSlot.TAKE_PROFIT:
+                if target_px is None:
+                    return False
+                new_order = factory.limit(
+                    instrument_id=iid,
+                    order_side=exit_side,
+                    quantity=target_qty,
+                    price=target_px,
+                    reduce_only=True,
+                )
+            case ProtectionSlot.TRAILING_STOP:
+                trail_offset = getattr(old_ord, "trailing_offset", None)
+                trail_offset_type = getattr(old_ord, "trailing_offset_type", None)
+                if trail_offset is None or trail_offset_type is None:
+                    return False
+                new_order = factory.trailing_stop_market(
+                    instrument_id=iid,
+                    order_side=exit_side,
+                    quantity=target_qty,
+                    trailing_offset=trail_offset,
+                    trailing_offset_type=trail_offset_type,
+                    trigger_price=target_trig,
+                    reduce_only=True,
+                )
+            case _:
+                assert_never(slot)
+        self._expected_protection_cancels.add(old_cid)
+        self._pending_modify_req.pop(old_cid, None)
+        self._order_to_tradable_idx.pop(old_cid, None)
+        self.safe_cancel_order(old_cid)
+        self._submit_protection_order(idx, slot, new_order, target_qty_f)
+        return True
+
+    def _modify_or_replace_protection(
+        self,
+        idx: int,
+        slot: ProtectionSlot,
+        cid: ClientOrderId | None,
+        *,
+        quantity: Quantity | None = None,
+        qty_f: float | None = None,
+        price: Price | None = None,
+        trigger_price: Price | None = None,
+    ) -> bool:
+        if cid is None or not self._is_open(cid):
+            return False
+        if self._must_cancel_replace_protection(idx, cid):
+            return self._cancel_replace_protection_order(
+                idx,
+                slot,
+                cid,
+                quantity=quantity,
+                qty_f=qty_f,
+                price=price,
+                trigger_price=trigger_price,
+            )
+        return self.safe_modify_order(
+            cid, quantity=quantity, price=price, trigger_price=trigger_price
+        )
+
     def cancel_lifecycle_orders(
         self, ctx: LifecycleContext, *, track_canceling_entry_idx: int | None = None
     ) -> None:
         if track_canceling_entry_idx is not None and self._is_open(ctx.entry_order_id):
             self._canceling_partial_entries[ctx.entry_order_id] = track_canceling_entry_idx
+        for prot_cid in (ctx.sl_order_id, ctx.tp_order_id, ctx.trail_order_id):
+            if prot_cid is not None:
+                self._expected_protection_cancels.add(prot_cid)
         self._cancel_orders(
             ctx.entry_order_id,
             ctx.oco_entry_order_id,
@@ -740,6 +956,7 @@ class _ModeAExecutor:
         self, idx: int, ts_event: int, precomp: PrecomputedTapeState, is_live: bool
     ) -> None:
         self._stray_flatten_retry_idxs.discard(idx)
+        self._protection_rearm_attempts.pop(idx, None)
         lfsm = self._lifecycles[idx]
         prev_state = lfsm.ctx.state
         rev = lfsm.on_position_flat()
@@ -852,6 +1069,11 @@ class _ModeAExecutor:
                 next_tp_val = cand_tp
         price_obj = meta.inst.make_price(price)
         reference = float(price_obj.as_double())
+        mark_px = self._valuation.latest_mark_price(
+            idx, tape=self._tape, precomp=precomp, cache=self._host.cache
+        )
+        if self._violates_percent_price_bounds(meta.inst, reference, mark_px):
+            return
         stop = (
             _compute_sl_price(frozen.sl_kind, next_sl_val, side, reference)
             if frozen.sl_kind is not None
@@ -871,7 +1093,13 @@ class _ModeAExecutor:
             return
         frozen.sl_val = next_sl_val
         frozen.tp_val = next_tp_val
-        self.safe_modify_order(cid, quantity=qty, price=price_obj)
+        self.safe_modify_order(
+            cid,
+            quantity=qty,
+            price=price_obj,
+            price_deadband_bps=rule.order.modify_deadband_bps,
+            qty_deadband_pct=rule.order.modify_qty_deadband_pct,
+        )
 
     def _handle_universe_drop(
         self,
@@ -1246,7 +1474,12 @@ class _ModeAExecutor:
             if sl_px is not None:
                 ctx.frozen_risk.sl_val = sl_raw
                 if self._is_open(ctx.sl_order_id):
-                    self.safe_modify_order(ctx.sl_order_id, trigger_price=sl_px)
+                    self._modify_or_replace_protection(
+                        idx,
+                        ProtectionSlot.STOP_LOSS,
+                        ctx.sl_order_id,
+                        trigger_price=sl_px,
+                    )
                 elif ctx.sl_order_id is None:
                     net_abs_dec = self._net_abs_decimal(iid)
                     if net_abs_dec is not None and float(net_abs_dec) > _QTY_EPS:
@@ -1314,9 +1547,15 @@ class _ModeAExecutor:
                     if _isfinite(be_px_now):
                         ctx.move_to_breakeven(be_px_now)
                         coalesced_be_px_obj = inst.make_price(be_px_now)
-                self._resize_open_sl_tp(ctx, rem_f, rem_obj, sl_px=coalesced_be_px_obj)
+                self._resize_open_sl_tp(idx, ctx, rem_f, rem_obj, sl_px=coalesced_be_px_obj)
                 if self._is_open(ctx.trail_order_id):
-                    self.safe_modify_order(ctx.trail_order_id, quantity=rem_obj)
+                    self._modify_or_replace_protection(
+                        idx,
+                        ProtectionSlot.TRAILING_STOP,
+                        ctx.trail_order_id,
+                        quantity=rem_obj,
+                        qty_f=rem_f,
+                    )
                 check_order_invariants(
                     trim_ord,
                     expected_side=exit_side,
@@ -1340,13 +1579,14 @@ class _ModeAExecutor:
                 if cur_rem_dec is not None and float(cur_rem_dec) > _QTY_EPS:
                     cur_rem_f, cur_rem_obj = _quantize_qty_down(meta, cur_rem_dec)
                     if self._is_open(ctx.sl_order_id):
-                        self.safe_modify_order(
+                        self._modify_or_replace_protection(
+                            idx,
+                            ProtectionSlot.STOP_LOSS,
                             ctx.sl_order_id,
                             quantity=cur_rem_obj,
+                            qty_f=cur_rem_f if cur_rem_obj is not None else None,
                             trigger_price=inst.make_price(be_px),
                         )
-                        if cur_rem_obj is not None:
-                            ctx.protected_qty = cur_rem_f
                     elif cur_rem_obj is not None:
                         self._submit_sl_or_tp(
                             idx,
@@ -1470,7 +1710,7 @@ class _ModeAExecutor:
             if skip_idxs and sym_i in skip_idxs:
                 continue
             lctx = lfsm.ctx
-            if lctx.state is not LifecycleState.ENTRY_WORKING:
+            if lctx.state not in (LifecycleState.ENTRY_WORKING, LifecycleState.OPEN_PROTECTED):
                 continue
             meta = self._valuation.get_inst_meta(sym_i, cache)
             if meta is None:
@@ -1678,6 +1918,10 @@ class _ModeAExecutor:
                 return None, False, 0.0
             entry_px_obj = inst.make_price(raw_ord_px)
             entry_ref_px = float(entry_px_obj.as_double())
+            if order_spec.kind is OrderKind.LIMIT and self._violates_percent_price_bounds(
+                meta.inst, entry_ref_px, close_px
+            ):
+                return None, False, 0.0
 
         frozen = self._capture_frozen_risk(idx, side, precomp)
         if frozen.sl_anchor is StopAnchor.LIMIT_PRICE:
@@ -2137,6 +2381,7 @@ class _ModeAExecutor:
 
     def _resize_open_sl_tp(
         self,
+        idx: int,
         ctx: LifecycleContext,
         qty_f: float,
         qty_obj: Quantity,
@@ -2144,26 +2389,36 @@ class _ModeAExecutor:
         sl_px: Price | None = None,
         tp_px: Price | None = None,
     ) -> None:
-        resized = False
         sl_cid = ctx.sl_order_id
         tp_cid = ctx.tp_order_id
         sl_qty_propagated = False
+        sl_replaced = False
         if self._is_open(sl_cid):
             prev_sl_qty = getattr(self._cache_order(sl_cid), "quantity", None)
-            if self.safe_modify_order(sl_cid, quantity=qty_obj, trigger_price=sl_px):
+            if self._must_cancel_replace_protection(idx, sl_cid):
+                sl_replaced = self._cancel_replace_protection_order(
+                    idx,
+                    ProtectionSlot.STOP_LOSS,
+                    sl_cid,
+                    quantity=qty_obj,
+                    qty_f=qty_f,
+                    trigger_price=sl_px,
+                )
+            elif self.safe_modify_order(sl_cid, quantity=qty_obj, trigger_price=sl_px):
                 sl_qty_propagated = prev_sl_qty != qty_obj
-            resized = True
         if self._is_open(tp_cid):
             skip_ouo_dup = (
                 tp_px is None
                 and sl_qty_propagated
+                and not sl_replaced
                 and sl_cid is not None
                 and self._is_ouo_linked(sl_cid, tp_cid)
             )
             if not skip_ouo_dup:
                 self.safe_modify_order(tp_cid, quantity=qty_obj, price=tp_px)
-            resized = True
-        if resized:
+        # Never inflate protected_qty optimistically on an unconfirmed in-place modify;
+        # on_order_updated will advance it once confirmed (cancel-replace already submitted it).
+        if sl_replaced or qty_f < ctx.protected_qty:
             ctx.protected_qty = qty_f
 
     def _dynamic_tp_price(self, ctx: LifecycleContext, inst: Any) -> Price | None:
@@ -2219,7 +2474,7 @@ class _ModeAExecutor:
             ctx.sl_order_id is not None or ctx.tp_order_id is not None
         ):
             self._resize_open_sl_tp(
-                ctx, qty_f, qty_obj, sl_px=be_px_obj, tp_px=self._dynamic_tp_price(ctx, inst)
+                idx, ctx, qty_f, qty_obj, sl_px=be_px_obj, tp_px=self._dynamic_tp_price(ctx, inst)
             )
         else:
             # StopAnchor.FILL_PRICE, or LIMIT_PRICE recovery when OTO legs were rejected/canceled
@@ -2323,7 +2578,7 @@ class _ModeAExecutor:
                 self._host.submit_order_list(oco_orders)
             else:
                 if ctx.sl_order_id is not None or ctx.tp_order_id is not None:
-                    self._resize_open_sl_tp(ctx, qty_f, qty_obj, sl_px=sl_px, tp_px=tp_px)
+                    self._resize_open_sl_tp(idx, ctx, qty_f, qty_obj, sl_px=sl_px, tp_px=tp_px)
                 if ctx.sl_order_id is None and sl_px is not None:
                     self._submit_sl_or_tp(idx, ProtectionSlot.STOP_LOSS, qty_obj, qty_f, sl_px)
                 if ctx.tp_order_id is None and tp_px is not None:
@@ -2332,8 +2587,18 @@ class _ModeAExecutor:
         # 2. Trailing stop protection
         if frozen.trail_kind is not None and _isfinite(frozen.trail_val) and frozen.trail_val > 0.0:
             if self._is_open(ctx.trail_order_id):
-                self.safe_modify_order(ctx.trail_order_id, quantity=qty_obj)
-                ctx.protected_qty = qty_f
+                if self._must_cancel_replace_protection(idx, ctx.trail_order_id):
+                    self._cancel_replace_protection_order(
+                        idx,
+                        ProtectionSlot.TRAILING_STOP,
+                        ctx.trail_order_id,
+                        quantity=qty_obj,
+                        qty_f=qty_f,
+                    )
+                else:
+                    self.safe_modify_order(ctx.trail_order_id, quantity=qty_obj)
+                    if qty_f < ctx.protected_qty:
+                        ctx.protected_qty = qty_f
             elif ctx.trail_order_id is None:
                 cur_m = self._valuation.latest_mark_price(
                     idx, tape=self._tape, precomp=precomp, cache=self._host.cache
@@ -2513,7 +2778,10 @@ class _ModeAExecutor:
                     self._order_to_tradable_idx.pop(cid, None)
                     for other in ProtectionSlot:
                         if other is not slot:
-                            self.safe_cancel_order(_get_protection_id(ctx, other))
+                            other_cid = _get_protection_id(ctx, other)
+                            if other_cid is not None:
+                                self._expected_protection_cancels.add(other_cid)
+                            self.safe_cancel_order(other_cid)
                     return
 
     def on_order_accepted(self, event: OrderAccepted, *, precomp: PrecomputedTapeState) -> None:
@@ -2530,6 +2798,7 @@ class _ModeAExecutor:
             ctx.tp_order_id,
             ctx.trail_order_id,
         ):
+            self._protection_rearm_attempts.pop(idx, None)
             expected_qty = (
                 ctx.protected_qty
                 if (ctx.scale_out_phase is not ScaleOutPhase.READY and ctx.protected_qty > 0.0)
@@ -2573,7 +2842,159 @@ class _ModeAExecutor:
                 frozen.sl_kind, frozen.sl_val, ctx.side, ctx.avg_entry_px, strict_side=False
             )
             if (sl_px := self._make_positive_price(meta.inst, sl_f)) is not None:
-                self.safe_modify_order(cid, trigger_price=sl_px)
+                self._modify_or_replace_protection(
+                    idx, ProtectionSlot.STOP_LOSS, cid, trigger_price=sl_px
+                )
+
+    def on_order_updated(self, event: OrderUpdated) -> None:
+        cid = event.client_order_id
+        self._pending_modify_req.pop(cid, None)
+        if self._ladder is not None:
+            return
+        idx = self.resolve_tradable_idx(cid, event.instrument_id)
+        if idx is None:
+            return
+        ctx = self._lifecycles[idx].ctx
+        if ctx.state is LifecycleState.OPEN_PROTECTED and cid in (
+            ctx.sl_order_id,
+            ctx.tp_order_id,
+            ctx.trail_order_id,
+        ):
+            updated_qty = float(event.quantity.as_double())
+            if _isfinite(updated_qty) and updated_qty > 0.0:
+                ctx.protected_qty = updated_qty
+
+    def on_order_modify_failed(
+        self,
+        cid: ClientOrderId,
+        inst_id: InstrumentId,
+        *,
+        reason: str = "",
+        precomp: PrecomputedTapeState,
+        is_live: bool,
+    ) -> None:
+        """Recover from OrderModifyRejected / OrderModifyDenied."""
+        pending_req = self._pending_modify_req.pop(cid, None)
+        if self._ladder is not None:
+            self._ladder.on_order_modify_failed(cid)
+            return
+        idx = self.resolve_tradable_idx(cid, inst_id)
+        if idx is None:
+            return
+        ctx = self._lifecycles[idx].ctx
+        # Stale entry bid whose modify failed: cancel it so it cannot rest above/below target.
+        if cid in (ctx.entry_order_id, ctx.oco_entry_order_id):
+            if self._is_open(cid):
+                self.safe_cancel_tracked_order(cid)
+            return
+        # Protection order whose modify failed (e.g. Binance non-LIMIT modify denial):
+        # fall back to cancel-and-replace so the position is never left under-protected.
+        if ctx.state is not LifecycleState.OPEN_PROTECTED:
+            return
+        for slot in ProtectionSlot:
+            if cid != _get_protection_id(ctx, slot):
+                continue
+            ord_obj = self._cache_order(cid)
+            req_qty: Quantity | None = pending_req[0] if pending_req is not None else None
+            req_px: Price | None = pending_req[1] if pending_req is not None else None
+            req_trig: Price | None = pending_req[2] if pending_req is not None else None
+            if req_qty is None and ctx.filled_qty > _QTY_EPS:
+                meta = self._valuation.get_inst_meta(idx, self._host.cache)
+                if meta is not None:
+                    _, req_qty = _quantize_qty_down(meta, ctx.filled_qty)
+            qty_f = (
+                float(req_qty.as_double())
+                if req_qty is not None
+                else (
+                    float(ord_obj.quantity.as_double()) if ord_obj is not None else ctx.filled_qty
+                )
+            )
+            replaced = self._cancel_replace_protection_order(
+                idx,
+                slot,
+                cid,
+                quantity=req_qty,
+                qty_f=qty_f,
+                price=req_px,
+                trigger_price=req_trig,
+            )
+            if not replaced and ord_obj is not None and not ord_obj.is_closed:
+                ctx.protected_qty = float(ord_obj.quantity.as_double())
+            return
+
+    @staticmethod
+    def _is_immediate_trigger_reject(reason: str) -> bool:
+        low = reason.lower()
+        return "-2021" in low or "immediately trigger" in low or "would trigger" in low
+
+    def _is_stop_already_breached(self, idx: int, precomp: PrecomputedTapeState) -> bool:
+        ctx = self._lifecycles[idx].ctx
+        if ctx.side is None or not _isfinite(ctx.avg_entry_px):
+            return False
+        mark_px = self._valuation.latest_mark_price(
+            idx, tape=self._tape, precomp=precomp, cache=self._host.cache
+        )
+        if not _isfinite(mark_px) or mark_px <= 0.0:
+            return False
+        frozen = ctx.frozen_risk
+        if ctx.stop_phase is StopPhase.BREAKEVEN:
+            sl_f = self._effective_be_price(ctx)
+        elif frozen.sl_kind is not None:
+            anchor = (
+                frozen.limit_anchor_px
+                if (
+                    frozen.sl_anchor is StopAnchor.LIMIT_PRICE
+                    and _isfinite(frozen.limit_anchor_px)
+                    and frozen.limit_anchor_px > 0.0
+                )
+                else ctx.avg_entry_px
+            )
+            sl_f = _compute_sl_price(
+                frozen.sl_kind, frozen.sl_val, ctx.side, anchor, strict_side=False
+            )
+        else:
+            return False
+        if not _isfinite(sl_f) or sl_f <= 0.0:
+            return False
+        return mark_px <= sl_f if ctx.side is OrderSide.BUY else mark_px >= sl_f
+
+    def _recover_terminated_protection(
+        self,
+        idx: int,
+        *,
+        slot: ProtectionSlot | None,
+        reason: str,
+        precomp: PrecomputedTapeState,
+        is_live: bool,
+    ) -> None:
+        if slot is None:
+            return
+        if slot in (ProtectionSlot.STOP_LOSS, ProtectionSlot.TRAILING_STOP):
+            diag_key = _PROTECTION_DIAG_KEY[slot]
+            if self._is_immediate_trigger_reject(reason) or (
+                slot is ProtectionSlot.STOP_LOSS and self._is_stop_already_breached(idx, precomp)
+            ):
+                self._protection_rearm_attempts.pop(idx, None)
+                self._close_with_diag(idx, diag_key, precomp=precomp, is_live=is_live)
+                return
+            attempts = self._protection_rearm_attempts.get(idx, 0) + 1
+            self._protection_rearm_attempts[idx] = attempts
+            if attempts <= 2:
+                self.spawn_or_resize_fill_protection(idx, precomp=precomp)
+                if _get_protection_id(self._lifecycles[idx].ctx, slot) is not None:
+                    return
+            self._protection_rearm_attempts.pop(idx, None)
+            self._close_with_diag(idx, diag_key, precomp=precomp, is_live=is_live)
+            return
+        # Remaining slot is ProtectionSlot.TAKE_PROFIT
+        if self._is_immediate_trigger_reject(reason):
+            self._protection_rearm_attempts.pop(idx, None)
+            self._close_with_diag(idx, "tp_hits", precomp=precomp, is_live=is_live)
+            return
+        attempts = self._protection_rearm_attempts.get(idx, 0) + 1
+        self._protection_rearm_attempts[idx] = attempts
+        if attempts <= 2:
+            self.spawn_or_resize_fill_protection(idx, precomp=precomp)
 
     def handle_terminal_nonfill(
         self,
@@ -2582,6 +3003,8 @@ class _ModeAExecutor:
         *,
         precomp: PrecomputedTapeState,
         is_live: bool,
+        reason: str = "",
+        is_rejected: bool = False,
     ) -> None:
         if self._ladder is not None:
             self._ladder.forget(cid)
@@ -2589,6 +3012,8 @@ class _ModeAExecutor:
         idx = self.resolve_tradable_idx(cid, inst_id)
         self._canceling_oco_siblings.pop(cid, None)
         self._canceling_partial_entries.pop(cid, None)
+        expected_prot_cancel = cid in self._expected_protection_cancels
+        self._expected_protection_cancels.discard(cid)
         was_stray = self._stray_flatten_cids.pop(cid, None) is not None
         self._pending_modify_req.pop(cid, None)
         self._order_to_tradable_idx.pop(cid, None)
@@ -2608,6 +3033,13 @@ class _ModeAExecutor:
         sl_cid = lfsm.ctx.sl_order_id
         tp_cid = lfsm.ctx.tp_order_id
         trail_cid = lfsm.ctx.trail_order_id
+        terminated_slot: ProtectionSlot | None = None
+        if cid == sl_cid:
+            terminated_slot = ProtectionSlot.STOP_LOSS
+        elif cid == tp_cid:
+            terminated_slot = ProtectionSlot.TAKE_PROFIT
+        elif cid == trail_cid:
+            terminated_slot = ProtectionSlot.TRAILING_STOP
         prev_state = lfsm.ctx.state
         outcome = lfsm.on_order_terminated_unfilled(cid, is_position_flat=is_flat)
         if outcome is UnfilledTerminationOutcome.RECOVER_FLAT_POSITION:
@@ -2634,3 +3066,12 @@ class _ModeAExecutor:
                 | UnfilledTerminationOutcome.RECOVER_SCALE_OUT
             ):
                 self.spawn_or_resize_fill_protection(idx, precomp=precomp)
+            case UnfilledTerminationOutcome.RECOVER_PROTECTION:
+                if not expected_prot_cancel:
+                    self._recover_terminated_protection(
+                        idx,
+                        slot=terminated_slot,
+                        reason=reason,
+                        precomp=precomp,
+                        is_live=is_live,
+                    )

@@ -7,7 +7,7 @@ Read canonical docs for full builder signatures, specs, and OMS state machines:
 ## Mode A Constraints
 
 - **`Order.limit(post_only=True)`** auto-sets `plan.min_resolution == "tick"` when `resolution="auto"` (fails `inspect()` if attached adapters lack tick support).
-- **`Order.limit(at=..., dynamic=True)`** requires `at=` and `sl_anchor="fill_price"`.
+- **`Order.limit(at=..., dynamic=True)`** requires `at=` and `sl_anchor="fill_price"`. Pass `modify_deadband_bps=` / `modify_qty_deadband_pct=` to skip tiny live equity-tick amends and preserve queue priority.
 - **`.entry_conflict("oco")`** submits paired resting OCO straddles when both sides fire on a flat bar; requires non-market orders on both sides and `sl_anchor="fill_price"`.
 - **`.long_limit_ladder(*levels)`** supports 2–5 absolute bid levels with one shared reduce-only dynamic `take_profit`; single-symbol backtest only.
 - **`.size(risk_pct=...)`** requires a shared or per-active-side `.stop_loss`. Pairing `max_slots` with a ranked `Universe` requires `rank_by=`.
