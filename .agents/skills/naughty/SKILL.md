@@ -34,6 +34,7 @@ Load only the branch needed for the current task. Full API signatures, internals
 
 | Branch | Skill Reference (gotchas & contracts) | Canonical Docs (full spec) |
 | :--- | :--- | :--- |
+| Informal / chart / group-chat ideas -> quant concepts & primitives | [references/trader-to-quant.md](references/trader-to-quant.md) | `docs/10-glossary.md` |
 | Expressions, aux stream units, `.cs.*`, session clocks, TA & custom UDFs | [references/dsl-and-streams.md](references/dsl-and-streams.md) | `docs/2-expression-dsl.md` (`2.1`–`2.5`) |
 | Mode A orders/exits/sizing, Mode B weights, PIT `Universe`, multi-sleeve, `@nt.strategy` | [references/strategy-and-pit.md](references/strategy-and-pit.md) | `docs/3-strategy-authoring.md` (`3.1`–`3.4`), `docs/4.2`–`4.3` |
 | Adapters, `nt.run`/`nt.sweep`, fees, tearsheets, Layer-1 & Layer-2 validation | [references/adapters-backtest-validation.md](references/adapters-backtest-validation.md) | `docs/5-data-adapters.md`, `docs/6-backtesting-and-results.md`, `docs/7-validation-and-robustness.md` |

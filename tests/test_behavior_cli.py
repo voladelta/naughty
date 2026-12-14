@@ -262,6 +262,7 @@ def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
         "README.md",
         "strategies/ema_cross.py",
         ".agents/skills/naughty/SKILL.md",
+        ".agents/skills/naughty/references/trader-to-quant.md",
         ".agents/skills/naughty/references/dsl-and-streams.md",
         ".agents/skills/naughty/references/strategy-and-pit.md",
         ".agents/skills/naughty/references/adapters-backtest-validation.md",
