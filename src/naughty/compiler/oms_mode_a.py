@@ -2436,15 +2436,17 @@ class _ModeAExecutor:
             )
             ord_obj = self._host.cache.order(cid)
             fill_qty = float(event.last_qty.as_double())
-            cache_leaves = float(ord_obj.leaves_qty.as_double()) if ord_obj is not None else 0.0
-            if ord_obj is not None:
+            leaves = float(ord_obj.leaves_qty.as_double()) if ord_obj is not None else 0.0
+            if ord_obj is not None and leaves <= _QTY_EPS:
                 # Queued callbacks may observe a cache that already applied later fills of cid.
-                event_leaves = max(
-                    0.0, float(ord_obj.quantity.as_double()) - (ctx.filled_qty + fill_qty)
-                )
-                leaves = max(cache_leaves, event_leaves)
-            else:
-                leaves = cache_leaves
+                last_ev = getattr(ord_obj, "last_event", None)
+                ev_id = getattr(event, "event_id", None)
+                last_ev_id = getattr(last_ev, "event_id", None)
+                if ev_id is not None and last_ev_id is not None and ev_id != last_ev_id:
+                    leaves = max(
+                        float(ord_obj.quantity.as_double()) - (ctx.filled_qty + fill_qty),
+                        2.0 * _QTY_EPS,
+                    )
             prev_state = ctx.state
             entry_risk = (
                 (self._long_risk if ctx.side is OrderSide.BUY else self._short_risk)
