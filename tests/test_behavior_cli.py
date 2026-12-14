@@ -211,10 +211,10 @@ def test_skill_blueprints_pass_static_inspect() -> None:
             kept.append(line)
         ns: dict[str, object] = {}
         exec("\n".join(kept), ns)
+        tf_by_name = {"pit_cs_momentum": "4h", "squeeze_fade": "1h"}
         for val in ns.values():
             if isinstance(val, nt.Strategy):
-                tf = "4h" if val.name == "pit_cs_momentum" else "3m"
-                inspected[val.name] = val.inspect(timeframe=tf)
+                inspected[val.name] = val.inspect(timeframe=tf_by_name.get(val.name, "3m"))
         if "cme_lead_hl" in ns and callable(ns["cme_lead_hl"]):
             tpl_strat = ns["cme_lead_hl"]()
             assert isinstance(tpl_strat, nt.Strategy)
