@@ -1102,7 +1102,7 @@ def _run_node(
                     exec_cfg_kwargs["api_passphrase"] = api_passphrase
                 if max_retries is not None:
                     exec_cfg_kwargs["max_retries"] = max_retries
-                exec_cfg_kwargs["symbols"] = traded_syms
+                exec_cfg_kwargs["symbols"] = tuple(inst_map[s] for s in traded_syms)
             builder.add_exec_client(
                 venue_name,
                 live_venue.build_exec_client_factory(),
