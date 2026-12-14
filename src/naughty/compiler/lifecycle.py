@@ -76,6 +76,7 @@ class UnfilledTerminationOutcome(StrEnum):
     RECOVER_OPEN_POSITION = "recover_open_position"
     RECOVER_FLAT_POSITION = "recover_flat_position"
     RECOVER_SCALE_OUT = "recover_scale_out"
+    RECOVER_PROTECTION = "recover_protection"
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +182,7 @@ class LifecycleContext:
     be_moved: bool = False
     be_price: float = math.nan
     sl_arm_deferred: bool = False
+    protection_rearm_attempts: int = 0
     frozen_risk: FrozenRiskSpec = field(default_factory=FrozenRiskSpec)
 
     # Derive the phases from the public, checkpoint-compatible fields. Keeping a
@@ -261,6 +263,7 @@ class LifecycleContext:
         self.be_moved = False
         self.be_price = math.nan
         self.sl_arm_deferred = False
+        self.protection_rearm_attempts = 0
         self.frozen_risk = FrozenRiskSpec()
 
     def tracked_order_ids(self) -> tuple[ClientOrderId, ...]:
@@ -732,11 +735,12 @@ class LifecycleFSM:
                 self.ctx.flatten_deadline_ns = _next_flatten_ts_ns(ts_event, self._session_flatten)
             self.ctx.state = LifecycleState.OPEN_PROTECTED
 
-    def _clear_protection_cid(self, cid: ClientOrderId) -> None:
+    def _clear_protection_cid(self, cid: ClientOrderId) -> bool:
         for attr in ("sl_order_id", "tp_order_id", "trail_order_id"):
             if getattr(self.ctx, attr) == cid:
                 setattr(self.ctx, attr, None)
-                return
+                return True
+        return False
 
     def on_order_terminated_unfilled(
         self,
@@ -786,7 +790,12 @@ class LifecycleFSM:
                 if self.ctx.scale_out_order_id == cid:
                     self.ctx.finish_scale_out(cid, filled=False)
                     return UnfilledTerminationOutcome.RECOVER_SCALE_OUT
-                self._clear_protection_cid(cid)
+                if self._clear_protection_cid(cid):
+                    return (
+                        UnfilledTerminationOutcome.NONE
+                        if is_position_flat
+                        else UnfilledTerminationOutcome.RECOVER_PROTECTION
+                    )
                 return UnfilledTerminationOutcome.NONE
 
             case LifecycleState.EXITING | LifecycleState.REVERSING:

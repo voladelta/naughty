@@ -27,11 +27,15 @@ lazy from nautilus_trader.model import (
     OmsType,
     OrderAccepted,
     OrderCanceled,
+    OrderCancelRejected,
     OrderDenied,
     OrderExpired,
     OrderFilled,
+    OrderModifyDenied,
+    OrderModifyRejected,
     OrderRejected,
     OrderSide,
+    OrderUpdated,
     PositionChanged,
     PositionClosed,
     PositionOpened,
@@ -2096,12 +2100,21 @@ class NaughtyStrategy(NautilusStrategy):
             obs.on_order_filled(event, strategy=self)
 
     def _handle_terminal_nonfill_order(
-        self, cid: ClientOrderId, inst_id: InstrumentId, *, is_rejected: bool = False
+        self,
+        cid: ClientOrderId,
+        inst_id: InstrumentId,
+        *,
+        is_rejected: bool = False,
+        reason: str = "",
     ) -> None:
         match self._plan.mode:
             case StrategyMode.MODE_A:
                 self._mode_a.handle_terminal_nonfill(
-                    cid, inst_id, precomp=self._precomp, is_live=self._barrier.is_live
+                    cid,
+                    inst_id,
+                    precomp=self._precomp,
+                    is_live=self._barrier.is_live,
+                    reason=reason,
                 )
             case StrategyMode.MODE_B:
                 self._mode_b.on_order_terminal(
@@ -2117,16 +2130,25 @@ class NaughtyStrategy(NautilusStrategy):
         if self._plan.mode is StrategyMode.MODE_A:
             self._mode_a.on_order_accepted(event, precomp=self._precomp)
 
+    def on_order_updated(self, event: OrderUpdated) -> None:
+        if self._plan.mode is StrategyMode.MODE_A:
+            self._mode_a.on_order_updated(event)
+
     def _record_order_rejection(
         self,
-        event: OrderRejected | OrderDenied,
+        event: OrderRejected | OrderDenied | OrderModifyRejected | OrderModifyDenied,
         *,
         event_name: str,
+        pop_tca: bool = True,
     ) -> None:
-        diag_key = "order_denials" if event_name == "order_denied" else "order_rejections"
+        diag_key = (
+            "order_denials"
+            if event_name in ("order_denied", "order_modify_denied")
+            else "order_rejections"
+        )
         self._diagnostics[diag_key] += 1
         cid = event.client_order_id
-        tca = self._order_tca.pop(cid, None)
+        tca = self._order_tca.pop(cid, None) if pop_tca else self._order_tca.get(cid)
         reduce_only = bool(tca["reduce_only"]) if tca is not None else False
         order_context = str(tca["order_context"]) if tca is not None else None
         if not reduce_only:
@@ -2161,19 +2183,42 @@ class NaughtyStrategy(NautilusStrategy):
 
     def on_order_rejected(self, event: OrderRejected) -> None:
         self._handle_terminal_nonfill_order(
-            event.client_order_id, event.instrument_id, is_rejected=True
+            event.client_order_id,
+            event.instrument_id,
+            is_rejected=True,
+            reason=str(getattr(event, "reason", "")),
         )
         self._record_order_rejection(event, event_name="order_rejected")
 
     def on_order_denied(self, event: OrderDenied) -> None:
         self._handle_terminal_nonfill_order(
-            event.client_order_id, event.instrument_id, is_rejected=True
+            event.client_order_id,
+            event.instrument_id,
+            is_rejected=True,
+            reason=str(getattr(event, "reason", "")),
         )
         self._record_order_rejection(event, event_name="order_denied")
+
+    def _handle_modify_failed(
+        self, event: OrderModifyRejected | OrderModifyDenied, *, event_name: str
+    ) -> None:
+        if self._plan.mode is StrategyMode.MODE_A:
+            self._mode_a.on_order_modify_failed(event.client_order_id, event.instrument_id)
+        self._record_order_rejection(event, event_name=event_name, pop_tca=False)
+
+    def on_order_modify_rejected(self, event: OrderModifyRejected) -> None:
+        self._handle_modify_failed(event, event_name="order_modify_rejected")
+
+    def on_order_modify_denied(self, event: OrderModifyDenied) -> None:
+        self._handle_modify_failed(event, event_name="order_modify_denied")
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
         self._order_tca.pop(event.client_order_id, None)
         self._handle_terminal_nonfill_order(event.client_order_id, event.instrument_id)
+
+    def on_order_cancel_rejected(self, event: OrderCancelRejected) -> None:
+        if self._plan.mode is StrategyMode.MODE_A:
+            self._mode_a.on_order_cancel_rejected(event.client_order_id, event.instrument_id)
 
     def on_order_expired(self, event: OrderExpired) -> None:
         self._order_tca.pop(event.client_order_id, None)

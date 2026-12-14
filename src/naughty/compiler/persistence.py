@@ -135,6 +135,8 @@ _LEGACY_DEFAULT_OMIT_FIELDS: dict[str, dict[str, Any]] = {
         "fallback_after_secs": None,
         "twap_slices": 1,
         "twap_interval_secs": 15.0,
+        "modify_deadband_bps": 0.0,
+        "modify_qty_deadband_pct": 0.0,
     },
 }
 

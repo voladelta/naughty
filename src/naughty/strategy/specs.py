@@ -394,12 +394,30 @@ class OrderSpec:
     twap_slices: int = 1
     twap_interval_secs: float = 15.0
     dynamic: bool = False
+    modify_deadband_bps: float = 0.0
+    modify_qty_deadband_pct: float = 0.0
 
     def __post_init__(self) -> None:
         _require_type(self.kind, OrderKind)
         require_bool_flag(self.post_only, "post_only")
         require_bool_flag(self.fallback_to_market, "fallback_to_market")
         require_bool_flag(self.dynamic, "dynamic")
+        db_bps = require_finite_number(self.modify_deadband_bps, "Order(modify_deadband_bps=...)")
+        if db_bps < 0.0:
+            raise InvalidExprError(f"Order(modify_deadband_bps=...) must be >= 0, got {db_bps}.")
+        object.__setattr__(self, "modify_deadband_bps", float(db_bps))
+        db_qty = require_finite_number(
+            self.modify_qty_deadband_pct, "Order(modify_qty_deadband_pct=...)"
+        )
+        if db_qty < 0.0:
+            raise InvalidExprError(
+                f"Order(modify_qty_deadband_pct=...) must be >= 0, got {db_qty}."
+            )
+        object.__setattr__(self, "modify_qty_deadband_pct", float(db_qty))
+        if (db_bps > 0.0 or db_qty > 0.0) and not self.dynamic:
+            raise InvalidExprError(
+                "Order(modify_deadband_bps/modify_qty_deadband_pct) requires dynamic=True."
+            )
         if self.dynamic and (
             self.kind is not OrderKind.LIMIT
             or not isinstance(self.price, PriceRule)
@@ -491,6 +509,8 @@ class Order:
         post_only: bool = False,
         expire: str | DurationSpec | None = None,
         dynamic: bool = False,
+        modify_deadband_bps: float = 0.0,
+        modify_qty_deadband_pct: float = 0.0,
     ) -> OrderSpec:
         """Create a limit entry; dynamic absolute prices reprice and resize unfilled orders."""
         rule = PriceRule.from_kwargs(pct=pct, offset=offset, at=at, context="Order.limit")
@@ -500,6 +520,8 @@ class Order:
             post_only=post_only,
             expire=_parse_opt_duration(expire),
             dynamic=dynamic,
+            modify_deadband_bps=modify_deadband_bps,
+            modify_qty_deadband_pct=modify_qty_deadband_pct,
         )
 
     @staticmethod

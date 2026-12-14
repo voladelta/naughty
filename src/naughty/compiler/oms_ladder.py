@@ -104,6 +104,11 @@ class _LongLimitLadder:
         if cid == self._exit_id:
             self.sync_exit()
 
+    def on_order_modify_failed(self, cid: ClientOrderId) -> None:
+        self._ex._pending_modify_req.pop(cid, None)
+        if (cid in self._entries or cid == self._exit_id) and self._ex._is_open(cid):
+            self._ex.safe_cancel_order(cid)
+
     def forget(self, cid: ClientOrderId) -> None:
         self._ex._pending_modify_req.pop(cid, None)
         if cid == self._exit_id:
