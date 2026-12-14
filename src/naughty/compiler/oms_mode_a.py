@@ -810,14 +810,19 @@ class _ModeAExecutor:
                 return (mult_down, mult_up)
         return None
 
-    def _violates_percent_price_bounds(self, inst: Any, price: float, ref_price: float) -> bool:
+    def _violates_percent_price_bounds(
+        self, inst: Any, side: OrderSide, price: float, ref_price: float
+    ) -> bool:
         if not _isfinite(price) or not _isfinite(ref_price) or ref_price <= 0.0:
             return False
         bounds = self._extract_percent_price_bounds(inst)
         if bounds is None:
             return False
         mult_down, mult_up = bounds
-        return price < ref_price * mult_down or price > ref_price * mult_up
+        # Binance Futures PERCENT_PRICE enforces multiplierUp on BUY and multiplierDown on SELL.
+        if side is OrderSide.BUY:
+            return price > ref_price * mult_up
+        return price < ref_price * mult_down
 
     def _cancel_replace_protection_order(
         self,
@@ -1072,7 +1077,7 @@ class _ModeAExecutor:
         mark_px = self._valuation.latest_mark_price(
             idx, tape=self._tape, precomp=precomp, cache=self._host.cache
         )
-        if self._violates_percent_price_bounds(meta.inst, reference, mark_px):
+        if self._violates_percent_price_bounds(meta.inst, side, reference, mark_px):
             return
         stop = (
             _compute_sl_price(frozen.sl_kind, next_sl_val, side, reference)
@@ -1919,7 +1924,7 @@ class _ModeAExecutor:
             entry_px_obj = inst.make_price(raw_ord_px)
             entry_ref_px = float(entry_px_obj.as_double())
             if order_spec.kind is OrderKind.LIMIT and self._violates_percent_price_bounds(
-                meta.inst, entry_ref_px, close_px
+                meta.inst, side, entry_ref_px, close_px
             ):
                 return None, False, 0.0
 

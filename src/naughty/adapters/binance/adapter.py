@@ -210,10 +210,22 @@ def parse_binance_percent_price_bounds(
     return out
 
 
-def is_within_percent_price(price: float, ref_price: float, bounds: tuple[float, float]) -> bool:
-    """Return True when ``price`` lies within ``[ref_price * mult_down, ref_price * mult_up]``."""
+def is_within_percent_price(
+    price: float,
+    ref_price: float,
+    bounds: tuple[float, float],
+    *,
+    side: Literal["buy", "sell"] | None = None,
+) -> bool:
+    """Return True when ``price`` satisfies Binance ``PERCENT_PRICE`` bounds."""
     mult_down, mult_up = bounds
-    return ref_price > 0.0 and (ref_price * mult_down <= price <= ref_price * mult_up)
+    if ref_price <= 0.0:
+        return False
+    if side == "buy":
+        return price <= ref_price * mult_up
+    if side == "sell":
+        return price >= ref_price * mult_down
+    return ref_price * mult_down <= price <= ref_price * mult_up
 
 
 def _normalize_binance_market(market: BinanceMarketLiteral) -> BinanceMarket:

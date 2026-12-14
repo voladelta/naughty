@@ -3137,9 +3137,11 @@ def test_modify_deadband_and_percent_price_guard() -> None:
             ]
         },
     )
+    # PERCENT_PRICE guard (directional on Binance Futures):
+    # BUY > 1.05 * mark is skipped; deep passive BUY at 0.90 * mark is admitted!
     spec_oob = (
         Strategy("pp_oob")
-        .long(enter=close > 100.0, order=Order.limit(at=close * 0.90))
+        .long(enter=close > 100.0, order=Order.limit(at=close * 1.10))
         .size(qty=1.0)
     )
     ex_oob, strat_oob = _build_sim_strategy(spec_oob, {"BTCUSDT": pp_inst})
@@ -3148,7 +3150,7 @@ def test_modify_deadband_and_percent_price_guard() -> None:
 
     spec_ok = (
         Strategy("pp_ok")
-        .long(enter=close > 100.0, order=Order.limit(at=close * 0.98))
+        .long(enter=close > 100.0, order=Order.limit(at=close * 0.90))
         .size(qty=1.0)
     )
     ex_ok, strat_ok = _build_sim_strategy(spec_ok, {"BTCUSDT": pp_inst})
