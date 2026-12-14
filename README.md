@@ -1,8 +1,8 @@
 # naughty
 
-**You bring the thesis. Your agent compiles it to Rust.**
+**You bring the idea. Your agent proves it and trades it live.**
 
-`naughty` is a post-AGI quant library built for agents to automate trading from raw idea to live execution, with zero rewrite in between.
+`naughty` is a post-AGI quant library built for agents. Hand over a trading idea: your agent tests it, kills the fake edge, and runs it live, with zero rewrite in between.
 
 Author a strategy once as an immutable, strictly causal Python 3.15 `nt.Strategy` AST. `naughty` compiles that exact object into a native [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) v2 (`Rust/PyO3`) strategy across backtests, parallel sweeps, overfitting gates, paper trading, and live execution, backed by pluggable Hyperliquid, Binance, 0xArchive, and TradFi adapters.
 

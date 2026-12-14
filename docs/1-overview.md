@@ -9,7 +9,7 @@
 
 </details>
 
-**Built for agents to automate a trading thesis from idea to live Rust execution.**
+**Built for agents to take a trading idea all the way to live execution.**
 
 `naughty` is a post-AGI quant library and strictly causal, statically typed Python 3.15 DSL. It compiles immutable `Expr[float]` / `Expr[bool]` DAGs straight into native NautilusTrader v2 (`v2.0.0rc10`, `Rust/PyO3`) `Strategy` instances, so the exact same `nt.Strategy` object runs backtests, parallel parameter sweeps, overfitting validation, paper trading, and live execution with zero rewrite. Look-ahead bias fails at AST construction; missing streams and resolution gaps fail at `strat.inspect()` before data ever loads.
 

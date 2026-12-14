@@ -1,6 +1,6 @@
 # `naughty` Documentation
 
-**A post-AGI quant library built for agents, from raw idea to live Rust execution.**
+**A post-AGI quant library built for agents, from raw idea to live execution.**
 
 `naughty` compiles one immutable, strictly causal Python 3.15 `nt.Strategy` AST into native NautilusTrader v2 (`Rust/PyO3`) `Strategy` instances. No notebook-to-production rewrite: the exact same object runs historical backtests, parallel parameter sweeps, statistical overfitting gates, paper trading, and live execution, catching look-ahead at AST construction and feed gaps at `strat.inspect()` before a single bar loads.
 
