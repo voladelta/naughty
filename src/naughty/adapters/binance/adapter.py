@@ -151,10 +151,10 @@ def build_binance_fee_presets() -> dict[str, Fees]:
 
 BinanceMarginTypeLiteral = Literal["isolated", "cross"]
 
-_BINANCE_EXCHANGE_INFO_URLS: Final[dict[BinanceMarket, str]] = {
-    BinanceMarket.SPOT: "https://api.binance.com/api/v3/exchangeInfo",
-    BinanceMarket.USDM: "https://fapi.binance.com/fapi/v1/exchangeInfo",
-    BinanceMarket.COINM: "https://dapi.binance.com/dapi/v1/exchangeInfo",
+_BINANCE_EXCHANGE_INFO_ENDPOINTS: Final[dict[BinanceMarket, tuple[str, str]]] = {
+    BinanceMarket.SPOT: ("https://api.binance.com", "/api/v3/exchangeInfo"),
+    BinanceMarket.USDM: ("https://fapi.binance.com", "/fapi/v1/exchangeInfo"),
+    BinanceMarket.COINM: ("https://dapi.binance.com", "/dapi/v1/exchangeInfo"),
 }
 
 
@@ -704,17 +704,8 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         base_url_http: str | None = None,
     ) -> dict[str, tuple[float, float]]:
         """Fetch per-symbol ``PERCENT_PRICE`` ``(multiplierDown, multiplierUp)`` from Binance."""
-        if base_url_http is not None:
-            suffix = (
-                "/fapi/v1/exchangeInfo"
-                if self.market is BinanceMarket.USDM
-                else "/dapi/v1/exchangeInfo"
-                if self.market is BinanceMarket.COINM
-                else "/api/v3/exchangeInfo"
-            )
-            url = f"{base_url_http.rstrip('/')}{suffix}"
-        else:
-            url = _BINANCE_EXCHANGE_INFO_URLS[self.market]
+        default_base, path = _BINANCE_EXCHANGE_INFO_ENDPOINTS[self.market]
+        url = f"{(base_url_http or default_base).rstrip('/')}{path}"
         resp = request_with_retry(
             self._get_http_client(),
             "GET",

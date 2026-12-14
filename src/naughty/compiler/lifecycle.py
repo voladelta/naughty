@@ -182,6 +182,7 @@ class LifecycleContext:
     be_moved: bool = False
     be_price: float = math.nan
     sl_arm_deferred: bool = False
+    protection_rearm_attempts: int = 0
     frozen_risk: FrozenRiskSpec = field(default_factory=FrozenRiskSpec)
 
     # Derive the phases from the public, checkpoint-compatible fields. Keeping a
@@ -262,6 +263,7 @@ class LifecycleContext:
         self.be_moved = False
         self.be_price = math.nan
         self.sl_arm_deferred = False
+        self.protection_rearm_attempts = 0
         self.frozen_risk = FrozenRiskSpec()
 
     def tracked_order_ids(self) -> tuple[ClientOrderId, ...]:

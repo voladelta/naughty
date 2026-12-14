@@ -2115,7 +2115,6 @@ class NaughtyStrategy(NautilusStrategy):
                     precomp=self._precomp,
                     is_live=self._barrier.is_live,
                     reason=reason,
-                    is_rejected=is_rejected,
                 )
             case StrategyMode.MODE_B:
                 self._mode_b.on_order_terminal(
@@ -2200,27 +2199,18 @@ class NaughtyStrategy(NautilusStrategy):
         )
         self._record_order_rejection(event, event_name="order_denied")
 
-    def on_order_modify_rejected(self, event: OrderModifyRejected) -> None:
+    def _handle_modify_failed(
+        self, event: OrderModifyRejected | OrderModifyDenied, *, event_name: str
+    ) -> None:
         if self._plan.mode is StrategyMode.MODE_A:
-            self._mode_a.on_order_modify_failed(
-                event.client_order_id,
-                event.instrument_id,
-                reason=str(getattr(event, "reason", "")),
-                precomp=self._precomp,
-                is_live=self._barrier.is_live,
-            )
-        self._record_order_rejection(event, event_name="order_modify_rejected", pop_tca=False)
+            self._mode_a.on_order_modify_failed(event.client_order_id, event.instrument_id)
+        self._record_order_rejection(event, event_name=event_name, pop_tca=False)
+
+    def on_order_modify_rejected(self, event: OrderModifyRejected) -> None:
+        self._handle_modify_failed(event, event_name="order_modify_rejected")
 
     def on_order_modify_denied(self, event: OrderModifyDenied) -> None:
-        if self._plan.mode is StrategyMode.MODE_A:
-            self._mode_a.on_order_modify_failed(
-                event.client_order_id,
-                event.instrument_id,
-                reason=str(getattr(event, "reason", "")),
-                precomp=self._precomp,
-                is_live=self._barrier.is_live,
-            )
-        self._record_order_rejection(event, event_name="order_modify_denied", pop_tca=False)
+        self._handle_modify_failed(event, event_name="order_modify_denied")
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
         self._order_tca.pop(event.client_order_id, None)
@@ -2228,7 +2218,7 @@ class NaughtyStrategy(NautilusStrategy):
 
     def on_order_cancel_rejected(self, event: OrderCancelRejected) -> None:
         if self._plan.mode is StrategyMode.MODE_A:
-            self._mode_a.on_order_cancel_rejected(event.client_order_id)
+            self._mode_a.on_order_cancel_rejected(event.client_order_id, event.instrument_id)
 
     def on_order_expired(self, event: OrderExpired) -> None:
         self._order_tca.pop(event.client_order_id, None)
