@@ -12,6 +12,10 @@ description: >-
 
 ## Workflow
 
+0. **Gate on user intent before writing code:**
+   - **Discuss / explore:** stay in conversation; do not write code or files until asked to build.
+   - **Build from informal or ambiguous intuition:** translate into quant concepts and concrete mechanics via [references/trader-to-quant.md](references/trader-to-quant.md), then confirm with the user before coding.
+   - **Build with exact terms and clear mechanics:** proceed directly to step 1.
 1. **Author AST & attach adapters:** Build `nt.Strategy` (or `@nt.strategy` template) and attach data feeds with `.use(...)`.
 2. **Validate statically first:** Run `plan = strat.inspect(timeframe=...)` (or `naughty run dry`). Done when `plan` succeeds with expected `traded_symbols`, `reference_symbols`, `required_streams`, `min_resolution`, and no unresolved warnings.
 3. **Run backtest or sweep:** Execute `nt.run(strat, timeframe=...)` or `nt.sweep(template, timeframe=..., where=...)` (or `naughty backtest` / `naughty sweep`). Done when `res.summary()` and `res.diagnose()` confirm expected trades and zero OMS anomalies.

@@ -4,9 +4,9 @@ Users often bring sharp discretionary, chart, or group-chat intuition without fo
 
 ## Translation Protocol
 
-1. **Decode the mechanism:** Identify what edge the user is describing (forced flow, carry, mean reversion, breakout, cross-sectional dispersion, lead-lag) and name the matching quant concepts below.
-2. **Choose the principled formulation:** Apply the standard quant treatment for that concept (causal normalization, PIT seasoning, volatility scaling, friction modeling, multiple-testing control) rather than a literal naive rule.
-3. **Bind to `naughty` primitives:** Map each component to a causal `Expr` / `Strategy` spec and confirm with `strat.inspect(timeframe=...)`.
+1. **Check intent first:** If the user is only discussing or brainstorming, explain and refine the idea in conversation without writing code.
+2. **Decode & confirm when informal:** Identify the mechanism (forced flow, carry, mean reversion, breakout, cross-sectional dispersion, lead-lag), map it to the quant leading words below, and confirm the translated mechanics (timeframe, direction, exits, universe) with the user in plain language before coding. Skip confirmation when the user already uses exact terms and specifies unambiguous mechanics.
+3. **Choose the principled formulation & bind:** Apply the standard quant treatment (causal normalization, PIT seasoning, volatility scaling, friction modeling, multiple-testing control), map each piece to a `naughty` primitive, and verify with `strat.inspect(timeframe=...)`.
 
 ## Microstructure, Liquidations & Order Flow
 
