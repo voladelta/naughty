@@ -900,7 +900,6 @@ class _ModeAExecutor:
                 assert_never(slot)
         self._expected_protection_cancels.add(old_cid)
         self._pending_modify_req.pop(old_cid, None)
-        self._order_to_tradable_idx.pop(old_cid, None)
         self.safe_cancel_order(old_cid)
         self._submit_protection_order(idx, slot, new_order, target_qty_f)
         return True
@@ -2871,6 +2870,11 @@ class _ModeAExecutor:
             updated_qty = float(event.quantity.as_double())
             if _isfinite(updated_qty) and updated_qty > 0.0:
                 ctx.protected_qty = updated_qty
+
+    def on_order_cancel_rejected(self, cid: ClientOrderId) -> None:
+        """Retry canceling a superseded protection order if its cancel was rejected."""
+        if cid in self._expected_protection_cancels and self._is_open(cid):
+            self.safe_cancel_order(cid)
 
     def on_order_modify_failed(
         self,

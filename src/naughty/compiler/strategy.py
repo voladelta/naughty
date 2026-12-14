@@ -27,6 +27,7 @@ lazy from nautilus_trader.model import (
     OmsType,
     OrderAccepted,
     OrderCanceled,
+    OrderCancelRejected,
     OrderDenied,
     OrderExpired,
     OrderFilled,
@@ -2224,6 +2225,10 @@ class NaughtyStrategy(NautilusStrategy):
     def on_order_canceled(self, event: OrderCanceled) -> None:
         self._order_tca.pop(event.client_order_id, None)
         self._handle_terminal_nonfill_order(event.client_order_id, event.instrument_id)
+
+    def on_order_cancel_rejected(self, event: OrderCancelRejected) -> None:
+        if self._plan.mode is StrategyMode.MODE_A:
+            self._mode_a.on_order_cancel_rejected(event.client_order_id)
 
     def on_order_expired(self, event: OrderExpired) -> None:
         self._order_tca.pop(event.client_order_id, None)
