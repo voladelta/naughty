@@ -2470,8 +2470,11 @@ class _ModeAExecutor:
         be_px_obj = inst.make_price(be_px_f) if _isfinite(be_px_f) else None
         if stop_phase is StopPhase.DEFERRED:
             pass
-        elif frozen.sl_anchor is StopAnchor.LIMIT_PRICE and (
-            ctx.sl_order_id is not None or ctx.tp_order_id is not None
+        elif (
+            frozen.sl_anchor is StopAnchor.LIMIT_PRICE
+            and (ctx.sl_order_id is not None or ctx.tp_order_id is not None)
+            and (frozen.sl_kind is None or ctx.sl_order_id is not None)
+            and (frozen.tp_kind is None or ctx.tp_order_id is not None)
         ):
             self._resize_open_sl_tp(
                 idx, ctx, qty_f, qty_obj, sl_px=be_px_obj, tp_px=self._dynamic_tp_price(ctx, inst)
