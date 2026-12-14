@@ -705,7 +705,10 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
     ) -> dict[str, tuple[float, float]]:
         """Fetch per-symbol ``PERCENT_PRICE`` ``(multiplierDown, multiplierUp)`` from Binance."""
         default_base, path = _BINANCE_EXCHANGE_INFO_ENDPOINTS[self.market]
-        url = f"{(base_url_http or default_base).rstrip('/')}{path}"
+        base = default_base if base_url_http is None else base_url_http.strip()
+        if not base:
+            raise ValueError("base_url_http must be a non-empty URL when provided.")
+        url = f"{base.rstrip('/')}{path}"
         resp = request_with_retry(
             self._get_http_client(),
             "GET",
