@@ -2435,7 +2435,18 @@ class _ModeAExecutor:
                 else lfsm.clear_oco_entry()
             )
             ord_obj = self._host.cache.order(cid)
+            fill_qty = float(event.last_qty.as_double())
             leaves = float(ord_obj.leaves_qty.as_double()) if ord_obj is not None else 0.0
+            if ord_obj is not None and leaves <= _QTY_EPS:
+                # Queued callbacks may observe a cache that already applied later fills of cid.
+                last_ev = getattr(ord_obj, "last_event", None)
+                ev_id = getattr(event, "event_id", None)
+                last_ev_id = getattr(last_ev, "event_id", None)
+                if ev_id is not None and last_ev_id is not None and ev_id != last_ev_id:
+                    leaves = max(
+                        float(ord_obj.quantity.as_double()) - (ctx.filled_qty + fill_qty),
+                        2.0 * _QTY_EPS,
+                    )
             prev_state = ctx.state
             entry_risk = (
                 (self._long_risk if ctx.side is OrderSide.BUY else self._short_risk)
@@ -2443,7 +2454,7 @@ class _ModeAExecutor:
                 else None
             )
             lfsm.on_entry_fill(
-                fill_qty=float(event.last_qty.as_double()),
+                fill_qty=fill_qty,
                 fill_px=float(event.last_px.as_double()),
                 leaves_qty=leaves,
                 ts_event=int(event.ts_event),

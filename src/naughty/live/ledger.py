@@ -1635,7 +1635,7 @@ class LiveLedgerObserver:
             instrument_id=str(iid),
             symbol=sym,
             side=_normalize_position_side(event.entry),
-            qty=_as_double(event.peak_qty, _as_double(event.last_qty, 0.0)),
+            qty=_as_double(event.peak_quantity, _as_double(event.last_qty, 0.0)),
             avg_px_open=avg_open,
             avg_px_close=avg_close,
             realized_pnl=_as_double(event.realized_pnl, 0.0),

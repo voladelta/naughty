@@ -144,7 +144,7 @@ wheels = [
 
 [[package]]
 name = "naughty"
-version = "0.14.10"
+version = "0.15.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -175,7 +175,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.28.1,<1.0" },
-    { name = "nautilus-trader", specifier = ">=2.0.0rc10" },
+    { name = "nautilus-trader", specifier = ">=2.0.0rc11" },
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "pandas", marker = "extra == 'pandas'", specifier = ">=3.1.2" },
     { name = "polars", specifier = ">=2.2.0" },
@@ -198,14 +198,14 @@ dev = [
 
 [[package]]
 name = "nautilus-trader"
-version = "2.0.0rc10"
+version = "2.0.0rc11"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/2d/bb/e7cd63cea4b0cb94cd1c02e5980fb4d1ac77bbcaee6c8c310faa5d7ba467/nautilus_trader-2.0.0rc10.tar.gz", hash = "sha256:ff3aa1e965ba47e274967db455e78552a5300639281ffc8471fdf645fc7dfc48", size = 15312650, upload-time = "2026-11-30T20:00:51.419Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/91/43/4609650ed58f365f424fce67458391ebbb2468f0ed8fdc568c1779df354a/nautilus_trader-2.0.0rc11.tar.gz", hash = "sha256:d3f4b9b3fc49981e8874c68c697054bbc3d5d020c8657d578ab669c7ccb2e0b5", size = 15806127, upload-time = "2026-12-14T03:17:48.718Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/61/52/c8f324db4f6cfd2557c13370d5b51d448acd82062f2bfd202f1a4d419460/nautilus_trader-2.0.0rc10-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:7b59fbe227509456fd210a6b2632eca1ec9e5e2d08c8b1b845c202f6239dd922", size = 70330454, upload-time = "2026-11-30T19:54:39.246Z" },
-    { url = "https://files.pythonhosted.org/packages/23/2b/3d0ac6d3cd7e2055aba359ccbd469b9227565079d2ec97a792fc94dd449e/nautilus_trader-2.0.0rc10-cp315-cp315-manylinux_2_34_aarch64.whl", hash = "sha256:bdffee19f05e427b271cb423b1f4fa243eaac64acde65a44ddf0c14886279d99", size = 77437063, upload-time = "2026-11-30T19:54:43.456Z" },
-    { url = "https://files.pythonhosted.org/packages/6e/cb/5af1fac526d7a75519430fcd20ea687502d6478e1e808c5eb5cbe4f5097c/nautilus_trader-2.0.0rc10-cp315-cp315-manylinux_2_34_x86_64.whl", hash = "sha256:c8a395fcc1a3921bd555a1c52c7fa79ede75346c4ea8379742355ea840c7c33a", size = 82480022, upload-time = "2026-11-30T19:54:47.959Z" },
-    { url = "https://files.pythonhosted.org/packages/f9/45/d6adef15a6fe15df636729fe84beb8733d1e24da7dd4adbdd32d7f4843db/nautilus_trader-2.0.0rc10-cp315-cp315-win_amd64.whl", hash = "sha256:d07ab37293413192ac53b9f4e8bfa2e905004a77e7660a1ca5c9eb91f010241e", size = 76123770, upload-time = "2026-11-30T19:54:52.175Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/db/9284b37f00feb2de5129b311712ec9998f3b9e1b8c54bedf4bb0d60581c3/nautilus_trader-2.0.0rc11-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:f59d3b375f61f9972bff466bead1b32c35b36fde21641db6c4539b029989bd79", size = 71909861, upload-time = "2026-12-14T03:16:37.102Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/72/b53b9be76ea652d0474a075b2f57c475440285843b3f425032d7181c9930/nautilus_trader-2.0.0rc11-cp315-cp315-manylinux_2_34_aarch64.whl", hash = "sha256:4bdfb3c4c0d5b5ed66696a98150fc9503feb9e49ec73511d268fc078ea5400d0", size = 79162203, upload-time = "2026-12-14T03:16:42.269Z" },
+    { url = "https://files.pythonhosted.org/packages/41/97/7d9c5213d218b063659ffbf4a029b97af13da2294f704db94671165f37bd/nautilus_trader-2.0.0rc11-cp315-cp315-manylinux_2_34_x86_64.whl", hash = "sha256:447493a9b7ec3f75ff0db6e72d92259219f27cc9805cff822955b5a84d550b58", size = 84202184, upload-time = "2026-12-14T03:16:47.414Z" },
+    { url = "https://files.pythonhosted.org/packages/94/f6/475caab1ceaf7d2ef48277224dfcbd30a3d89e233e3769696b8f454eccfa/nautilus_trader-2.0.0rc11-cp315-cp315-win_amd64.whl", hash = "sha256:32f077dc758296f655cd98e4097f45a376f9369dc341726f43289b8b73ebb4ce", size = 78834429, upload-time = "2026-12-14T03:16:52.626Z" },
 ]
 
 [[package]]
