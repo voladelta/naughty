@@ -9,11 +9,13 @@
 
 </details>
 
-`naughty` is a declarative, strictly causal, statically typed Python 3.15 DSL that compiles immutable `Expr[float]` / `Expr[bool]` expression DAGs into native NautilusTrader v2 (`v2.0.0rc10`, Rust/PyO3) `Strategy` instances. The same `nt.Strategy` object is reused unchanged across backtests, parameter sweeps, statistical validation, paper trading, signal feeds and live execution.
+**Built for agents to automate a trading thesis from idea to live Rust execution.**
 
-The library is imported as `import naughty as nt` and exposes a single flat public surface — expression leaves, indicators, cross-sectional operators, strategy builders, adapters, runners, validation and live entrypoints — from [src/naughty/__init__.py#L155-L256](../src/naughty/__init__.py#L155-L256). PEP 810 `lazy from` imports keep `import naughty` cheap: `nautilus_trader`, `polars` and `numpy` are not pulled in until actually needed ([src/naughty/__init__.py#L12-L123](../src/naughty/__init__.py#L12-L123), [src/naughty/compiler/strategy.py#L15-L38](../src/naughty/compiler/strategy.py#L15-L38)).
+`naughty` is a post-AGI quant library and strictly causal, statically typed Python 3.15 DSL. It compiles immutable `Expr[float]` / `Expr[bool]` DAGs straight into native NautilusTrader v2 (`v2.0.0rc10`, `Rust/PyO3`) `Strategy` instances—so the exact same `nt.Strategy` object runs backtests, parallel parameter sweeps, overfitting validation, paper trading, `trade-gw` signal feeds, and live execution with zero rewrite. Look-ahead bias fails at AST construction; missing streams and resolution gaps fail at `strat.inspect()` before data ever loads.
 
-Sources: [src/naughty/__init__.py#L1-L123](../src/naughty/__init__.py#L1-L123), [src/naughty/__init__.py#L155-L256](../src/naughty/__init__.py#L155-L256), [README.md#L1-L14](../README.md#L1-L14), [src/naughty/compiler/strategy.py#L1-L38](../src/naughty/compiler/strategy.py#L1-L38)
+Import it once as `import naughty as nt` for one flat public surface—expression leaves, indicators, cross-sectional operators, strategy builders, adapters, runners, validation, and live entrypoints—from [src/naughty/__init__.py#L155-L256](../src/naughty/__init__.py#L155-L256). PEP 810 `lazy from` imports keep `import naughty` cheap: `nautilus_trader`, `polars`, and `numpy` stay unloaded until a command actually needs them ([src/naughty/__init__.py#L12-L123](../src/naughty/__init__.py#L12-L123), [src/naughty/compiler/strategy.py#L15-L38](../src/naughty/compiler/strategy.py#L15-L38)).
+
+Sources: [src/naughty/__init__.py#L1-L123](../src/naughty/__init__.py#L1-L123), [src/naughty/__init__.py#L155-L256](../src/naughty/__init__.py#L155-L256), [README.md#L1-L19](../README.md#L1-L19), [src/naughty/compiler/strategy.py#L1-L38](../src/naughty/compiler/strategy.py#L1-L38)
 
 ## End-to-End Flow
 
@@ -34,11 +36,11 @@ Sources: [src/naughty/strategy/plan.py#L151-L430](../src/naughty/strategy/plan.p
 
 ### Getting Started and the CLI
 
-The project requires Python `>= 3.15` and `uv` ([README.md#L16-L33](../README.md#L16-L33)). A `naughty` console entrypoint scaffolds projects (`naughty init`, `--skill-only`) and drives the whole lifecycle: `backtest`, `sweep`, `validate`, `run dry|paper|signal-feed|live`, `ps`/`list`, `logs`, `report`, `halt`, `resume`, `flatten`, `stop`, `ops` ([README.md#L35-L62](../README.md#L35-L62), [src/naughty/cli.py](../src/naughty/cli.py)).
+The project requires Python `>= 3.15` and `uv` ([README.md#L21-L38](../README.md#L21-L38)). A `naughty` console entrypoint scaffolds projects (`naughty init`, `--skill-only`) and drives the whole lifecycle: `backtest`, `sweep`, `validate`, `run dry|paper|signal-feed|live`, `ps`/`list`, `logs`, `report`, `halt`, `resume`, `flatten`, `stop`, `ops` ([README.md#L40-L67](../README.md#L40-L67), [src/naughty/cli.py](../src/naughty/cli.py)).
 
 For details, see [Getting Started and the CLI](./1.1-getting-started-and-cli.md).
 
-Sources: [README.md#L16-L62](../README.md#L16-L62), [src/naughty/cli.py](../src/naughty/cli.py)
+Sources: [README.md#L21-L67](../README.md#L21-L67), [src/naughty/cli.py](../src/naughty/cli.py)
 
 ### Package Layout and Public API
 

@@ -1,7 +1,7 @@
 [project]
 name = "naughty"
 version = "0.14.10"
-description = "Declarative DSL and compiler for NautilusTrader"
+description = "Post-AGI quant library for agents: one strictly causal Python 3.15 AST compiling to NautilusTrader v2 (Rust), from idea to live execution"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
