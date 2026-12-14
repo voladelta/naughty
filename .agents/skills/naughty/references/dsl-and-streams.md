@@ -10,6 +10,7 @@ Read canonical docs for full AST specs, error types, and complete function signa
 - **USD notional:** `l1_depth_usd` (`(bid_sz + ask_sz) * close`), `liq_buy_usd` (short liq -> forced buy), `liq_sell_usd` (long liq -> forced sell), `nt.stream("quote_vol")`.
 - **Quote price points:** `oracle_px`, `mark_px`, `spread` (`ask - bid`, or impact spread on `OxArchive` fast paths).
 - **Counts (`float64`):** `force_cancels` (sum-aggregated on resample).
+- **Adapter stream validation:** strategies with `.use(adapter)` cannot reference ad-hoc `nt.stream("col")` columns not provided by an attached adapter (`inspect()` raises `CompilationError`).
 
 ## Cross-Sectional (`.cs.*`) Scoping
 

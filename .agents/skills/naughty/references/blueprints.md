@@ -176,7 +176,7 @@ pit_strat = (
     .weights(weights, every="24h", drift=0.02)
     .stop_loss(pct=0.10, ref="rebalance_px", cooldown="next_rebalance")
 )
-# Omit symbol=/symbols= to auto-discover full listed+delisted pool:
+# Omit symbol=/symbols= to request adapter/cache discovery (verify pool coverage):
 # res = nt.run(pit_strat, timeframe="4h", start="2025-01-01", end="2025-12-31")
 
 # Multi-leg stat-arb
@@ -238,8 +238,12 @@ squeeze = (
     .size(pct_equity=0.10)
     .max_hold("6b")
 )
+# Fragment: assumes bars_by_sym, res, grid, template, tapes, strat from prior runs
 parity = nt.verify_parity(squeeze, data=bars_by_sym, timeframe="1h", warmup_bars=24)
-assert parity.passed, parity.mismatches
+assert parity.passed and parity.trade_parity_checked, (
+    parity.mismatches,
+    parity.warmup_trades_skipped,
+)
 
 # Layer-1 & Layer-2 overfitting gates
 report = res.validate(n_trials=20, seed=42)

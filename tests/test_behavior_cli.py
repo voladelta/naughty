@@ -3,6 +3,7 @@
 import importlib
 import io
 import json
+import re
 import runpy
 import subprocess
 import sys
@@ -176,6 +177,58 @@ def test_bundled_skill_matches_repo_agents_skill() -> None:
     assert repo_files
     for rel in repo_files:
         assert (bundled_dir / rel).read_bytes() == (repo_dir / rel).read_bytes()
+
+
+def test_skill_blueprints_pass_static_inspect() -> None:
+    """Every strategy blueprint in references/blueprints.md constructs and passes .inspect()."""
+    blueprints_md = (
+        _REPO_ROOT / ".agents" / "skills" / "naughty" / "references" / "blueprints.md"
+    ).read_text(encoding="utf-8")
+    blocks = re.findall(r"```python\n(.*?)```", blueprints_md, flags=re.DOTALL)
+    assert len(blocks) == 6
+
+    runtime_prefixes = (
+        "res = nt.run(",
+        "print(res.summary())",
+        "grid = nt.sweep(",
+        "best = grid.best(",
+        "live_res = nt.paper(",
+    )
+    inspected: dict[str, nt.StrategyPlan] = {}
+    for block in blocks:
+        body = block.split("# Fragment:", 1)[0]
+        lines = body.splitlines()
+        kept: list[str] = []
+        skip_parens = 0
+        for line in lines:
+            stripped = line.lstrip()
+            if skip_parens > 0:
+                skip_parens += line.count("(") - line.count(")")
+                continue
+            if stripped.startswith(runtime_prefixes):
+                skip_parens = line.count("(") - line.count(")")
+                continue
+            kept.append(line)
+        ns: dict[str, object] = {}
+        exec("\n".join(kept), ns)
+        for val in ns.values():
+            if isinstance(val, nt.Strategy):
+                tf = "4h" if val.name == "pit_cs_momentum" else "3m"
+                inspected[val.name] = val.inspect(timeframe=tf)
+        if "cme_lead_hl" in ns and callable(ns["cme_lead_hl"]):
+            tpl_strat = ns["cme_lead_hl"]()
+            assert isinstance(tpl_strat, nt.Strategy)
+            inspected[tpl_strat.name] = tpl_strat.inspect(timeframe="3m")
+
+    assert set(inspected) == {
+        "xyz100_fade",
+        "cme_lead_hl",
+        "hl_post_only_pullback",
+        "pit_cs_momentum",
+        "eth_btc_statarb",
+        "xau_asian_orb_oco",
+        "squeeze_fade",
+    }
 
 
 def test_cli_version_and_help_examples(capsys: CaptureFixture[str]) -> None:

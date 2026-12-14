@@ -8,14 +8,14 @@ Read canonical docs for full adapter parameters, data preparation, metrics, and 
 ## Adapter Contracts
 
 - **Auto-loading:** omit `data=` in `nt.run` / `nt.sweep` to load from `.use(...)` adapters automatically.
-- **Survivorship-free pool discovery:** omit `symbol=` / `symbols=` on PIT/CS strategies so `nt.Binance.discover_symbols()` or `nt.OxArchive.discover_symbols()` loads the full historical listed + delisted pool.
+- **Pool discovery caveat:** omitting `symbol=` / `symbols=` on PIT/CS strategies requests adapter discovery (`nt.Binance().discover_symbols()` or `nt.OxArchive().discover_symbols()`, instance methods). `OxArchive` uses configured symbols or local cache contents and `Binance` can fall back to cached coverage, so always verify historical coverage and pool size rather than assuming survivorship-free data.
 - **TradFi reference feeds (`ParquetTradFi`, `YahooTradFi`, `TradFi`):** always `tradeable=False` (`plan.reference_symbols`) and causally backward-aligned (`ref_ts <= bar_ts`). Pass an explicit dict map to `ParquetTradFi` when mixing `1h` futures (`NQ=F`) with `1d` indices (`^VIX`, `^VXN`).
-- **Generic live venues:** `NautilusVenue(venue, ...)` / `list_supported_nautilus_venues()` support installed Nautilus venues (`"okx"`, `"bybit"`, `"kraken"`, etc.) alongside `nt.Hyperliquid` and `nt.Binance`.
+- **Generic live venues:** `from naughty.adapters import NautilusVenue, list_supported_nautilus_venues` (not top-level `nt.`) supports installed Nautilus venues (`"okx"`, `"bybit"`, `"kraken"`, etc.) alongside `nt.Hyperliquid` and `nt.Binance`.
 
 ## Backtest, Slicing & Fee Contracts
 
 - **`start` / `end` / `duration`:** date-only `"YYYY-MM-DD"` spans the full UTC day; wall-clock `duration` (`"24h"`, `"7d"`, `"1d12h"`, `timedelta`) rejects bar counts (`"10b"`) and passing all three bounds. Explicit `data=` is causally sliced before HTF resampling.
-- **Fees & annualization:** `nt.Fees` supports negative maker rebates; for dynamic/tiered fees use `nt.TieredFeeModel` (CLI auto-discovers module-level `FEE_MODEL` or `build_fee_model(strategy, **params)`). Sharpe/Sortino auto-annualize `252d x 6.5h` RTH for `AssetClass.EQUITY` vs `365.25d` for crypto.
+- **Fees & annualization:** `nt.Fees` supports negative maker rebates; for dynamic/tiered fees use `nt.TieredFeeModel` (CLI auto-discovers module-level `FEE_MODEL` or `build_fee_model(strategy, **params)`). Sharpe/Sortino auto-annualize `252d x 6.5h` RTH for `AssetClass.EQUITY` (`from naughty.runner import AssetClass`) vs `365.25d` for crypto.
 
 ## Validation Workflow
 
