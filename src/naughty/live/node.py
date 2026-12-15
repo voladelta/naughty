@@ -1005,7 +1005,7 @@ def _run_node(
                 symbols=traded_syms,
                 reference_symbols=ref_syms,
                 initial_capital=init_cap,
-                quote_currency=live_venue.quote_currency,
+                quote_currency=str(getattr(live_venue, "quote_currency", "USDT")),
             )
             compiled.naughty_set_observer(
                 LiveLedgerObserver(

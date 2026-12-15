@@ -118,11 +118,6 @@ class LiveVenueAdapter(Protocol):
         """Human-readable environment label (e.g. ``'mainnet'``, ``'testnet'``, ``'demo'``)."""
         ...
 
-    @property
-    def quote_currency(self) -> str:
-        """Settlement/quote currency code for this venue (e.g. ``'USDC'``, ``'USDT'``)."""
-        ...
-
     def capabilities(self) -> AdapterCapabilities: ...
 
     def resolve_instrument_id(self, symbol: str) -> str:
