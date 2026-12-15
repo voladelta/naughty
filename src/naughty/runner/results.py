@@ -881,6 +881,22 @@ class SweepResult:
         _, mat = _align_ts_return_pairs([res._step_return_series() for res in self.results])
         return mat, self.results[0]._periods_per_year()
 
+    def effective_trials(
+        self,
+        *,
+        confidence: float = 0.95,
+        n_draws: int = 32_768,
+        seed: _vstats.SeedInput = 0,
+    ) -> _vstats.EffectiveTrialsResult:
+        """Compute Moskvina-Schmidt effective trials and ``r_min`` across sweep variants."""
+        ret_mat, _ = self._aligned_return_matrix()
+        return _vstats.effective_trials(
+            ret_mat,
+            confidence=confidence,
+            n_draws=n_draws,
+            seed=seed,
+        )
+
     def dsr(
         self,
         metric: str = "sharpe",
@@ -1623,6 +1639,22 @@ class ReturnLedger:
             n_trials=len(self.records),
             trial_sharpes=trial_srs,
             return_matrix=ret_mat if (effective_trials and len(self.records) >= 2) else None,
+            confidence=confidence,
+            n_draws=n_draws,
+            seed=seed,
+        )
+
+    def effective_trials(
+        self,
+        *,
+        confidence: float = 0.95,
+        n_draws: int = 32_768,
+        seed: _vstats.SeedInput = 0,
+    ) -> _vstats.EffectiveTrialsResult:
+        """Compute Moskvina-Schmidt effective trials and ``r_min`` across the full ledger."""
+        _, ret_mat, _ = self.aligned_return_matrix()
+        return _vstats.effective_trials(
+            ret_mat,
             confidence=confidence,
             n_draws=n_draws,
             seed=seed,

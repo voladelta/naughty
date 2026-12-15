@@ -261,18 +261,73 @@ def test_dsr_monotonic_in_trials_and_effective_trials() -> None:
     assert dsr_n2.expected_max_sharpe == pytest.approx(1.0 / math.sqrt(math.pi), abs=1e-13)
     assert dsr_n3.expected_max_sharpe == pytest.approx(1.5 / math.sqrt(math.pi), abs=1e-13)
 
-    # Effective trials: clones -> 1.0, anti-correlated -> 2.0, independent -> ~N, dup-invariant.
+    # Effective trials: clones & sign-flipped -> 1.0, independent -> ~N, dup-invariant.
     assert nt.validation.estimate_effective_trials(np.column_stack([r, r, r, r])) == pytest.approx(
         1.0, abs=1e-6
     )
     assert nt.validation.estimate_effective_trials(np.column_stack([r, -r])) == pytest.approx(
-        2.0, abs=1e-6
+        1.0, abs=1e-6
     )
     ind6 = rng.standard_normal((2000, 6))
     eff6 = nt.validation.estimate_effective_trials(ind6)
     assert 5.5 < eff6 <= 6.0
     ind6_dup = np.hstack([ind6, np.repeat(ind6[:, [-1]], 50, axis=1)])
     assert nt.validation.estimate_effective_trials(ind6_dup) == pytest.approx(eff6, abs=1e-12)
+
+
+def test_effective_trials_moskvina_schmidt_axioms_and_bounds() -> None:
+    """Verify Calibration, near-duplicate Monotonicity, K > T factor sampling, and bounds."""
+    rng = np.random.default_rng(7730618)
+
+    # 1. Calibration on equicorrelated K=50 (Zwetzich 2026: rho=0.8 -> r_min~6.2, N_0.95~10.3;
+    #    rho=0.3 -> r_min~31.9, N_0.95~42.3). Old harmonic heuristic gave 1.55 and 9.24.
+    t_long, k_eq = 4000, 50
+    for rho, r_min_lo, r_min_hi, n95_lo, n95_hi in (
+        (0.8, 5.5, 7.0, 9.0, 11.5),
+        (0.3, 29.0, 34.5, 38.0, 45.5),
+    ):
+        common = rng.standard_normal((t_long, 1))
+        own = rng.standard_normal((t_long, k_eq))
+        mat = math.sqrt(rho) * common + math.sqrt(1.0 - rho) * own
+        et = nt.validation.effective_trials(mat, confidence=0.95, seed=0)
+        assert et.n_trials == k_eq
+        assert et.n_unique == k_eq
+        assert r_min_lo < et.r_min < r_min_hi
+        assert n95_lo < et.n_effective < n95_hi
+        assert et.r_min <= et.n_effective <= float(k_eq)
+        sr_min = et.required_sharpe(1.0, bound="min")
+        sr_a = et.required_sharpe(1.0, bound="alpha")
+        sr_nom = et.required_sharpe(1.0, bound="nominal")
+        assert sr_min <= sr_a <= sr_nom
+        assert "Moskvina-Schmidt" in et.summary()
+        assert et.to_dict()["n_effective"] == pytest.approx(et.n_effective)
+
+    # 2. Near-duplicate monotonicity: adding near-copies of B (rho_AB=0.5, rho_BB=0.999)
+    #    must not decrease N_eff (old heuristic collapsed from 1.60 down to 1.16).
+    t_mono = 4000
+    g_a = rng.standard_normal(t_mono)
+    g_b = 0.5 * g_a + math.sqrt(0.75) * rng.standard_normal(t_mono)
+    base_mat = np.column_stack([g_a, g_b])
+    near_copies = [
+        math.sqrt(0.999) * g_b + math.sqrt(0.001) * rng.standard_normal(t_mono) for _ in range(20)
+    ]
+    aug_mat = np.column_stack([g_a, g_b, *near_copies])
+    n_base = nt.validation.estimate_effective_trials(base_mat, seed=0)
+    n_aug = nt.validation.estimate_effective_trials(aug_mat, seed=0)
+    assert n_aug >= n_base - 0.05
+
+    # 3. High-dimensional K > T rank-deficient matrix works without Cholesky failure.
+    wide = rng.standard_normal((30, 60))
+    et_wide = nt.validation.effective_trials(wide, confidence=0.95, n_draws=4096, seed=0)
+    assert 1.0 <= et_wide.r_min <= et_wide.n_effective <= 60.0
+
+    # 4. DSRResult carries n_effective_trials_min when return_matrix is supplied.
+    dsr_wide = nt.validation.deflated_sharpe_ratio(
+        wide[:, 0], periods_per_year=252.0, return_matrix=wide, seed=0
+    )
+    assert dsr_wide.n_effective_trials_min is not None
+    assert 1.0 <= dsr_wide.n_effective_trials_min <= dsr_wide.n_effective_trials <= 60.0
+    assert "Trials (raw / eff / min)" in dsr_wide.summary()
 
 
 def test_block_bootstrap_stationary_and_circular_and_left_tail() -> None:
@@ -863,9 +918,18 @@ def test_result_and_sweep_validation_methods_end_to_end() -> None:
     assert dsr_eff.n_effective_trials == pytest.approx(3.5)
 
     sw = nt.sweep(_ema_cross, data=df, timeframe="1h", symbol="BTC", fees=fees, max_workers=1)
+    et_sw = sw.effective_trials(seed=0)
+    assert et_sw.n_trials == 4
+    assert 1.0 <= et_sw.r_min <= et_sw.n_effective <= 4.0
+    assert sw.to_ledger().effective_trials(seed=0).n_effective == pytest.approx(
+        et_sw.n_effective, abs=1e-12
+    )
+
     dsr_sw = sw.dsr()
     assert dsr_sw.n_trials == 4
     assert 1.0 <= dsr_sw.n_effective_trials <= 4.0
+    assert dsr_sw.n_effective_trials_min is not None
+    assert 1.0 <= dsr_sw.n_effective_trials_min <= dsr_sw.n_effective_trials <= 4.0
     assert sw.dsr(metric="sharpe", maximize=False).sharpe <= dsr_sw.sharpe + 1e-12
 
     pbo_sw = sw.pbo(n_partitions=8, seed=42)

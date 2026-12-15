@@ -23,5 +23,5 @@ Read canonical docs for full adapter parameters, data preparation, metrics, and 
 
 - **Layer 1 (instant, zero re-runs; `.summary()` and JSON-safe `.to_dict()`):**
   - Single run: `res.validate(n_trials=..., seed=42)` (PSR, DSR, block bootstrap, trade MC, LOBO stability).
-  - Sweep / multi-sweep campaign: `grid.dsr()`, `grid.rademacher()`, `grid.pbo(n_partitions=16)`, `grid.plateau("sharpe")`. Persist and combine separate sweeps (including losers) with `nt.validation.ReturnLedger`.
+  - Sweep / multi-sweep campaign: `grid.effective_trials()` (Moskvina-Schmidt `N_eff`, admissible floor `r_min`, and `required_sharpe(years, bound="min"|"alpha"|"nominal")`), `grid.dsr()`, `grid.rademacher()`, `grid.pbo(n_partitions=16)`, `grid.plateau("sharpe")`. Persist and combine separate sweeps (including losers) with `nt.validation.ReturnLedger`.
 - **Layer 2 (engine re-simulation):** `nt.mcpt(...)` (Masters OHLCV permutation: fixed, in-sample, or OOS via `oos_start=`), `nt.walk_forward(...)` (rolling/anchored with `embargo_bars` and `warmup_bars`), and `nt.stress_test(...)` (fee/slippage multipliers, `breakeven_multiplier`, `survives_2x`).
