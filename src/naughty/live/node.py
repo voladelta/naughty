@@ -1095,12 +1095,16 @@ def _run_node(
             )
         else:
             exec_cfg_kwargs: dict[str, Any] = {
-                "private_key": private_key,
-                "account_address": eff_account_address,
-                "vault_address": eff_vault_address,
-                "max_retries": max_retries,
                 "symbols": tuple(inst_map[s] for s in traded_syms),
             }
+            if private_key is not None:
+                exec_cfg_kwargs["private_key"] = private_key
+            if eff_account_address is not None:
+                exec_cfg_kwargs["account_address"] = eff_account_address
+            if eff_vault_address is not None:
+                exec_cfg_kwargs["vault_address"] = eff_vault_address
+            if max_retries is not None:
+                exec_cfg_kwargs["max_retries"] = max_retries
             if api_key is not None:
                 exec_cfg_kwargs["api_key"] = api_key
             if api_secret is not None:
