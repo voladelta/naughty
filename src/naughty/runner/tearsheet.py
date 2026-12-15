@@ -21,16 +21,10 @@ if TYPE_CHECKING:
     from naughty.runner.results import BacktestResult
 
 type TearsheetFormat = Literal["auto", "html", "markdown", "terminal"]
-type TearsheetTheme = Literal["auto", "dark", "light", "nautilus_dark", "nautilus_light"]
+type TearsheetTheme = Literal["auto", "dark", "light"]
 
 _VALID_FORMATS: Final[frozenset[str]] = frozenset({"auto", "html", "markdown", "terminal"})
-_THEME_ALIASES: Final[dict[str, Literal["auto", "dark", "light"]]] = {
-    "auto": "auto",
-    "dark": "dark",
-    "light": "light",
-    "nautilus_dark": "dark",
-    "nautilus_light": "light",
-}
+_VALID_THEMES: Final[frozenset[str]] = frozenset({"auto", "dark", "light"})
 _UPLOT_CDN_CSS: Final[str] = "https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.min.css"
 _UPLOT_CDN_JS: Final[str] = "https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js"
 _PLEX_FONTS_CSS: Final[str] = (
@@ -192,13 +186,12 @@ def resolve_format(
 
 
 def resolve_theme(theme: TearsheetTheme) -> Literal["auto", "dark", "light"]:
-    """Validate and normalize tearsheet theme name (supporting legacy Nautilus aliases)."""
-    resolved = _THEME_ALIASES.get(theme)
-    if resolved is None:
+    """Validate tearsheet theme name."""
+    if theme not in _VALID_THEMES:
         raise InvalidExprError(
-            f"Unknown tearsheet theme {theme!r}; expected one of {sorted(_THEME_ALIASES)}."
+            f"Unknown tearsheet theme {theme!r}; expected one of {sorted(_VALID_THEMES)}."
         )
-    return resolved
+    return theme
 
 
 def detect_drawdown_episodes(

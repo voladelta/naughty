@@ -1,4 +1,4 @@
-"""Local Parquet / legacy NQ cache discovery and session loading for 0xArchive."""
+"""Local Parquet cache discovery and session loading for 0xArchive."""
 
 import math
 import os
@@ -27,7 +27,6 @@ from naughty.adapters.base import (
 from naughty.adapters.hyperliquid import canonical_hl_coin
 from naughty.streams import AUX_RESAMPLE_AGG
 
-LEGACY_BOOK_SCALE: Final[float] = 1000.0
 CONSOLIDATED_1H_BARS_FILE: Final[str] = "hl_1h_all.parquet"
 CONSOLIDATED_FUNDING_FILE: Final[str] = "hl_funding_all.parquet"
 CONSOLIDATED_OI_IMPACT_FILE: Final[str] = "hl_oi_impact_1h.parquet"
@@ -115,12 +114,6 @@ def _is_prefix_dated_parquet(path: Path, prefix: str) -> bool:
     return _parse_ymd_token(path.stem[len(tag) :]) is not None
 
 
-def _is_legacy_xyz100(symbol: str | None) -> bool:
-    if symbol is None:
-        return True
-    return canonical_hl_coin(symbol).upper() in ("XYZ:XYZ100", "XYZ100")
-
-
 def _symbol_file_prefixes(symbol: str) -> tuple[str, ...]:
     """Return ordered filename/subdir stem candidates for a Hyperliquid coin."""
     coin = canonical_hl_coin(symbol)
@@ -136,16 +129,13 @@ def _has_prefix_dated_files(directory: Path, prefix: str) -> bool:
     return any(_is_prefix_dated_parquet(p, prefix) for p in directory.glob(f"{prefix}_*.parquet"))
 
 
-def _match_symbol_glob(directory: Path, symbol: str | None) -> tuple[str, float] | None:
-    """Resolve ``(glob_pattern, book_scale)`` strictly scoped to ``symbol``."""
-    if not directory.is_dir():
+def _match_symbol_glob(directory: Path, symbol: str | None) -> str | None:
+    """Resolve dated parquet glob pattern strictly scoped to ``symbol``."""
+    if not directory.is_dir() or symbol is None:
         return None
-    prefixes = _symbol_file_prefixes(symbol) if symbol is not None else ("XYZ100",)
-    for prefix in prefixes:
+    for prefix in _symbol_file_prefixes(symbol):
         if _has_prefix_dated_files(directory, prefix):
-            return f"{prefix}_*.parquet", 1.0
-    if _is_legacy_xyz100(symbol) and _has_prefix_dated_files(directory, "NQ"):
-        return "NQ_*.parquet", LEGACY_BOOK_SCALE
+            return f"{prefix}_*.parquet"
     return None
 
 
@@ -160,7 +150,7 @@ def _resolve_symbol_subdir(
     symbol: str | None,
     *,
     deriv_dir: Path | None,
-) -> tuple[Path, Path | None, str, float] | None:
+) -> tuple[Path, Path | None, str] | None:
     """Check per-symbol subdirectory layouts (``root/<sym>/`` or ``root/<sym>/bars_1m/``)."""
     if symbol is None or not root.is_dir():
         return None
@@ -170,46 +160,29 @@ def _resolve_symbol_subdir(
             continue
         bars_sub = sym_dir / "bars_1m"
         if _has_visible_parquet(bars_sub):
-            return bars_sub, deriv_dir or (sym_dir / "deriv"), "*.parquet", 1.0
+            return bars_sub, deriv_dir or (sym_dir / "deriv"), "*.parquet"
         if _has_visible_parquet(sym_dir):
-            return sym_dir, deriv_dir, "*.parquet", 1.0
+            return sym_dir, deriv_dir, "*.parquet"
     return None
 
 
 def _resolve_local_dirs(
     cache_dir: Path | None,
-    legacy_nq_dir: Path | None,
     bars_dir: Path | None,
     deriv_dir: Path | None,
     *,
     symbol: str | None = None,
-) -> tuple[Path | None, Path | None, str, float, bool]:
-    """Resolve ``(bars_dir, deriv_dir, glob_pattern, book_scale, is_symbol_scoped_deriv)``.
+) -> tuple[Path | None, Path | None, str, bool]:
+    """Resolve ``(bars_dir, deriv_dir, glob_pattern, is_symbol_scoped_deriv)``.
 
-    Strictly enforces symbol isolation: non-XYZ100 symbols will NEVER silently load
-    ``XYZ100_*.parquet`` or legacy ``NQ_*.parquet`` files.
+    Strictly enforces symbol isolation across local Parquet directories.
     """
     if bars_dir is not None:
         if (sub := _resolve_symbol_subdir(bars_dir, symbol, deriv_dir=deriv_dir)) is not None:
             return (*sub, True)
         if (matched := _match_symbol_glob(bars_dir, symbol)) is not None:
-            return bars_dir, deriv_dir, matched[0], matched[1], False
-        return None, deriv_dir, "", 1.0, False
-
-    if legacy_nq_dir is not None:
-        if not _is_legacy_xyz100(symbol):
-            return None, deriv_dir, "", 1.0, False
-        base = legacy_nq_dir
-        b_dir = (
-            base if _has_prefix_dated_files(base, "NQ") else (base / "bars_hl_weeknight_full2026")
-        )
-        d_dir = deriv_dir
-        if d_dir is None:
-            for root_cand in (base, base.parent):
-                if (cand := root_cand / "hl_xyz100_deriv_full2026").is_dir():
-                    d_dir = cand
-                    break
-        return b_dir, d_dir, "NQ_*.parquet", LEGACY_BOOK_SCALE, False
+            return bars_dir, deriv_dir, matched, False
+        return None, deriv_dir, "", False
 
     if cache_dir is not None:
         # 1. Per-symbol subdirectory inside cache_dir (e.g. cache_dir/BTC/bars_1m or cache_dir/BTC)
@@ -221,22 +194,12 @@ def _resolve_local_dirs(
             if (sub := _resolve_symbol_subdir(bars_1m, symbol, deriv_dir=deriv_dir)) is not None:
                 return (*sub, True)
             if (matched := _match_symbol_glob(bars_1m, symbol)) is not None:
-                return bars_1m, deriv_dir or (cache_dir / "deriv"), matched[0], matched[1], False
-        # 3. Legacy layout inside cache_dir (strictly for xyz:XYZ100 / unscoped)
-        legacy_bars = cache_dir / "bars_hl_weeknight_full2026"
-        if _is_legacy_xyz100(symbol) and legacy_bars.is_dir():
-            return (
-                legacy_bars,
-                deriv_dir or (cache_dir / "hl_xyz100_deriv_full2026"),
-                "NQ_*.parquet",
-                LEGACY_BOOK_SCALE,
-                False,
-            )
-        # 4. Flat cache_dir containing <SYMBOL>_YYYYMMDD.parquet
+                return bars_1m, deriv_dir or (cache_dir / "deriv"), matched, False
+        # 3. Flat cache_dir containing <SYMBOL>_YYYYMMDD.parquet
         if (matched := _match_symbol_glob(cache_dir, symbol)) is not None:
-            return cache_dir, deriv_dir, matched[0], matched[1], False
+            return cache_dir, deriv_dir, matched, False
 
-    return None, deriv_dir, "", 1.0, False
+    return None, deriv_dir, "", False
 
 
 def _resolve_deriv_path(
@@ -258,8 +221,7 @@ def _resolve_deriv_path(
             ):
                 if cand.is_file():
                     return cand
-        if not _is_legacy_xyz100(symbol):
-            return None
+        return None
     generic = d_dir / f"deriv_{ymd}.parquet"
     return generic if generic.is_file() else None
 
@@ -290,7 +252,6 @@ def _load_one_session_polars(
     deriv_path: Path | None,
     *,
     session_date: date,
-    book_scale: float,
     want_deriv: bool,
     requested_streams: frozenset[str],
 ) -> pl.DataFrame:
@@ -395,9 +356,8 @@ def _load_one_session_polars(
     ]
 
     if need_book:
-        inv_scale = 1.0 / book_scale
-        bid_expr = pl.col("bid_sz").cast(pl.Float64) * inv_scale
-        ask_expr = pl.col("ask_sz").cast(pl.Float64) * inv_scale
+        bid_expr = pl.col("bid_sz").cast(pl.Float64)
+        ask_expr = pl.col("ask_sz").cast(pl.Float64)
         if _want("bid_sz"):
             select_exprs.append(bid_expr.alias("bid_sz"))
         if _want("ask_sz"):
@@ -446,7 +406,6 @@ def _load_one_session_polars(
 def load_local_1m_sessions(
     *,
     cache_dir: Path | None,
-    legacy_nq_dir: Path | None,
     bars_dir: Path | None,
     deriv_dir: Path | None,
     required_streams: frozenset[str],
@@ -455,8 +414,8 @@ def load_local_1m_sessions(
     end: str | None = None,
 ) -> pl.DataFrame | None:
     """Load and concatenate local 1m Parquet sessions strictly scoped to ``symbol``."""
-    b_dir, d_dir, glob_pat, book_scale, is_sym_scoped = _resolve_local_dirs(
-        cache_dir, legacy_nq_dir, bars_dir, deriv_dir, symbol=symbol
+    b_dir, d_dir, glob_pat, is_sym_scoped = _resolve_local_dirs(
+        cache_dir, bars_dir, deriv_dir, symbol=symbol
     )
     if b_dir is None or not glob_pat or not b_dir.is_dir():
         return None
@@ -496,7 +455,6 @@ def load_local_1m_sessions(
             bar_path,
             deriv_path,
             session_date=s_date,
-            book_scale=book_scale,
             want_deriv=want_deriv,
             requested_streams=required_streams,
         )
@@ -1488,7 +1446,6 @@ __all__ = [
     "CONSOLIDATED_1H_BARS_FILE",
     "CONSOLIDATED_FUNDING_FILE",
     "CONSOLIDATED_OI_IMPACT_FILE",
-    "LEGACY_BOOK_SCALE",
     "atomic_write_parquet",
     "discover_consolidated_1h_symbols",
     "has_consolidated_1h_cache",

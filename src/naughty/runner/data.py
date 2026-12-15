@@ -3,13 +3,11 @@
 import logging
 import math
 import re
-import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from types import ModuleType
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypeIs
+from typing import Any, Final, Literal, NamedTuple
 lazy import io
 lazy import time
 
@@ -62,14 +60,11 @@ lazy from naughty.strategy import (
 )
 lazy from naughty.streams import AUX_RESAMPLE_AGG, AdapterDataBundle
 
-if TYPE_CHECKING:
-    import pandas as pd
-
 logger = logging.getLogger(__name__)
 
 type BarTimestampAlignment = Literal["close", "open"]
 type TimeBound = str | datetime | date
-type SingleDataSource = pl.DataFrame | pl.LazyFrame | pd.DataFrame | str | Path
+type SingleDataSource = pl.DataFrame | pl.LazyFrame | str | Path
 type BarSource = SingleDataSource | BarArraySeries | Sequence[Bar]
 type NautilusDataItem = Bar | QuoteTick | TradeTick
 type DataInput = (
@@ -442,73 +437,11 @@ def _extract_timestamps_ns(df: pl.DataFrame, *, shift_open_ns: int = 0) -> np.nd
     return ts
 
 
-def _require_pandas(feature: str) -> Any:
-    """Lazily import ``pandas`` when a pandas-only feature is invoked."""
-    try:
-        import pandas as pd  # noqa: PLC0415 - optional dependency lazy import
-    except ImportError as exc:
-        raise ImportError(
-            f"pandas is required for {feature}. "
-            "Install optional support with `pip install 'naughty[pandas]'`."
-        ) from exc
-    return pd
-
-
-def _is_pandas_dataframe(obj: object) -> TypeIs[pd.DataFrame]:
-    mod = sys.modules.get("pandas")
-    return isinstance(mod, ModuleType) and isinstance(obj, mod.DataFrame)
-
-
-def _pandas_to_polars_no_pyarrow(pdf: pd.DataFrame) -> pl.DataFrame:
-    pd = _require_pandas("pandas DataFrame ingestion")
-    lower_cols = {str(c).lower() for c in pdf.columns}
-    if not any(c in lower_cols for c in _TIMESTAMP_CANDIDATES) and isinstance(
-        pdf.index, pd.DatetimeIndex
-    ):
-        pdf = pdf.reset_index(names="timestamp")
-
-    def _masked(vals: Iterable[Any], cast_fn: Any, mask: list[bool]) -> list[Any]:
-        return [None if is_na else cast_fn(v) for is_na, v in zip(mask, vals, strict=True)]
-
-    cols: list[pl.Series] = []
-    for raw_col in pdf.columns:
-        col_name = str(raw_col)
-        s = pdf[raw_col]
-        na_mask = s.isna()
-        has_na = bool(na_mask.any())
-        mask_list = na_mask.tolist() if has_na else []
-        if pd.api.types.is_datetime64_any_dtype(s.dtype):
-            dt_ns = pd.to_datetime(s, utc=True).dt.as_unit("ns").astype("int64")
-            vals_ns: Any = _masked(dt_ns.tolist(), int, mask_list) if has_na else dt_ns.to_numpy()
-            epoch_s = pl.Series(col_name, vals_ns, dtype=pl.Int64)
-            cols.append(pl.from_epoch(epoch_s, time_unit="ns").dt.replace_time_zone("UTC"))
-        elif pd.api.types.is_bool_dtype(s.dtype) or pd.api.types.is_integer_dtype(s.dtype):
-            is_b = pd.api.types.is_bool_dtype(s.dtype)
-            py_t: Any = bool if is_b else int
-            np_t: Any = np.bool_ if is_b else np.int64
-            pl_t: Any = pl.Boolean if is_b else pl.Int64
-            cols.append(
-                pl.Series(col_name, _masked(s.tolist(), py_t, mask_list), dtype=pl_t)
-                if has_na
-                else pl.Series(col_name, s.to_numpy(dtype=np_t))
-            )
-        elif pd.api.types.is_float_dtype(s.dtype):
-            cols.append(pl.Series(col_name, s.to_numpy(dtype=np.float64, na_value=np.nan)))
-        else:
-            vals_str = (
-                _masked(s.tolist(), str, mask_list) if has_na else [str(v) for v in s.tolist()]
-            )
-            cols.append(pl.Series(col_name, vals_str, dtype=pl.String))
-    return pl.DataFrame(cols)
-
-
 def _to_polars_frame(source: SingleDataSource) -> pl.DataFrame:
     if isinstance(source, pl.DataFrame):
         return source
     if isinstance(source, pl.LazyFrame):
         return source.collect()
-    if _is_pandas_dataframe(source):
-        return _pandas_to_polars_no_pyarrow(source)
     if isinstance(source, str | Path):
         path = Path(source)
         if not path.exists() or not path.is_file():
@@ -1690,7 +1623,7 @@ def _ingest_user_data(
             if keep_syms is None or sym_v in keep_syms
         }
         return bundle_series, None, {}, bundle_ticks, avail
-    if isinstance(data, pl.DataFrame | pl.LazyFrame | str | Path) or _is_pandas_dataframe(data):
+    if isinstance(data, pl.DataFrame | pl.LazyFrame | str | Path):
         default_alias = _default_single_alias(
             symbol=symbol,
             symbols=symbols,
@@ -2248,7 +2181,6 @@ __all__ = [
     "_parse_window_bounds_ns",
     "_prepare_dataset",
     "_prepare_execution_dataset",
-    "_require_pandas",
     "_resolve_window_bounds_ns",
     "_series_to_bars_and_quantized",
     "_slice_bar_series",

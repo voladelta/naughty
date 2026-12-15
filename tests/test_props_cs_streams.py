@@ -3,8 +3,6 @@
 import decimal
 import math
 import operator
-import subprocess
-import sys
 import warnings
 from dataclasses import FrozenInstanceError, dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -15,8 +13,7 @@ import polars as pl
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from nautilus_trader.model import CustomData, NautilusDataType, register_custom_data_class
-from nautilus_trader.persistence import ParquetDataCatalog
+from nautilus_trader.model import CustomData, register_custom_data_class
 
 import naughty as nt
 from naughty.cs import CsExpr, CsOp, eval_cs_op, eval_cs_op_2d
@@ -94,7 +91,6 @@ from naughty.ta import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
 _START = datetime(2025, 1, 6, 0, 0, tzinfo=UTC)
 _NS_PER_SEC = 1_000_000_000
@@ -1185,7 +1181,7 @@ def test_core_streams_registry_nan_gating_and_htf_resampling() -> None:
     assert float(w["gamma_15m"][9]) == pytest.approx(14.0)
 
 
-def test_aux_stream_update_roundtrips_catalog_and_optional_lazy_pyarrow(tmp_path: Path) -> None:
+def test_aux_stream_update_roundtrips_json_and_custom_data() -> None:
     register_custom_data_class(AuxStreamUpdate)
     register_custom_data_class(AuxStreamUpdate)
 
@@ -1217,53 +1213,6 @@ def test_aux_stream_update_roundtrips_catalog_and_optional_lazy_pyarrow(tmp_path
     )
     assert math.isnan(cd_rt.data.values["nan_v"])
     assert cd_rt.ts_event == u_nan.ts_event
-    assert (
-        AuxStreamUpdate.decode_record_batch_py({}, AuxStreamUpdate.encode_record_batch_py([])) == []
-    )
-
-    cat_dir = tmp_path / "aux_cat"
-    cat_dir.mkdir()
-    catalog = ParquetDataCatalog(str(cat_dir))
-    catalog.write_custom_data(
-        [CustomData(AUX_STREAM_DATA_TYPE, u_nan), CustomData(AUX_STREAM_DATA_TYPE, u_empty)]
-    )
-    loaded = catalog.query_custom_data(NautilusDataType.Custom("AuxStreamUpdate"))
-    assert len(loaded) == 2
-    assert math.isnan(loaded[0].data.values["nan_v"])
-    assert loaded[1].data == u_empty
-
-    blocked_script = """
-import sys
-from importlib.abc import MetaPathFinder
-class BlockPyarrow(MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "pyarrow" or fullname.startswith("pyarrow."):
-            raise ModuleNotFoundError("No module named 'pyarrow'", name="pyarrow")
-        return None
-sys.meta_path.insert(0, BlockPyarrow())
-from nautilus_trader.model import CustomData
-import naughty as nt
-from naughty.compiler import compile_strategy
-from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate
-assert "pyarrow" not in sys.modules
-strat = nt.Strategy("no_pa").long(enter=nt.oi > 500.0).size(pct_equity=0.5)
-assert compile_strategy(strat, instruments=["BTCUSDT.BINANCE"], timeframe="1h") is not None
-upd = AuxStreamUpdate(symbol="BTC", ts_event=555, values={"oi": 900.0}, timeframe="1m")
-assert AuxStreamUpdate.arrow_schema_py() is None
-cd = CustomData(AUX_STREAM_DATA_TYPE, upd)
-assert CustomData.from_json_bytes(cd.to_json_bytes()).data == upd
-try:
-    AuxStreamUpdate.encode_record_batch_py([upd])
-except ImportError as exc:
-    assert "pyarrow" in str(exc) and "naughty[pandas]" in str(exc)
-else:
-    raise AssertionError("Expected ImportError")
-assert "pyarrow" not in sys.modules
-"""
-    proc = subprocess.run(
-        [sys.executable, "-c", blocked_script], capture_output=True, text=True, check=False
-    )
-    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
 
 
 # 6. Expression & DSL Error Handling, Type Safety, Scoping & Subclass Contracts

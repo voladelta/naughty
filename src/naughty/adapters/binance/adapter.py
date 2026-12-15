@@ -723,6 +723,10 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         return "USDT" if self.market is not BinanceMarket.COINM else "USD"
 
     @property
+    def default_live_symbol(self) -> str:
+        return "BTCUSDT"
+
+    @property
     def bars_timestamp_on_close(self) -> bool:
         """Upstream Nautilus Binance WS klines stamp ``ts_event`` at kline close time."""
         return True
@@ -1492,8 +1496,6 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         return bundle if bundle.bars else None
 
 
-BinanceVision = Binance
-
 __all__ = [
     "BINANCE_FEE_PRESETS",
     "BINANCE_KLINE_STREAMS",
@@ -1513,7 +1515,6 @@ __all__ = [
     "BinanceSpotMarketDataMode",
     "BinanceSpotMarketDataModeLiteral",
     "BinanceSymbolFilter",
-    "BinanceVision",
     "build_binance_fee_presets",
     "build_nautilus_binance_configs",
     "canonical_binance_symbol",

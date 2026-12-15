@@ -10,7 +10,7 @@ from naughty.streams import ask_sz, bid_sz, buy_vol, l1_depth_usd, oi, premium, 
 from naughty.ta import bbands, close, high, low
 
 bb = bbands(close, 20, 3.0, ddof=0)
-mean, upper, lower = bb.middle, bb.upper, bb.lower
+mean, upper, lower = bb.mid, bb.upper, bb.lower
 sd = (upper - mean) / 3.0
 
 st_up = high > upper

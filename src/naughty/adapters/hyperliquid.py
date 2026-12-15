@@ -675,6 +675,18 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
     def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
         return tuple(self.fetch_perp_universe(exclude=exclude or ()))
 
+    @property
+    def default_live_symbol(self) -> str:
+        return "xyz:XYZ100" if self.hip3 else "BTC"
+
+    @property
+    def supports_asset_ctxs(self) -> bool:
+        return True
+
+    @property
+    def supports_sub_minute_synthesis(self) -> bool:
+        return True
+
     def resolve_live_addresses(
         self,
         *,

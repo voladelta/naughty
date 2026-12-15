@@ -6,7 +6,7 @@ Read canonical docs for full AST specs, error types, and complete function signa
 ## Auxiliary Stream Unit Contract (`OxArchive` & `Hyperliquid`)
 
 - **Decimal ratios:** `premium`, `funding` (`+5 bps` = `0.0005`). On sub-hourly bars, forward-filled `funding` stays continuous for DSL guards while `PerpFundingModule` settles `1x/hour` on `:00` UTC (or uses `funding_settlement` if present).
-- **Native coin units:** `oi`, `buy_vol`, `sell_vol`, `bid_sz`, `ask_sz` (`OxArchive(legacy_nq_dir=...)` auto-unscales legacy book sizes by `/ 1000.0`).
+- **Native coin units:** `oi`, `buy_vol`, `sell_vol`, `bid_sz`, `ask_sz`.
 - **USD notional:** `l1_depth_usd` (`(bid_sz + ask_sz) * close`), `liq_buy_usd` (short liq -> forced buy), `liq_sell_usd` (long liq -> forced sell), `nt.stream("quote_vol")`.
 - **Quote price points:** `oracle_px`, `mark_px`, `spread` (`ask - bid`, or impact spread on `OxArchive` fast paths).
 - **Counts (`float64`):** `force_cancels` (sum-aggregated on resample).
@@ -24,7 +24,7 @@ Read canonical docs for full AST specs, error types, and complete function signa
 - **`expr.cooldown(bars)`:** requires `Expr[bool]` and `bars >= 1`; greedy non-retriggering lockout (`t` fires, `t+1..t+bars-1` suppressed, re-arms at `t+bars`).
 - **`expr.value_when(cond, *, reset=None)`:** starts at `NaN`; on same-bar conflict, `reset` clears first and finite `source[t]` latches immediately.
 - **`nt.session_range(...)`:** resets on each new session (handles overnight wraps and DST) and holds the completed range until the next session.
-- **`bbands(...)`:** prefer attributes `bb.middle`, `bb.upper`, `bb.lower` (4-tuple order is `(upper, mid, lower, width)`). `keltner` and `donchian` return `(middle, upper, lower)`.
+- **`bbands(...)`:** prefer attributes `bb.mid`, `bb.upper`, `bb.lower` (4-tuple order is `(upper, mid, lower, width)`). `keltner` and `donchian` return `(mid, upper, lower)`.
 - **`masked_*` stats:** ring buffer defaults to `lookback = max(period * 2, period + 14)`. Pass a larger `lookback=` for sparse `<50%` masks; `plan.warmup_by_tf` reports `period` bars, so live hydration may need `lookback` bars.
 - **`weekday_mask(tz="UTC", *, closed_bar=True)`:** `closed_bar=True` requires `tz="UTC"` for `00:00Z`-closing `.tf("1d")` bars; pass `closed_bar=False` for intraday or non-UTC bars.
 - **`@nt.indicator(window=W, *, min_periods=None)`:** `1 <= min_periods <= window` emits causal prefix slices once `valid_count >= min_periods`.

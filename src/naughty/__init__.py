@@ -13,7 +13,6 @@ lazy from naughty import adapters, cs, portfolio, streams, ta, validation
 lazy from naughty.adapters import (
     Binance,
     BinanceSymbolFilter,
-    BinanceVision,
     Hyperliquid,
     OxArchive,
     ParquetTradFi,
@@ -158,7 +157,6 @@ __all__ = [
     "BacktestResult",
     "Binance",
     "BinanceSymbolFilter",
-    "BinanceVision",
     "CausalBarRollup",
     "Choice",
     "CompilationError",

@@ -226,7 +226,17 @@ def run_engine(
         ):
             dedup_pos.setdefault((str(pos.instrument_id), int(pos.ts_opened)), pos)
 
-        eq_pts = strategy.naughty_equity_points()
+        eq_ts, eq_vals = strategy.naughty_equity_arrays()
+        eq_pts = list(zip(eq_ts.tolist(), eq_vals.tolist(), strict=True))
+        watched_cols = strategy.naughty_watched_columns()
+        if watched_cols and watched_cols.get("ts_event"):
+            w_keys = tuple(watched_cols)
+            w_rows = [
+                dict(zip(w_keys, row, strict=True))
+                for row in zip(*(watched_cols[k] for k in w_keys), strict=True)
+            ]
+        else:
+            w_rows = []
         account = engine.portfolio.account(venues[0])
         if account is not None and bool(account.is_cash_account()):
             final_eq = eq_pts[-1][1] if eq_pts else capital
@@ -243,7 +253,7 @@ def run_engine(
                 str(inst.id): float(engine.portfolio.net_position(inst.id)) for inst in instruments
             },
             "final_equity": final_eq,
-            "watched": strategy.naughty_watched_records(),
+            "watched": w_rows,
             "diagnostics": strategy.naughty_diagnostics(),
             "equity_points": eq_pts,
         }

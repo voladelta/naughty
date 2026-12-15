@@ -48,7 +48,7 @@ DEFAULT_EQUITY_RAW_RETENTION_SECS: Final[int] = 7 * 86_400
 DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS: Final[int] = 3_600
 DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS: Final[float] = 86_400.0
 
-_MIGRATE_V1_TO_V2_SQL: Final[str] = """
+_CAPITAL_FLOWS_SQL: Final[str] = """
 CREATE TABLE IF NOT EXISTS capital_flows (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_event INTEGER NOT NULL,
@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS capital_flows (
 CREATE INDEX IF NOT EXISTS idx_capital_flows_ts_event ON capital_flows(ts_event);
 """
 
-_V3_EVENTS_AND_VIEWS_SQL: Final[str] = """
+_EVENTS_AND_VIEWS_SQL: Final[str] = """
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_event INTEGER NOT NULL,
@@ -181,13 +181,6 @@ LEFT JOIN sym_funding f ON f.symbol = s.symbol
 ORDER BY total_pnl DESC;
 """
 
-_FILLS_V3_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
-    ("decision_px", "REAL"),
-    ("ts_submitted", "INTEGER"),
-    ("reduce_only", "INTEGER"),
-    ("order_context", "TEXT"),
-)
-
 _SCHEMA_SQL: Final[str] = f"""
 CREATE TABLE IF NOT EXISTS session_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -294,8 +287,8 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
 CREATE INDEX IF NOT EXISTS idx_fills_ts_event ON fills(ts_event);
 CREATE INDEX IF NOT EXISTS idx_trades_ts_closed ON trades(ts_closed);
 CREATE INDEX IF NOT EXISTS idx_funding_ts_event ON funding_settlements(ts_event);
-{_MIGRATE_V1_TO_V2_SQL}
-{_V3_EVENTS_AND_VIEWS_SQL}
+{_CAPITAL_FLOWS_SQL}
+{_EVENTS_AND_VIEWS_SQL}
 """
 
 
@@ -599,34 +592,6 @@ def _compute_max_drawdown(
     return max_dd
 
 
-def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
-    """Upgrade a v1 ledger.db in place by adding the ``capital_flows`` table & index."""
-    for stmt in _MIGRATE_V1_TO_V2_SQL.split(";"):
-        cleaned = stmt.strip()
-        if cleaned:
-            conn.execute(cleaned)
-
-
-def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
-    """Upgrade a v2 ledger.db in place with fills TCA columns, ``events`` table, and views."""
-    existing_cols = {
-        str(row["name"]) for row in conn.execute("PRAGMA table_info(fills)").fetchall()
-    }
-    for col_name, col_type in _FILLS_V3_COLUMNS:
-        if col_name not in existing_cols:
-            conn.execute(f"ALTER TABLE fills ADD COLUMN {col_name} {col_type}")
-    for stmt in _V3_EVENTS_AND_VIEWS_SQL.split(";"):
-        cleaned = stmt.strip()
-        if cleaned:
-            conn.execute(cleaned)
-
-
-_SCHEMA_MIGRATIONS: Final[dict[int, tuple[int, Any]]] = {
-    1: (2, _migrate_v1_to_v2),
-    2: (3, _migrate_v2_to_v3),
-}
-
-
 def _configure_writer_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -639,30 +604,11 @@ def _configure_writer_connection(conn: sqlite3.Connection) -> None:
         conn.execute(f"PRAGMA user_version={LEDGER_SCHEMA_VERSION}")
         conn.commit()
         return
-    if current_version == LEDGER_SCHEMA_VERSION:
-        return
-    if current_version < 0 or current_version > LEDGER_SCHEMA_VERSION:
+    if current_version != LEDGER_SCHEMA_VERSION:
         raise RuntimeError(
             f"Unsupported ledger.db schema version {current_version}; "
-            f"supported versions are 1..{LEDGER_SCHEMA_VERSION}."
+            f"expected {LEDGER_SCHEMA_VERSION}."
         )
-    while current_version < LEDGER_SCHEMA_VERSION:
-        step = _SCHEMA_MIGRATIONS.get(current_version)
-        if step is None:
-            raise RuntimeError(
-                f"No schema migration path from ledger.db version {current_version} "
-                f"to {LEDGER_SCHEMA_VERSION}."
-            )
-        next_version, migrate_fn = step
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            migrate_fn(conn)
-            conn.execute(f"PRAGMA user_version={next_version}")
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        current_version = next_version
 
 
 def _connect_readonly(path: Path) -> sqlite3.Connection:
@@ -1548,8 +1494,7 @@ class LiveLedgerObserver:
         comm_val = _as_double(comm, 0.0)
         comm_ccy = str(comm.currency) if comm is not None else str(event.currency)
         pos_id = str(event.position_id) if event.position_id is not None else None
-        tca_fn = getattr(strategy, "naughty_pop_order_tca", None)
-        tca = tca_fn(event.client_order_id) if callable(tca_fn) else None
+        tca = strategy.naughty_pop_order_tca(event.client_order_id)
         decision_px = tca.get("decision_px") if isinstance(tca, Mapping) else None
         ts_submitted = tca.get("ts_submitted") if isinstance(tca, Mapping) else None
         reduce_only = tca.get("reduce_only") if isinstance(tca, Mapping) else None
@@ -1732,11 +1677,9 @@ class LiveLedgerReader:
         rows = self._conn.execute(sql, params).fetchall()
         if not rows:
             return ()
-        col_names = frozenset(rows[0].keys())
-        has_v3 = "decision_px" in col_names
         out: list[FillRecord] = []
         for r in rows:
-            raw_ro = r["reduce_only"] if has_v3 else None
+            raw_ro = r["reduce_only"]
             out.append(
                 FillRecord(
                     id=int(r["id"]),
@@ -1756,25 +1699,19 @@ class LiveLedgerReader:
                     commission=float(r["commission"]),
                     commission_currency=str(r["commission_currency"]),
                     ts_event=int(r["ts_event"]),
-                    decision_px=(
-                        float(r["decision_px"]) if has_v3 and r["decision_px"] is not None else None
-                    ),
+                    decision_px=(float(r["decision_px"]) if r["decision_px"] is not None else None),
                     ts_submitted=(
-                        int(r["ts_submitted"]) if has_v3 and r["ts_submitted"] is not None else None
+                        int(r["ts_submitted"]) if r["ts_submitted"] is not None else None
                     ),
                     reduce_only=(bool(raw_ro) if raw_ro is not None else None),
                     order_context=(
-                        str(r["order_context"])
-                        if has_v3 and r["order_context"] is not None
-                        else None
+                        str(r["order_context"]) if r["order_context"] is not None else None
                     ),
                 )
             )
         return tuple(out)
 
     def max_event_id(self) -> int:
-        if not self._has_table("events"):
-            return 0
         row = self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()
         return int(row[0]) if row is not None else 0
 
@@ -1789,8 +1726,6 @@ class LiveLedgerReader:
         limit: int | None = None,
         newest_first: bool = False,
     ) -> tuple[EventRecord, ...]:
-        if not self._has_table("events"):
-            return ()
         clauses: list[str] = []
         params: list[Any] = []
         if after_id is not None:
@@ -1932,21 +1867,12 @@ class LiveLedgerReader:
         row = self._conn.execute("PRAGMA user_version").fetchone()
         return int(row[0]) if row is not None else 0
 
-    def _has_table(self, name: str) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-            (name,),
-        ).fetchone()
-        return row is not None
-
     def capital_flows(
         self,
         *,
         start_ns: int | None = None,
         end_ns: int | None = None,
     ) -> tuple[CapitalFlowRecord, ...]:
-        if not self._has_table("capital_flows"):
-            return ()
         where, params = _time_clause("ts_event", start_ns, end_ns)
         rows = self._conn.execute(
             f"SELECT * FROM capital_flows {where} ORDER BY ts_event ASC, id ASC",
@@ -1997,9 +1923,8 @@ class LiveLedgerReader:
             "SELECT MAX(ts_event) FROM fills",
             "SELECT MAX(ts_event) FROM funding_settlements",
             "SELECT MAX(ts_updated) FROM positions",
+            "SELECT MAX(ts_event) FROM capital_flows",
         ]
-        if self._has_table("capital_flows"):
-            queries.append("SELECT MAX(ts_event) FROM capital_flows")
         for query in queries:
             row = self._conn.execute(query).fetchone()
             if row is not None and row[0] is not None:

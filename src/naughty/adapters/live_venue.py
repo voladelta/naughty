@@ -118,6 +118,11 @@ class LiveVenueAdapter(Protocol):
         """Human-readable environment label (e.g. ``'mainnet'``, ``'testnet'``, ``'demo'``)."""
         ...
 
+    @property
+    def quote_currency(self) -> str:
+        """Settlement/quote currency code for this venue (e.g. ``'USDC'``, ``'USDT'``)."""
+        ...
+
     def capabilities(self) -> AdapterCapabilities: ...
 
     def resolve_instrument_id(self, symbol: str) -> str:
@@ -335,17 +340,15 @@ def discover_venue_live_universe(
     account_address: str | None = None,
     vault_address: str | None = None,
 ) -> list[str] | None:
-    """Invoke ``live_venue.discover_live_universe`` (or legacy ``fetch_perp_universe``).
+    """Invoke ``live_venue.discover_live_universe``.
 
     Forwards non-empty ``account_address`` / ``vault_address`` only when accepted by the
     venue callable's signature (explicit keyword parameters or ``**kwargs``), preserving
     compatibility with adapters whose ``discover_live_universe`` only accepts ``exclude=``.
 
-    Returns ``None`` when ``live_venue`` implements neither discovery method.
+    Returns ``None`` when ``live_venue`` does not implement ``discover_live_universe``.
     """
     fn = getattr(live_venue, "discover_live_universe", None)
-    if not callable(fn):
-        fn = getattr(live_venue, "fetch_perp_universe", None)
     if not callable(fn):
         return None
     extra = _filter_supported_kwargs(

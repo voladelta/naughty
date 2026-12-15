@@ -1,0 +1,155 @@
+"""``naughty init`` project scaffolding command."""
+
+import sys
+lazy import argparse
+lazy import importlib.resources
+lazy import shlex
+lazy from importlib.resources.abc import Traversable
+lazy from pathlib import Path
+
+from naughty.cli._common import (
+    _ANSI_BOLD,
+    _ANSI_CYAN,
+    _ANSI_GREEN,
+    _DEFAULT_PROJECT_FOLDER,
+    _PROJECT_TEMPLATES,
+    _SLUG_RE,
+    CliError,
+    _print_json,
+    _style,
+)
+lazy import naughty as nt
+
+
+def _sanitize_project_name(raw: str) -> str:
+    slug = _SLUG_RE.sub("-", raw.strip().lower()).strip("-")
+    if not slug:
+        return _DEFAULT_PROJECT_FOLDER
+    return f"naughty-{slug}" if slug[0].isdigit() else slug
+
+
+def _walk_traversable(src: Traversable, dest: Path) -> list[tuple[Path, bytes]]:
+    files: list[tuple[Path, bytes]] = []
+    for child in sorted(src.iterdir(), key=lambda p: p.name):
+        if child.name == "__pycache__" or child.name.endswith(".pyc"):
+            continue
+        if child.is_dir():
+            files.extend(_walk_traversable(child, dest / child.name))
+        else:
+            files.append((dest / child.name, child.read_bytes()))
+    return files
+
+
+def _scaffold_project(
+    target_dir: Path,
+    *,
+    force: bool = False,
+    skill_only: bool = False,
+) -> list[Path]:
+    if target_dir.exists() and not target_dir.is_dir():
+        raise CliError(
+            f"Target path exists and is not a directory: {target_dir}",
+            hint="Choose a new folder name or remove the conflicting file.",
+        )
+    if not skill_only and target_dir.exists() and any(target_dir.iterdir()) and not force:
+        raise CliError(
+            f"Target directory is not empty: {target_dir}",
+            hint="Choose an empty folder, or re-run with --force to overwrite template files.",
+        )
+
+    templates_root = importlib.resources.files("naughty._templates")
+    reinstall_hint = "Reinstall naughty (`uv sync --reinstall-package naughty`)."
+    planned: list[tuple[Path, bytes]] = []
+
+    if not skill_only:
+        replacements = {
+            "project_name": _sanitize_project_name(target_dir.name),
+            "naughty_version": nt.__version__,
+        }
+        project_src = templates_root.joinpath("project")
+        for src_rel, dest_rel, should_render in _PROJECT_TEMPLATES:
+            src_node = project_src.joinpath(*src_rel.split("/"))
+            if not src_node.is_file():
+                raise CliError(f"Bundled template file is missing: {src_rel}", hint=reinstall_hint)
+            text = src_node.read_text()
+            if should_render:
+                for key, val in replacements.items():
+                    text = text.replace(f"{{{{{key}}}}}", val)
+            planned.append((target_dir / dest_rel, text.encode("utf-8")))
+
+    skill_src = templates_root.joinpath("skill", "naughty")
+    if not skill_src.is_dir():
+        raise CliError(
+            "Bundled naughty agent skill assets are missing from this installation.",
+            hint=reinstall_hint,
+        )
+    skill_files = _walk_traversable(skill_src, target_dir / ".agents" / "skills" / "naughty")
+    if not skill_files:
+        raise CliError("Bundled naughty agent skill directory is empty.", hint=reinstall_hint)
+    planned.extend(skill_files)
+
+    for dest_path, data in planned:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_bytes(data)
+    return [dest_path for dest_path, _ in planned]
+
+
+def _prompt_init_folder(*, no_input: bool) -> str:
+    if no_input or not sys.stdin.isatty():
+        raise CliError(
+            "Missing target folder in non-interactive mode.",
+            hint="Pass a folder explicitly (e.g. `naughty init my-quant-project`).",
+            exit_code=2,
+        )
+    sys.stderr.write(
+        _style(f"Project folder [{_DEFAULT_PROJECT_FOLDER}]: ", _ANSI_BOLD, stream=sys.stderr)
+    )
+    sys.stderr.flush()
+    entered = sys.stdin.readline()
+    if entered == "":
+        raise CliError("Aborted: no folder name provided.", exit_code=2)
+    return entered.strip() or _DEFAULT_PROJECT_FOLDER
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    skill_only = bool(args.skill_only)
+    raw_folder: str = (
+        args.folder
+        if args.folder is not None
+        else ("." if skill_only else _prompt_init_folder(no_input=bool(args.no_input)))
+    )
+    target_dir = Path(raw_folder).expanduser().resolve()
+    written = _scaffold_project(target_dir, force=bool(args.force), skill_only=skill_only)
+    rel_files = [p.relative_to(target_dir).as_posix() for p in written]
+
+    if args.json:
+        _print_json(
+            {
+                "action": "skill_only" if skill_only else "init",
+                "directory": str(target_dir),
+                "project_name": _sanitize_project_name(target_dir.name),
+                "naughty_version": nt.__version__,
+                "files": rel_files,
+            }
+        )
+        return 0
+    if args.quiet:
+        return 0
+
+    if skill_only:
+        header = _style("Updated", f"{_ANSI_BOLD}{_ANSI_GREEN}")
+        print(f"{header} naughty agent skill in {target_dir / '.agents' / 'skills' / 'naughty'}")
+        for rel in rel_files:
+            print(f"  {_style('~', _ANSI_CYAN)} {rel}")
+        return 0
+
+    print(f"{_style('Initialized', f'{_ANSI_BOLD}{_ANSI_GREEN}')} naughty project in {target_dir}")
+    for rel in rel_files:
+        print(f"  {_style('+', _ANSI_GREEN)} {rel}")
+
+    cd_hint = f"cd {shlex.quote(raw_folder)} && " if raw_folder not in {".", "./"} else ""
+    print(_style("\nNext steps:", _ANSI_BOLD))
+    print(f"  {cd_hint}uv sync")
+    print("  uv run naughty backtest strategies/ema_cross.py")
+    print("  uv run naughty run dry strategies/ema_cross.py --symbol BTC")
+    return 0

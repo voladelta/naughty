@@ -20,6 +20,7 @@ from naughty.live._defaults import (
 )
 lazy from naughty.adapters._http import atomic_write_json as _atomic_write_json
 lazy from naughty.compiler.persistence import CheckpointCompatibilityError
+lazy from naughty.compiler.protocol import LiveStrategyProtocol
 lazy from naughty.funding import FundingLedgerFSM
 
 if sys.platform == "win32":  # pragma: no cover - Windows fallback
@@ -281,13 +282,15 @@ def save_strategy_state(
         if isinstance(saved, Mapping)
         else {}
     )
-    plan_obj = getattr(compiled_strategy, "naughty_plan", None)
-    if callable(plan_obj):
-        plan_obj = plan_obj()
-    strategy_name = getattr(plan_obj, "strategy_name", None)
-    timeframe = getattr(plan_obj, "base_timeframe", None)
-    fp_fn = getattr(compiled_strategy, "naughty_plan_fingerprint", None)
-    plan_hash = fp_fn() if callable(fp_fn) else None
+    if isinstance(compiled_strategy, LiveStrategyProtocol):
+        plan_obj = compiled_strategy.naughty_plan
+        strategy_name = plan_obj.strategy_name
+        timeframe = plan_obj.base_timeframe
+        plan_hash = compiled_strategy.naughty_plan_fingerprint()
+    else:
+        strategy_name = None
+        timeframe = None
+        plan_hash = None
 
     payload: dict[str, Any] = {
         "version": STRATEGY_STATE_ENVELOPE_VERSION,

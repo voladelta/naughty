@@ -34,7 +34,6 @@ lazy from nautilus_trader.model import (
 lazy from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 
 lazy from naughty.adapters.hyperliquid import (
-    Hyperliquid,
     canonical_hl_coin,
     parse_all_dex_asset_ctx_entry,
 )
@@ -53,6 +52,7 @@ lazy from naughty.adapters.oxarchive import (
 )
 lazy from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
 lazy from naughty.compiler._primitives import _ceil_grid_ts_ns, normalize_bar_close_ts_ns
+lazy from naughty.compiler.protocol import LiveStrategyProtocol
 lazy from naughty.expr import parse_timeframe_ns
 lazy from naughty.funding import _HOUR_NS, FundingLedgerFSM, floor_hour_ns
 lazy from naughty.live.ledger import (
@@ -210,13 +210,16 @@ def build_live_subscription_plan(
     custom_aux_poll_streams: frozenset[str] = frozenset(),
     timeframe: str | None = None,
     has_htf_bars: bool = False,
-    is_hyperliquid: bool = True,
+    supports_asset_ctxs: bool = True,
+    supports_sub_minute_synthesis: bool = True,
     live_mtm: bool = False,
 ) -> LiveSubscriptionPlan:
     """Derive the minimal set of live subscriptions from static strategy capabilities."""
     is_tick = str(min_resolution).strip().lower() == "tick"
     synth_sub_min = bool(
-        is_hyperliquid and timeframe is not None and is_sub_minute_timeframe(timeframe)
+        supports_sub_minute_synthesis
+        and timeframe is not None
+        and is_sub_minute_timeframe(timeframe)
     )
     needs_trade_flow = bool(required_streams & _TRADE_STREAMS)
     # Sub-minute trade-bar synthesis already computes exact USD buy_vol/sell_vol/quote_vol
@@ -231,7 +234,7 @@ def build_live_subscription_plan(
         or bool(live_mtm),
         index_prices=bool(required_streams & _INDEX_PRICE_STREAMS),
         funding_rates=bool(settle_funding) or ("funding" in required_streams),
-        asset_ctxs_ws=bool(is_hyperliquid and (required_streams & _ASSET_CTX_POLL_STREAMS)),
+        asset_ctxs_ws=bool(supports_asset_ctxs and (required_streams & _ASSET_CTX_POLL_STREAMS)),
         poll_asset_ctxs=False,
         poll_tradfi=bool(has_tradfi_adapters),
         liquidations=bool(required_streams & _LIQUIDATION_STREAMS) and bool(has_oxarchive_adapter),
@@ -412,11 +415,11 @@ class _LiveAuxBridgeActor(DataActor):
     ) -> None:
         super().__init__(config if config is not None else DataActorConfig())
         self._compiled: Any = None
+        self._compiled_live: LiveStrategyProtocol | None = None
         self._set_aux_fn: Callable[..., Any] | None = None
         self._update_ref_bar_fn: Callable[..., Any] | None = None
         self._symbol_by_inst_id: dict[InstrumentId, str] = {}
         self._symbol_by_inst_id_str: dict[str, str] = {}
-        self._hl: Hyperliquid | None = None
         self._live_venue: LiveVenueAdapter | None = None
         self._universe_refresh_secs: float | None = None
         self._universe_exclude: frozenset[str] = frozenset()
@@ -519,11 +522,9 @@ class _LiveAuxBridgeActor(DataActor):
         *,
         compiled_strategy: Any,
         symbol_by_inst_id: dict[InstrumentId, str],
-        hl_adapter: Hyperliquid | None = None,
         live_venue: LiveVenueAdapter | None = None,
         tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = (),
         event_logger: _JsonlEventLogger | EventBus,
-        state_path: Path | None = None,
         mode: str,
         strategy_name: str,
         trader_id: str,
@@ -556,7 +557,6 @@ class _LiveAuxBridgeActor(DataActor):
         state_root: Path | None = None,
         bars_timestamp_on_close: bool | None = None,
     ) -> None:
-        del state_path  # Retained for backward compatibility with callers/tests.
         if self._bridge_state not in (
             _BridgeState.UNCONFIGURED,
             _BridgeState.CONFIGURED,
@@ -570,18 +570,20 @@ class _LiveAuxBridgeActor(DataActor):
         self._poller_thread = None
         self._liq_stream = None
         self._compiled = compiled_strategy
-        set_aux = getattr(compiled_strategy, "naughty_set_aux", None)
-        self._set_aux_fn = set_aux if callable(set_aux) else None
-        upd_ref = getattr(compiled_strategy, "naughty_update_reference_bar", None)
-        self._update_ref_bar_fn = upd_ref if callable(upd_ref) else None
+        self._compiled_live = (
+            compiled_strategy if isinstance(compiled_strategy, LiveStrategyProtocol) else None
+        )
+        self._set_aux_fn = (
+            self._compiled_live.naughty_set_aux if self._compiled_live is not None else None
+        )
+        self._update_ref_bar_fn = (
+            self._compiled_live.naughty_update_reference_bar
+            if self._compiled_live is not None
+            else None
+        )
         self._symbol_by_inst_id = dict(symbol_by_inst_id)
         self._symbol_by_inst_id_str = {str(k): v for k, v in symbol_by_inst_id.items()}
-        self._live_venue = live_venue if live_venue is not None else hl_adapter
-        self._hl = (
-            hl_adapter
-            if hl_adapter is not None
-            else (live_venue if isinstance(live_venue, Hyperliquid) else None)
-        )
+        self._live_venue = live_venue
         raw_venue_ts_close = (
             getattr(self._live_venue, "bars_timestamp_on_close", None)
             if self._live_venue is not None
@@ -709,7 +711,7 @@ class _LiveAuxBridgeActor(DataActor):
         if subscription_plan is not None:
             self._sub_plan = subscription_plan
         elif plan_obj is not None:
-            venue_obj = self._live_venue if self._live_venue is not None else self._hl
+            venue_obj = self._live_venue
             supports_live_marks = venue_supports_live_mark_prices(venue_obj)
             eff_settle_funding = (funding_ledger is not None) and (
                 venue_obj is None or supports_live_marks
@@ -723,6 +725,10 @@ class _LiveAuxBridgeActor(DataActor):
                 custom_aux_poll_streams=custom_poll_streams,
                 timeframe=timeframe,
                 has_htf_bars=bool(self._htf_tf_specs),
+                supports_asset_ctxs=bool(getattr(venue_obj, "supports_asset_ctxs", False)),
+                supports_sub_minute_synthesis=bool(
+                    getattr(venue_obj, "supports_sub_minute_synthesis", False)
+                ),
                 live_mtm=ledger is not None and supports_live_marks,
             )
         else:
@@ -857,9 +863,10 @@ class _LiveAuxBridgeActor(DataActor):
             prev_cash=prev_cash,
             new_cash=cash,
         )
-        notify_fn = getattr(compiled, "naughty_notify_capital_flow", None)
-        if callable(notify_fn):
-            notify_fn(inferred_flow, equity_before=eff_eq - inferred_flow)
+        if self._compiled_live is not None:
+            self._compiled_live.naughty_notify_capital_flow(
+                inferred_flow, equity_before=eff_eq - inferred_flow
+            )
 
     def _maybe_compact_ledger(self, ts_event: int) -> None:
         ledger = self._ledger
@@ -928,8 +935,14 @@ class _LiveAuxBridgeActor(DataActor):
         compiled = self._compiled
         if compiled is None:
             return
-        eval_risk = getattr(compiled, "naughty_evaluate_risk_equity", None)
-        has_risk_guard = callable(eval_risk) and getattr(compiled, "_risk_guard", None) is not None
+        eval_risk = (
+            self._compiled_live.naughty_evaluate_risk_equity
+            if self._compiled_live is not None
+            else None
+        )
+        has_risk_guard = (
+            eval_risk is not None and getattr(compiled, "_risk_guard", None) is not None
+        )
         if not should_record_snapshot and not has_risk_guard:
             return
         valuation = getattr(compiled, "_valuation", None)
@@ -1171,10 +1184,9 @@ class _LiveAuxBridgeActor(DataActor):
             new_inst_map[sym] = iid
         if not new_inst_map:
             return ()
-        add_fn = getattr(self._compiled, "naughty_add_symbols", None)
         added: tuple[str, ...] = (
-            tuple(add_fn(new_inst_map, subscribe=True))
-            if callable(add_fn)
+            tuple(self._compiled_live.naughty_add_symbols(new_inst_map, subscribe=True))
+            if self._compiled_live is not None
             else tuple(new_inst_map.keys())
         )
         if not added:
@@ -1247,8 +1259,11 @@ class _LiveAuxBridgeActor(DataActor):
         return self._apply_new_universe_symbols(new_syms)
 
     def _has_active_poll_sources(self) -> bool:
+        has_ctx_poller = self._sub_plan.poll_asset_ctxs and callable(
+            getattr(self._live_venue, "fetch_asset_ctxs", None)
+        )
         return (
-            (self._sub_plan.poll_asset_ctxs and self._hl is not None)
+            has_ctx_poller
             or (self._sub_plan.poll_tradfi and bool(self._tradfi_adapters))
             or (self._sub_plan.poll_custom_aux and bool(self._custom_aux_pollers))
             or (self._universe_refresh_secs is not None and self._live_venue is not None)
@@ -1284,7 +1299,13 @@ class _LiveAuxBridgeActor(DataActor):
 
     def _poll_loop(self) -> None:
         """Background daemon polling asset contexts, TradFi feeds, and custom aux pollers."""
-        hl_ctx_adapter = self._hl if self._sub_plan.poll_asset_ctxs else None
+        fetch_ctxs_fn = (
+            getattr(self._live_venue, "fetch_asset_ctxs", None)
+            if self._sub_plan.poll_asset_ctxs
+            else None
+        )
+        if not callable(fetch_ctxs_fn):
+            fetch_ctxs_fn = None
         poll_tradfi = self._sub_plan.poll_tradfi and bool(self._tradfi_adapters)
         custom_pollers = self._custom_aux_pollers if self._sub_plan.poll_custom_aux else ()
         universe_iv = (
@@ -1292,16 +1313,11 @@ class _LiveAuxBridgeActor(DataActor):
             if (self._universe_refresh_secs is not None and self._live_venue is not None)
             else None
         )
-        if (
-            hl_ctx_adapter is None
-            and not poll_tradfi
-            and not custom_pollers
-            and universe_iv is None
-        ):
+        if fetch_ctxs_fn is None and not poll_tradfi and not custom_pollers and universe_iv is None:
             return
 
-        hl_interval = self._hl.poll_asset_ctx_secs if self._hl is not None else 60.0
-        tradfi_interval = max(60.0, hl_interval)
+        ctx_interval = float(getattr(self._live_venue, "poll_asset_ctx_secs", 60.0))
+        tradfi_interval = max(60.0, ctx_interval)
         next_ctx_mono = -math.inf
         next_tradfi_mono = -math.inf
         next_custom_mono = [-math.inf] * len(custom_pollers)
@@ -1309,22 +1325,20 @@ class _LiveAuxBridgeActor(DataActor):
 
         while not self._stop_event.is_set():
             deadlines: list[float] = []
-            if hl_ctx_adapter is not None:
+            if fetch_ctxs_fn is not None:
                 if time.monotonic() >= next_ctx_mono:
                     ts_ns = time.time_ns()
                     try:
-                        ctxs = hl_ctx_adapter.fetch_asset_ctxs(
-                            self._traded_symbols, timeout=_HL_POLL_TIMEOUT_SECS
-                        )
+                        ctxs = fetch_ctxs_fn(self._traded_symbols, timeout=_HL_POLL_TIMEOUT_SECS)
                         if self._stop_event.is_set():
                             break
                         self._enqueue_aux_updates(ctxs, ts_ns)
                     except Exception as exc:
                         if not self._stop_event.is_set():
                             self._logger.log(
-                                "poll_warning", source="hyperliquid_ctx", error=str(exc)
+                                "poll_warning", source="venue_asset_ctx", error=str(exc)
                             )
-                    next_ctx_mono = time.monotonic() + hl_interval
+                    next_ctx_mono = time.monotonic() + ctx_interval
                 deadlines.append(next_ctx_mono)
 
             if poll_tradfi and not self._stop_event.is_set():
@@ -1405,9 +1419,7 @@ class _LiveAuxBridgeActor(DataActor):
             mode=self._mode,
             strategy=self._strategy_name,
             environment=(
-                self._live_venue.environment_label
-                if self._live_venue is not None
-                else (self._hl.environment if self._hl is not None else "mainnet")
+                self._live_venue.environment_label if self._live_venue is not None else "mainnet"
             ),
             traded_symbols=list(self._traded_symbols),
             reference_symbols=list(self._reference_symbols),
@@ -1435,7 +1447,7 @@ class _LiveAuxBridgeActor(DataActor):
                 continue
             for subscribe_fn in inst_subs:
                 subscribe_fn(inst_id)
-        if self._sub_plan.asset_ctxs_ws and self._hl is not None:
+        if self._sub_plan.asset_ctxs_ws and getattr(self._live_venue, "supports_asset_ctxs", False):
             self.subscribe_data(_ALL_DEXS_ASSET_CTXS_DATA_TYPE, client_id=HYPERLIQUID_CLIENT_ID)
         for bt in self._subscribe_bar_types:
             self.subscribe_bars(bt)
@@ -1497,8 +1509,9 @@ class _LiveAuxBridgeActor(DataActor):
                 )
                 self._liq_stream.start()
             if self._sub_plan.synthesize_sub_minute_bars and self._sub_minute_bar_types:
+                venue_factory = getattr(self._live_venue, "build_trade_bar_stream", None)
                 factory = self._trade_bar_stream_factory or (
-                    self._hl.build_trade_bar_stream if self._hl is not None else None
+                    venue_factory if callable(venue_factory) else None
                 )
                 if factory is not None:
                     synth_coins = list(
@@ -1575,18 +1588,16 @@ class _LiveAuxBridgeActor(DataActor):
                 aux_updates=self.aux_updates,
                 last_bar_ts_seen=self._last_bar_ts_seen,
             )
-            if self._on_disconnect == "flatten_and_halt" and self._compiled is not None:
-                halt_fn = getattr(self._compiled, "naughty_halt", None)
-                if callable(halt_fn):
-                    with contextlib.suppress(Exception):
-                        halt_fn(reason="stale_feed_disconnect")
-                flatten_fn = getattr(self._compiled, "naughty_emergency_flatten", None)
+            if self._on_disconnect == "flatten_and_halt" and self._compiled_live is not None:
+                with contextlib.suppress(Exception):
+                    self._compiled_live.naughty_halt(reason="stale_feed_disconnect")
                 summary: Any = None
-                if callable(flatten_fn):
-                    try:
-                        summary = flatten_fn(reason="disconnect_flatten")
-                    except Exception as exc:
-                        summary = {"error": str(exc)}
+                try:
+                    summary = self._compiled_live.naughty_emergency_flatten(
+                        reason="disconnect_flatten"
+                    )
+                except Exception as exc:
+                    summary = {"error": str(exc)}
                 self._logger.log(
                     "disconnect_flatten",
                     severity="critical",
@@ -1621,16 +1632,14 @@ class _LiveAuxBridgeActor(DataActor):
         if apply_halt:
             assert halt_req is not None
             reason = str(halt_req.get("reason") or "remote_halt")
-            halt_fn = getattr(self._compiled, "naughty_halt", None)
-            if callable(halt_fn):
-                halt_fn(reason=reason)
+            if self._compiled_live is not None:
+                self._compiled_live.naughty_halt(reason=reason)
                 self._checkpoint_state(reason="remote_halt")
         else:
             assert resume_req is not None
             reason = str(resume_req.get("reason") or "remote_resume")
-            resume_fn = getattr(self._compiled, "naughty_resume", None)
-            if callable(resume_fn):
-                resume_fn(reason=reason)
+            if self._compiled_live is not None:
+                self._compiled_live.naughty_resume(reason=reason)
                 self._checkpoint_state(reason="remote_resume")
 
         # Unlink only after durable checkpointing and only if the file was not replaced mid-poll.
@@ -2055,13 +2064,8 @@ class _LiveAuxBridgeActor(DataActor):
         )
         if rec is not None:
             self._logger.log("funding_settlement", **rec.to_dict())
-            set_fund_fn = (
-                getattr(self._compiled, "naughty_set_funding_pnl", None)
-                if self._compiled is not None
-                else None
-            )
-            if callable(set_fund_fn):
-                set_fund_fn(self._funding_ledger.cumulative_funding)
+            if self._compiled_live is not None:
+                self._compiled_live.naughty_set_funding_pnl(self._funding_ledger.cumulative_funding)
             if self._ledger is not None:
                 try:
                     self._ledger.record_funding(rec)

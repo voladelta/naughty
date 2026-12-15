@@ -1202,7 +1202,7 @@ def test_binance_config_matrix(
 
 
 def test_binance_symbols_presets_and_us_spot_regression() -> None:
-    assert bn.BinanceVision is bn.Binance
+    assert bn.Binance is not None
     assert "usdm" in bn.BINANCE_FEE_PRESETS
     assert bn.canonical_binance_symbol("btcusdt-perp.binance") == "BTCUSDT"
     assert bn.resolve_binance_instrument_id("BTCUSDT", market="usdm") == "BTCUSDT-PERP.BINANCE"
@@ -2037,22 +2037,6 @@ def test_ox_local_flat_collision_safety_and_bulk_warmup(tmp_path: Path) -> None:
         bundle_local.bars["BTC"]["1m"], close=[101.0, 102.0], force_cancels=[2.0, 3.0]
     )
     _assert_columns_approx(bundle_local.bars["ETH"]["1m"], close=[51.0, 52.0])
-
-    nq_dir = tmp_path / "legacy_nq"
-    _write_bars_parquet(
-        nq_dir / "NQ_20260801.parquet",
-        ts_two,
-        [20010.0, 20020.0],
-        bid_sz=[2000.0, 3000.0],
-        ask_sz=[4000.0, 5000.0],
-    )
-    ox_nq = ox.OxArchive(legacy_nq_dir=nq_dir)
-    bundle_xyz = ox_nq.load_backtest(
-        _mock_plan("xyz:XYZ100", streams="bid_sz ask_sz"), timeframe="1m"
-    )
-    assert bundle_xyz is not None
-    assert ox_nq.load_backtest(None, timeframe="1m", symbols=["BTC"]) is None
-    _assert_columns_approx(bundle_xyz.bars["xyz:XYZ100"]["1m"], bid_sz=[2.0, 3.0])
 
     subdir_cache = tmp_path / "subdir_cache"
     _write_bars_parquet(

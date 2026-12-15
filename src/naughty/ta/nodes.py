@@ -317,7 +317,7 @@ class KeltnerNode(_OhlcMultiOutputRoot):
                 object.__setattr__(self, "atr_period", None)
 
     def output_fields(self) -> tuple[str, ...]:
-        return ("middle", "upper", "lower")
+        return ("mid", "upper", "lower")
 
     def intrinsic_warmup(self) -> int:
         return self.period if self.atr_period is None else max(self.period, self.atr_period)
@@ -337,7 +337,7 @@ class DonchianNode(MultiOutputRoot):
         _require_param_int_ge(self.period, 1, "period", "DonchianNode")
 
     def output_fields(self) -> tuple[str, ...]:
-        return ("middle", "upper", "lower")
+        return ("mid", "upper", "lower")
 
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.high, self.low)
@@ -451,11 +451,6 @@ class BBandsOutput(NamedTuple):
     width: Expr[float]
 
     @property
-    def middle(self) -> Expr[float]:
-        """Alias for ``.mid``."""
-        return self.mid
-
-    @property
     def pct_b(self) -> Expr[float]:
         """Normalized Bollinger %B ``(source - lower) / (upper - lower)``."""
         tf_name: str | None = None
@@ -514,19 +509,14 @@ class StochOutput(NamedTuple):
 
 
 class KeltnerOutput(NamedTuple):
-    """Named multi-output struct ``(middle, upper, lower)`` for Keltner Channel."""
+    """Named multi-output struct ``(mid, upper, lower)`` for Keltner Channel."""
 
-    middle: Expr[float]
+    mid: Expr[float]
     upper: Expr[float]
     lower: Expr[float]
 
-    @property
-    def mid(self) -> Expr[float]:
-        """Alias for ``.middle``."""
-        return self.middle
-
     def on(self, symbol: str) -> KeltnerOutput:
-        """Scope all unbound leaves in ``(middle, upper, lower)`` to ``symbol``."""
+        """Scope all unbound leaves in ``(mid, upper, lower)`` to ``symbol``."""
         return self._make(_rebind_multi_output(self, symbol))
 
     def tf(self, timeframe: str) -> KeltnerOutput:
@@ -535,19 +525,14 @@ class KeltnerOutput(NamedTuple):
 
 
 class DonchianOutput(NamedTuple):
-    """Named multi-output struct ``(middle, upper, lower)`` for Donchian Channel."""
+    """Named multi-output struct ``(mid, upper, lower)`` for Donchian Channel."""
 
-    middle: Expr[float]
+    mid: Expr[float]
     upper: Expr[float]
     lower: Expr[float]
 
-    @property
-    def mid(self) -> Expr[float]:
-        """Alias for ``.middle``."""
-        return self.middle
-
     def on(self, symbol: str) -> DonchianOutput:
-        """Scope all unbound leaves in ``(middle, upper, lower)`` to ``symbol``."""
+        """Scope all unbound leaves in ``(mid, upper, lower)`` to ``symbol``."""
         return self._make(_rebind_multi_output(self, symbol))
 
     def tf(self, timeframe: str) -> DonchianOutput:

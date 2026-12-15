@@ -12,7 +12,6 @@ lazy import numpy as np
 lazy from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
 
 from naughty.expr import Expr, NaughtyError
-from naughty.strategy.specs import OrderKind, OrderSpec
 lazy from naughty.compiler._primitives import (
     _DIAGNOSTIC_KEYS,
     _QTY_EPS,
@@ -99,18 +98,11 @@ def _canonicalize_expr_shallow(expr: Expr[Any]) -> dict[str, Any]:
     """
     fields_out: dict[str, Any] = {}
     if dataclasses.is_dataclass(expr):
-        omit_defaults = _LEGACY_DEFAULT_OMIT_FIELDS.get(type(expr).__qualname__)
         for f in dataclasses.fields(expr):
             if not f.compare:
                 continue
             fval = getattr(expr, f.name)
             if isinstance(fval, Expr):
-                continue
-            if (
-                omit_defaults is not None
-                and f.name in omit_defaults
-                and fval == omit_defaults[f.name]
-            ):
                 continue
             if isinstance(fval, tuple) and fval and all(isinstance(x, Expr) for x in fval):
                 fields_out[f.name] = f"<exprs:{len(fval)}>"
@@ -120,25 +112,6 @@ def _canonicalize_expr_shallow(expr: Expr[Any]) -> dict[str, Any]:
         "op": f"{type(expr).__module__}.{type(expr).__qualname__}",
         "params": fields_out,
     }
-
-
-_LEGACY_DEFAULT_OMIT_FIELDS: dict[str, dict[str, Any]] = {
-    "Strategy": {"runtime_cls": None},
-    "WeightsSpec": {"order": OrderSpec(kind=OrderKind.MARKET), "on_timeout": "proceed"},
-    "StopLossSpec": {"resting": False, "arm_on_close": False},
-    "UdfExpr": {"stateful": False},
-    "OrderSpec": {
-        "offset_bps": 0.0,
-        "chase_interval_secs": 2.0,
-        "max_chases": 3,
-        "fallback_to_market": True,
-        "fallback_after_secs": None,
-        "twap_slices": 1,
-        "twap_interval_secs": 15.0,
-        "modify_deadband_bps": 0.0,
-        "modify_qty_deadband_pct": 0.0,
-    },
-}
 
 
 def _canonicalize_spec_value(val: Any) -> Any:
@@ -159,19 +132,11 @@ def _canonicalize_spec_value(val: Any) -> Any:
         return f"{val.__module__}.{val.__qualname__}"
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
         type_name = type(val).__qualname__
-        omit_defaults = _LEGACY_DEFAULT_OMIT_FIELDS.get(type_name)
         out: dict[str, Any] = {"__type__": type_name}
         for f in dataclasses.fields(val):
             if f.name == "portfolio_model":
                 continue
-            fv = getattr(val, f.name)
-            if (
-                omit_defaults is not None
-                and f.name in omit_defaults
-                and fv == omit_defaults[f.name]
-            ):
-                continue
-            out[f.name] = _canonicalize_spec_value(fv)
+            out[f.name] = _canonicalize_spec_value(getattr(val, f.name))
         return out
     if isinstance(val, Mapping):
         return {

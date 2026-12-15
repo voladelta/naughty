@@ -90,21 +90,6 @@ liq_sell_usd: StreamField = StreamField("liq_sell_usd")
 force_cancels: StreamField = StreamField("force_cancels")
 
 
-def _import_pyarrow(*, optional: bool = False) -> Any:
-    """Lazily import ``pyarrow`` only when Arrow serialization is invoked."""
-    try:
-        import pyarrow as pa  # noqa: PLC0415 - optional dependency lazy import
-    except ImportError as exc:
-        if optional:
-            return None
-        raise ImportError(
-            "pyarrow is required for AuxStreamUpdate Arrow serialization. "
-            "Install optional support with `pip install 'naughty[pandas]'` "
-            "(or `pip install pyarrow`)."
-        ) from exc
-    return pa
-
-
 @cache
 def _ensure_aux_stream_registered() -> None:
     """Register ``AuxStreamUpdate`` lazily with NautilusTrader on first use."""
@@ -118,8 +103,7 @@ class AuxStreamUpdate:
     Lazily registered with NautilusTrader v2 ``register_custom_data_class`` on first use
     (or explicitly via ``register_custom_data_class(AuxStreamUpdate)``) so instances can be
     wrapped in ``CustomData(AUX_STREAM_DATA_TYPE, update)`` and routed over the native
-    Rust ``MessageBus`` or persisted to ``ParquetDataCatalog`` (when optional ``pyarrow``
-    is installed).
+    Rust ``MessageBus``.
     """
 
     symbol: str
@@ -179,27 +163,12 @@ class AuxStreamUpdate:
 
     @classmethod
     def arrow_schema_py(cls) -> Any:
-        pa = _import_pyarrow(optional=True)
-        if pa is None:
-            return None
-        return pa.schema(
-            [
-                pa.field("symbol", pa.string()),
-                pa.field("values", pa.string()),
-                pa.field("timeframe", pa.string()),
-                pa.field("type", pa.string(), nullable=False),
-                pa.field("ts_event", pa.timestamp("ns", tz="UTC"), nullable=False),
-                pa.field("ts_init", pa.timestamp("ns", tz="UTC"), nullable=False),
-            ]
-        )
+        return None
 
     @classmethod
     def encode_record_batch_py(cls, items: Sequence[AuxStreamUpdate]) -> Any:
-        pa = _import_pyarrow()
-        return pa.RecordBatch.from_pylist(
-            [item.to_dict() for item in items],
-            schema=cls.arrow_schema_py(),
-        )
+        del items
+        raise NotImplementedError("Arrow catalog serialization is not supported.")
 
     @classmethod
     def decode_record_batch_py(
@@ -207,12 +176,8 @@ class AuxStreamUpdate:
         metadata: Mapping[str, Any],
         batch: Any,
     ) -> list[AuxStreamUpdate]:
-        del metadata
-        for name in ("ts_event", "ts_init"):
-            idx = batch.schema.get_field_index(name)
-            if idx >= 0:
-                batch = batch.set_column(idx, name, batch.column(idx).cast("int64"))
-        return [cls.from_dict(row) for row in batch.to_pylist()]
+        del metadata, batch
+        raise NotImplementedError("Arrow catalog serialization is not supported.")
 
 
 AUX_STREAM_DATA_TYPE: Final[DataType] = DataType(AuxStreamUpdate.__name__)

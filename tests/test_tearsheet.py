@@ -160,7 +160,7 @@ def test_tearsheet_works_without_pandas_or_plotly(
     # Explicit light & dark themes pin data-theme
     light_html = res.tearsheet(None, format="html", theme="light")
     assert '<html lang="en" data-theme="light">' in light_html
-    dark_html = res.tearsheet(None, format="html", theme="nautilus_dark")
+    dark_html = res.tearsheet(None, format="html", theme="dark")
     assert '<html lang="en" data-theme="dark">' in dark_html
 
     # 4. Structured JSON-safe tearsheet_stats() for coding agents

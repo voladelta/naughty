@@ -91,8 +91,6 @@ _OX_RESERVED_CACHE_DIRS: Final[frozenset[str]] = frozenset(
         "bars_1m_cache",
         "bars_1h_cache",
         "deriv",
-        "bars_hl_weeknight_full2026",
-        "hl_xyz100_deriv_full2026",
     }
 )
 _OX_CONSOLIDATED_FILES: Final[frozenset[str]] = frozenset(
@@ -145,7 +143,7 @@ def _extract_dated_parquet_prefix(path: Path) -> str | None:
     low = prefix.lower()
     if low == "deriv" or low.startswith("deriv_") or low.endswith("_deriv"):
         return None
-    return "xyz:XYZ100" if prefix == "NQ" else prefix
+    return prefix
 
 
 def _discover_cached_ox_symbols(cache_dir: Path) -> set[str]:
@@ -177,9 +175,6 @@ def _discover_cached_ox_symbols(cache_dir: Path) -> set[str]:
                     and (sym := urllib.parse.unquote(entry.stem).strip())
                 ):
                     found.add(sym)
-
-    if _has_visible_parquet(cache_dir / "bars_hl_weeknight_full2026"):
-        found.add("xyz:XYZ100")
 
     for entry in cache_dir.iterdir():
         if entry.name.startswith("."):
@@ -213,16 +208,14 @@ def _backtest_day_bounds_ms(
     end: str,
     *,
     symbol: str,
-    legacy_nq_dir: Path | None,
 ) -> tuple[int, int]:
     """Compute half-open ``[t0_ms, t1_ms)`` UTC ms bounds for inclusive ``[start, end]`` days.
 
-    Preserves ``America/New_York`` day bounds strictly for HIP-3 (``":" in symbol``) or legacy
-    NQ sessions (``legacy_nq_dir is not None``); uses UTC day bounds for 24/7 crypto perps.
+    Uses ``America/New_York`` day bounds for HIP-3 (``":" in symbol``) and UTC for crypto perps.
     """
     d0 = coerce_date(start)
     d1 = coerce_date(end)
-    tz = NY_TZ if (":" in symbol or legacy_nq_dir is not None) else UTC
+    tz = NY_TZ if ":" in symbol else UTC
     t0_ms = int(datetime(d0.year, d0.month, d0.day, tzinfo=tz).astimezone(UTC).timestamp() * 1000)
     t1_ms = int(
         (datetime(d1.year, d1.month, d1.day, tzinfo=tz) + timedelta(days=1))
@@ -266,15 +259,10 @@ class OxArchive(BaseAdapter):
     Args:
         api_key: Optional 0xArchive API key (lazy-read from ``0XA_API_KEY`` / ``OXA_API_KEY`` /
             ``OXARCHIVE_API_KEY`` env or ``~/.env`` only when HTTP fetching is needed).
-        cache_dir: Optional local cache directory (``bars_1m/`` + ``deriv/``, per-symbol subdirs,
-            or legacy layout).
-        legacy_nq_dir: Optional path to legacy NQ/XYZ100 data directory (auto-discovers
-            ``bars_hl_weeknight_full2026/`` + ``hl_xyz100_deriv_full2026/`` and rescales
-            legacy ``bid_sz``/``ask_sz`` by ``1/1000`` back to native unscaled coins).
+        cache_dir: Optional local cache directory (``bars_1m/`` + ``deriv/`` or per-symbol subdirs).
         bars_dir: Optional explicit 1m bars parquet directory.
         deriv_dir: Optional explicit derivatives parquet directory.
-        symbols: Optional explicit symbol allowlist (defaults to ``{"xyz:XYZ100"}`` when
-            pointed at a single-symbol legacy directory, or any symbol when using API/cache).
+        symbols: Optional explicit symbol allowlist.
         max_rps: Rate limit cap (always clamped to ``<= 42.0 req/s``).
         env_file: Optional ``.env`` path for API key discovery.
         transport: Optional ``httpx.BaseTransport`` for dependency injection / testing.
@@ -291,7 +279,6 @@ class OxArchive(BaseAdapter):
         self,
         api_key: str | None = None,
         cache_dir: str | Path | None = None,
-        legacy_nq_dir: str | Path | None = None,
         *,
         bars_dir: str | Path | None = None,
         deriv_dir: str | Path | None = None,
@@ -310,7 +297,6 @@ class OxArchive(BaseAdapter):
         )
         self._api_key = api_key
         self._cache_dir = Path(cache_dir) if cache_dir is not None else None
-        self._legacy_nq_dir = Path(legacy_nq_dir) if legacy_nq_dir is not None else None
         self._bars_dir = Path(bars_dir) if bars_dir is not None else None
         self._deriv_dir = Path(deriv_dir) if deriv_dir is not None else None
         self._max_rps = min(float(max_rps), MAX_ALLOWED_RPS)
@@ -323,10 +309,6 @@ class OxArchive(BaseAdapter):
 
         if symbols is not None:
             self._symbols: frozenset[str] | None = frozenset(symbols)
-        elif self._legacy_nq_dir is not None or self._bars_dir is not None:
-            # Local single-instrument cache defaults to xyz:XYZ100 so TradFi reference symbols
-            # (like ^VIX, ^VXN, NQ=F, QQQ) route cleanly to ParquetTradFi / YahooTradFi!
-            self._symbols = frozenset({"xyz:XYZ100"})
         else:
             self._symbols = None
 
@@ -335,7 +317,7 @@ class OxArchive(BaseAdapter):
         key_state = "configured" if self._api_key is not None and self._api_key else "env-lazy"
         return (
             f"OxArchive(api_key=<{key_state}>, cache_dir={str(self._cache_dir)!r}, "
-            f"legacy_nq_dir={str(self._legacy_nq_dir)!r}, max_rps={self._max_rps:.1f})"
+            f"max_rps={self._max_rps:.1f})"
         )
 
     def capabilities(self) -> AdapterCapabilities:
@@ -674,7 +656,6 @@ class OxArchive(BaseAdapter):
     ) -> pl.DataFrame | None:
         return load_local_1m_sessions(
             cache_dir=self._cache_dir,
-            legacy_nq_dir=self._legacy_nq_dir,
             bars_dir=self._bars_dir,
             deriv_dir=self._deriv_dir,
             required_streams=required_streams,
@@ -1137,9 +1118,7 @@ class OxArchive(BaseAdapter):
             return local_1m, "1m"
 
         rest_interval: Literal["1m", "1h"] = "1h" if ctx.use_1h_fast else "1m"
-        t0_ms, t1_ms = _backtest_day_bounds_ms(
-            ctx.start, ctx.end, symbol=sym, legacy_nq_dir=self._legacy_nq_dir
-        )
+        t0_ms, t1_ms = _backtest_day_bounds_ms(ctx.start, ctx.end, symbol=sym)
         cached_df, fetch_range, req_lo_ns, req_hi_ns = self._window_cache_plan(
             sym, t0_ms, t1_ms, interval=rest_interval, required_streams=ctx.load_streams
         )

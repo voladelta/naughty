@@ -610,7 +610,7 @@ def test_bridge_liveness_watchdog_and_stale_feed_tripwire(tmp_path: Path) -> Non
             bridge.configure(
                 compiled_strategy=None,
                 symbol_by_inst_id={_BTC_IID: "BTC"},
-                hl_adapter=nt.Hyperliquid(hip3=False),
+                live_venue=nt.Hyperliquid(hip3=False),
                 tradfi_adapters=(),
                 event_logger=ev_log,
                 mode="paper",
@@ -704,7 +704,7 @@ def test_bridge_equity_snapshot_throttling_and_periodic_compaction(tmp_path: Pat
         bridge.configure(
             compiled_strategy=compiled_stub,
             symbol_by_inst_id={_BTC_IID: "BTC"},
-            hl_adapter=nt.Hyperliquid(hip3=False),
+            live_venue=nt.Hyperliquid(hip3=False),
             tradfi_adapters=(),
             event_logger=ev_log,
             mode="paper",
