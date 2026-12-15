@@ -79,6 +79,10 @@ _METRICS_COL_SPECS: Final[tuple[_CsvColSpec, ...]] = (
     (("create_time", "timestamp", "ts"), 0, pl.String()),
     (("sum_open_interest", "open_interest", "oi"), 2, pl.String()),
 )
+_METRICS_COINM_COL_SPECS: Final[tuple[_CsvColSpec, ...]] = (
+    (("create_time", "timestamp", "ts"), 0, pl.String()),
+    (("sum_open_interest_value", "open_interest_value", "oi"), 3, pl.String()),
+)
 
 
 def snap_funding_ts_ms(calc_time_ms: int) -> int:
@@ -433,14 +437,23 @@ def parse_oi_duration_ns(
     return ns
 
 
-def parse_binance_metrics_csv(csv_bytes: bytes) -> pl.DataFrame:
+def parse_binance_metrics_csv(
+    csv_bytes: bytes,
+    *,
+    coin_margined: bool = False,
+) -> pl.DataFrame:
     """Parse a Binance Vision 5m ``metrics`` CSV into UTC ``(ts_event, oi)`` native coin units.
 
+    For USD-M (``coin_margined=False``), extracts ``sum_open_interest`` (base coin units).
+    For COIN-M (``coin_margined=True``), extracts ``sum_open_interest_value`` (base coin units,
+    rather than contract counts in ``sum_open_interest``).
     Accepts both headered and headerless archives, ``YYYY-MM-DD HH:MM:SS`` / ISO-8601 UTC
     timestamps or numeric epochs, and drops non-positive/non-finite open-interest readings.
     """
+    specs = _METRICS_COINM_COL_SPECS if coin_margined else _METRICS_COL_SPECS
+    min_cols = 4 if coin_margined else 3
     parsed = _read_binance_csv(
-        csv_bytes, min_cols=3, label="Binance metrics CSV", col_specs=_METRICS_COL_SPECS
+        csv_bytes, min_cols=min_cols, label="Binance metrics CSV", col_specs=specs
     )
     if parsed is None:
         return pl.DataFrame(schema=_METRICS_SCHEMA)

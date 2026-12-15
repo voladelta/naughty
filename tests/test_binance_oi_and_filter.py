@@ -457,6 +457,39 @@ class TestBinanceOiIntegration:
         bundle = adapter.load_bars("BTCUSDT", timeframe="1h", start="2026-01-05", end="2026-01-05")
         assert bundle.bars["BTCUSDT"]["1h"]["oi"][0] == pytest.approx(420.0)
 
+    def test_coinm_metrics_uses_sum_open_interest_value_in_base_coin(self, tmp_path: Path) -> None:
+        # COIN-M sum_open_interest is contract count (10000); sum_open_interest_value is BTC (12.5)
+        start_ms = _utc_ms(2026, 1, 2, 0, 0)
+        kline_key = "data/futures/cm/monthly/klines/BTCUSD_PERP/1h/BTCUSD_PERP-1h-2026-01.zip"
+        metrics_key = "data/futures/cm/daily/metrics/BTCUSD_PERP/BTCUSD_PERP-metrics-2026-01-02.zip"
+        metrics_csv = (
+            "create_time,symbol,sum_open_interest,sum_open_interest_value,"
+            "count_toptrader_long_short_ratio\n"
+            "2026-01-02 00:55:00,BTCUSD_PERP,10000,12.5,1.0\n"
+        )
+        transport = _mock_transport(
+            contents={
+                "data/futures/cm/monthly/klines/BTCUSD_PERP/1h/": [kline_key],
+                "data/futures/cm/daily/metrics/BTCUSD_PERP/": [metrics_key],
+            },
+            files={
+                kline_key: _zip_bytes("BTCUSD_PERP-1h-2026-01.csv", _kline_csv(start_ms, 2)),
+                metrics_key: _zip_bytes("BTCUSD_PERP-metrics-2026-01-02.csv", metrics_csv),
+            },
+        )
+        adapter = nt.Binance(
+            market="coinm",
+            cache_dir=tmp_path,
+            include_funding=False,
+            include_oi=True,
+            oi_lag="5m",
+            transport=transport,
+        )
+        bundle = adapter.load_bars(
+            "BTCUSD_PERP", timeframe="1h", start="2026-01-02", end="2026-01-02"
+        )
+        assert bundle.bars["BTCUSD_PERP"]["1h"]["oi"][0] == pytest.approx(12.5)
+
 
 class TestBinanceSymbolFilter:
     def test_usdt_perps_preset_and_market_rules(self) -> None:

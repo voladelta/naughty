@@ -1421,16 +1421,20 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                     req_end=req_end,
                     require_daily=True,
                     refresh=refresh,
-                    resolve_target_keys=lambda s=sym_upper: filter_archive_keys(
+                    resolve_target_keys=lambda s=sym_upper, rs=oi_req_start: filter_archive_keys(
                         self._list_s3_zips(
                             self._vision_prefix("daily", "metrics", s), allow_not_found=True
                         ),
-                        req_start=oi_req_start,
+                        req_start=rs,
                         req_end=req_end,
                         buffer_days=2,
                     ),
                     download_zip=self._download_zip_bytes,
-                    parse_csv=parse_binance_metrics_csv,
+                    parse_csv=(
+                        (lambda b: parse_binance_metrics_csv(b, coin_margined=True))
+                        if self.market is BinanceMarket.COINM
+                        else parse_binance_metrics_csv
+                    ),
                     slice_start_ns=None,
                     slice_end_ns=scan_end_ns,
                 )
