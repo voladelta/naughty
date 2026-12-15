@@ -1606,6 +1606,14 @@ class LiveLedgerReader:
             raise FileNotFoundError(f"Ledger database not found: {self.path}")
         self._conn = _connect_readonly(self.path)
         self._closed = False
+        version_row = self._conn.execute("PRAGMA user_version").fetchone()
+        current_version = int(version_row[0]) if version_row is not None else 0
+        if current_version != LEDGER_SCHEMA_VERSION:
+            self.close()
+            raise RuntimeError(
+                f"Unsupported ledger.db schema version {current_version}; "
+                f"expected {LEDGER_SCHEMA_VERSION}."
+            )
 
     def close(self) -> None:
         if not self._closed:
