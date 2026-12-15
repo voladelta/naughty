@@ -664,19 +664,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             )
         else:
             self._symbol_filter = symbol_filter
-        self._symbols: frozenset[str] | None = (
-            frozenset(
-                s
-                for s in symbols
-                if not is_tradfi_reference_symbol(s)
-                and (
-                    self._symbol_filter is None
-                    or self._symbol_filter.matches(s, market=self.market)
-                )
-            )
-            if symbols is not None
-            else None
-        )
+        self._symbols: frozenset[str] | None = frozenset(symbols) if symbols is not None else None
         self._retry_policy = RetryPolicy(
             retries=max(1, int(retries)),
             status_backoff_factor=0.25,
@@ -753,7 +741,11 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             supports_execution=True,
             supports_live=True,
             tradeable=True,
-            symbols=self._symbols,
+            symbols=(
+                frozenset(s for s in self._symbols if self.can_provide_symbol(s))
+                if self._symbols is not None
+                else None
+            ),
             venue_spec=self._venue_spec,
             default_fees=self._fees,
         )

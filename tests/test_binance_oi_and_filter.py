@@ -650,12 +650,17 @@ class TestBinanceSymbolFilter:
         adapter = nt.Binance(
             cache_dir=tmp_path,
             include_funding=False,
-            symbols=("BTCUSDT", "NVDAUSDT", "BTCUSDT_260626"),
+            symbols=("BTCUSDT", "BTCUSDC", "NVDAUSDT", "BTCUSDT_260626"),
             symbol_filter=nt.BinanceSymbolFilter.usdt_perps(),
             exclude_symbols=("NVDAUSDT",),
         )
         assert adapter.capabilities().symbols == frozenset({"BTCUSDT"})
         assert adapter.discover_symbols() == ("BTCUSDT",)
+        # Overriding symbol_filter in discover_symbols() can still return allowlisted symbols
+        # that match the override rather than the adapter default filter.
+        assert adapter.discover_symbols(
+            symbol_filter=nt.BinanceSymbolFilter(quote="USDC", perpetual_only=True)
+        ) == ("BTCUSDC",)
 
         # When plan.traded_symbols are all rejected by filter, load_backtest returns None
         # instead of falling back to self._symbols.
