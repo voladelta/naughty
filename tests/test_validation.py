@@ -334,13 +334,24 @@ def test_effective_trials_moskvina_schmidt_axioms_and_bounds() -> None:
     with pytest.raises(nt.InvalidExprError, match=">= 3 common observations"):
         nt.validation.effective_trials(np.zeros((2, 4), dtype=np.float64))
 
-    # 5. DSRResult carries n_effective_trials_min when return_matrix is supplied.
+    # 5. DSRResult carries n_effective_trials_min when return_matrix is supplied,
+    #    and opposing strategies [r, -r] with explicit sr_variance still incur E[|Z|] = sqrt(2/pi).
     dsr_wide = nt.validation.deflated_sharpe_ratio(
         wide[:, 0], periods_per_year=252.0, return_matrix=wide, seed=0
     )
     assert dsr_wide.n_effective_trials_min is not None
     assert 1.0 <= dsr_wide.n_effective_trials_min <= dsr_wide.n_effective_trials <= 60.0
     assert "Trials (raw / eff / min)" in dsr_wide.summary()
+
+    r_opp = 0.001 + 0.01 * rng.standard_normal(400)
+    dsr_opp = nt.validation.deflated_sharpe_ratio(
+        r_opp,
+        periods_per_year=252.0,
+        return_matrix=np.column_stack([r_opp, -r_opp]),
+        sr_variance=1.0,
+        seed=0,
+    )
+    assert dsr_opp.expected_max_sharpe == pytest.approx(math.sqrt(2.0 / math.pi), abs=0.02)
 
 
 def test_block_bootstrap_stationary_and_circular_and_left_tail() -> None:

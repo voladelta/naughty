@@ -884,6 +884,48 @@ def _log_two_sided_norm_cdf_scalar(t: float) -> float:
     return math.log(val) if val > 0.0 else -math.inf
 
 
+def _corr_sqrt_factor_t(normed: np.ndarray, corr: np.ndarray) -> np.ndarray:
+    """Return ``factor_t`` of shape ``(rank, K)`` such that ``factor_t.T @ factor_t == corr``."""
+    t_len = int(normed.shape[0])
+    n_u = int(corr.shape[0])
+    if n_u <= t_len:
+        lam, vecs = np.linalg.eigh(corr)
+        pos = lam > 1e-12
+        return np.ascontiguousarray((vecs[:, pos] * np.sqrt(lam[pos])).T, dtype=np.float64)
+    _, svals, vt = np.linalg.svd(normed / math.sqrt(float(max(t_len - 1, 1))), full_matrices=False)
+    pos = svals > 1e-12
+    return np.ascontiguousarray(svals[pos, None] * vt[pos, :], dtype=np.float64)
+
+
+def _expected_max_correlated_normal(
+    unique_normed: np.ndarray,
+    unique_corr: np.ndarray,
+    *,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> float:
+    """Return ``E[max_i Z_i]`` for ``Z ~ N(0, unique_corr)`` via antithetic ``(+Z, -Z)`` pairs."""
+    n_u = int(unique_corr.shape[0])
+    if n_u <= 1:
+        return 0.0
+    off_diag = unique_corr - np.eye(n_u, dtype=np.float64)
+    if float(np.max(np.abs(off_diag))) <= 1e-12:
+        return _expected_max_std_normal(float(n_u))
+
+    factor_t = _corr_sqrt_factor_t(unique_normed, unique_corr)
+    rank = int(factor_t.shape[0])
+    n_pairs = max(1, n_draws // 2)
+    chunk = min(n_pairs, max(256, 2_000_000 // max(n_u, 1)))
+    total = 0.0
+    pos_idx = 0
+    while pos_idx < n_pairs:
+        step = min(chunk, n_pairs - pos_idx)
+        z = rng.standard_normal((step, rank)) @ factor_t
+        total += 0.5 * float(np.sum(np.max(z, axis=1) + np.max(-z, axis=1)))
+        pos_idx += step
+    return max(0.0, total / float(n_pairs))
+
+
 def _moskvina_schmidt_effective_trials(
     unique_normed: np.ndarray,
     unique_corr: np.ndarray,
@@ -897,8 +939,8 @@ def _moskvina_schmidt_effective_trials(
     Under two-sided Gaussian null statistics ``Z ~ N(0, Sigma)``, evaluates
     ``r_Sigma(t) = log(F_Sigma(t)) / log(G(t))`` at ``F_Sigma(t_alpha) = confidence`` and its
     global floor ``r_min = min_t r_Sigma(t)`` (Zwetzich, 2026). Uses eigendecomposition when
-    ``K <= T`` and direct standardized-return factor sampling when ``K > T``, avoiding Cholesky
-    failure on rank-deficient or near-collinear sweeps.
+    ``K <= T`` and SVD factor sampling when ``K > T``, avoiding Cholesky failure on
+    rank-deficient or near-collinear sweeps.
     """
     n_in = int(unique_corr.shape[0])
     if n_in <= 1:
@@ -919,18 +961,7 @@ def _moskvina_schmidt_effective_trials(
         t_ind = _norm_ppf(0.5 * (1.0 + math.pow(confidence, 1.0 / float(n_u))))
         return float(n_u), float(n_u), t_ind, n_u
 
-    t_len = int(unique_normed.shape[0])
-    if n_u <= t_len:
-        lam, vecs = np.linalg.eigh(corr)
-        pos = lam > 1e-12
-        factor_t = np.ascontiguousarray((vecs[:, pos] * np.sqrt(lam[pos])).T, dtype=np.float64)
-    else:
-        kept_normed = unique_normed[:, keep]
-        _, svals, vt = np.linalg.svd(
-            kept_normed / math.sqrt(float(max(t_len - 1, 1))), full_matrices=False
-        )
-        pos = svals > 1e-12
-        factor_t = np.ascontiguousarray(svals[pos, None] * vt[pos, :], dtype=np.float64)
+    factor_t = _corr_sqrt_factor_t(unique_normed[:, keep], corr)
 
     rank = int(factor_t.shape[0])
     chunk = min(n_draws, max(256, 2_000_000 // max(n_u, 1)))
@@ -1083,6 +1114,7 @@ def deflated_sharpe_ratio(
 
     clean_mat: np.ndarray | None = None
     unique_normed: np.ndarray | None = None
+    unique_corr: np.ndarray | None = None
     active_mask: np.ndarray | None = None
     unique_idx: np.ndarray | None = None
     eff_from_mat: float | None = None
@@ -1168,6 +1200,22 @@ def deflated_sharpe_ratio(
                 rng=_resolve_rng(seed),
             )
             expected_max_sr = max(0.0, r_bar * math.sqrt(ppy))
+    elif (
+        unique_normed is not None
+        and unique_corr is not None
+        and n_effective_trials is None
+        and sr_var_ann > 0.0
+    ):
+        expected_max_sr = max(
+            0.0,
+            math.sqrt(sr_var_ann)
+            * _expected_max_correlated_normal(
+                unique_normed,
+                unique_corr,
+                n_draws=max(draws, _MS_DEFAULT_DRAWS),
+                rng=_resolve_rng(seed),
+            ),
+        )
     elif eff_n <= 1.0 or sr_var_ann <= 0.0:
         expected_max_sr = 0.0
     else:
