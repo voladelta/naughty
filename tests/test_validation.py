@@ -328,7 +328,13 @@ def test_effective_trials_moskvina_schmidt_axioms_and_bounds() -> None:
     assert 1.0 <= et_lr.r_min <= 3.0
     assert et_lr.r_min <= et_lr.n_effective <= 50.0
 
-    # 4. DSRResult carries n_effective_trials_min when return_matrix is supplied.
+    # 4. Disjoint / insufficient overlap (T < 3 with N > 1) raises instead of faking r_min = N.
+    with pytest.raises(nt.InvalidExprError, match=">= 3 common observations"):
+        nt.validation.effective_trials(np.empty((0, 4), dtype=np.float64))
+    with pytest.raises(nt.InvalidExprError, match=">= 3 common observations"):
+        nt.validation.effective_trials(np.zeros((2, 4), dtype=np.float64))
+
+    # 5. DSRResult carries n_effective_trials_min when return_matrix is supplied.
     dsr_wide = nt.validation.deflated_sharpe_ratio(
         wide[:, 0], periods_per_year=252.0, return_matrix=wide, seed=0
     )

@@ -1011,15 +1011,9 @@ def effective_trials(
             n_draws=draws,
         )
     if t_len < 3:
-        t_nom = _norm_ppf(0.5 * (1.0 + math.pow(conf, 1.0 / float(n_vars))))
-        return EffectiveTrialsResult(
-            n_trials=n_vars,
-            n_unique=n_vars,
-            n_effective=float(n_vars),
-            r_min=float(n_vars),
-            confidence=conf,
-            threshold=t_nom,
-            n_draws=draws,
+        raise InvalidExprError(
+            f"effective_trials requires >= 3 common observations for {n_vars} variants, "
+            f"got {t_len}."
         )
     clean = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
     unique_normed, _, _, unique_corr = _dedup_standardized_columns(clean)
@@ -1054,6 +1048,8 @@ def estimate_effective_trials(
     mat = np.asarray(return_matrix, dtype=np.float64)
     if mat.ndim != 2 or mat.shape[1] <= 1:
         return float(max(1, mat.shape[1] if mat.ndim == 2 else 1))
+    if mat.shape[0] < 3:
+        return float(mat.shape[1])
     return effective_trials(mat, confidence=conf, n_draws=draws, seed=seed).n_effective
 
 
