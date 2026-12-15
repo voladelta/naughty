@@ -631,6 +631,19 @@ class TestBinanceSymbolFilter:
         assert bundle is not None
         assert set(bundle.bars) == {"BTCUSDT"}
 
+        # Dynamic universe with traded_symbols inferred from another adapter still discovers
+        # eligible Binance symbols when none of the other adapter's symbols match Binance.
+        dyn_plan = type(
+            "DynPlan",
+            (),
+            {"traded_symbols": ("BTC",), "uses_portfolio_model": True},
+        )()
+        dyn_bundle = adapter.load_backtest(
+            dyn_plan, timeframe="1h", start="2026-01-02", end="2026-01-02"
+        )
+        assert dyn_bundle is not None
+        assert set(dyn_bundle.bars) == {"BTCUSDT"}
+
     def test_symbols_allowlist_respects_filter_in_capabilities_and_load_backtest(
         self, tmp_path: Path
     ) -> None:

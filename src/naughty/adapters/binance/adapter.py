@@ -1485,7 +1485,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                 candidate_syms = sorted(
                     s for s in (self._symbols or ()) if self.can_provide_symbol(s)
                 )
-            if not candidate_syms and not traded and _plan_uses_dynamic_universe(plan):
+            if not candidate_syms and _plan_uses_dynamic_universe(plan):
                 excluded = _plan_excluded_binance_symbols(plan)
                 candidate_syms = [
                     s
