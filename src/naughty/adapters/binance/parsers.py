@@ -450,7 +450,12 @@ def parse_binance_metrics_csv(csv_bytes: bytes) -> pl.DataFrame:
     ts_dt = (
         ts_raw.str.replace(" ", "T", literal=True)
         .str.replace(r"(?:[Zz]|[+-]00:00)$", "", literal=False)
-        .str.to_datetime(time_unit="ns", time_zone="UTC", strict=False)
+        .str.to_datetime(
+            format="%Y-%m-%dT%H:%M:%S%.f",
+            time_unit="ns",
+            time_zone="UTC",
+            strict=False,
+        )
         .cast(pl.Int64)
     )
     ts_ns = pl.when(ts_num.is_not_null()).then(_to_utc_ns_col(ts_num)).otherwise(ts_dt)

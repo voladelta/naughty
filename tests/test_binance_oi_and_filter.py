@@ -160,6 +160,19 @@ class TestParseBinanceMetricsCsv:
         assert df["ts_event"].to_list() == [t0 * NS_PER_MS, t1 * NS_PER_MS]
         assert df["oi"].to_list() == [100.0, 200.0]
 
+    def test_numeric_only_epoch_timestamps_parse_without_format_inference_error(self) -> None:
+        t0 = _utc_ms(2026, 1, 2, 1, 0)
+        t1 = _utc_ms(2026, 1, 2, 1, 5)
+        csv_bytes = (
+            "create_time,symbol,sum_open_interest,sum_open_interest_value\n"
+            f"{t0},BTCUSDT,150.5,15050.0\n"
+            f"{t1},BTCUSDT,175.25,17525.0\n"
+        ).encode()
+
+        df = bn.parse_binance_metrics_csv(csv_bytes)
+        assert df["ts_event"].to_list() == [t0 * NS_PER_MS, t1 * NS_PER_MS]
+        assert df["oi"].to_list() == [150.5, 175.25]
+
     def test_empty_and_malformed_csv(self) -> None:
         assert bn.parse_binance_metrics_csv(b"").is_empty()
         with pytest.raises(base.AdapterError, match="expected at least 3 columns"):
