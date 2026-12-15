@@ -374,19 +374,21 @@ def _has_drive_prefix(raw: str) -> bool:
 
 
 def _split_target_spec(target: str) -> tuple[str, str | None]:
-    """Split ``path/to/file.py:attr`` or ``pkg.mod:attr`` without breaking Windows drive letters."""
-    if ":" not in target:
-        return target, None
-    colon_idx = target.rfind(":")
-    if colon_idx == 1 and _has_drive_prefix(target):
-        return target, None
-    base, attr = target[:colon_idx], target[colon_idx + 1 :]
-    if not base or not attr:
+    """Split ``path_or_module[:attr]`` safely, preserving Windows drive letters like ``C:\\``."""
+    raw = target.strip()
+    if not raw:
+        raise CliError("Strategy target cannot be empty.", exit_code=2)
+    colon_idx = raw.rfind(":", 2 if _has_drive_prefix(raw) else 0)
+    if colon_idx == -1:
+        return raw, None
+    attr = raw[colon_idx + 1 :].strip()
+    if not attr:
         raise CliError(
-            f"Invalid strategy target {target!r}. Expected `path/to/file.py[:attr]`.",
+            f"Empty attribute name in target {target!r}.",
+            hint="Use `path/to/strategy.py` or `path/to/strategy.py:strategy_name`.",
             exit_code=2,
         )
-    return base, attr
+    return raw[:colon_idx], attr
 
 
 def _is_file_target(path_or_module: str) -> tuple[Path, bool]:
