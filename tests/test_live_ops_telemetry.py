@@ -474,85 +474,15 @@ def test_ledger_v3_tca_views_and_sql_sandbox(tmp_path: Path) -> None:
     assert "events" in prompt
 
 
-def test_ledger_v2_readonly_compat_and_migration(tmp_path: Path) -> None:
-    """Authentic schema-v2 ledger is readable read-only and upgrades cleanly to v3."""
-    db_path = tmp_path / "v2_ledger.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(
-        """
-        PRAGMA user_version = 2;
-        CREATE TABLE session_meta (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            strategy_name TEXT NOT NULL, mode TEXT NOT NULL, environment TEXT NOT NULL,
-            timeframe TEXT NOT NULL, symbols_json TEXT NOT NULL,
-            initial_capital REAL NOT NULL, quote_currency TEXT NOT NULL,
-            started_at_ns INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL,
-            stopped_at_ns INTEGER, last_equity REAL
-        );
-        CREATE TABLE positions (
-            position_id TEXT PRIMARY KEY, instrument_id TEXT NOT NULL, symbol TEXT NOT NULL,
-            side TEXT NOT NULL, qty REAL NOT NULL, signed_qty REAL NOT NULL,
-            multiplier REAL NOT NULL, avg_px_open REAL NOT NULL, mark_px REAL NOT NULL,
-            notional REAL NOT NULL, unrealized_pnl REAL NOT NULL,
-            unrealized_pnl_pct REAL NOT NULL, realized_pnl REAL NOT NULL,
-            commission REAL NOT NULL, ts_opened INTEGER NOT NULL, ts_updated INTEGER NOT NULL
-        );
-        CREATE TABLE fills (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,
-            trade_id TEXT NOT NULL, client_order_id TEXT NOT NULL,
-            venue_order_id TEXT NOT NULL, position_id TEXT,
-            instrument_id TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
-            order_type TEXT NOT NULL, liquidity_side TEXT NOT NULL,
-            qty REAL NOT NULL, price REAL NOT NULL, notional REAL NOT NULL,
-            commission REAL NOT NULL, commission_currency TEXT NOT NULL,
-            ts_event INTEGER NOT NULL
-        );
-        CREATE TABLE trades (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, position_id TEXT NOT NULL,
-            instrument_id TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
-            qty REAL NOT NULL, avg_px_open REAL NOT NULL, avg_px_close REAL NOT NULL,
-            gross_pnl REAL NOT NULL, realized_pnl REAL NOT NULL, commission REAL NOT NULL,
-            net_pnl REAL NOT NULL, return_pct REAL NOT NULL, duration_ns INTEGER NOT NULL,
-            ts_opened INTEGER NOT NULL, ts_closed INTEGER NOT NULL
-        );
-        CREATE TABLE funding_settlements (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL,
-            instrument_id TEXT NOT NULL, funding_rate REAL NOT NULL,
-            position_qty REAL NOT NULL, mark_px REAL NOT NULL,
-            cashflow REAL NOT NULL, ts_event INTEGER NOT NULL
-        );
-        CREATE TABLE equity_snapshots (
-            ts_event INTEGER PRIMARY KEY, equity REAL NOT NULL, cash REAL NOT NULL,
-            unrealized_pnl REAL NOT NULL, realized_pnl REAL NOT NULL,
-            funding_pnl REAL NOT NULL, gross_exposure REAL NOT NULL,
-            net_exposure REAL NOT NULL, open_positions INTEGER NOT NULL
-        );
-        INSERT INTO fills VALUES (
-            1, 'e1', 't1', 'c1', 'v1', 'p1', 'BTC-USD-PERP.HYPERLIQUID', 'BTC',
-            'BUY', 'MARKET', 'TAKER', 1.0, 100.0, 100.0, 0.05, 'USDC', 1700000000000000000
-        );
-        """
-    )
-    conn.commit()
-    conn.close()
+def test_ledger_rejects_outdated_schema_version(tmp_path: Path) -> None:
+    """Outdated pre-1.0 ledger schema versions fail loudly on write open."""
+    db_path = tmp_path / "old_ledger.db"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
 
-    # Read-only v2 degrades gracefully
-    with LiveLedgerReader(db_path) as rdr:
-        assert rdr.schema_version == 2
-        fills = rdr.fills()
-        assert len(fills) == 1
-        assert fills[0].decision_px is None
-        assert fills[0].order_context is None
-        assert rdr.events() == ()
-        assert rdr.max_event_id() == 0
-
-    # Opening with LiveLedger migrates in place to v3 preserving existing rows
-    with LiveLedger(db_path) as writer:
-        writer.record_event(make_live_event("session_started", severity="info"))
-    with LiveLedgerReader(db_path) as rdr:
-        assert rdr.schema_version == 3
-        assert len(rdr.fills()) == 1
-        assert len(rdr.events()) == 1
+    with pytest.raises(RuntimeError, match=r"Unsupported ledger\.db schema version 2"):
+        LiveLedger(db_path)
 
 
 # ---------------------------------------------------------------------------

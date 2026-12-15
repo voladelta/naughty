@@ -399,7 +399,7 @@ def test_public_runtime_api_bounds_and_mode_b_guards() -> None:
         compiled.naughty_submit_scale_out(0, side=OrderSide.SELL, quantity=Quantity.from_str("1"))
 
 
-def test_legacy_plan_fingerprint_omits_new_default_fields() -> None:
+def test_canonical_plan_fingerprint_hashes_all_spec_fields() -> None:
     base_strat = (
         nt.Strategy("fp_compat")
         .long(enter=close > 100.0, exit=close < 99.0)
@@ -407,21 +407,21 @@ def test_legacy_plan_fingerprint_omits_new_default_fields() -> None:
         .stop_loss(pct=0.02)
     )
     canon_strat = _canonicalize_spec_value(base_strat)
-    assert "runtime_cls" not in canon_strat
-    assert "arm_on_close" not in canon_strat["stop_loss_spec"]
+    assert "runtime_cls" in canon_strat
+    assert "arm_on_close" in canon_strat["stop_loss_spec"]
 
     @nt.indicator(window=3)
     def _plain_udf(arr: np.ndarray) -> float:
         return float(arr[-1])
 
     udf_canon = _canonicalize_expr_shallow(_plain_udf(close))
-    assert "stateful" not in udf_canon["params"]
+    assert udf_canon["params"]["stateful"] is False
 
     class _CustomRT(NaughtyStrategy):
         pass
 
     custom_canon = _canonicalize_spec_value(base_strat.with_runtime(_CustomRT))
-    assert "runtime_cls" in custom_canon
+    assert custom_canon["runtime_cls"] != canon_strat["runtime_cls"]
     assert custom_canon != canon_strat
 
 

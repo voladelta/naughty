@@ -223,7 +223,8 @@ def test_extract_live_adapters_instrument_map_and_subscription_plan_for_non_hl_v
     plan_non_hl = build_live_subscription_plan(
         frozenset({"mark_px", "oi", "funding"}),
         timeframe="15s",
-        is_hyperliquid=False,
+        supports_asset_ctxs=False,
+        supports_sub_minute_synthesis=False,
     )
     assert plan_non_hl.asset_ctxs_ws is False
     assert plan_non_hl.synthesize_sub_minute_bars is False

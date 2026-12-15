@@ -563,25 +563,6 @@ class CausalBarRollup:
 
         return emitted
 
-    def ingest(
-        self,
-        ts_event: int,
-        bars: Mapping[str, BarSnapshot],
-        aux: Mapping[str, Mapping[str, float]] = _EMPTY_AUX_MAP,
-    ) -> tuple[dict[str, BarSnapshot], dict[str, dict[str, float]]] | None:
-        """Ingest one sub-bar close; emit ``(closed_bars, closed_aux)`` on boundary or gap-flush.
-
-        Backwards-compatible single-bucket wrapper around :meth:`ingest_all`. When a gap skips
-        a boundary (e.g. ``19:59:55 -> 20:00:05``), the completed prior bucket is emitted
-        causally while the new sub-bar initializes the next bucket (use :attr:`last_flushed_ts`
-        to inspect the exact UTC close timestamp of the emitted bucket).
-        """
-        emitted = self.ingest_all(ts_event, bars, aux)
-        if not emitted:
-            return None
-        _, closed_bars, closed_aux = emitted[-1]
-        return closed_bars, closed_aux
-
     def save_state(self) -> dict[str, Any]:
         """Serialize partial bucket accumulators and last flushed timestamp (strict JSON-safe)."""
         return {

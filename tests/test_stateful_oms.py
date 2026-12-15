@@ -1840,10 +1840,12 @@ def test_mode_b_sell_before_buy_cash_account_cooldown_mtf_and_reset() -> None:
         )
         engine.add_strategy(reset_strat)
         engine.run()
-        eq1, diag1 = reset_strat.naughty_equity_points(), reset_strat.naughty_diagnostics()
+        eq1_ts, eq1_vals = reset_strat.naughty_equity_arrays()
+        diag1 = reset_strat.naughty_diagnostics()
         engine.reset()
         engine.run()
-        assert reset_strat.naughty_equity_points() == eq1
+        eq2_ts, eq2_vals = reset_strat.naughty_equity_arrays()
+        assert np.array_equal(eq2_ts, eq1_ts) and np.array_equal(eq2_vals, eq1_vals)
         assert reset_strat.naughty_diagnostics() == diag1
     finally:
         engine.dispose()

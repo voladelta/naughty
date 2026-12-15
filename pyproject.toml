@@ -1,6 +1,6 @@
 [project]
 name = "naughty"
-version = "0.15.3"
+version = "0.15.4"
 description = "Post-AGI quant library for agents. Hand over a trading idea: your agent tests it, kills the fake edge, and trades it live."
 readme = "README.md"
 license = "MIT"
@@ -32,9 +32,6 @@ dependencies = [
     "websockets>=15.0",
 ]
 
-[project.optional-dependencies]
-pandas = ["pandas>=3.1.2", "pyarrow>=20.0"]
-
 [project.scripts]
 naughty = "naughty.cli:main"
 
@@ -50,7 +47,6 @@ build-backend = "uv_build"
 dev = [
     "hypothesis>=6.170.35",
     "pandas>=3.1.2",
-    "pyarrow>=20.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.3.0,<2.0",
     "ruff>=0.17.6",

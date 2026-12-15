@@ -24,6 +24,7 @@ lazy from nautilus_trader.model import (
 )
 lazy from nautilus_trader.trading import Strategy as NautilusStrategy
 
+lazy from naughty.compiler.protocol import BacktestStrategyProtocol
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.funding import (
     InstrumentFundingSeries,
@@ -49,11 +50,6 @@ lazy from naughty.runner.venues import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _call_hook(obj: Any, name: str, *args: Any, **kwargs: Any) -> Any:
-    fn = getattr(obj, name, None)
-    return fn(*args, **kwargs) if callable(fn) else None
 
 
 def _validate_capital(capital: object) -> float:
@@ -609,51 +605,45 @@ class _ReusableBacktestSession:
         settled_ts = {mod.last_settled_ts_ns for mod in self._funding_modules}
         equity_arrays: tuple[np.ndarray, np.ndarray] | None = None
         equity_points: list[tuple[int, float]] = []
+        compiled = (
+            nautilus_strategy if isinstance(nautilus_strategy, BacktestStrategyProtocol) else None
+        )
 
-        raw_arrs = _call_hook(nautilus_strategy, "naughty_equity_arrays")
-        if isinstance(raw_arrs, tuple) and len(raw_arrs) == 2 and raw_arrs[0].size > 0:
+        raw_arrs = compiled.naughty_equity_arrays() if compiled is not None else None
+        if raw_arrs is not None and raw_arrs[0].size > 0:
             ts_a = np.ascontiguousarray(raw_arrs[0], dtype=np.int64)
             val_a = np.ascontiguousarray(raw_arrs[1], dtype=np.float64)
             if int(ts_a[-1]) in settled_ts:
                 val_a = val_a.copy()
                 val_a[-1] = final_equity
             equity_arrays = (ts_a, val_a)
-        else:
-            raw_pts = _call_hook(nautilus_strategy, "naughty_equity_points")
-            equity_points = list(raw_pts) if raw_pts is not None else []
-            if equity_points and equity_points[-1][0] in settled_ts:
-                equity_points[-1] = (equity_points[-1][0], final_equity)
-            if not equity_points and self._base_ts_union:
-                merged_ts = np.unique(np.concatenate(self._base_ts_union))
-                if merged_ts.size == 1:
-                    equity_points = [(int(merged_ts[0]), final_equity)]
-                elif merged_ts.size >= 2:
-                    snap_eq = self._collect_snapshot_equity(
+        elif self._base_ts_union:
+            merged_ts = np.unique(np.concatenate(self._base_ts_union))
+            if merged_ts.size == 1:
+                equity_points = [(int(merged_ts[0]), final_equity)]
+            elif merged_ts.size >= 2:
+                snap_eq = self._collect_snapshot_equity(
+                    merged_ts=merged_ts,
+                    final_equity=final_equity,
+                )
+                equity_points = (
+                    snap_eq
+                    if snap_eq is not None
+                    else _reconstruct_fallback_equity(
                         merged_ts=merged_ts,
+                        initial_capital=self._init_cap,
                         final_equity=final_equity,
+                        positions=positions,
                     )
-                    equity_points = (
-                        snap_eq
-                        if snap_eq is not None
-                        else _reconstruct_fallback_equity(
-                            merged_ts=merged_ts,
-                            initial_capital=self._init_cap,
-                            final_equity=final_equity,
-                            positions=positions,
-                        )
-                    )
+                )
 
-        raw_cols = _call_hook(nautilus_strategy, "naughty_watched_columns")
-        watched_columns: dict[str, list[Any]] | None = (
-            dict(raw_cols) if isinstance(raw_cols, Mapping) else None
-        )
+        raw_cols = compiled.naughty_watched_columns() if compiled is not None else None
+        watched_columns: dict[str, list[Any]] | None = dict(raw_cols) if raw_cols else None
         watched_records: list[dict[str, Any]] = []
-        if watched_columns is None:
-            raw_recs = _call_hook(nautilus_strategy, "naughty_watched_records")
-            watched_records = list(raw_recs) if raw_recs is not None else []
 
-        raw_diag = _call_hook(nautilus_strategy, "naughty_diagnostics")
-        raw_diagnostics: dict[str, int] = dict(raw_diag) if raw_diag is not None else {}
+        raw_diagnostics: dict[str, int] = (
+            dict(compiled.naughty_diagnostics()) if compiled is not None else {}
+        )
         return equity_arrays, equity_points, watched_columns, watched_records, raw_diagnostics
 
     def run_strategy(
@@ -682,16 +672,13 @@ class _ReusableBacktestSession:
             self._phase = _SessionPhase.NEEDS_RESET
 
     def _prepare_strategy(self, nautilus_strategy: NautilusStrategy) -> None:
-        if self._aux_payload:
-            _call_hook(nautilus_strategy, "naughty_ingest_aux_series", self._aux_payload)
-        _call_hook(
-            nautilus_strategy,
-            "naughty_precompute_backtest_tape",
-            self._quantized_ohlcv,
-            cse_cache=self._cse_cache,
-        )
-        if self._has_ticks:
-            _call_hook(nautilus_strategy, "naughty_set_has_ticks", True)
+        if isinstance(nautilus_strategy, BacktestStrategyProtocol):
+            if self._aux_payload:
+                nautilus_strategy.naughty_ingest_aux_series(self._aux_payload)
+            nautilus_strategy.naughty_precompute_backtest_tape(
+                self._quantized_ohlcv,
+                cse_cache=self._cse_cache,
+            )
 
         if self._active_strategy is None:
             self._engine.add_strategy(nautilus_strategy)

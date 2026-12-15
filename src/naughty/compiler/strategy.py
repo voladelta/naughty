@@ -1084,14 +1084,6 @@ class NaughtyStrategy(NautilusStrategy):
         """Safely cancel an open or pending order by ``client_order_id``."""
         self._mode_a.safe_cancel_tracked_order(client_order_id)
 
-    def naughty_watched_records(self) -> list[dict[str, Any]]:
-        """Return aligned ``.watch(...)`` records collected across base-timeframe flushes."""
-        if not self._watched_cols or not self._watched_cols["ts_event"]:
-            return []
-        keys = tuple(self._watched_cols)
-        cols = [self._watched_cols[k] for k in keys]
-        return [dict(zip(keys, row, strict=True)) for row in zip(*cols, strict=True)]
-
     def naughty_watched_columns(self) -> dict[str, list[Any]]:
         """Return columnar ``.watch(...)`` telemetry lists (empty dict if no watched records)."""
         if not self._watched_cols or not self._watched_cols["ts_event"]:
@@ -1103,10 +1095,6 @@ class NaughtyStrategy(NautilusStrategy):
         out = dict(self._diagnostics)
         out["late_bars"] = self._barrier.late_bars
         return out
-
-    def naughty_equity_points(self) -> list[tuple[int, float]]:
-        """Return mark-to-market ``(ts_event, equity)`` series recorded on base flushes."""
-        return list(zip(self._equity_ts, self._equity_vals, strict=True))
 
     def naughty_equity_arrays(self) -> tuple[np.ndarray, np.ndarray]:
         """Return mark-to-market ``(ts_event_i64, equity_f64)`` NumPy arrays."""
@@ -1166,10 +1154,6 @@ class NaughtyStrategy(NautilusStrategy):
         self._barrier.set_incomplete_ts(incomplete_ts)
         self._precomp = state
         return True
-
-    def naughty_set_has_ticks(self, has_ticks: bool) -> None:
-        """Retained for runner protocol compatibility (Rust portfolio valuation is always exact)."""
-        del has_ticks
 
     def naughty_set_observer(self, observer: StrategyLifecycleObserver | None) -> None:
         """Attach or clear an optional fill/position lifecycle observer (zero overhead if None)."""

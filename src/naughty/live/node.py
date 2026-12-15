@@ -39,7 +39,6 @@ lazy from nautilus_trader.model import (
 
 from naughty.live.feed import TradeGwSignalFeed
 lazy from naughty.adapters.base import is_tradfi_reference_symbol
-lazy from naughty.adapters.binance import Binance
 lazy from naughty.adapters.hyperliquid import Hyperliquid
 lazy from naughty.adapters.hyperliquid_ws import SUB_MINUTE_THRESHOLD_NS
 lazy from naughty.adapters.live_venue import (
@@ -338,10 +337,9 @@ def _build_live_instrument_map(
         extra_refs = [*plan_probe.reference_symbols, *sorted(plan_probe.referenced_symbols)]
         syms = list(dict.fromkeys([*traded_candidates, *extra_refs]))
         if not any(not is_tradfi_reference_symbol(s) for s in syms):
-            if isinstance(live_venue, Hyperliquid) or venue_name == "HYPERLIQUID":
-                syms.insert(0, "xyz:XYZ100" if getattr(live_venue, "hip3", False) else "BTC")
-            elif isinstance(live_venue, Binance) or venue_name == "BINANCE":
-                syms.insert(0, "BTCUSDT")
+            default_sym = getattr(live_venue, "default_live_symbol", None)
+            if isinstance(default_sym, str) and default_sym:
+                syms.insert(0, default_sym)
             else:
                 raise CompilationError(
                     f"No symbols specified for venue {venue_name!r}. "
@@ -815,7 +813,8 @@ def _run_node(
 
     venue_name = live_venue.venue_name
     venue_suffix = f".{venue_name}"
-    is_hl = isinstance(live_venue, Hyperliquid)
+    supports_asset_ctxs = bool(getattr(live_venue, "supports_asset_ctxs", False))
+    supports_sub_min = bool(getattr(live_venue, "supports_sub_minute_synthesis", False))
     eff_account_address = account_address.strip() or None if account_address else None
     eff_vault_address = vault_address.strip() or None if vault_address else None
 
@@ -856,7 +855,8 @@ def _run_node(
         custom_aux_poll_streams=custom_poll_streams,
         timeframe=timeframe,
         has_htf_bars=has_htf_bars,
-        is_hyperliquid=is_hl,
+        supports_asset_ctxs=supports_asset_ctxs,
+        supports_sub_minute_synthesis=supports_sub_min,
         live_mtm=supports_live_mark_prices,
     )
     if (
@@ -1005,7 +1005,7 @@ def _run_node(
                 symbols=traded_syms,
                 reference_symbols=ref_syms,
                 initial_capital=init_cap,
-                quote_currency=getattr(live_venue, "quote_currency", "USDC" if is_hl else "USDT"),
+                quote_currency=str(getattr(live_venue, "quote_currency", "USDT")),
             )
             compiled.naughty_set_observer(
                 LiveLedgerObserver(
@@ -1027,7 +1027,7 @@ def _run_node(
         bt_to_feed = compiled._bar_type_to_feed
         for bt in venue_bar_types:
             feed = bt_to_feed.get(bt)
-            if is_hl and feed is not None:
+            if supports_sub_min and feed is not None:
                 sub_tf = sub_tapes[feed[0]]
                 if sub_tf.tf_ns < SUB_MINUTE_THRESHOLD_NS:
                     if sub_tf.tf_ns != base_tf_ns:
@@ -1068,18 +1068,17 @@ def _run_node(
             Environment.SANDBOX if mode == "paper" else Environment.LIVE,
         )
         eff_stale_recovery = True if stale_stream_recovery is None else bool(stale_stream_recovery)
-        data_cfg_kwargs: dict[str, Any] = {}
-        if is_hl:
-            data_cfg_kwargs["stale_stream_recovery_enabled"] = eff_stale_recovery
-        else:
-            if api_key is not None:
-                data_cfg_kwargs["api_key"] = api_key
-            if api_secret is not None:
-                data_cfg_kwargs["api_secret"] = api_secret
-            if api_passphrase is not None:
-                data_cfg_kwargs["api_passphrase"] = api_passphrase
-            if max_retries is not None:
-                data_cfg_kwargs["max_retries"] = max_retries
+        data_cfg_kwargs: dict[str, Any] = {
+            "stale_stream_recovery_enabled": eff_stale_recovery,
+        }
+        if api_key is not None:
+            data_cfg_kwargs["api_key"] = api_key
+        if api_secret is not None:
+            data_cfg_kwargs["api_secret"] = api_secret
+        if api_passphrase is not None:
+            data_cfg_kwargs["api_passphrase"] = api_passphrase
+        if max_retries is not None:
+            data_cfg_kwargs["max_retries"] = max_retries
         data_cfg = live_venue.build_data_client_config(**data_cfg_kwargs)
         builder.add_data_client(
             venue_name,
@@ -1095,24 +1094,23 @@ def _run_node(
                 ),
             )
         else:
-            exec_cfg_kwargs: dict[str, Any] = {}
-            if is_hl:
-                exec_cfg_kwargs.update(
-                    private_key=private_key,
-                    account_address=eff_account_address,
-                    vault_address=eff_vault_address,
-                    max_retries=max_retries,
-                )
-            else:
-                if api_key is not None:
-                    exec_cfg_kwargs["api_key"] = api_key
-                if api_secret is not None:
-                    exec_cfg_kwargs["api_secret"] = api_secret
-                if api_passphrase is not None:
-                    exec_cfg_kwargs["api_passphrase"] = api_passphrase
-                if max_retries is not None:
-                    exec_cfg_kwargs["max_retries"] = max_retries
-                exec_cfg_kwargs["symbols"] = tuple(inst_map[s] for s in traded_syms)
+            exec_cfg_kwargs: dict[str, Any] = {
+                "symbols": tuple(inst_map[s] for s in traded_syms),
+            }
+            if private_key is not None:
+                exec_cfg_kwargs["private_key"] = private_key
+            if eff_account_address is not None:
+                exec_cfg_kwargs["account_address"] = eff_account_address
+            if eff_vault_address is not None:
+                exec_cfg_kwargs["vault_address"] = eff_vault_address
+            if max_retries is not None:
+                exec_cfg_kwargs["max_retries"] = max_retries
+            if api_key is not None:
+                exec_cfg_kwargs["api_key"] = api_key
+            if api_secret is not None:
+                exec_cfg_kwargs["api_secret"] = api_secret
+            if api_passphrase is not None:
+                exec_cfg_kwargs["api_passphrase"] = api_passphrase
             builder.add_exec_client(
                 venue_name,
                 live_venue.build_exec_client_factory(),
@@ -1218,7 +1216,6 @@ def _run_node(
         bridge.configure(
             compiled_strategy=compiled,
             symbol_by_inst_id=symbol_by_inst_id,
-            hl_adapter=live_venue if is_hl else None,
             live_venue=live_venue,
             tradfi_adapters=tradfi_adapters,
             event_logger=event_logger,

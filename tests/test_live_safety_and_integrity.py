@@ -29,7 +29,6 @@ from naughty.funding import FundingLedgerFSM
 from naughty.live.bridge import _CapitalFlowTracker, _LiveAuxBridgeActor
 from naughty.live.ledger import (
     LEDGER_FILENAME,
-    LEDGER_SCHEMA_VERSION,
     LiveLedger,
     LiveLedgerObserver,
     LiveLedgerReader,
@@ -627,41 +626,14 @@ class TestCheckpointIntegrityAndMigration:
         with pytest.raises(CheckpointCompatibilityError, match="plan_hash"):
             load_envelope_state(state_path, expected_plan_hash="deadbeef")
 
-    def test_ledger_schema_v1_migrates_to_v2_preserving_data(self, tmp_path: Path) -> None:
-        db_path = tmp_path / LEDGER_FILENAME
-        t0 = 1_700_000_000 * _NS_PER_SEC
-        # Create a genuine v1 ledger.db by seeding a fresh ledger, dropping capital_flows,
-        # and setting PRAGMA user_version = 1.
-        with LiveLedger(db_path) as seed:
-            start_ledger_session(seed, "v1-sess", 50_000.0, t0, mode="live")
-            seed.record_equity_snapshot(ts_event=t0, equity=50_000.0)
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.execute("DROP TABLE capital_flows")
-            conn.execute("PRAGMA user_version = 1")
-            conn.commit()
-
-        # Opening with LiveLedger must migrate v1 -> v2 cleanly and preserve v1 rows
-        with LiveLedger(db_path) as ledger:
-            ledger.record_capital_flow(ts_event=t0 + _NS_PER_HOUR, amount=5_000.0, note="deposit")
-
-        with sqlite3.connect(str(db_path)) as conn:
-            assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == LEDGER_SCHEMA_VERSION
-
-        with LiveLedgerReader(db_path) as reader:
-            report = reader.query_report()
-            assert report.meta is not None
-            assert report.meta.run_name == "v1-sess"
-            assert report.meta.initial_capital == pytest.approx(50_000.0)
-            assert report.summary.net_capital_flows == pytest.approx(5_000.0)
-            assert len(report.capital_flows) == 1
-
-        # Future unsupported schema version still fails loudly
-        future_db = tmp_path / "future.db"
-        with sqlite3.connect(str(future_db)) as conn:
-            conn.execute("PRAGMA user_version = 99")
-            conn.commit()
-        with pytest.raises(RuntimeError, match=r"Unsupported ledger\.db schema version"):
-            LiveLedger(future_db)
+    def test_ledger_rejects_unsupported_schema_versions(self, tmp_path: Path) -> None:
+        for bad_ver in (1, 99):
+            db_path = tmp_path / f"bad_v{bad_ver}.db"
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.execute(f"PRAGMA user_version = {bad_ver}")
+                conn.commit()
+            with pytest.raises(RuntimeError, match=r"Unsupported ledger\.db schema version"):
+                LiveLedger(db_path)
 
 
 # =============================================================================

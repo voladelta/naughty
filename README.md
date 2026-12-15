@@ -26,12 +26,12 @@ Requires **Python `>= 3.15`** and **[`uv`](https://docs.astral.sh/uv/)**.
 uv sync --all-extras
 ```
 
-To add `naughty` to a `uv` project (`pandas` is optional and lazily imported):
+To add `naughty` to a `uv` project:
 
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.15.3"]
+dependencies = ["naughty>=0.15.4"]
 
 [tool.uv]
 prerelease = "allow"
@@ -112,7 +112,7 @@ from naughty.streams import l1_depth_usd, oi, premium
 from naughty.ta import bbands, close, high, low
 
 bb = bbands(close, 20, 3.0, ddof=0)
-sd = (bb.upper - bb.middle) / 3.0
+sd = (bb.upper - bb.mid) / 3.0
 
 poke_up = nt.all_of(high.lag(1) > bb.upper.lag(1), high.lag(2) <= bb.upper.lag(2), high <= bb.upper)
 poke_dn = nt.all_of(low.lag(1) < bb.lower.lag(1), low.lag(2) >= bb.lower.lag(2), low >= bb.lower)
@@ -130,8 +130,8 @@ strat = (
         nt.OxArchive(cache_dir="./data"),
         nt.ParquetTradFi("./data/tradfi"),
     )
-    .short(enter=nt.all_of(poke_up, premium > 0.0, filters), exit=close <= bb.middle - 0.25 * sd)
-    .long(enter=nt.all_of(poke_dn, premium < 0.0, filters), exit=close >= bb.middle + 0.25 * sd)
+    .short(enter=nt.all_of(poke_up, premium > 0.0, filters), exit=close <= bb.mid - 0.25 * sd)
+    .long(enter=nt.all_of(poke_dn, premium < 0.0, filters), exit=close >= bb.mid + 0.25 * sd)
     .size(qty=20.0)
     .stop_loss(offset=60.0)
     .max_hold("30b")

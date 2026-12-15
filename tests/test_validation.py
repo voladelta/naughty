@@ -1435,8 +1435,21 @@ def test_reusable_session_guards_reentry_and_disposal() -> None:
     session = _ReusableBacktestSession(dataset=dataset, run_analysis=False)
 
     class ReentrantStrategy(NautilusStrategy):
-        def naughty_precompute_backtest_tape(self, *_args: Any, **_kwargs: Any) -> None:
+        def naughty_ingest_aux_series(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def naughty_precompute_backtest_tape(self, *_args: Any, **_kwargs: Any) -> bool:
             session.reload_dataset(dataset)
+            return False
+
+        def naughty_equity_arrays(self) -> tuple[np.ndarray, np.ndarray]:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+
+        def naughty_watched_columns(self) -> dict[str, list[Any]]:
+            return {}
+
+        def naughty_diagnostics(self) -> dict[str, int]:
+            return {}
 
     strategy = _EMA.compile(instruments=dataset.instrument_id_strs, timeframe="1h")
     try:

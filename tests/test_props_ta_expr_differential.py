@@ -996,10 +996,10 @@ def test_prop_end_to_end_ta_differential_vs_numpy_pandas(
         bb_ew=bb_e0.width,
         bb_epb=bb_e0.pct_b,
         dc_u=dc.upper,
-        dc_m=dc.middle,
+        dc_m=dc.mid,
         dc_l=dc.lower,
         kc_u=kc.upper,
-        kc_m=kc.middle,
+        kc_m=kc.mid,
         kc_l=kc.lower,
         mc_l=mc.line,
         mc_s=mc.signal,
@@ -1286,7 +1286,7 @@ def test_prop_strict_no_lookahead_under_future_bar_mutation(
         "bb_u": bb.upper,
         "bb_pb": bb.pct_b,
         "mc_h": mc.hist,
-        "dc_m": dc.middle,
+        "dc_m": dc.mid,
         "kc_u": kc.upper,
         "ret3": ret(3),
         "rvol5": ret_vol(5),
@@ -1350,7 +1350,7 @@ def test_ta_call_overloads_aliases_ewma_decay_and_bbands_pct_b_scoping() -> None
     )
     for other in bb_forms[1:]:
         assert bb_forms[0].upper.structural_eq(other.upper)
-        assert bb_forms[0].mid.structural_eq(other.middle)
+        assert bb_forms[0].mid.structural_eq(other.mid)
 
     assert compute_bbands_width(110.0, 100.0, 90.0) == pytest.approx(0.20)
     for args in ((10.0, 0.0, -10.0), (math.nan, 100.0, 90.0), (math.inf, 100.0, 90.0)):
@@ -1455,7 +1455,7 @@ def test_ta_cooldown_min_periods_and_pow_nan_3way_verify_parity() -> None:
             bb_s0_w=bb_s0.width,
             bb_e1_u=bb_e1.upper,
             kc_u=keltner(8, 1.5, atr_period=4).upper,
-            dc_m=donchian(6).middle,
+            dc_m=donchian(6).mid,
             mc_h=macd(3, 7, 3).hist,
             st_k=stoch(6, 3).k,
             adx5=adx(5),

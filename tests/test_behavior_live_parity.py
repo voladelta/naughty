@@ -471,7 +471,7 @@ class _BridgeTestHarness(_LiveAuxBridgeActor):
         symbol_by_inst_id: Mapping[InstrumentId, str] | None = None,
         traded_symbols: tuple[str, ...] | None = None,
         timeframe: str = "1h",
-        hl_adapter: Any = None,
+        live_venue: Any = None,
         event_logger: Any = None,
         instruments: Mapping[InstrumentId, Any] | None = None,
         open_positions_fn: Callable[[], list[Any]] | None = None,
@@ -485,11 +485,11 @@ class _BridgeTestHarness(_LiveAuxBridgeActor):
         if clock_ts_ns is not None:
             self.clock_ts_ns = clock_ts_ns
         sym_map = dict(symbol_by_inst_id) if symbol_by_inst_id is not None else {_BTC_IID: "BTC"}
-        default_ts_close = True if (hl_adapter is None and "live_venue" not in extra) else None
+        default_ts_close = True if live_venue is None else None
         self.configure(
             compiled_strategy=compiled_strategy,
             symbol_by_inst_id=sym_map,
-            hl_adapter=hl_adapter if hl_adapter is not None else nt.Hyperliquid(hip3=False),
+            live_venue=live_venue if live_venue is not None else nt.Hyperliquid(hip3=False),
             tradfi_adapters=extra.pop("tradfi_adapters", ()),
             event_logger=event_logger if event_logger is not None else _JsonlEventLogger(None),
             mode=extra.pop("mode", "paper"),
@@ -1498,7 +1498,7 @@ def test_bridge_on_start_ws_asset_ctxs_dex_filtering_premium_and_funding_cutoff(
             strategy_name="bridge_ws_funding",
             compiled_strategy=compiled,
             symbol_by_inst_id={_BTC_IID: "BTC", _XYZ_IID: "xyz:XYZ100"},
-            hl_adapter=nt.Hyperliquid(hip3=True),
+            live_venue=nt.Hyperliquid(hip3=True),
             event_logger=event_log,
             trader_id="NAUGHTY-BRIDGE",
             open_positions_fn=lambda: list(live_positions),
@@ -2389,6 +2389,36 @@ def test_bridge_quote_vol_next_bar_trade_does_not_clobber_buffered_base_bar() ->
     bridge.on_stop()
 
 
+def _make_risk_strategy_stub(
+    *,
+    risk_guard: Any,
+    equity_box: list[float],
+    eval_risk: Any,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        portfolio=None,
+        cache=None,
+        _risk_guard=risk_guard,
+        _valuation=SimpleNamespace(
+            allocated_capital=None,
+            compute_portfolio_equity=lambda **_kw: equity_box[0],
+        ),
+        naughty_plan=None,
+        naughty_plan_fingerprint=lambda: "",
+        on_save=dict,
+        naughty_set_aux=lambda *_a, **_kw: None,
+        naughty_update_reference_bar=lambda *_a, **_kw: None,
+        naughty_notify_capital_flow=lambda *_a, **_kw: None,
+        naughty_evaluate_risk_equity=eval_risk,
+        naughty_add_symbols=lambda *_a, **_kw: [],
+        naughty_halt=lambda *_a, **_kw: {},
+        naughty_emergency_flatten=lambda *_a, **_kw: {},
+        naughty_resume=lambda *_a, **_kw: True,
+        naughty_set_funding_pnl=lambda *_a, **_kw: None,
+        naughty_pop_order_tca=lambda *_a, **_kw: None,
+    )
+
+
 def test_bridge_bar_completion_and_mark_price_mtm_snapshots_and_risk(tmp_path: Path) -> None:
     """Bar completion flushes MTM immediately (no 1-bar lag) and mark ticks sync equity + risk."""
     t0 = T0_NS
@@ -2398,15 +2428,10 @@ def test_bridge_bar_completion_and_mark_price_mtm_snapshots_and_risk(tmp_path: P
     btc_bt = BarType.from_str(f"{_BTC_IID}-1-HOUR-LAST-EXTERNAL")
     eth_bt = BarType.from_str(f"{_ETH_IID}-1-HOUR-LAST-EXTERNAL")
 
-    compiled_stub = SimpleNamespace(
-        portfolio=None,
-        cache=None,
-        _risk_guard=object(),
-        _valuation=SimpleNamespace(
-            allocated_capital=None,
-            compute_portfolio_equity=lambda **_kw: equity_box[0],
-        ),
-        naughty_evaluate_risk_equity=lambda eq, ts: risk_calls.append((eq, ts)),
+    compiled_stub = _make_risk_strategy_stub(
+        risk_guard=object(),
+        equity_box=equity_box,
+        eval_risk=lambda eq, ts: risk_calls.append((eq, ts)),
     )
 
     with LiveLedger(db_path) as ledger:
@@ -2571,15 +2596,10 @@ def test_bridge_monotonic_timestamps_across_midnight_and_out_of_order_guards(
             trips.append(res)
         return res
 
-    compiled_stub = SimpleNamespace(
-        portfolio=None,
-        cache=None,
-        _risk_guard=rg,
-        _valuation=SimpleNamespace(
-            allocated_capital=None,
-            compute_portfolio_equity=lambda **_kw: equity_box[0],
-        ),
-        naughty_evaluate_risk_equity=_eval_risk,
+    compiled_stub = _make_risk_strategy_stub(
+        risk_guard=rg,
+        equity_box=equity_box,
+        eval_risk=_eval_risk,
     )
 
     with LiveLedger(db_path) as ledger:
@@ -2757,7 +2777,7 @@ def test_bridge_custom_aux_poller_tradfi_routing_coalescing_and_redaction(
     bridge = _BridgeTestHarness().configure_for_test(
         strategy_name="poll_bridge",
         compiled_strategy=compiled,
-        hl_adapter=nt.Hyperliquid(hip3=False, transport=hl_transport, sleeper=lambda _s: None),
+        live_venue=nt.Hyperliquid(hip3=False, transport=hl_transport, sleeper=lambda _s: None),
         tradfi_adapters=(yahoo_ad,),
         event_logger=event_log,
         trader_id="NAUGHTY-POLL",

@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import numpy as np
-import pandas as pd
 import polars as pl
 import pytest
 from nautilus_trader.execution import DefaultFillModel, FeeModel, MakerTakerFeeModel
@@ -323,7 +322,7 @@ def test_single_asset_mode_a_backtest_outcomes_and_reports(tmp_path: Path) -> No
     assert monthly.columns == ["month", "return_pct", "net_pnl", "trade_count", "win_rate"]
     assert monthly.height >= 1
 
-    ts_path = res.tearsheet(tmp_path / "mode_a_tearsheet.html", theme="nautilus_dark")
+    ts_path = res.tearsheet(tmp_path / "mode_a_tearsheet.html", theme="dark")
     html_text = ts_path.read_text(encoding="utf-8")
     assert len(html_text) > 1_000
     assert "uplot" in html_text.lower()
@@ -751,10 +750,6 @@ def test_data_containers_resampling_and_validation_errors(tmp_path: Path) -> Non
     )
     ref = nt.run(strat, data=df_ohlcv, timeframe="1h", symbol="BTC", settle_funding=False)
 
-    pd_df = pd.DataFrame(
-        {c: df_ohlcv[c].to_list() for c in ("open", "high", "low", "close", "volume")},
-        index=pd.DatetimeIndex(df_ohlcv["timestamp"].to_list()),
-    )
     pq_dir, csv_dir, cat_dir, open_cat_dir = (
         tmp_path / name for name in ("pq_dir", "csv_dir", "catalog", "open_catalog")
     )
@@ -790,7 +785,6 @@ def test_data_containers_resampling_and_validation_errors(tmp_path: Path) -> Non
 
     for data_src, sym_arg, bt_align in (
         (df_ohlcv.lazy(), "BTC", "close"),
-        (pd_df, "BTC", "close"),
         (pq_file, None, "close"),
         (pq_dir, None, "close"),
         (csv_dir, None, "close"),
@@ -880,23 +874,6 @@ def test_data_containers_resampling_and_validation_errors(tmp_path: Path) -> Non
         int(datetime(2025, 1, 13, 0, 0, tzinfo=UTC).timestamp() * 1e9),
         int(datetime(2025, 1, 20, 0, 0, tzinfo=UTC).timestamp() * 1e9),
     ]
-
-    # Nullable Pandas aux columns convert cleanly to float64 NaN
-    pdf_null = pd.DataFrame(
-        {
-            "timestamp": pd.date_range("2026-08-05", periods=2, freq="5min", tz="UTC"),
-            "open": [100.0, 101.0],
-            "high": [102.0, 103.0],
-            "low": [99.0, 100.0],
-            "close": [100.5, 101.5],
-            "volume": [10.0, 20.0],
-            "oi": pd.array([100.0, pd.NA], dtype="Float64"),
-            "force_cancels": pd.array([3, pd.NA], dtype="Int64"),
-        }
-    )
-    s_null = normalize_ohlcv_frame(pdf_null, timeframe="5m")
-    assert s_null.aux["force_cancels"][0] == pytest.approx(3.0)
-    assert math.isnan(float(s_null.aux["oi"][1]))
 
     for bad_frame, match in (
         (pl.concat([df_ohlcv, df_ohlcv.head(1)]), "Duplicate timestamps"),
@@ -1283,7 +1260,7 @@ def test_cross_venue_adapters_causal_reference_tick_resolution_and_sweep_dedup(
             "oi": [5_000.0 + 2.0 * i for i in range(n_min)],
             "premium": [0.0005] * n_min,
         }
-    ).write_parquet(deriv_dir / "deriv_20260602.parquet")
+    ).write_parquet(deriv_dir / "deriv_XYZ100_20260602.parquet")
     # 2026-06-01 close ratio = 18/24 = 0.75; 2026-06-02 close (16:00 EDT) = 30/30 = 1.00
     pl.DataFrame({"date": ["2026-06-01", "2026-06-02"], "close": [18.0, 30.0]}).write_parquet(
         tradfi_dir / "vix_1d.parquet"
@@ -1646,16 +1623,16 @@ def test_causal_bar_rollup_ohlcv_ffill_gap_flush_and_json_checkpoint() -> None:
             else BarSnapshot(90.0, 90.0, 90.0, 90.0, 999.0, is_ffilled=True)
         )
         stale_snap = BarSnapshot(50.0, 50.0, 50.0, 50.0, 777.0, is_ffilled=True)
-        out = rollup.ingest(
+        out = rollup.ingest_all(
             ts,
             {"MIXED": snap, "STALE": stale_snap},
             {"MIXED": {"custom_flow": 2.0, "oi": 1_000.0 + m if m != 60 else math.nan}},
         )
         if m < 60:
-            assert out is None
+            assert out == []
         else:
-            assert out is not None
-            bars_1h, aux_1h = out
+            assert len(out) == 1
+            _, bars_1h, aux_1h = out[0]
             assert bars_1h["MIXED"] == BarSnapshot(
                 111.0, 122.0, 110.0, 121.0, 50.0, is_ffilled=False
             )
@@ -1671,23 +1648,25 @@ def test_causal_bar_rollup_ohlcv_ffill_gap_flush_and_json_checkpoint() -> None:
         CausalBarRollup("1h", base_timeframe="5s"),
     )
     for r in (ref_r, ckpt_r):
-        assert r.ingest(h19 + sec5, {"BTC": BarSnapshot(100.0, 105.0, 99.0, 102.0, 10.0)}) is None
-        assert r.ingest(h20 - sec5, {"BTC": BarSnapshot(102.0, 104.0, 101.0, 103.0, 5.0)}) is None
+        assert r.ingest_all(h19 + sec5, {"BTC": BarSnapshot(100.0, 105.0, 99.0, 102.0, 10.0)}) == []
+        assert r.ingest_all(h20 - sec5, {"BTC": BarSnapshot(102.0, 104.0, 101.0, 103.0, 5.0)}) == []
 
     saved = json.dumps(ckpt_r.save_state(), allow_nan=False)
     restored = CausalBarRollup("1h", base_timeframe="5s")
     restored.load_state(json.loads(saved))
 
     tick_gap = (h20 + sec5, {"BTC": BarSnapshot(200.0, 210.0, 195.0, 205.0, 50.0)})
-    flushed_ref = ref_r.ingest(*tick_gap)
-    assert flushed_ref is not None
-    assert restored.ingest(*tick_gap) == flushed_ref
+    flushed_ref = ref_r.ingest_all(*tick_gap)
+    assert len(flushed_ref) == 1
+    assert restored.ingest_all(*tick_gap) == flushed_ref
     assert ref_r.last_flushed_ts == h20
-    assert flushed_ref[0]["BTC"] == BarSnapshot(100.0, 105.0, 99.0, 103.0, 15.0, is_ffilled=False)
-    assert ref_r.ingest(h20, {"BTC": BarSnapshot(1.0, 1.0, 1.0, 1.0, 1.0)}) is None
+    assert flushed_ref[0][1]["BTC"] == BarSnapshot(
+        100.0, 105.0, 99.0, 103.0, 15.0, is_ffilled=False
+    )
+    assert ref_r.ingest_all(h20, {"BTC": BarSnapshot(1.0, 1.0, 1.0, 1.0, 1.0)}) == []
     emitted_two = ref_r.ingest_all(h22, {"BTC": BarSnapshot(250.0, 255.0, 248.0, 252.0, 20.0)})
     assert [ts for ts, _, _ in emitted_two] == [h20 + HOUR_NS, h22]
-    assert ref_r.ingest(h22 + sec5, {"BTC": BarSnapshot(260.0, 261.0, 259.0, 260.5, 4.0)}) is None
+    assert ref_r.ingest_all(h22 + sec5, {"BTC": BarSnapshot(260.0, 261.0, 259.0, 260.5, 4.0)}) == []
     assert ref_r.flush_pending(h22 + HOUR_NS - 1) is None
     pend = ref_r.flush_pending(h22 + HOUR_NS)
     assert pend is not None
@@ -1697,9 +1676,9 @@ def test_causal_bar_rollup_ohlcv_ffill_gap_flush_and_json_checkpoint() -> None:
 def test_rollup_restore_cannot_reopen_closed_bucket() -> None:
     rollup = CausalBarRollup("1h")
     bars = {"BTC": BarSnapshot(100.0, 100.0, 100.0, 100.0, 1.0)}
-    rollup.ingest(_T0_NS + MIN_NS, bars)
+    rollup.ingest_all(_T0_NS + MIN_NS, bars)
     partial = rollup.save_state()
-    rollup.ingest(_T0_NS + HOUR_NS, bars)
+    rollup.ingest_all(_T0_NS + HOUR_NS, bars)
     rollup.merge_accumulators(partial["accumulators"])
     assert rollup.flush_pending(_T0_NS + HOUR_NS) is None
     rollup.load_state({**partial, "last_flushed_ts": _T0_NS + HOUR_NS})
