@@ -2,13 +2,14 @@
 
 import asyncio
 import logging
+import math
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple
 lazy from collections.abc import Callable, Mapping, Sequence
-lazy from datetime import date, datetime
+lazy from datetime import date, datetime, timedelta
 
 from nautilus_trader.adapters.binance import (
     BINANCE,
@@ -59,16 +60,21 @@ lazy from naughty.adapters.binance.cache import (
     validate_binance_symbol_token,
 )
 lazy from naughty.adapters.binance.parsers import (
+    _DAY_NS,
     _FIVE_MIN_NS,
     _FUNDING_SCHEMA,
     _KLINE_SCHEMA,
+    _METRICS_SCHEMA,
     _ONE_MIN_NS,
     _parse_s3_common_prefixes_page,
     align_binance_funding,
+    align_binance_oi,
     archive_date_span,
     parse_binance_funding_csv,
     parse_binance_klines_csv,
+    parse_binance_metrics_csv,
     parse_bound_utc_ns,
+    parse_oi_duration_ns,
     parse_s3_listing_xml,
     resample_binance_bars,
 )
@@ -88,6 +94,46 @@ BINANCE_VISION_TIMEFRAMES: Final[frozenset[str]] = frozenset(
 )
 BINANCE_KLINE_STREAMS: Final[frozenset[str]] = frozenset({"quote_vol"})
 BINANCE_PERP_STREAMS: Final[frozenset[str]] = frozenset({"funding", "funding_settlement"})
+BINANCE_OI_STREAMS: Final[frozenset[str]] = frozenset({"oi"})
+BINANCE_STABLE_BASES: Final[frozenset[str]] = frozenset(
+    {
+        "AEUR",
+        "BFUSD",
+        "BUSD",
+        "DAI",
+        "EUR",
+        "EURI",
+        "FDUSD",
+        "PYUSD",
+        "RLUSD",
+        "TUSD",
+        "USD1",
+        "USDC",
+        "USDD",
+        "USDE",
+        "USDP",
+        "UST",
+        "USTC",
+        "XUSD",
+    }
+)
+_KNOWN_QUOTE_SUFFIXES: Final[tuple[str, ...]] = (
+    "FDUSD",
+    "USDT",
+    "USDC",
+    "BUSD",
+    "TUSD",
+    "USDP",
+    "USD",
+    "BTC",
+    "ETH",
+    "BNB",
+    "EUR",
+    "TRY",
+    "BRL",
+    "GBP",
+    "AUD",
+)
 CATALOG_SYMBOLS_FILE: Final[str] = "catalog_symbols.json"
 CATALOG_SYMBOLS_TTL_SECS: Final[float] = 86_400.0
 
@@ -264,6 +310,105 @@ def canonical_binance_symbol(symbol: str) -> str:
     return symbol.strip().upper().removesuffix(".BINANCE").removesuffix("-PERP")
 
 
+@dataclass(frozen=True, slots=True)
+class BinanceSymbolFilter:
+    """Composable symbol and contract filter for Binance Vision discovery and loading."""
+
+    quote: str | Sequence[str] | None = None
+    perpetual_only: bool = False
+    exclude_stablecoins: bool = False
+    exclude: Sequence[str] | frozenset[str] = ()
+    predicate: Callable[[str], bool] | None = None
+
+    def __post_init__(self) -> None:
+        norm_quotes: tuple[str, ...] | None
+        if self.quote is None:
+            norm_quotes = None
+        elif isinstance(self.quote, str):
+            q = self.quote.strip().upper()
+            if not q:
+                raise ValueError("quote must be a non-empty currency string.")
+            norm_quotes = (q,)
+        else:
+            qs = [str(item).strip().upper() for item in self.quote]
+            if not qs or any(not q for q in qs):
+                raise ValueError("quote sequence must contain non-empty currency strings.")
+            norm_quotes = tuple(sorted(set(qs), key=lambda s: (-len(s), s)))
+        object.__setattr__(self, "quote", norm_quotes)
+        object.__setattr__(self, "perpetual_only", bool(self.perpetual_only))
+        object.__setattr__(self, "exclude_stablecoins", bool(self.exclude_stablecoins))
+        excl = frozenset(canonical_binance_symbol(s) for s in self.exclude if s.strip())
+        object.__setattr__(self, "exclude", excl)
+        if self.predicate is not None and not callable(self.predicate):
+            raise TypeError(
+                f"predicate must be callable or None, got {type(self.predicate).__name__!r}"
+            )
+
+    @classmethod
+    def usdt_perps(
+        cls,
+        *,
+        exclude_stablecoins: bool = True,
+        exclude: Sequence[str] = (),
+        predicate: Callable[[str], bool] | None = None,
+    ) -> BinanceSymbolFilter:
+        """Preset for USDT-margined perpetuals (excludes delivery contracts & stablecoin bases)."""
+        return cls(
+            quote="USDT",
+            perpetual_only=True,
+            exclude_stablecoins=exclude_stablecoins,
+            exclude=exclude,
+            predicate=predicate,
+        )
+
+    def with_exclude(self, *symbols: str) -> BinanceSymbolFilter:
+        """Return a new filter with additional excluded symbols merged in."""
+        extra = frozenset(canonical_binance_symbol(s) for s in symbols if s.strip())
+        if not extra:
+            return self
+        return replace(self, exclude=frozenset(self.exclude) | extra)
+
+    def matches(
+        self,
+        symbol: str,
+        *,
+        market: BinanceMarketLiteral = BinanceMarket.USDM,
+    ) -> bool:
+        """Return ``True`` when ``symbol`` satisfies all configured contract/symbol rules."""
+        mkt = _normalize_binance_market(market)
+        sym = canonical_binance_symbol(symbol)
+        if not sym or sym in self.exclude:
+            return False
+        if self.perpetual_only:
+            if mkt is BinanceMarket.USDM and "_" in sym:
+                return False
+            if mkt is BinanceMarket.COINM and not sym.endswith("_PERP"):
+                return False
+            if mkt is BinanceMarket.SPOT:
+                return False
+
+        pair = sym.split("_", 1)[0]
+        base: str
+        if isinstance(self.quote, tuple):
+            matched_q = next(
+                (q for q in self.quote if pair.endswith(q) and len(pair) > len(q)),
+                None,
+            )
+            if matched_q is None:
+                return False
+            base = pair[: -len(matched_q)]
+        else:
+            matched_q = next(
+                (q for q in _KNOWN_QUOTE_SUFFIXES if pair.endswith(q) and len(pair) > len(q)),
+                None,
+            )
+            base = pair[: -len(matched_q)] if matched_q is not None else pair
+
+        if self.exclude_stablecoins and base in BINANCE_STABLE_BASES:
+            return False
+        return self.predicate is None or bool(self.predicate(sym))
+
+
 def resolve_binance_instrument_id(
     symbol: str,
     *,
@@ -358,8 +503,10 @@ def _compute_kline_scan_bounds(
     source_tf: str,
     target_tf: str,
     include_funding: bool,
+    include_oi: bool = False,
+    oi_lag_ns: int = 0,
 ) -> tuple[int | None, int | None]:
-    """Compute causal Parquet scan bounds including bucket/funding lookback margin."""
+    """Compute causal Parquet scan bounds including bucket/funding/OI lookback margin."""
     src_ns, tgt_ns = timeframe_to_ns(source_tf), timeframe_to_ns(target_tf)
     resampling = source_tf != target_tf
     scan_start: int | None = None
@@ -367,8 +514,10 @@ def _compute_kline_scan_bounds(
         if resampling:
             origin_ns = _MONDAY_EPOCH_OFFSET_NS if target_tf.endswith("w") else 0
             scan_start = ((start_ns - origin_ns - 1) // tgt_ns) * tgt_ns + origin_ns - src_ns
+        elif include_funding or include_oi:
+            scan_start = start_ns - max(src_ns, _FIVE_MIN_NS, oi_lag_ns)
         else:
-            scan_start = start_ns - max(src_ns, _FIVE_MIN_NS) if include_funding else start_ns
+            scan_start = start_ns
     scan_end = (end_ns + tgt_ns) if (end_ns is not None and resampling) else end_ns
     return scan_start, scan_end
 
@@ -424,12 +573,17 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         cache_dir: str | Path | None = None,
         fees: Fees | None = None,
         include_funding: bool = True,
+        include_oi: bool = False,
+        oi_lag: str | timedelta | None = None,
+        oi_max_age: str | timedelta | None = None,
         include_daily: bool = False,
         base_url: str = BINANCE_VISION_BASE_URL,
         listing_url: str = BINANCE_VISION_LISTING_URL,
         timeout_s: float = 60.0,
         fee_preset: str | None = None,
         symbols: Sequence[str] | None = None,
+        symbol_filter: BinanceSymbolFilter | None = None,
+        exclude_symbols: Sequence[str] | None = None,
         transport: httpx.BaseTransport | None = None,
         retries: int = 3,
         sleeper: Callable[[float], None] | None = None,
@@ -484,6 +638,11 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         self._fees = resolved_fees
         self._venue_spec = replace(base_venue, fees=resolved_fees)
         self.include_funding = bool(include_funding) and self.market is not BinanceMarket.SPOT
+        self.include_oi = bool(include_oi) and self.market is not BinanceMarket.SPOT
+        parse_oi_duration_ns(oi_lag, name="oi_lag", allow_zero=True)
+        parse_oi_duration_ns(oi_max_age, name="oi_max_age", allow_zero=False)
+        self.oi_lag: str | timedelta | None = oi_lag
+        self.oi_max_age: str | timedelta | None = oi_max_age
         self.include_daily = bool(include_daily)
         self.base_url = base_url.rstrip("/")
         self.listing_url = listing_url.rstrip("/")
@@ -492,6 +651,19 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             if cache_dir is not None
             else (Path.home() / ".cache" / "naughty" / "binance" / self.market.value)
         )
+        if symbol_filter is not None and not isinstance(symbol_filter, BinanceSymbolFilter):
+            raise TypeError(
+                "symbol_filter must be a BinanceSymbolFilter or None, "
+                f"got {type(symbol_filter).__name__!r}"
+            )
+        if exclude_symbols is not None:
+            self._symbol_filter: BinanceSymbolFilter | None = (
+                symbol_filter.with_exclude(*exclude_symbols)
+                if symbol_filter is not None
+                else BinanceSymbolFilter(exclude=tuple(exclude_symbols))
+            )
+        else:
+            self._symbol_filter = symbol_filter
         self._symbols: frozenset[str] | None = frozenset(symbols) if symbols is not None else None
         self._retry_policy = RetryPolicy(
             retries=max(1, int(retries)),
@@ -508,7 +680,8 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
     def __repr__(self) -> str:
         return (
             f"Binance(market={self.market.value!r}, cache_dir={str(self._cache_dir)!r}, "
-            f"include_funding={self.include_funding!r}, include_daily={self.include_daily!r})"
+            f"include_funding={self.include_funding!r}, include_oi={self.include_oi!r}, "
+            f"include_daily={self.include_daily!r})"
         )
 
     @classmethod
@@ -555,26 +728,35 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         return True
 
     def capabilities(self) -> AdapterCapabilities:
+        streams = BINANCE_KLINE_STREAMS
+        if self.include_funding:
+            streams = streams | BINANCE_PERP_STREAMS
+        if self.include_oi:
+            streams = streams | BINANCE_OI_STREAMS
         return AdapterCapabilities(
             name=self._name,
             provides_ohlcv=True,
-            provides_streams=(
-                BINANCE_KLINE_STREAMS | BINANCE_PERP_STREAMS
-                if self.include_funding
-                else BINANCE_KLINE_STREAMS
-            ),
+            provides_streams=streams,
             resolutions=frozenset({"bar", "tick"}),
             supports_execution=True,
             supports_live=True,
             tradeable=True,
-            symbols=self._symbols,
+            symbols=(
+                frozenset(s for s in self._symbols if self.can_provide_symbol(s))
+                if self._symbols is not None
+                else None
+            ),
             venue_spec=self._venue_spec,
             default_fees=self._fees,
         )
 
     def can_provide_symbol(self, symbol: str) -> bool:
-        return not is_tradfi_reference_symbol(symbol) and (
-            self._symbols is None or symbol in self._symbols
+        if is_tradfi_reference_symbol(symbol):
+            return False
+        if self._symbols is not None and symbol not in self._symbols:
+            return False
+        return self._symbol_filter is None or self._symbol_filter.matches(
+            symbol, market=self.market
         )
 
     def canonical_symbol(self, symbol: str) -> str:
@@ -739,7 +921,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             if inst_id is None:
                 continue
             raw_sym = str(inst_id).split(".")[0].removesuffix("-PERP")
-            if raw_sym.upper() not in excl:
+            if raw_sym.upper() not in excl and self.can_provide_symbol(raw_sym):
                 out.append(raw_sym)
         return tuple(sorted(set(out)))
 
@@ -918,14 +1100,79 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                 sym = validate_binance_symbol_token(canonical_binance_symbol(item))
             except ValueError:
                 continue
-            if self.can_provide_symbol(sym):
+            if not is_tradfi_reference_symbol(sym):
                 cleaned.add(sym)
         return tuple(sorted(cleaned)) if cleaned else None
 
-    def discover_symbols(self, *, refresh: bool = False) -> tuple[str, ...]:
-        """Discover all historical Binance Vision symbols (including delisted pairs)."""
+    def _apply_discovery_filter(
+        self,
+        raw_symbols: Sequence[str],
+        *,
+        symbol_filter: BinanceSymbolFilter | None,
+        ad_hoc_filter: BinanceSymbolFilter | None,
+    ) -> tuple[str, ...]:
+        out: list[str] = []
+        for sym in raw_symbols:
+            if is_tradfi_reference_symbol(sym):
+                continue
+            if self._symbols is not None and sym not in self._symbols:
+                continue
+            if symbol_filter is not None:
+                if not symbol_filter.matches(sym, market=self.market):
+                    continue
+            else:
+                if self._symbol_filter is not None and not self._symbol_filter.matches(
+                    sym, market=self.market
+                ):
+                    continue
+                if ad_hoc_filter is not None and not ad_hoc_filter.matches(sym, market=self.market):
+                    continue
+            out.append(sym)
+        return tuple(sorted(set(out)))
+
+    def discover_symbols(
+        self,
+        *,
+        refresh: bool = False,
+        symbol_filter: BinanceSymbolFilter | None = None,
+        quote: str | Sequence[str] | None = None,
+        perpetual_only: bool | None = None,
+        exclude_stablecoins: bool | None = None,
+        exclude: Sequence[str] | None = None,
+        predicate: Callable[[str], bool] | None = None,
+    ) -> tuple[str, ...]:
+        """Discover historical Binance Vision symbols with optional contract/symbol filtering."""
+        has_inline_kwargs = any(
+            x is not None for x in (quote, perpetual_only, exclude_stablecoins, exclude, predicate)
+        )
+        if symbol_filter is not None and has_inline_kwargs:
+            raise ValueError(
+                "Specify either symbol_filter or individual filter kwargs "
+                "(quote, perpetual_only, exclude_stablecoins, exclude, predicate), not both."
+            )
+        if symbol_filter is not None and not isinstance(symbol_filter, BinanceSymbolFilter):
+            raise TypeError(
+                "symbol_filter must be a BinanceSymbolFilter or None, "
+                f"got {type(symbol_filter).__name__!r}"
+            )
+        ad_hoc_filter = (
+            BinanceSymbolFilter(
+                quote=quote,
+                perpetual_only=bool(perpetual_only),
+                exclude_stablecoins=bool(exclude_stablecoins),
+                exclude=tuple(exclude or ()),
+                predicate=predicate,
+            )
+            if has_inline_kwargs
+            else None
+        )
+
         if self._symbols is not None:
-            return tuple(sorted(self._symbols))
+            return self._apply_discovery_filter(
+                sorted(self._symbols),
+                symbol_filter=symbol_filter,
+                ad_hoc_filter=ad_hoc_filter,
+            )
 
         catalog_path = self._cache_dir / CATALOG_SYMBOLS_FILE
         with get_cache_lock(catalog_path):
@@ -934,7 +1181,9 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                 and (cached := self._read_catalog_symbols_cache(catalog_path, allow_expired=False))
                 is not None
             ):
-                return cached
+                return self._apply_discovery_filter(
+                    cached, symbol_filter=symbol_filter, ad_hoc_filter=ad_hoc_filter
+                )
 
             try:
                 discovered = set(
@@ -946,8 +1195,8 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                             self._vision_prefix("daily", "klines"), allow_not_found=True
                         )
                     )
-                sorted_syms = sorted(s for s in discovered if self.can_provide_symbol(s))
-                if sorted_syms:
+                raw_sorted = sorted(s for s in discovered if not is_tradfi_reference_symbol(s))
+                if raw_sorted:
                     atomic_write_json(
                         catalog_path,
                         {
@@ -955,10 +1204,12 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                             "market": self.market.value,
                             "include_daily": self.include_daily,
                             "updated_at": time.time(),
-                            "symbols": sorted_syms,
+                            "symbols": raw_sorted,
                         },
                     )
-                return tuple(sorted_syms)
+                return self._apply_discovery_filter(
+                    raw_sorted, symbol_filter=symbol_filter, ad_hoc_filter=ad_hoc_filter
+                )
             except AdapterError as exc:
                 logger.warning(
                     "Binance.discover_symbols S3 listing failed (%s); falling back to local cache",
@@ -969,7 +1220,9 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                     stale := self._read_catalog_symbols_cache(catalog_path, allow_expired=True)
                 ) is not None:
                     offline.update(stale)
-                return tuple(sorted(s for s in offline if self.can_provide_symbol(s)))
+                return self._apply_discovery_filter(
+                    sorted(offline), symbol_filter=symbol_filter, ad_hoc_filter=ad_hoc_filter
+                )
 
     def _download_zip_bytes(self, key: str) -> bytes:
         return self._http_get(f"{self.base_url}/{key.lstrip('/')}").content
@@ -1017,10 +1270,13 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         start: str | date | datetime | None = None,
         end: str | date | datetime | None = None,
         include_funding: bool | None = None,
+        include_oi: bool | None = None,
+        oi_lag: str | timedelta | None = None,
+        oi_max_age: str | timedelta | None = None,
         include_daily: bool | None = None,
         refresh: bool = False,
     ) -> AdapterDataBundle:
-        """Load close-timestamped Binance OHLCV (and optional funding) bars into a bundle."""
+        """Load close-timestamped Binance OHLCV (and optional funding / 5m OI) into a bundle."""
         raw_syms = [symbols] if isinstance(symbols, str) else list(symbols)
         sym_list = list(dict.fromkeys(s.strip() for s in raw_syms if s.strip()))
         if not sym_list:
@@ -1043,6 +1299,19 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             self.include_funding
             if include_funding is None
             else (bool(include_funding) and self.market is not BinanceMarket.SPOT)
+        )
+        eff_oi = (
+            self.include_oi
+            if include_oi is None
+            else (bool(include_oi) and self.market is not BinanceMarket.SPOT)
+        )
+        eff_oi_lag = self.oi_lag if oi_lag is None else oi_lag
+        eff_oi_max_age = self.oi_max_age if oi_max_age is None else oi_max_age
+        oi_lag_ns = parse_oi_duration_ns(eff_oi_lag, name="oi_lag", allow_zero=True) or 0
+        oi_max_age_ns = parse_oi_duration_ns(eff_oi_max_age, name="oi_max_age", allow_zero=False)
+        oi_buffer_days = max(
+            2,
+            math.ceil((oi_lag_ns + (oi_max_age_ns or 0)) / _DAY_NS) + 1,
         )
         eff_daily = self.include_daily if include_daily is None else bool(include_daily)
 
@@ -1069,6 +1338,8 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                 source_tf=source_tf,
                 target_tf=tf,
                 include_funding=eff_funding,
+                include_oi=eff_oi,
+                oi_lag_ns=oi_lag_ns,
             )
 
             k_pq, k_meta = self._cache_paths("klines", f"{sym_upper}_{source_tf}")
@@ -1126,6 +1397,46 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             if source_tf != tf and not df.is_empty():
                 df = resample_binance_bars(df, source_timeframe=source_tf, target_timeframe=tf)
 
+            if eff_oi and not df.is_empty():
+                m_pq, m_meta = self._cache_paths("metrics", f"{sym_upper}_metrics")
+                oi_req_start = (
+                    req_start - timedelta(days=oi_buffer_days - 2)
+                    if (req_start is not None and oi_buffer_days > 2)
+                    else req_start
+                )
+                oi_df = sync_archive_cache(
+                    pq_path=m_pq,
+                    meta_path=m_meta,
+                    schema=_METRICS_SCHEMA,
+                    meta_fields={"symbol": sym_upper, "market": self.market.value},
+                    req_start=oi_req_start,
+                    req_end=req_end,
+                    require_daily=True,
+                    refresh=refresh,
+                    resolve_target_keys=lambda s=sym_upper, rs=oi_req_start: filter_archive_keys(
+                        self._list_s3_zips(
+                            self._vision_prefix("daily", "metrics", s), allow_not_found=True
+                        ),
+                        req_start=rs,
+                        req_end=req_end,
+                        buffer_days=2,
+                    ),
+                    download_zip=self._download_zip_bytes,
+                    parse_csv=(
+                        (lambda b: parse_binance_metrics_csv(b, coin_margined=True))
+                        if self.market is BinanceMarket.COINM
+                        else parse_binance_metrics_csv
+                    ),
+                    slice_start_ns=None,
+                    slice_end_ns=scan_end_ns,
+                )
+                df = align_binance_oi(
+                    df,
+                    oi_df,
+                    oi_lag=eff_oi_lag,
+                    oi_max_age=eff_oi_max_age,
+                )
+
             if not df.is_empty() and (win_expr := ts_window_expr(start_ns, end_ns)) is not None:
                 df = df.filter(win_expr)
 
@@ -1160,9 +1471,12 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                 or getattr(plan, "tradable_symbols", None)
                 or ()
             )
-            candidate_syms = [s for s in traded if self.can_provide_symbol(s)] or sorted(
-                self._symbols or ()
-            )
+            if traded:
+                candidate_syms = [s for s in traded if self.can_provide_symbol(s)]
+            else:
+                candidate_syms = sorted(
+                    s for s in (self._symbols or ()) if self.can_provide_symbol(s)
+                )
             if not candidate_syms and _plan_uses_dynamic_universe(plan):
                 excluded = _plan_excluded_binance_symbols(plan)
                 candidate_syms = [
@@ -1183,7 +1497,9 @@ BinanceVision = Binance
 __all__ = [
     "BINANCE_FEE_PRESETS",
     "BINANCE_KLINE_STREAMS",
+    "BINANCE_OI_STREAMS",
     "BINANCE_PERP_STREAMS",
+    "BINANCE_STABLE_BASES",
     "BINANCE_VISION_BASE_URL",
     "BINANCE_VISION_LISTING_URL",
     "BINANCE_VISION_TIMEFRAMES",
@@ -1196,6 +1512,7 @@ __all__ = [
     "BinanceMarketLiteral",
     "BinanceSpotMarketDataMode",
     "BinanceSpotMarketDataModeLiteral",
+    "BinanceSymbolFilter",
     "BinanceVision",
     "build_binance_fee_presets",
     "build_nautilus_binance_configs",
