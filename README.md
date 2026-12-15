@@ -31,7 +31,7 @@ To add `naughty` to a `uv` project (`pandas` is optional and lazily imported):
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.15.2"]
+dependencies = ["naughty>=0.15.3"]
 
 [tool.uv]
 prerelease = "allow"
@@ -216,6 +216,7 @@ def tradfi_lead_hl(
 grid = nt.sweep(
     tradfi_lead_hl, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-01", end="2026-06-15"
 )
+print(grid.effective_trials().summary())  # Moskvina-Schmidt effective tests (N_eff & r_min)
 print(grid.dsr().summary())  # Deflated Sharpe Ratio with effective trials
 print(grid.pbo().summary())  # Exact CSCV Probability of Backtest Overfitting
 print(grid.plateau("sharpe").summary())

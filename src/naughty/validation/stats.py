@@ -13,6 +13,7 @@ from naughty.expr import InvalidExprError
 
 type BootstrapMethod = Literal["stationary", "circular"]
 type CSCVMetric = Literal["sharpe", "total_return"]
+type EffectiveTrialsBound = Literal["alpha", "min", "nominal"]
 type RademacherMetric = Literal["sharpe", "mean_return"]
 type RademacherUnits = Literal["annualized_sharpe", "return_per_bar"]
 type SeedInput = int | np.random.Generator | None
@@ -22,6 +23,9 @@ _STD_NORMAL: Final[NormalDist] = NormalDist(0.0, 1.0)
 _BOOT_CHUNK_SIZE: Final[int] = 256
 _CSCV_CHUNK_SIZE: Final[int] = 2048
 _RAD_CHUNK_SIZE: Final[int] = 2048
+_MS_DEFAULT_DRAWS: Final[int] = 32_768
+_MS_GRID_ALPHAS: Final[np.ndarray] = np.linspace(0.01, 0.99, 99, dtype=np.float64)
+_MS_LOG_GRID_ALPHAS: Final[np.ndarray] = np.log(_MS_GRID_ALPHAS)
 _DUP_CORR_TOL: Final[float] = 1.0 - 1e-9
 _MINIMIZED_METRICS: Final[frozenset[str]] = frozenset({"max_drawdown", "max_drawdown_pct"})
 
@@ -285,6 +289,55 @@ class PSRResult(_JsonResult):
 
 
 @dataclass(frozen=True, slots=True)
+class EffectiveTrialsResult(_JsonResult):
+    """Moskvina-Schmidt (2008) / Zwetzich (2026) effective number of tests."""
+
+    n_trials: int
+    n_unique: int
+    n_effective: float
+    r_min: float
+    confidence: float
+    threshold: float
+    n_draws: int
+
+    def required_sharpe(
+        self,
+        years: float,
+        *,
+        bound: EffectiveTrialsBound = "alpha",
+    ) -> float:
+        """Two-sided required annualized Sharpe at ``confidence`` over ``years``.
+
+        Use ``bound="nominal"`` (passes for every admissible measure), ``bound="min"``
+        (fails for every admissible measure if not cleared), or ``bound="alpha"`` (exact
+        Moskvina-Schmidt count at ``confidence``).
+        """
+        yr = _validate_finite_float(years, "years", gt=0.0)
+        if bound == "alpha":
+            n_val = self.n_effective
+        elif bound == "min":
+            n_val = self.r_min
+        elif bound == "nominal":
+            n_val = float(self.n_trials)
+        else:
+            raise InvalidExprError(f"bound must be 'alpha', 'min', or 'nominal', got {bound!r}.")
+        p = 0.5 * (1.0 + math.pow(self.confidence, 1.0 / max(n_val, 1.0)))
+        return _norm_ppf(p) / math.sqrt(yr)
+
+    def summary(self) -> str:
+        return _format_kv_table(
+            "Effective Number of Tests (Moskvina-Schmidt)",
+            (
+                ("Trials (raw / unique)", f"{self.n_trials} / {self.n_unique}"),
+                (f"N_eff ({self.confidence * 100:.0f}%)", f"{self.n_effective:.2f}"),
+                ("r_min (admissible floor)", f"{self.r_min:.2f}"),
+                ("Null |Z| Threshold", f"{self.threshold:.3f}"),
+                ("Draws", f"{self.n_draws}"),
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class DSRResult(_JsonResult):
     """Deflated Sharpe Ratio adjusted for multiple testing (Bailey & Lopez de Prado, 2014)."""
 
@@ -303,8 +356,17 @@ class DSRResult(_JsonResult):
     min_trl_bars: float
     min_trl_years: float
     confidence: float
+    n_effective_trials_min: float | None = None
 
     def summary(self) -> str:
+        if self.n_effective_trials_min is not None:
+            trials_val = (
+                f"{self.n_trials} / {self.n_effective_trials:.1f} / "
+                f"{self.n_effective_trials_min:.1f}"
+            )
+            trials_row = ("Trials (raw / eff / min)", trials_val)
+        else:
+            trials_row = ("Trials (raw / eff)", f"{self.n_trials} / {self.n_effective_trials:.1f}")
         return _format_kv_table(
             "Deflated Sharpe Ratio (DSR)",
             (
@@ -312,7 +374,7 @@ class DSRResult(_JsonResult):
                 ("Z-Score", f"{self.z_score:+.3f}"),
                 ("Observed Sharpe", f"{self.sharpe:+.3f}"),
                 ("Expected Max SR*", f"{self.expected_max_sharpe:+.3f}"),
-                ("Trials (raw / eff)", f"{self.n_trials} / {self.n_effective_trials:.1f}"),
+                trials_row,
                 ("Trial SR Variance", f"{self.sr_variance:.4f}"),
                 ("Observations", f"{self.n_obs}"),
             ),
@@ -805,13 +867,133 @@ def _dedup_standardized_columns(
     return normed[:, keep_local], active, unique_global, unique_corr
 
 
-def _effective_trials_from_corr(unique_corr: np.ndarray) -> float:
+def _log_two_sided_norm_cdf_scalar(t: float) -> float:
+    """Compute ``log(P(|Z| <= t))`` accurately across both small and large ``t > 0``."""
+    if t <= 0.0:
+        return -math.inf
+    z = t / _SQRT2
+    tail = math.erfc(z)
+    if tail < 0.5:
+        return math.log1p(-tail)
+    val = math.erf(z)
+    return math.log(val) if val > 0.0 else -math.inf
+
+
+def _corr_sqrt_factor_t(normed: np.ndarray, corr: np.ndarray) -> np.ndarray:
+    """Return ``factor_t`` of shape ``(rank, K)`` such that ``factor_t.T @ factor_t == corr``."""
+    t_len = int(normed.shape[0])
+    n_u = int(corr.shape[0])
+    if n_u <= t_len:
+        lam, vecs = np.linalg.eigh(corr)
+        pos = lam > 1e-12
+        return np.ascontiguousarray((vecs[:, pos] * np.sqrt(lam[pos])).T, dtype=np.float64)
+    _, svals, vt = np.linalg.svd(normed / math.sqrt(float(max(t_len - 1, 1))), full_matrices=False)
+    pos = svals > 1e-12
+    return np.ascontiguousarray(svals[pos, None] * vt[pos, :], dtype=np.float64)
+
+
+def _expected_max_correlated_normal(
+    unique_normed: np.ndarray,
+    unique_corr: np.ndarray,
+    *,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> float:
+    """Return ``E[max_i Z_i]`` for ``Z ~ N(0, unique_corr)`` via antithetic ``(+Z, -Z)`` pairs."""
     n_u = int(unique_corr.shape[0])
     if n_u <= 1:
-        return 1.0
-    pos_c = np.maximum(unique_corr, 0.0)
-    row_sq = np.einsum("ij,ij->i", pos_c, pos_c)
-    return float(min(float(n_u), max(1.0, float(np.sum(1.0 / np.maximum(row_sq, 1.0))))))
+        return 0.0
+    off_diag = unique_corr - np.eye(n_u, dtype=np.float64)
+    if float(np.max(np.abs(off_diag))) <= 1e-12:
+        return _expected_max_std_normal(float(n_u))
+
+    factor_t = _corr_sqrt_factor_t(unique_normed, unique_corr)
+    rank = int(factor_t.shape[0])
+    n_pairs = max(1, n_draws // 2)
+    chunk = min(n_pairs, max(256, 2_000_000 // max(n_u, 1)))
+    total = 0.0
+    pos_idx = 0
+    while pos_idx < n_pairs:
+        step = min(chunk, n_pairs - pos_idx)
+        z = rng.standard_normal((step, rank)) @ factor_t
+        total += 0.5 * float(np.sum(np.max(z, axis=1) + np.max(-z, axis=1)))
+        pos_idx += step
+    return max(0.0, total / float(n_pairs))
+
+
+def _moskvina_schmidt_effective_trials(
+    unique_normed: np.ndarray,
+    unique_corr: np.ndarray,
+    *,
+    confidence: float,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> tuple[float, float, float, int]:
+    """Return ``(n_effective, r_min, threshold, n_unique)`` via the Moskvina-Schmidt index curve.
+
+    Under two-sided Gaussian null statistics ``Z ~ N(0, Sigma)``, evaluates
+    ``r_Sigma(t) = log(F_Sigma(t)) / log(G(t))`` at ``F_Sigma(t_alpha) = confidence`` and its
+    global floor ``r_min = min_t r_Sigma(t)`` (Zwetzich, 2026). Uses eigendecomposition when
+    ``K <= T`` and SVD factor sampling when ``K > T``, avoiding Cholesky failure on
+    rank-deficient or near-collinear sweeps.
+    """
+    n_in = int(unique_corr.shape[0])
+    if n_in <= 1:
+        t_one = _norm_ppf(0.5 * (1.0 + confidence))
+        return 1.0, 1.0, t_one, max(n_in, 1)
+
+    # Under two-sided |Z|, exact sign-flipped copies (corr <= -1 + 1e-9) have identical |Z|.
+    dup_abs = np.triu(np.abs(unique_corr) >= _DUP_CORR_TOL, k=1)
+    keep = ~np.any(dup_abs, axis=0)
+    corr = unique_corr[np.ix_(keep, keep)]
+    n_u = int(corr.shape[0])
+    if n_u <= 1:
+        t_one = _norm_ppf(0.5 * (1.0 + confidence))
+        return 1.0, 1.0, t_one, 1
+
+    off_diag = corr - np.eye(n_u, dtype=np.float64)
+    if float(np.max(np.abs(off_diag))) <= 1e-12:
+        t_ind = _norm_ppf(0.5 * (1.0 + math.pow(confidence, 1.0 / float(n_u))))
+        return float(n_u), float(n_u), t_ind, n_u
+
+    factor_t = _corr_sqrt_factor_t(unique_normed[:, keep], corr)
+
+    rank = int(factor_t.shape[0])
+    chunk = min(n_draws, max(256, 2_000_000 // max(n_u, 1)))
+    max_abs = np.empty(n_draws, dtype=np.float64)
+    pos_idx = 0
+    while pos_idx < n_draws:
+        step = min(chunk, n_draws - pos_idx)
+        z = rng.standard_normal((step, rank)) @ factor_t
+        np.abs(z, out=z)
+        max_abs[pos_idx : pos_idx + step] = np.max(z, axis=1)
+        pos_idx += step
+
+    qs = np.quantile(max_abs, _MS_GRID_ALPHAS)
+    log_g = np.fromiter(
+        (_log_two_sided_norm_cdf_scalar(float(q)) for q in qs),
+        dtype=np.float64,
+        count=qs.size,
+    )
+    valid_g = np.isfinite(log_g) & (log_g < 0.0)
+    if bool(np.any(valid_g)):
+        curve = np.clip(_MS_LOG_GRID_ALPHAS[valid_g] / log_g[valid_g], 1.0, float(n_u))
+        r_min = float(np.min(curve))
+    else:
+        r_min = 1.0
+
+    # For rank-deficient Sigma (rank < K), lim_{t->0+} r_Sigma(t) = rank.
+    if rank < n_u:
+        r_min = min(r_min, float(max(rank, 1)))
+
+    t_alpha = float(np.quantile(max_abs, confidence))
+    log_g_alpha = _log_two_sided_norm_cdf_scalar(t_alpha)
+    if math.isfinite(log_g_alpha) and log_g_alpha < 0.0:
+        n_alpha = float(min(float(n_u), max(1.0, math.log(confidence) / log_g_alpha)))
+    else:
+        n_alpha = float(n_u)
+    r_min = min(r_min, n_alpha)
+    return n_alpha, r_min, t_alpha, n_u
 
 
 def _dedup_col_indices(unique_idx: np.ndarray, active_mask: np.ndarray) -> np.ndarray:
@@ -822,16 +1004,79 @@ def _dedup_col_indices(unique_idx: np.ndarray, active_mask: np.ndarray) -> np.nd
     return np.asarray(sorted(keep), dtype=np.intp)
 
 
-def estimate_effective_trials(return_matrix: np.ndarray) -> float:
-    """Estimate effective independent trials ``N_eff in [1, N]`` invariant to duplicates."""
+def effective_trials(
+    return_matrix: np.ndarray,
+    *,
+    confidence: float = 0.95,
+    n_draws: int = _MS_DEFAULT_DRAWS,
+    seed: SeedInput = 0,
+) -> EffectiveTrialsResult:
+    """Estimate the Moskvina-Schmidt effective number of tests ``N_eff`` and floor ``r_min``.
+
+    Implements the axiomatic characterization of Zwetzich (2026) under two-sided Gaussian
+    dependence: at fixed family-wise level ``confidence``, ``n_effective`` is the unique
+    admissible count, and every admissible count across all levels lies in ``[r_min, n_unique]``.
+    """
+    conf = _validate_open_unit_float(confidence, "confidence")
+    draws = _validate_int(n_draws, "n_draws", minimum=256)
+    mat = np.asarray(return_matrix, dtype=np.float64)
+    if mat.ndim != 2:
+        raise InvalidExprError(f"return_matrix must be 2D (T, N), got shape {mat.shape}.")
+    t_len, n_vars = mat.shape
+    if n_vars < 1:
+        raise InvalidExprError(f"effective_trials requires >= 1 variant, got {n_vars}.")
+    if n_vars == 1:
+        t_one = _norm_ppf(0.5 * (1.0 + conf))
+        return EffectiveTrialsResult(
+            n_trials=1,
+            n_unique=1,
+            n_effective=1.0,
+            r_min=1.0,
+            confidence=conf,
+            threshold=t_one,
+            n_draws=draws,
+        )
+    if t_len < 3:
+        raise InvalidExprError(
+            f"effective_trials requires >= 3 common observations for {n_vars} variants, "
+            f"got {t_len}."
+        )
+    clean = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
+    unique_normed, _, _, unique_corr = _dedup_standardized_columns(clean)
+    n_eff, r_min, t_alpha, n_u = _moskvina_schmidt_effective_trials(
+        unique_normed,
+        unique_corr,
+        confidence=conf,
+        n_draws=draws,
+        rng=_resolve_rng(seed),
+    )
+    return EffectiveTrialsResult(
+        n_trials=n_vars,
+        n_unique=n_u,
+        n_effective=n_eff,
+        r_min=r_min,
+        confidence=conf,
+        threshold=t_alpha,
+        n_draws=draws,
+    )
+
+
+def estimate_effective_trials(
+    return_matrix: np.ndarray,
+    *,
+    confidence: float = 0.95,
+    n_draws: int = _MS_DEFAULT_DRAWS,
+    seed: SeedInput = 0,
+) -> float:
+    """Estimate effective independent trials ``N_eff in [1, N]`` via Moskvina-Schmidt."""
+    conf = _validate_open_unit_float(confidence, "confidence")
+    draws = _validate_int(n_draws, "n_draws", minimum=256)
     mat = np.asarray(return_matrix, dtype=np.float64)
     if mat.ndim != 2 or mat.shape[1] <= 1:
         return float(max(1, mat.shape[1] if mat.ndim == 2 else 1))
-    t_len, n_vars = mat.shape
-    if t_len < 3:
-        return float(n_vars)
-    clean = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
-    return _effective_trials_from_corr(_dedup_standardized_columns(clean)[3])
+    if mat.shape[0] < 3:
+        return float(mat.shape[1])
+    return effective_trials(mat, confidence=conf, n_draws=draws, seed=seed).n_effective
 
 
 def deflated_sharpe_ratio(
@@ -864,9 +1109,11 @@ def deflated_sharpe_ratio(
 
     clean_mat: np.ndarray | None = None
     unique_normed: np.ndarray | None = None
+    unique_corr: np.ndarray | None = None
     active_mask: np.ndarray | None = None
     unique_idx: np.ndarray | None = None
     eff_from_mat: float | None = None
+    eff_min_from_mat: float | None = None
     if return_matrix is not None:
         mat_arr = np.asarray(return_matrix, dtype=np.float64)
         if mat_arr.ndim != 2:
@@ -879,7 +1126,14 @@ def deflated_sharpe_ratio(
                 clean_mat
             )
             if n_effective_trials is None:
-                eff_from_mat = _effective_trials_from_corr(unique_corr)
+                ms_rng = _resolve_rng(seed)
+                eff_from_mat, eff_min_from_mat, _, _ = _moskvina_schmidt_effective_trials(
+                    unique_normed,
+                    unique_corr,
+                    confidence=conf,
+                    n_draws=max(draws, _MS_DEFAULT_DRAWS),
+                    rng=ms_rng,
+                )
 
     if n_effective_trials is not None:
         eff_n = _validate_finite_float(n_effective_trials, "n_effective_trials", ge=1.0)
@@ -941,6 +1195,22 @@ def deflated_sharpe_ratio(
                 rng=_resolve_rng(seed),
             )
             expected_max_sr = max(0.0, r_bar * math.sqrt(ppy))
+    elif (
+        unique_normed is not None
+        and unique_corr is not None
+        and n_effective_trials is None
+        and sr_var_ann > 0.0
+    ):
+        expected_max_sr = max(
+            0.0,
+            math.sqrt(sr_var_ann)
+            * _expected_max_correlated_normal(
+                unique_normed,
+                unique_corr,
+                n_draws=max(draws, _MS_DEFAULT_DRAWS),
+                rng=_resolve_rng(seed),
+            ),
+        )
     elif eff_n <= 1.0 or sr_var_ann <= 0.0:
         expected_max_sr = 0.0
     else:
@@ -968,6 +1238,7 @@ def deflated_sharpe_ratio(
         min_trl_bars=psr_res.min_trl_bars,
         min_trl_years=psr_res.min_trl_years,
         confidence=conf,
+        n_effective_trials_min=eff_min_from_mat,
     )
 
 
@@ -1770,6 +2041,8 @@ __all__ = [
     "BootstrapResult",
     "CSCVMetric",
     "DSRResult",
+    "EffectiveTrialsBound",
+    "EffectiveTrialsResult",
     "PBOResult",
     "PSRResult",
     "PlateauResult",
@@ -1783,6 +2056,7 @@ __all__ = [
     "block_bootstrap",
     "cscv_pbo",
     "deflated_sharpe_ratio",
+    "effective_trials",
     "estimate_effective_trials",
     "parameter_plateau",
     "probabilistic_sharpe_ratio",
