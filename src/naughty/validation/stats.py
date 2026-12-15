@@ -24,12 +24,7 @@ _BOOT_CHUNK_SIZE: Final[int] = 256
 _CSCV_CHUNK_SIZE: Final[int] = 2048
 _RAD_CHUNK_SIZE: Final[int] = 2048
 _MS_DEFAULT_DRAWS: Final[int] = 32_768
-_MS_GRID_ALPHAS: Final[np.ndarray] = np.concatenate(
-    (
-        np.array((0.001, 0.002, 0.005), dtype=np.float64),
-        np.linspace(0.01, 0.99, 99, dtype=np.float64),
-    )
-)
+_MS_GRID_ALPHAS: Final[np.ndarray] = np.linspace(0.01, 0.99, 99, dtype=np.float64)
 _MS_LOG_GRID_ALPHAS: Final[np.ndarray] = np.log(_MS_GRID_ALPHAS)
 _DUP_CORR_TOL: Final[float] = 1.0 - 1e-9
 _MINIMIZED_METRICS: Final[frozenset[str]] = frozenset({"max_drawdown", "max_drawdown_pct"})
