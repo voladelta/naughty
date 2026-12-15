@@ -408,6 +408,42 @@ class TestBinanceOiIntegration:
         with pytest.raises(nt.CompilationError, match="requires a live 'oi' stream source"):
             nt.paper(strat, symbols=["BTCUSDT"], timeframe="1h")
 
+    def test_load_bars_fetches_earlier_metrics_archives_for_long_oi_lag(
+        self, tmp_path: Path
+    ) -> None:
+        # Request 2026-01-05 with oi_lag="3d" -> needs 2026-01-02 metrics archive (3 days earlier)
+        kline_key = "data/futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2026-01.zip"
+        m_key_old = "data/futures/um/daily/metrics/BTCUSDT/BTCUSDT-metrics-2026-01-02.zip"
+        m_key_cur = "data/futures/um/daily/metrics/BTCUSDT/BTCUSDT-metrics-2026-01-05.zip"
+        kline_zip = _zip_bytes(
+            "BTCUSDT-1h-2026-01.csv",
+            _kline_csv(_utc_ms(2026, 1, 5, 0, 0), 2, step_ms=HOUR_MS),
+        )
+        m_zip_old = _zip_bytes(
+            "BTCUSDT-metrics-2026-01-02.csv",
+            _metrics_csv("BTCUSDT", [(_utc_ms(2026, 1, 2, 1, 0), 420.0)]),
+        )
+        m_zip_cur = _zip_bytes(
+            "BTCUSDT-metrics-2026-01-05.csv",
+            _metrics_csv("BTCUSDT", [(_utc_ms(2026, 1, 5, 1, 0), 999.0)]),
+        )
+        transport = _mock_transport(
+            contents={
+                "data/futures/um/monthly/klines/BTCUSDT/1h/": [kline_key],
+                "data/futures/um/daily/metrics/BTCUSDT/": [m_key_old, m_key_cur],
+            },
+            files={kline_key: kline_zip, m_key_old: m_zip_old, m_key_cur: m_zip_cur},
+        )
+        adapter = nt.Binance(
+            cache_dir=tmp_path,
+            include_funding=False,
+            include_oi=True,
+            oi_lag="3d",
+            transport=transport,
+        )
+        bundle = adapter.load_bars("BTCUSDT", timeframe="1h", start="2026-01-05", end="2026-01-05")
+        assert bundle.bars["BTCUSDT"]["1h"]["oi"][0] == pytest.approx(420.0)
+
 
 class TestBinanceSymbolFilter:
     def test_usdt_perps_preset_and_market_rules(self) -> None:

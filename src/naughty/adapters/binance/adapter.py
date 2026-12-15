@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -59,6 +60,7 @@ lazy from naughty.adapters.binance.cache import (
     validate_binance_symbol_token,
 )
 lazy from naughty.adapters.binance.parsers import (
+    _DAY_NS,
     _FIVE_MIN_NS,
     _FUNDING_SCHEMA,
     _KLINE_SCHEMA,
@@ -1314,7 +1316,11 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         eff_oi_lag = self.oi_lag if oi_lag is None else oi_lag
         eff_oi_max_age = self.oi_max_age if oi_max_age is None else oi_max_age
         oi_lag_ns = parse_oi_duration_ns(eff_oi_lag, name="oi_lag", allow_zero=True) or 0
-        parse_oi_duration_ns(eff_oi_max_age, name="oi_max_age", allow_zero=False)
+        oi_max_age_ns = parse_oi_duration_ns(eff_oi_max_age, name="oi_max_age", allow_zero=False)
+        oi_buffer_days = max(
+            2,
+            math.ceil((oi_lag_ns + (oi_max_age_ns or 0)) / _DAY_NS) + 1,
+        )
         eff_daily = self.include_daily if include_daily is None else bool(include_daily)
 
         bars: dict[str, dict[str, pl.DataFrame]] = {}
@@ -1401,12 +1407,17 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
 
             if eff_oi and not df.is_empty():
                 m_pq, m_meta = self._cache_paths("metrics", f"{sym_upper}_metrics")
+                oi_req_start = (
+                    req_start - timedelta(days=oi_buffer_days - 2)
+                    if (req_start is not None and oi_buffer_days > 2)
+                    else req_start
+                )
                 oi_df = sync_archive_cache(
                     pq_path=m_pq,
                     meta_path=m_meta,
                     schema=_METRICS_SCHEMA,
                     meta_fields={"symbol": sym_upper, "market": self.market.value},
-                    req_start=req_start,
+                    req_start=oi_req_start,
                     req_end=req_end,
                     require_daily=True,
                     refresh=refresh,
@@ -1414,7 +1425,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                         self._list_s3_zips(
                             self._vision_prefix("daily", "metrics", s), allow_not_found=True
                         ),
-                        req_start=req_start,
+                        req_start=oi_req_start,
                         req_end=req_end,
                         buffer_days=2,
                     ),
