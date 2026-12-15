@@ -316,10 +316,17 @@ def test_effective_trials_moskvina_schmidt_axioms_and_bounds() -> None:
     n_aug = nt.validation.estimate_effective_trials(aug_mat, seed=0)
     assert n_aug >= n_base - 0.05
 
-    # 3. High-dimensional K > T rank-deficient matrix works without Cholesky failure.
+    # 3. High-dimensional K > T and low-rank matrices work without Cholesky failure
+    #    and respect the exact t -> 0+ rank ceiling (r_min <= rank).
     wide = rng.standard_normal((30, 60))
     et_wide = nt.validation.effective_trials(wide, confidence=0.95, n_draws=4096, seed=0)
-    assert 1.0 <= et_wide.r_min <= et_wide.n_effective <= 60.0
+    assert 1.0 <= et_wide.r_min <= 29.0
+    assert et_wide.r_min <= et_wide.n_effective <= 60.0
+
+    low_rank = rng.standard_normal((400, 3)) @ rng.standard_normal((3, 50))
+    et_lr = nt.validation.effective_trials(low_rank, confidence=0.95, n_draws=4096, seed=0)
+    assert 1.0 <= et_lr.r_min <= 3.0
+    assert et_lr.r_min <= et_lr.n_effective <= 50.0
 
     # 4. DSRResult carries n_effective_trials_min when return_matrix is supplied.
     dsr_wide = nt.validation.deflated_sharpe_ratio(

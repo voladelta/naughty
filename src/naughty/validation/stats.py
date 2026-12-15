@@ -24,7 +24,12 @@ _BOOT_CHUNK_SIZE: Final[int] = 256
 _CSCV_CHUNK_SIZE: Final[int] = 2048
 _RAD_CHUNK_SIZE: Final[int] = 2048
 _MS_DEFAULT_DRAWS: Final[int] = 32_768
-_MS_GRID_ALPHAS: Final[np.ndarray] = np.linspace(0.01, 0.99, 99, dtype=np.float64)
+_MS_GRID_ALPHAS: Final[np.ndarray] = np.concatenate(
+    (
+        np.array((0.001, 0.002, 0.005), dtype=np.float64),
+        np.linspace(0.01, 0.99, 99, dtype=np.float64),
+    )
+)
 _MS_LOG_GRID_ALPHAS: Final[np.ndarray] = np.log(_MS_GRID_ALPHAS)
 _DUP_CORR_TOL: Final[float] = 1.0 - 1e-9
 _MINIMIZED_METRICS: Final[frozenset[str]] = frozenset({"max_drawdown", "max_drawdown_pct"})
@@ -921,9 +926,11 @@ def _moskvina_schmidt_effective_trials(
         factor_t = np.ascontiguousarray((vecs[:, pos] * np.sqrt(lam[pos])).T, dtype=np.float64)
     else:
         kept_normed = unique_normed[:, keep]
-        factor_t = np.ascontiguousarray(
-            kept_normed / math.sqrt(float(max(t_len - 1, 1))), dtype=np.float64
+        _, svals, vt = np.linalg.svd(
+            kept_normed / math.sqrt(float(max(t_len - 1, 1))), full_matrices=False
         )
+        pos = svals > 1e-12
+        factor_t = np.ascontiguousarray(svals[pos, None] * vt[pos, :], dtype=np.float64)
 
     rank = int(factor_t.shape[0])
     chunk = min(n_draws, max(256, 2_000_000 // max(n_u, 1)))
@@ -948,6 +955,10 @@ def _moskvina_schmidt_effective_trials(
         r_min = float(np.min(curve))
     else:
         r_min = 1.0
+
+    # For rank-deficient Sigma (rank < K), lim_{t->0+} r_Sigma(t) = rank.
+    if rank < n_u:
+        r_min = min(r_min, float(max(rank, 1)))
 
     t_alpha = float(np.quantile(max_abs, confidence))
     log_g_alpha = _log_two_sided_norm_cdf_scalar(t_alpha)
