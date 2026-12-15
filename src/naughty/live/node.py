@@ -859,6 +859,16 @@ def _run_node(
         is_hyperliquid=is_hl,
         live_mtm=supports_live_mark_prices,
     )
+    if (
+        "oi" in plan.required_streams
+        and not sub_plan.asset_ctxs_ws
+        and "oi" not in custom_poll_streams
+    ):
+        raise CompilationError(
+            f"Live/paper execution on {venue_name} requires a live 'oi' stream source; "
+            "Binance(include_oi=True) loads historical Binance Vision metrics archives only. "
+            "Attach a LiveAuxPollerProtocol providing 'oi' via aux_pollers=... or use Hyperliquid."
+        )
     # In paper mode on sub-minute timeframes, SandboxExecutionClient does not receive native
     # exchange bars; ensure L1 quotes flow into Nautilus DataEngine so simulated orders can fill.
     if (

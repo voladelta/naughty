@@ -397,6 +397,17 @@ class TestBinanceOiIntegration:
         assert "oi" in df.columns
         assert all(math.isnan(v) for v in df["oi"].to_list())
 
+    def test_paper_mode_rejects_binance_oi_without_live_poller(self, tmp_path: Path) -> None:
+        adapter = nt.Binance(cache_dir=tmp_path, include_funding=False, include_oi=True)
+        strat = (
+            nt.Strategy("oi_live_guard")
+            .use(adapter)
+            .long(enter=nt.oi > 0.0, exit=nt.oi <= 0.0)
+            .size(pct_equity=0.5)
+        )
+        with pytest.raises(nt.CompilationError, match="requires a live 'oi' stream source"):
+            nt.paper(strat, symbols=["BTCUSDT"], timeframe="1h")
+
 
 class TestBinanceSymbolFilter:
     def test_usdt_perps_preset_and_market_rules(self) -> None:
