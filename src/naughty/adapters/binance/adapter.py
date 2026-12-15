@@ -649,7 +649,6 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             if cache_dir is not None
             else (Path.home() / ".cache" / "naughty" / "binance" / self.market.value)
         )
-        self._symbols: frozenset[str] | None = frozenset(symbols) if symbols is not None else None
         if symbol_filter is not None and not isinstance(symbol_filter, BinanceSymbolFilter):
             raise TypeError(
                 "symbol_filter must be a BinanceSymbolFilter or None, "
@@ -663,6 +662,19 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             )
         else:
             self._symbol_filter = symbol_filter
+        self._symbols: frozenset[str] | None = (
+            frozenset(
+                s
+                for s in symbols
+                if not is_tradfi_reference_symbol(s)
+                and (
+                    self._symbol_filter is None
+                    or self._symbol_filter.matches(s, market=self.market)
+                )
+            )
+            if symbols is not None
+            else None
+        )
         self._retry_policy = RetryPolicy(
             retries=max(1, int(retries)),
             status_backoff_factor=0.25,
@@ -1452,10 +1464,13 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                 or getattr(plan, "tradable_symbols", None)
                 or ()
             )
-            candidate_syms = [s for s in traded if self.can_provide_symbol(s)] or sorted(
-                self._symbols or ()
-            )
-            if not candidate_syms and _plan_uses_dynamic_universe(plan):
+            if traded:
+                candidate_syms = [s for s in traded if self.can_provide_symbol(s)]
+            else:
+                candidate_syms = sorted(
+                    s for s in (self._symbols or ()) if self.can_provide_symbol(s)
+                )
+            if not candidate_syms and not traded and _plan_uses_dynamic_universe(plan):
                 excluded = _plan_excluded_binance_symbols(plan)
                 candidate_syms = [
                     s

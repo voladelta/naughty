@@ -548,3 +548,24 @@ class TestBinanceSymbolFilter:
         bundle = adapter.load_backtest(plan, timeframe="1h", start="2026-01-02", end="2026-01-02")
         assert bundle is not None
         assert set(bundle.bars) == {"BTCUSDT"}
+
+    def test_symbols_allowlist_respects_filter_in_capabilities_and_load_backtest(
+        self, tmp_path: Path
+    ) -> None:
+        adapter = nt.Binance(
+            cache_dir=tmp_path,
+            include_funding=False,
+            symbols=("BTCUSDT", "NVDAUSDT", "BTCUSDT_260626"),
+            symbol_filter=nt.BinanceSymbolFilter.usdt_perps(),
+            exclude_symbols=("NVDAUSDT",),
+        )
+        assert adapter.capabilities().symbols == frozenset({"BTCUSDT"})
+        assert adapter.discover_symbols() == ("BTCUSDT",)
+
+        # When plan.traded_symbols are all rejected by filter, load_backtest returns None
+        # instead of falling back to self._symbols.
+        plan = type("FakePlan", (), {"traded_symbols": ("NVDAUSDT",)})()
+        assert (
+            adapter.load_backtest(plan, timeframe="1h", start="2026-01-02", end="2026-01-02")
+            is None
+        )
