@@ -2,7 +2,7 @@
 
 import math
 import re
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Final, Literal
 lazy import calendar
 lazy import io
@@ -53,6 +53,12 @@ _FUNDING_SCHEMA: Final[frozendict[str, pl.DataType]] = frozendict(
         "funding_rate": pl.Float64(),
     }
 )
+_METRICS_SCHEMA: Final[frozendict[str, pl.DataType]] = frozendict(
+    {
+        "ts_event": pl.Int64(),
+        "oi": pl.Float64(),
+    }
+)
 
 type _CsvColSpec = tuple[tuple[str, ...], int, pl.DataType]
 
@@ -68,6 +74,10 @@ _KLINE_COL_SPECS: Final[tuple[_CsvColSpec, ...]] = (
 _FUNDING_COL_SPECS: Final[tuple[_CsvColSpec, ...]] = (
     (("calc_time",), 0, pl.Int64()),
     (("last_funding_rate", "funding_rate"), -1, pl.Float64()),
+)
+_METRICS_COL_SPECS: Final[tuple[_CsvColSpec, ...]] = (
+    (("create_time", "timestamp", "ts"), 0, pl.String()),
+    (("sum_open_interest", "open_interest", "oi"), 2, pl.String()),
 )
 
 
@@ -249,7 +259,7 @@ def _read_binance_csv(
 
     raw0 = tokens[0]
     first_num = raw0[1:] if raw0.startswith(("+", "-")) else raw0
-    has_header = bool(raw0) and not first_num.isdigit()
+    has_header = bool(raw0) and not first_num[:1].isdigit()
     idx_map = {tok.lower(): i for i, tok in enumerate(tokens)} if has_header else {}
     indices: list[int] = []
     for names, default, _ in col_specs:
@@ -396,6 +406,112 @@ def align_binance_funding(
     )
 
 
+def parse_oi_duration_ns(
+    value: str | timedelta | None,
+    *,
+    name: str,
+    allow_zero: bool = True,
+) -> int | None:
+    """Parse an optional OI lag/max-age duration (``'5m'``, ``'20m'``, ``timedelta``) to ns."""
+    if value is None:
+        return None
+    if isinstance(value, timedelta):
+        ns = (value.days * 86_400 + value.seconds) * 1_000_000_000 + value.microseconds * 1_000
+    elif isinstance(value, str):
+        raw = value.strip().lower()
+        if not raw:
+            raise ValueError(f"{name} must be a non-empty duration string, timedelta, or None.")
+        ns = 0 if raw in ("0", "0s", "0m", "0h", "0d") else timeframe_to_ns(raw)
+    else:
+        raise TypeError(
+            f"{name} must be a duration string (e.g. '5m'), timedelta, or None; "
+            f"got {type(value).__name__!r}."
+        )
+    if ns < 0 or (not allow_zero and ns == 0):
+        cmp = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"{name} must be {cmp}, got {value!r}.")
+    return ns
+
+
+def parse_binance_metrics_csv(csv_bytes: bytes) -> pl.DataFrame:
+    """Parse a Binance Vision 5m ``metrics`` CSV into UTC ``(ts_event, oi)`` native coin units.
+
+    Accepts both headered and headerless archives, ``YYYY-MM-DD HH:MM:SS`` / ISO-8601 UTC
+    timestamps or numeric epochs, and drops non-positive/non-finite open-interest readings.
+    """
+    parsed = _read_binance_csv(
+        csv_bytes, min_cols=3, label="Binance metrics CSV", col_specs=_METRICS_COL_SPECS
+    )
+    if parsed is None:
+        return pl.DataFrame(schema=_METRICS_SCHEMA)
+    raw, (i_ts, i_oi) = parsed
+    ts_raw = pl.col(f"_c{i_ts}").cast(pl.String).str.strip_chars(" \"'")
+    ts_num = ts_raw.cast(pl.Int64, strict=False)
+    ts_dt = (
+        ts_raw.str.replace(" ", "T", literal=True)
+        .str.replace(r"(?:[Zz]|[+-]00:00)$", "", literal=False)
+        .str.to_datetime(time_unit="ns", time_zone="UTC", strict=False)
+        .cast(pl.Int64)
+    )
+    ts_ns = pl.when(ts_num.is_not_null()).then(_to_utc_ns_col(ts_num)).otherwise(ts_dt)
+    oi_val = (
+        pl.col(f"_c{i_oi}").cast(pl.String).str.strip_chars(" \"'").cast(pl.Float64, strict=False)
+    )
+    out = raw.select(
+        ts_ns.cast(pl.Int64).alias("ts_event"),
+        oi_val.alias("oi"),
+    ).filter(pl.col("ts_event").is_not_null() & pl.col("oi").is_finite() & (pl.col("oi") > 0.0))
+    return sort_and_dedup_ts(out)
+
+
+def align_binance_oi(
+    bars_df: pl.DataFrame,
+    oi_df: pl.DataFrame,
+    *,
+    oi_lag: str | timedelta | None = None,
+    oi_max_age: str | timedelta | None = None,
+) -> pl.DataFrame:
+    """Causally align 5m Binance Open Interest onto close-timestamped OHLCV bars.
+
+    For each bar close ``ts_event``, picks the latest positive reading at or before
+    ``ts_event - oi_lag`` (strictly causal: readings after that boundary are never visible).
+    When ``oi_max_age`` is set, readings older than ``oi_max_age`` relative to the lagged
+    boundary emit ``NaN``.
+    """
+    lag_ns = parse_oi_duration_ns(oi_lag, name="oi_lag", allow_zero=True) or 0
+    max_age_ns = parse_oi_duration_ns(oi_max_age, name="oi_max_age", allow_zero=False)
+
+    if bars_df.is_empty():
+        return bars_df.with_columns(pl.Series("oi", [], dtype=pl.Float64))
+
+    sorted_bars = (
+        bars_df
+        if bars_df.height <= 1 or bars_df["ts_event"].is_sorted()
+        else bars_df.sort("ts_event", maintain_order=True)
+    )
+    bar_ts = sorted_bars["ts_event"].to_numpy().astype(np.int64, copy=False)
+    eff_bounds = bar_ts - lag_ns if lag_ns > 0 else bar_ts
+    oi_aligned = np.full(bar_ts.shape[0], np.nan, dtype=np.float64)
+
+    if not oi_df.is_empty():
+        o_ts = oi_df["ts_event"].to_numpy().astype(np.int64, copy=False)
+        o_vals = oi_df["oi"].to_numpy().astype(np.float64, copy=False)
+        if o_ts.size > 1 and not bool(np.all(o_ts[1:] >= o_ts[:-1])):
+            order = np.argsort(o_ts, kind="mergesort")
+            o_ts, o_vals = o_ts[order], o_vals[order]
+        if max_age_ns is None:
+            oi_aligned = align_series_backward(o_ts, o_vals, eff_bounds)
+        else:
+            idx = np.searchsorted(o_ts, eff_bounds, side="right") - 1
+            valid = idx >= 0
+            if bool(np.any(valid)):
+                safe_idx = np.where(valid, idx, 0)
+                fresh = valid & ((eff_bounds - o_ts[safe_idx]) <= max_age_ns)
+                oi_aligned[fresh] = o_vals[safe_idx[fresh]]
+
+    return sorted_bars.with_columns(pl.Series("oi", oi_aligned, dtype=pl.Float64))
+
+
 def resample_binance_bars(
     df: pl.DataFrame,
     *,
@@ -417,14 +533,18 @@ __all__ = [
     "_FIVE_MIN_NS",
     "_FUNDING_SCHEMA",
     "_KLINE_SCHEMA",
+    "_METRICS_SCHEMA",
     "_ONE_MIN_NS",
     "_parse_s3_common_prefixes_page",
     "align_binance_funding",
+    "align_binance_oi",
     "archive_date_span",
     "extract_csv_from_zip",
     "parse_binance_funding_csv",
     "parse_binance_klines_csv",
+    "parse_binance_metrics_csv",
     "parse_bound_utc_ns",
+    "parse_oi_duration_ns",
     "parse_s3_common_prefixes_xml",
     "parse_s3_listing_xml",
     "resample_binance_bars",

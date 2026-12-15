@@ -12,7 +12,7 @@ Look-ahead bias fails at AST construction; missing streams and resolution gaps f
 
 - **Built for agents, not notebook copy-paste:** `naughty init` ships `AGENTS.md` and a bundled agent `SKILL.md` runbook, while every CLI command speaks `--json` so agents drive `backtest`, `sweep`, `validate`, `run`, `report`, `halt`, and `flatten` directly ([Agent Skill & Templates](./docs/9.3-agent-skill-and-project-templates.md)).
 - **One strictly causal AST, idea to execution:** immutable `Expr` DAGs lock out look-ahead by construction and compile straight to native NautilusTrader v2 (`Rust/PyO3`), covering discrete Mode A entries/brackets and continuous Mode B portfolio weights ([Core Concepts](./docs/1.3-core-concepts-causality-mode-a-vs-mode-b.md)).
-- **Compile-time data checks, pluggable venues:** attach Hyperliquid (Perps + HIP-3), Binance (Vision + Nautilus), 0xArchive microstructure streams, or data-only TradFi feeds with `.use(...)`; `strat.inspect()` catches missing streams and resolution gaps before loading data ([Data Adapters](./docs/5-data-adapters.md)).
+- **Compile-time data checks, pluggable venues:** attach Hyperliquid (Perps + HIP-3), Binance (Vision klines, funding, 5m OI metrics, `BinanceSymbolFilter` + Nautilus), 0xArchive microstructure streams, or data-only TradFi feeds with `.use(...)`; `strat.inspect()` catches missing streams and resolution gaps before loading data ([Data Adapters](./docs/5-data-adapters.md)).
 - **Survivorship-free PIT universes & cross-sectional alpha:** split Stage-1 Point-in-Time selection (`nt.Universe`, seasoning, hysteresis, mid-cycle delisting flattens, 0-ULP coarse pruning) from Stage-2 cross-sectional weights (`.cs.*`, `.cs.long_short`, `.cs.neutralize`) ([PIT Universe & Portfolios](./docs/3.2-pit-universe-and-portfolio-models.md)).
 - **Overfitting killed before deployment:** Layer-1 tests (PSR, DSR, stationary/circular block bootstrap, trade MC, LOBO stability, CSCV/PBO, plateau checks) and Layer-2 engine validators (MCPT, walk-forward, friction stress) run with zero extra dependencies ([Validation](./docs/7-validation-and-robustness.md)).
 - **Live ops that survive the night:** hard `nt.RiskLimits` circuit breakers, atomic checkpoints with plan-fingerprint validation, SQLite WAL ledger with hourly funding attribution, systemd `--user` supervision, HTTP/Prometheus ops, and 3-way backtest/live parity checks ([Live & Paper Trading](./docs/8-live-and-paper-trading.md)).
@@ -31,7 +31,7 @@ To add `naughty` to a `uv` project (`pandas` is optional and lazily imported):
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.15.1"]
+dependencies = ["naughty>=0.15.2"]
 
 [tool.uv]
 prerelease = "allow"

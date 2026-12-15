@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 lazy from naughty import adapters, cs, portfolio, streams, ta, validation
 lazy from naughty.adapters import (
     Binance,
+    BinanceSymbolFilter,
     BinanceVision,
     Hyperliquid,
     OxArchive,
@@ -147,7 +148,7 @@ def __getattr__(name: str) -> object:
         try:
             ver: str = _pkg_version("naughty")
         except PackageNotFoundError:
-            ver = "0.15.1"
+            ver = "0.15.2"
         globals()["__version__"] = ver
         return ver
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -156,6 +157,7 @@ def __getattr__(name: str) -> object:
 __all__ = [
     "BacktestResult",
     "Binance",
+    "BinanceSymbolFilter",
     "BinanceVision",
     "CausalBarRollup",
     "Choice",
