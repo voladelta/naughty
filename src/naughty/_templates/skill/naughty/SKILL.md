@@ -3,7 +3,7 @@ name: naughty
 description: >-
   naughty (Python 3.15 trading DSL on NautilusTrader v2). Use when authoring
   nt.Strategy ASTs, backtesting or sweeping parameters, running validation gates,
-  or operating paper/live/signal-feed runs.
+  conducting autonomous strategy research (autoresearch), or operating paper/live/signal-feed runs.
 ---
 
 # `naughty` Agent Skill
@@ -16,6 +16,7 @@ description: >-
    - **Discuss / explore:** stay in conversation; do not write code or files until asked to build.
    - **Build from informal or ambiguous intuition:** translate into quant concepts and concrete mechanics via [references/trader-to-quant.md](references/trader-to-quant.md), then confirm with the user before coding.
    - **Build with exact terms and clear mechanics:** proceed directly to step 1.
+   - **Explicit autoresearch request:** after resolving intent above, follow [references/autoresearch.md](references/autoresearch.md). Repeat steps 1–4 within the research budget and stop before deployment.
 1. **Author AST & attach adapters:** Build `nt.Strategy` (or `@nt.strategy` template) and attach data feeds with `.use(...)`.
 2. **Validate statically first:** Run `plan = strat.inspect(timeframe=...)` (or `naughty run dry`). Done when `plan` succeeds with expected `traded_symbols`, `reference_symbols`, `required_streams`, `min_resolution`, and no unresolved warnings.
 3. **Run backtest or sweep:** Execute `nt.run(strat, timeframe=...)` or `nt.sweep(template, timeframe=..., where=...)` (or `naughty backtest` / `naughty sweep`). For sweeps, select `res = grid.best()` or iterate `grid.results`. Done when `res.summary()` and `res.diagnose()` confirm expected trades and zero OMS anomalies.
@@ -38,6 +39,7 @@ Load only the branch needed for the current task. Full API signatures, internals
 
 | Branch | Skill Reference (gotchas & contracts) | Canonical Docs (full spec) |
 | :--- | :--- | :--- |
+| Autonomous strategy experiments, research handoffs and reviews | [references/autoresearch.md](references/autoresearch.md) | `docs/7-validation-and-robustness.md` |
 | Informal / chart / group-chat ideas -> quant concepts & primitives | [references/trader-to-quant.md](references/trader-to-quant.md) | `docs/10-glossary.md` |
 | Expressions, aux stream units, `.cs.*`, session clocks, TA & custom UDFs | [references/dsl-and-streams.md](references/dsl-and-streams.md) | `docs/2-expression-dsl.md` (`2.1`–`2.5` via `docs/README.md`) |
 | Mode A orders/exits/sizing, Mode B weights, PIT `Universe`, multi-sleeve, `@nt.strategy` | [references/strategy-and-pit.md](references/strategy-and-pit.md) | `docs/3-strategy-authoring.md`, `docs/4.2-order-management-mode-a-executor.md`, `docs/4.3-order-management-mode-b-executor-and-rebalancer.md` |
