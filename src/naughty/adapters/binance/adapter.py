@@ -684,6 +684,39 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             f"include_daily={self.include_daily!r})"
         )
 
+    @staticmethod
+    def _margin_type_token(value: BinanceMarginType | None) -> str | None:
+        if value is None:
+            return None
+        return str(value).rsplit(".", 1)[-1].lower()
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_environment"] = self._environment_label
+        state["_margin_type"] = self._margin_type_token(self._margin_type)
+        if self._futures_margin_types is not None:
+            state["_futures_margin_types"] = {
+                symbol: self._margin_type_token(margin_type)
+                for symbol, margin_type in self._futures_margin_types.items()
+            }
+        state["_http_lock"] = None
+        state["_http_client"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        import threading
+
+        self.__dict__.update(state)
+        self._environment = _normalize_binance_environment(self._environment)
+        self._margin_type = _normalize_binance_margin_type(self._margin_type)
+        if self._futures_margin_types is not None:
+            self._futures_margin_types = {
+                symbol: _normalize_binance_margin_type(margin_type)
+                for symbol, margin_type in self._futures_margin_types.items()
+            }
+        self._http_lock = threading.Lock()
+        self._http_client = None
+
     @classmethod
     def fee_preset(cls, name: str) -> Fees:
         """Look up a named Binance fee preset from ``BINANCE_FEE_PRESETS``."""

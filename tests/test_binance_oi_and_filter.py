@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import math
+import pickle
 import zipfile
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -251,6 +252,17 @@ class TestBinanceOiIntegration:
         spot_oi = nt.Binance(market="spot", cache_dir=tmp_path / "s1", include_oi=True)
         assert spot_oi.include_oi is False
         assert "oi" not in spot_oi.capabilities().provides_streams
+
+    def test_pickle_roundtrip_restores_unpicklable_client_and_enum_state(
+        self, tmp_path: Path
+    ) -> None:
+        adapter = nt.Binance(cache_dir=tmp_path / "pickle", margin_type="cross")
+        restored = pickle.loads(pickle.dumps(adapter))
+
+        assert repr(restored) == repr(adapter)
+        assert restored.environment_label == adapter.environment_label
+        assert restored.venue_spec == adapter.venue_spec
+        assert restored.capabilities() == adapter.capabilities()
 
     def test_load_bars_downloads_caches_and_aligns_5m_oi(self, tmp_path: Path) -> None:
         start_ms = _utc_ms(2026, 1, 2, 0, 0)
