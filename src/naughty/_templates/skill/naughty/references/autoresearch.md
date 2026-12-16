@@ -19,6 +19,14 @@ Before scoring, fix the data snapshot, point-in-time universe, timeframe, costs,
 
 Run the baseline through the same checks as candidates. On resume, check the saved revision and data against the record, reconcile unfinished trials and restore the remaining budget. A restart never resets the trial count.
 
+## Coordinate the search
+
+- **Carry history forward.** Link related campaigns in `progress.md`, including abandoned branches and previously opened holdouts. Include all scored alternatives that informed selection in multiple-testing checks. Pool only comparable return series and disclose gaps. Never reuse an opened holdout as fresh evidence.
+- **Invite independent designs.** When exploring a new architecture, give a fresh researcher the objective, available data, constraints, evaluation rules and remaining budget. Ask for a mechanism and a falsifying test before sharing incumbent code or prior verdicts. Use the full record to check for overlap before running the idea.
+- **Screen cheaply.** An optional vectorized screen may precede step 2 on development data. Match the universe, signal lag, costs and funding rules. Log every screen, including rejects. Confirm each finalist with `nt.run` or `nt.sweep` before promotion or holdout access.
+- **Identify duplicates.** Compare aligned signals and net return paths separately under the same protocol. Keep every row in `results.tsv` and link duplicates and replays to the original trial. Report attempts, distinct signals and distinct return paths separately. Identical scores alone cannot establish duplication.
+- **Reconcile finalists.** Independently reconstruct equity from fills and market data. Check signal and fill times, signed quantities, funding on positions held at settlement, fees, slippage and terminal holdings or unwind costs. Compare the full equity path with Naughty and any screen using tolerances fixed before scoring. Block promotion and holdout access until material discrepancies are resolved.
+
 ## Run one experiment at a time per researcher
 
 1. State a falsifiable hypothesis and the expected change. Save a reproducible candidate based on a known trial. Keep unrelated user edits intact.
