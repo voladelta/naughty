@@ -1,0 +1,16 @@
+{
+  "best_params": {
+    "lookback": 96,
+    "skip": 0,
+    "vol_lookback": 24,
+    "construction": "zscore",
+    "top_n": 3,
+    "gross": 1.0,
+    "max_abs": 0.1,
+    "rebalance": "2d",
+    "drift": 0.03
+  },
+  "best_sharpe": 1.034219531659661,
+  "best_trades": 1741,
+  "rows": 18
+}

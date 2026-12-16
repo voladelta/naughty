@@ -1,0 +1,21 @@
++-------------------+------------------------+
+| Strategy          | baseline_ema_cross_btc |
+| Timeframe         |                     4h |
+| Initial Capital   |             100,000.00 |
+| Final Equity      |              77,455.38 |
+| Total Return      |                -22.54% |
+| CAGR              |                 -8.16% |
+| Sharpe            |                 -1.063 |
+| Sortino           |                 -1.485 |
+| Max Drawdown      |                 24.97% |
+| Calmar            |                 -0.327 |
+| Trades            |                    131 |
+| Win Rate          |                  21.4% |
+| Profit Factor     |                  0.545 |
+| Turnover          |                 64.97x |
+| Fee Drag          |                 2.294% |
+| Stop Hit Rate     |                  37.4% |
++-------------------+------------------------+
+
+DIAGNOSE
+{'strategy_name': 'baseline_ema_cross_btc', 'params': {}, 'timeframe': '4h', 'initial_capital': 100000.0, 'final_equity': 77455.37830161999, 'net_pnl': -22544.62169838001, 'total_return': -0.22544621698380007, 'cagr': -0.08161320839286745, 'sharpe': -1.0625677574077061, 'sortino': -1.4846368499165152, 'max_drawdown': 0.24966356772069417, 'max_drawdown_pct': 0.24966356772069417, 'calmar': -0.32689274265346757, 'volatility': 0.07731008751423549, 'downside_volatility': 0.05533151512412888, 'avg_drawdown': 0.035487404816521906, 'ulcer_index': 0.15335820733856867, 'max_drawdown_duration_bars': 6164, 'max_drawdown_duration_days': 1027.5, 'time_underwater_pct': 0.969434306569343, 'omega': 0.9051860279137853, 'martin_ratio': -0.5321737245708024, 'recovery_factor': -0.9030000614106951, 'gain_to_pain': -0.09481397208621462, 'var_95': -0.002476263564978524, 'cvar_95': -0.004374323168221186, 'var_99': -0.005564906396272133, 'cvar_99': -0.007553397008378633, 'tail_ratio': 0.9455869570300816, 'win_rate': 0.21374045801526717, 'expectancy': -171.14716593603052, 't_stat': -2.4069272573428933, 'profit_factor': 0.5452991514210593, 'payoff_ratio': 2.005921878441754, 'avg_win': 960.2670641632143, 'avg_loss': -478.7160828562136, 'largest_win': 5198.97936446, 'largest_loss': -774.36582294, 'max_consec_wins': 4, 'max_consec_losses': 16, 'avg_trade_duration_hours': 93.06870229007633, 'kelly_fraction': -0.17822871607615717, 'exposure_pct': 0.4812956204379562, 'trade_count': 131, 'turnover': 64.96947534917341, 'total_commissions': 2293.5587654599985, 'fee_drag_pct': 0.022935587654599986, 'stop_hit_rate': 0.37404580152671757, 'total_funding_pnl': -124.34296075999977, 'skewness': 0.11395865060225883, 'kurtosis': 14.20046515434601, 'stop_hits': 49, 'tp_hits': 0, 'trail_hits': 0, 'max_hold_exits': 0, 'signal_exits': 82, 'session_flattens': 0, 'scale_outs': 0, 'rebalances': 0, 'dust_skips': 0, 'conflict_skips': 0, 'late_bars': 0, 'risk_blocks': 0, 'risk_trips': 0, 'emergency_flattens': 0, 'order_rejections': 0, 'order_denials': 0, 'rebalance_timeouts': 0, 'universe_drop_exits': 0, 'diagnostics': {'stop_hits': 49, 'tp_hits': 0, 'trail_hits': 0, 'max_hold_exits': 0, 'signal_exits': 82, 'session_flattens': 0, 'scale_outs': 0, 'rebalances': 0, 'dust_skips': 0, 'conflict_skips': 0, 'late_bars': 0, 'risk_blocks': 0, 'risk_trips': 0, 'emergency_flattens': 0, 'order_rejections': 0, 'order_denials': 0, 'rebalance_timeouts': 0, 'universe_drop_exits': 0}}

@@ -1,0 +1,90 @@
+INSPECT
+StrategyPlan('funding_carry', mode=mode_b)
+  base_timeframe: 4h
+  timeframes: [4h]
+  warmup_by_tf: {4h: 42}
+  referenced_symbols: [<universe>]
+  required_streams: [funding, quote_vol]
+  min_resolution: bar
+  adapters: [binance_usdm]
+  slots (11):
+    [0] StreamField() [float per_sym tf=4h warmup=0]
+    [1] SmaExpr(#0) [float per_sym tf=4h warmup=24]
+    [2] LiteralExpr() [float scalar tf=4h warmup=0]
+    [3] BinaryExpr(#1,#2) [bool per_sym tf=4h warmup=24]
+    [4] UniverseSelectExpr(#3) [bool per_sym tf=4h warmup=24]
+    [5] StreamField() [float per_sym tf=4h warmup=0]
+    [6] SmaExpr(#5) [float per_sym tf=4h warmup=42]
+    [7] UnaryExpr(#6) [float per_sym tf=4h warmup=42]
+    [8] CsExpr(#7) [float cs tf=4h uni_mask=#4 warmup=42]
+    [9] CsExpr(#8) [float cs tf=4h uni_mask=#4 warmup=42]
+    [10] LiteralExpr() [float scalar tf=4h warmup=0]
+  roots: universe.where=#4, weights=#9, stop_loss=#10
+
+VALIDATE
+ValidationReport(psr=PSRResult(psr=0.998394289371214, z_score=2.9467409382489422, sharpe=1.6811976145909113, benchmark_sharpe=0.0, sr_std=0.5705277965798847, n_obs=6576, periods_per_year=2191.5, skewness=0.8139423887136155, kurtosis=19.02258835152234, excess_kurtosis=16.02258835152234, min_trl_bars=2049.643345768155, min_trl_years=0.9352696079252362, confidence=0.95), dsr=DSRResult(dsr=0.998394289371214, z_score=2.9467409382489422, sharpe=1.6811976145909113, expected_max_sharpe=0.0, n_trials=1, n_effective_trials=1.0, sr_variance=0.0, n_obs=6576, periods_per_year=2191.5, skewness=0.8139423887136155, kurtosis=19.02258835152234, excess_kurtosis=16.02258835152234, min_trl_bars=2049.643345768155, min_trl_years=0.9352696079252362, confidence=0.95, n_effective_trials_min=None), bootstrap=BootstrapResult(method='stationary', n_boot=1000, n_obs=6576, block_len=19, confidence=0.95, observed_sharpe=1.6811976145909113, sharpe_median=1.7094375810697289, sharpe_ci=(0.6343794882411159, 2.737275887436562), sharpe_p_positive=1.0, observed_cagr=0.23941991421111056, cagr_median=0.24186284073887399, cagr_ci=(0.07623423889470705, 0.439870810301398), total_return_ci=(0.24664377491206035, 1.9859254689678243), observed_max_drawdown=0.09922037371289223, max_drawdown_median=0.11165147663845161, max_drawdown_ci=(0.07184859491250102, 0.20062199120978463), max_drawdown_q90=0.16120144722998253, max_drawdown_q95=0.18109117238023503, kelly_frac=0.5, geometric_mean_bps=0.9995905012780625, boot_gm_q10_bps=0.5842018448540058, boot_gm_q25_bps=0.7954372487308355, return_skew=0.8139423887136155, lower_tail_ratio=0.9370213886101126, tail_ratio=1.0269452195918987, left_tail_ok=True), trade_mc=TradeMonteCarloResult(n_trades=630, n_sims=1000, initial_capital=100000.0, ruin_drawdown=0.25, observed_max_drawdown=0.1364331538314797, max_drawdown_median=0.19153738798647202, max_drawdown_q90=0.2781203904902824, max_drawdown_q95=0.3185581674460795, max_drawdown_q99=0.38492260645015686, risk_of_ruin=0.172), stability=StabilityResult(n_blocks=6, positive_blocks=5, block_returns=(-0.014190379988023333, 0.006904763364021677, 0.1694183160246948, 0.23900479730880164, 0.09432262676050596, 0.209900087611258), block_sharpes=(-0.20988855876292906, 0.17795605513445983, 2.3897922947638097, 3.0183225340390964, 1.6567350807377594, 2.306663628134531), worst_block_return=-0.014190379988023333, best_block_return=0.23900479730880164, lobo_mean_return=0.09327108275449142, lobo_mean_sharpe=1.2642517000015263, total_trades=630, total_trade_pnl=76700.43222083859, pnl_without_top_1=63100.29217484858, pnl_without_top_pct=-74371.85525166205, top_pct=0.05, top_pct_pnl_share=1.9696406278067375, outlier_dependent=True, long_trades=232, long_mean_pnl=155.44527858233408, long_win_rate=0.4870689655172414, short_trades=398, short_mean_pnl=102.10333565260572, short_win_rate=0.5703517587939698))
+
+PSR
+Probabilistic Sharpe Ratio (PSR)
++-------------------+---------+
+| PSR               |  99.84% |
+| Z-Score           |  +2.947 |
+| Sharpe (ann)      |  +1.681 |
+| Benchmark SR      |  +0.000 |
+| Observations      |    6576 |
+| Skewness          |  +0.814 |
+| Excess Kurtosis   | +16.023 |
+| MinTRL (95%)      |   0.94y |
++-------------------+---------+
+
+BOOTSTRAP
+Block Bootstrap (stationary, B=1000, L=19)
++----------------------+------------------+
+| Sharpe (obs / med)   |  +1.681 / +1.709 |
+| Sharpe 95% CI        | [+0.634, +2.737] |
+| P(Sharpe > 0)        |           100.0% |
+| CAGR 95% CI          |  [+7.6%, +44.0%] |
+| MaxDD (obs / q95)    |   9.92% / 18.11% |
+| GM bps (obs / q10)   |    +1.00 / +0.58 |
+| Skew / LowerTail     |     +0.81 / 0.94 |
+| Left-Tail OK         |              YES |
++----------------------+------------------+
+
+STRESS
+Cost Stress Test (funding_carry)
++-----------------------+----------------------------+
+| Breakeven Mult        |                        n/a |
+| Survives >=2x         |                        YES |
+| 1x (4.0bps taker)     | sharpe=+1.681, ret=+90.42% |
+| 1.5x (6.0bps taker)   | sharpe=+1.618, ret=+85.72% |
+| 2x (8.0bps taker)     | sharpe=+1.555, ret=+81.13% |
+| 3x (12.0bps taker)    | sharpe=+1.428, ret=+72.28% |
++-----------------------+----------------------------+
+
+WALK_FORWARD
+Walk-Forward Analysis (funding_carry, rolling, K=5)
++-----------------------+-----------------+
+| Metric                |          sharpe |
+| Mean IS / OOS         | +1.685 / +2.418 |
+| WFE (OOS / IS)        |          143.6% |
+| Positive OOS Folds    |             5/5 |
+| Stitched OOS Ret      |         +90.07% |
+| Stitched OOS CAGR     |         +36.96% |
+| Stitched OOS Sharpe   |          +2.357 |
+| Stitched OOS MaxDD    |           7.17% |
++-----------------------+-----------------+
+
+WALK_FORWARD_FOLDS
+shape: (5, 8)
+┌──────┬─────────────┬────────────┬────────────┬────────────┬────────────┬────────────┬────────────┐
+│ fold ┆ train_score ┆ test_score ┆ efficiency ┆ oos_return ┆ oos_sharpe ┆ oos_max_dr ┆ oos_trades │
+│ ---  ┆ ---         ┆ ---        ┆ ---        ┆ ---        ┆ ---        ┆ awdown     ┆ ---        │
+│ i64  ┆ f64         ┆ f64        ┆ f64        ┆ f64        ┆ f64        ┆ ---        ┆ i64        │
+│      ┆             ┆            ┆            ┆            ┆            ┆ f64        ┆            │
+╞══════╪═════════════╪════════════╪════════════╪════════════╪════════════╪════════════╪════════════╡
+│ 0    ┆ 0.263695    ┆ 1.898303   ┆ 7.198861   ┆ 0.107313   ┆ 1.898303   ┆ 0.071746   ┆ 90         │
+│ 1    ┆ 1.375648    ┆ 2.970425   ┆ 2.159291   ┆ 0.122199   ┆ 2.970425   ┆ 0.065963   ┆ 87         │
+│ 2    ┆ 1.935578    ┆ 2.445236   ┆ 1.26331    ┆ 0.167181   ┆ 2.445236   ┆ 0.056556   ┆ 91         │
+│ 3    ┆ 2.361071    ┆ 2.510337   ┆ 1.06322    ┆ 0.147759   ┆ 2.510337   ┆ 0.042493   ┆ 83         │
+│ 4    ┆ 2.487343    ┆ 2.267731   ┆ 0.911708   ┆ 0.141806   ┆ 2.267731   ┆ 0.06631    ┆ 87         │
+└──────┴─────────────┴────────────┴────────────┴────────────┴────────────┴────────────┴────────────┘

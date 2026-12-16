@@ -1,0 +1,110 @@
+SWEEP TABLE
+shape: (72, 20)
+┌────────┬────────────┬────────────┬───────┬───┬────────────┬────────────┬────────────┬────────────┐
+│ smooth ┆ momentum_w ┆ lowvol_wei ┆ top_n ┆ … ┆ turnover   ┆ fee_drag_p ┆ stop_hit_r ┆ final_equi │
+│ ---    ┆ eight      ┆ ght        ┆ ---   ┆   ┆ ---        ┆ ct         ┆ ate        ┆ ty         │
+│ i64    ┆ ---        ┆ ---        ┆ i64   ┆   ┆ f64        ┆ ---        ┆ ---        ┆ ---        │
+│        ┆ f64        ┆ f64        ┆       ┆   ┆            ┆ f64        ┆ f64        ┆ f64        │
+╞════════╪════════════╪════════════╪═══════╪═══╪════════════╪════════════╪════════════╪════════════╡
+│ 42     ┆ 0.5        ┆ 0.15       ┆ 3     ┆ … ┆ 130.159381 ┆ 0.075036   ┆ 0.041411   ┆ 241678.794 │
+│        ┆            ┆            ┆       ┆   ┆            ┆            ┆            ┆ 381        │
+│ 42     ┆ 0.5        ┆ 0.15       ┆ 3     ┆ … ┆ 130.159381 ┆ 0.075036   ┆ 0.041411   ┆ 241678.794 │
+│        ┆            ┆            ┆       ┆   ┆            ┆            ┆            ┆ 381        │
+│ 42     ┆ 0.5        ┆ 0.25       ┆ 3     ┆ … ┆ 127.948716 ┆ 0.072846   ┆ 0.042122   ┆ 229113.970 │
+│        ┆            ┆            ┆       ┆   ┆            ┆            ┆            ┆ 473        │
+│ 42     ┆ 0.5        ┆ 0.25       ┆ 3     ┆ … ┆ 127.948716 ┆ 0.072846   ┆ 0.042122   ┆ 229113.970 │
+│        ┆            ┆            ┆       ┆   ┆            ┆            ┆            ┆ 473        │
+│ 42     ┆ 0.5        ┆ 0.25       ┆ 3     ┆ … ┆ 171.334742 ┆ 0.094649   ┆ 0.025552   ┆ 242666.468 │
+│        ┆            ┆            ┆       ┆   ┆            ┆            ┆            ┆ 027        │
+│ …      ┆ …          ┆ …          ┆ …     ┆ … ┆ …          ┆ …          ┆ …          ┆ …          │
+│ 84     ┆ 0.5        ┆ 0.15       ┆ 3     ┆ … ┆ 106.200494 ┆ 0.049947   ┆ 0.061914   ┆ 164854.507 │
+│        ┆            ┆            ┆       ┆   ┆            ┆            ┆            ┆ 642        │
+│ 84     ┆ 0.5        ┆ 0.15       ┆ 3     ┆ … ┆ 149.138712 ┆ 0.07337    ┆ 0.042781   ┆ 163910.741 │
+│        ┆            ┆            ┆       ┆   ┆            ┆            ┆            ┆ 74         │
+│ 84     ┆ 0.5        ┆ 0.15       ┆ 3     ┆ … ┆ 149.138712 ┆ 0.07337    ┆ 0.042781   ┆ 163910.741 │
+│        ┆            ┆            ┆       ┆   ┆            ┆            ┆            ┆ 74         │
+│ 84     ┆ 0.75       ┆ 0.15       ┆ 3     ┆ … ┆ 119.124395 ┆ 0.054125   ┆ 0.046823   ┆ 145484.586 │
+│        ┆            ┆            ┆       ┆   ┆            ┆            ┆            ┆ 868        │
+│ 84     ┆ 0.75       ┆ 0.15       ┆ 3     ┆ … ┆ 119.124395 ┆ 0.054125   ┆ 0.046823   ┆ 145484.586 │
+│        ┆            ┆            ┆       ┆   ┆            ┆            ┆            ┆ 868        │
+└────────┴────────────┴────────────┴───────┴───┴────────────┴────────────┴────────────┴────────────┘
+
+BEST SHARPE
++-------------------+--------------------+
+| Strategy          | integrated_funding |
+| Timeframe         |                 4h |
+| Initial Capital   |         100,000.00 |
+| Final Equity      |         241,678.79 |
+| Total Return      |           +141.68% |
+| CAGR              |            +34.19% |
+| Sharpe            |              2.115 |
+| Sortino           |              3.230 |
+| Max Drawdown      |              8.31% |
+| Calmar            |              4.115 |
+| Trades            |                652 |
+| Win Rate          |              53.3% |
+| Profit Factor     |              1.342 |
+| Turnover          |            130.16x |
+| Fee Drag          |             7.504% |
+| Stop Hit Rate     |               4.1% |
++-------------------+--------------------+
+
+DIAGNOSE
+{'strategy_name': 'integrated_funding', 'params': {'smooth': 42, 'momentum_weight': 0.5, 'lowvol_weight': 0.15, 'top_n': 3, 'rebalance': '4d', 'universe_top': 0, 'rank_window': 42}, 'timeframe': '4h', 'initial_capital': 100000.0, 'final_equity': 241678.7943813356, 'net_pnl': 141678.7943813356, 'total_return': 1.4167879438133562, 'cagr': 0.34189039017900935, 'sharpe': 2.1147338792967005, 'sortino': 3.23047418232363, 'max_drawdown': 0.08308726660896257, 'max_drawdown_pct': 0.08308726660896257, 'calmar': 4.114834969695944, 'volatility': 0.14396082171834093, 'downside_volatility': 0.09423967188624603, 'avg_drawdown': 0.009910202436370594, 'ulcer_index': 0.027351525520767743, 'max_drawdown_duration_bars': 922, 'max_drawdown_duration_days': 153.66666666666666, 'time_underwater_pct': 0.9238138686131386, 'omega': 1.157906816633465, 'martin_ratio': 12.499865498157146, 'recovery_factor': 17.051805910059006, 'gain_to_pain': 0.157906816633465, 'var_95': -0.003841859859589355, 'cvar_95': -0.0066021170950677855, 'var_99': -0.007762995866146058, 'cvar_99': -0.012095593496906896, 'tail_ratio': 1.1275725833793597, 'win_rate': 0.5325077399380805, 'expectancy': 190.86792594287246, 't_stat': 2.3169932209350583, 'profit_factor': 1.3419292348099965, 'payoff_ratio': 1.178089037536683, 'avg_win': 1406.6965091423922, 'avg_loss': -1194.0494006155209, 'largest_win': 17019.136402813998, 'largest_loss': -7662.911605196001, 'max_consec_wins': 9, 'max_consec_losses': 7, 'avg_trade_duration_hours': 233.59752321981424, 'kelly_fraction': 0.13568522044547998, 'exposure_pct': 0.9726277372262774, 'trade_count': 652, 'turnover': 130.15938088994955, 'total_commissions': 7503.5780389299925, 'fee_drag_pct': 0.07503578038929992, 'stop_hit_rate': 0.04141104294478527, 'total_funding_pnl': 14179.437111630012, 'skewness': 0.9930607278780571, 'kurtosis': 28.069009219302934, 'stop_hits': 27, 'tp_hits': 0, 'trail_hits': 0, 'max_hold_exits': 0, 'signal_exits': 0, 'session_flattens': 0, 'scale_outs': 0, 'rebalances': 263, 'dust_skips': 0, 'conflict_skips': 0, 'late_bars': 0, 'risk_blocks': 0, 'risk_trips': 0, 'emergency_flattens': 0, 'order_rejections': 0, 'order_denials': 0, 'rebalance_timeouts': 0, 'universe_drop_exits': 0, 'diagnostics': {'stop_hits': 27, 'tp_hits': 0, 'trail_hits': 0, 'max_hold_exits': 0, 'signal_exits': 0, 'session_flattens': 0, 'scale_outs': 0, 'rebalances': 263, 'dust_skips': 0, 'conflict_skips': 0, 'late_bars': 0, 'risk_blocks': 0, 'risk_trips': 0, 'emergency_flattens': 0, 'order_rejections': 0, 'order_denials': 0, 'rebalance_timeouts': 0, 'universe_drop_exits': 0}}
+
+EFFECTIVE TRIALS
+Effective Number of Tests (Moskvina-Schmidt)
++----------------------------+---------+
+| Trials (raw / unique)      | 72 / 36 |
+| N_eff (95%)                |    8.56 |
+| r_min (admissible floor)   |    5.55 |
+| Null |Z| Threshold         |   2.749 |
+| Draws                      |   32768 |
++----------------------------+---------+
+
+DSR
+Deflated Sharpe Ratio (DSR)
++----------------------------+----------------+
+| DSR                        |         99.70% |
+| Z-Score                    |         +2.745 |
+| Observed Sharpe            |         +2.115 |
+| Expected Max SR*           |         +0.554 |
+| Trials (raw / eff / min)   | 72 / 8.6 / 5.6 |
+| Trial SR Variance          |         0.0652 |
+| Observations               |           6576 |
++----------------------------+----------------+
+
+RADEMACHER
+Rademacher Complexity (72 vars, T=6576, B=10000, s=1)
++----------------------------+-----------------------+
+| Units                      |     annualized_sharpe |
+| Best Observed              |                +2.115 |
+| Rademacher (R)             |       0.552 +/- 0.002 |
+| Search Haircut (2R)        |                 1.105 |
+| Best Adjusted (obs - 2R)   |                +1.010 |
+| Massart Upper Bound        |                 1.690 |
+| Rademacher Positive        |           YES (70/72) |
+| Block R (s=1/4/16)         | 0.552 / 0.565 / 0.623 |
++----------------------------+-----------------------+
+
+PBO
+CSCV / PBO (72 vars, S=16, C=12870)
++----------------------+--------+
+| PBO (P[OOS < med])   | 62.62% |
+| P(OOS Loss)          |  0.00% |
+| Mean IS sharpe       | +2.364 |
+| Mean OOS sharpe      | +1.481 |
+| OOS/IS Slope         | -1.109 |
++----------------------+--------+
+
+PLATEAU
+Parameter Plateau Check (sharpe)
++-----------------------+-------------------+
+| Best Value            |           +2.1147 |
+| 1-Step Neighbors      |                 6 |
+| Neighbor Mean / Med   | +1.7065 / +1.6373 |
+| Neighbor Min          |           +1.2520 |
+| Retention Ratio       |             80.7% |
+| Positive Neighbors    |            100.0% |
+| Spike Warning         |                NO |
++-----------------------+-------------------+

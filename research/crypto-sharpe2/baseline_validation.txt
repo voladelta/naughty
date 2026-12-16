@@ -1,0 +1,100 @@
+BASELINE SUMMARY
++-------------------+------------------------+
+| Strategy          | baseline_ema_cross_btc |
+| Timeframe         |                     4h |
+| Initial Capital   |             100,000.00 |
+| Final Equity      |              77,455.38 |
+| Total Return      |                -22.54% |
+| CAGR              |                 -8.16% |
+| Sharpe            |                 -1.063 |
+| Sortino           |                 -1.485 |
+| Max Drawdown      |                 24.97% |
+| Calmar            |                 -0.327 |
+| Trades            |                    131 |
+| Win Rate          |                  21.4% |
+| Profit Factor     |                  0.545 |
+| Turnover          |                 64.97x |
+| Fee Drag          |                 2.294% |
+| Stop Hit Rate     |                  37.4% |
++-------------------+------------------------+
+
+VALIDATION
+Probabilistic Sharpe Ratio (PSR)
++-------------------+---------+
+| PSR               |   3.32% |
+| Z-Score           |  -1.836 |
+| Sharpe (ann)      |  -1.063 |
+| Benchmark SR      |  +0.000 |
+| Observations      |    6576 |
+| Skewness          |  +0.114 |
+| Excess Kurtosis   | +14.200 |
+| MinTRL (95%)      |     inf |
++-------------------+---------+
+
+Deflated Sharpe Ratio (DSR)
++----------------------+---------+
+| DSR                  |   3.32% |
+| Z-Score              |  -1.836 |
+| Observed Sharpe      |  -1.063 |
+| Expected Max SR*     |  +0.000 |
+| Trials (raw / eff)   | 1 / 1.0 |
+| Trial SR Variance    |  0.0000 |
+| Observations         |    6576 |
++----------------------+---------+
+
+Block Bootstrap (stationary, B=1000, L=19)
++----------------------+------------------+
+| Sharpe (obs / med)   |  -1.063 / -1.077 |
+| Sharpe 95% CI        | [-2.225, +0.041] |
+| P(Sharpe > 0)        |             2.8% |
+| CAGR 95% CI          |  [-15.4%, +0.0%] |
+| MaxDD (obs / q95)    |  24.97% / 39.21% |
+| GM bps (obs / q10)   |    -0.38 / -0.63 |
+| Skew / LowerTail     |     +0.11 / 1.21 |
+| Left-Tail OK         |              YES |
++----------------------+------------------+
+
+Trade-Order Monte Carlo (N=131, sims=1000)
++------------------------+-----------------+
+| Observed MaxDD         |          22.78% |
+| Median MaxDD           |          24.22% |
+| 90% / 95% MaxDD        | 27.87% / 29.15% |
+| 99% MaxDD              |          30.93% |
+| Risk of Ruin (>=25%)   |          39.50% |
++------------------------+-----------------+
+
+Stability & Outlier Report (6 blocks)
++-----------------------+-------------------------+
+| Positive Blocks       |                     0/6 |
+| Worst / Best Block    |         -8.81% / -1.27% |
+| LOBO Mean Ret / SR    |         -4.70% / -1.480 |
+| PnL (all / ex-top1)   | -22,420.28 / -27,619.26 |
+| PnL ex-top 5%         |              -39,870.16 |
+| Outlier Dependent     |                      NO |
+| Long (n / WR)         |              53 / 15.1% |
+| Short (n / WR)        |              78 / 25.6% |
++-----------------------+-------------------------+
+
+STRESS
+Cost Stress Test (baseline_ema_cross_btc)
++-----------------------+----------------------------+
+| Breakeven Mult        |                        n/a |
+| Survives >=2x         |                         NO |
+| 1x (4.0bps taker)     | sharpe=-1.063, ret=-22.54% |
+| 1.5x (6.0bps taker)   | sharpe=-1.118, ret=-23.56% |
+| 2x (8.0bps taker)     | sharpe=-1.174, ret=-24.55% |
+| 3x (12.0bps taker)    | sharpe=-1.285, ret=-26.51% |
++-----------------------+----------------------------+
+
+WALK_FORWARD
+Walk-Forward Analysis (baseline_ema_cross_btc, rolling, K=5)
++-----------------------+-----------------+
+| Metric                |          sharpe |
+| Mean IS / OOS         | -0.783 / -0.745 |
+| WFE (OOS / IS)        |            0.0% |
+| Positive OOS Folds    |             1/5 |
+| Stitched OOS Ret      |         -11.64% |
+| Stitched OOS CAGR     |          -5.88% |
+| Stitched OOS Sharpe   |          -0.673 |
+| Stitched OOS MaxDD    |          13.73% |
++-----------------------+-----------------+

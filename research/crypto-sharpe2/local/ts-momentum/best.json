@@ -1,0 +1,12 @@
+{
+  "best_params": {
+    "lookback": 96,
+    "vol_lookback": 24,
+    "gross": 1.0,
+    "max_abs": 0.1,
+    "rebalance": "4d"
+  },
+  "best_sharpe": 0.9612858446088327,
+  "best_trades": 1200,
+  "rows": 9
+}

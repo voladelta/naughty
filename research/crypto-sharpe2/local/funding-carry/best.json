@@ -1,0 +1,15 @@
+{
+  "best_params": {
+    "smooth": 42,
+    "construction": "topbottom",
+    "top_n": 3,
+    "gross": 1.0,
+    "max_abs": 0.1,
+    "rebalance": "4d",
+    "drift": 0.05,
+    "stop_pct": 0.25
+  },
+  "best_sharpe": 1.6811976145909113,
+  "best_trades": 636,
+  "rows": 30
+}

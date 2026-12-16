@@ -1,0 +1,20 @@
+{
+  "params": {
+    "smooth": 42,
+    "momentum_weight": 0.5,
+    "lowvol_weight": 0.25,
+    "top_n": 3,
+    "rebalance": "4d",
+    "universe_top": 0,
+    "rank_window": 42
+  },
+  "sharpe": 0.2939952270508353,
+  "total_return": 0.028782724031636953,
+  "cagr": 0.031501772176259824,
+  "max_drawdown": 0.1580585617534471,
+  "trade_count": 210,
+  "turnover": 41.76473055291135,
+  "fee_drag_pct": 0.01740855990109999,
+  "total_funding_pnl": 3085.0612613599983,
+  "summary": "+-------------------+--------------------+\n| Strategy          | integrated_funding |\n| Timeframe         |                 4h |\n| Initial Capital   |         100,000.00 |\n| Final Equity      |         102,878.27 |\n| Total Return      |             +2.88% |\n| CAGR              |             +3.15% |\n| Sharpe            |              0.294 |\n| Sortino           |              0.413 |\n| Max Drawdown      |             15.81% |\n| Calmar            |              0.199 |\n| Trades            |                210 |\n| Win Rate          |              49.5% |\n| Profit Factor     |              1.009 |\n| Turnover          |             41.76x |\n| Fee Drag          |             1.741% |\n| Stop Hit Rate     |               3.3% |\n+-------------------+--------------------+"
+}

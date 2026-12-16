@@ -1,0 +1,13 @@
+{
+  "best_params": {
+    "lookback": 168,
+    "construction": "topbottom",
+    "top_n": 3,
+    "gross": 1.0,
+    "max_abs": 0.1,
+    "rebalance": "7d"
+  },
+  "best_sharpe": 1.0662554649041134,
+  "best_trades": 187,
+  "rows": 18
+}

@@ -1,0 +1,14 @@
+{
+  "best_params": {
+    "smooth": 42,
+    "momentum_weight": 0.5,
+    "lowvol_weight": 0.15,
+    "top_n": 3,
+    "rebalance": "4d",
+    "universe_top": 0,
+    "rank_window": 42
+  },
+  "best_sharpe": 2.1147338792967005,
+  "best_trades": 652,
+  "rows": 72
+}

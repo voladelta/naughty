@@ -1,0 +1,18 @@
+Traceback (most recent call last):
+  File "/home/ubuntu/repos/naughty/research/crypto-sharpe2/local/cs-reversal/run_sweep.py", line 62, in <module>
+    main()
+    ~~~~^^
+  File "/home/ubuntu/repos/naughty/research/crypto-sharpe2/local/cs-reversal/run_sweep.py", line 33, in main
+    grid.export_returns(ROOT / "returns ledger.json", code_version="local")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ubuntu/repos/naughty/src/naughty/runner/results.py", line 1026, in export_returns
+    ).save(path)
+      ~~~~^^^^^^
+  File "/home/ubuntu/repos/naughty/src/naughty/runner/results.py", line 1493, in save
+    out, suffix = _validate_ledger_path(path)
+                  ~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/home/ubuntu/repos/naughty/src/naughty/runner/results.py", line 222, in _validate_ledger_path
+    raise InvalidExprError(
+    ...<2 lines>...
+    )
+naughty.expr.errors.InvalidExprError: Unsupported ReturnLedger file format '.json' for /home/ubuntu/repos/naughty/research/crypto-sharpe2/local/cs-reversal/returns ledger.json; use '.parquet' or '.csv'.

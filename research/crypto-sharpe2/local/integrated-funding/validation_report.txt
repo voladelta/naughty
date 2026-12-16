@@ -1,0 +1,213 @@
+PARAMS
+{
+  "signal": "level",
+  "smooth": 42,
+  "momentum_weight": 0.5,
+  "lowvol_weight": 0.25,
+  "construction": "topbottom",
+  "top_n": 3,
+  "gross": 1.0,
+  "max_abs": 0.1,
+  "rebalance": "4d",
+  "drift": 0.05,
+  "stop_pct": 0.25,
+  "weighting": "equal",
+  "risk_lookback": 42,
+  "neutralize_vol": false,
+  "beta_neutral": false,
+  "beta_lookback": 96,
+  "vol_target": 0.0,
+  "vol_gate": 0.0,
+  "vol_gate_lookback": 42,
+  "trend_gate": "none",
+  "trend_lookback": 42,
+  "max_vol_scale": 1.5,
+  "dispersion_target": 0.0,
+  "min_dispersion": 0.0,
+  "min_quote_vol": 1000000.0,
+  "min_age": "30d",
+  "universe_top": 0,
+  "rank_window": 168,
+  "reconstitute": "30d"
+}
+
+SUMMARY
++-------------------+---------------+
+| Strategy          | funding_carry |
+| Timeframe         |            4h |
+| Initial Capital   |    100,000.00 |
+| Final Equity      |    229,113.97 |
+| Total Return      |      +129.11% |
+| CAGR              |       +31.82% |
+| Sharpe            |         2.085 |
+| Sortino           |         3.086 |
+| Max Drawdown      |         7.44% |
+| Calmar            |         4.277 |
+| Trades            |           641 |
+| Win Rate          |         53.2% |
+| Profit Factor     |         1.313 |
+| Turnover          |       127.95x |
+| Fee Drag          |        7.285% |
+| Stop Hit Rate     |          4.2% |
++-------------------+---------------+
+
+DIAGNOSE
+{
+  "strategy_name": "funding_carry",
+  "params": {},
+  "timeframe": "4h",
+  "initial_capital": 100000.0,
+  "final_equity": 229113.97047316603,
+  "net_pnl": 129113.97047316603,
+  "total_return": 1.2911397047316604,
+  "cagr": 0.3182258213863607,
+  "sharpe": 2.0848339529170126,
+  "sortino": 3.0860055925744705,
+  "max_drawdown": 0.07439749049820561,
+  "max_drawdown_pct": 0.07439749049820561,
+  "calmar": 4.277373057281226,
+  "volatility": 0.13703137425201467,
+  "downside_volatility": 0.09257522486119218,
+  "avg_drawdown": 0.00974946459114973,
+  "ulcer_index": 0.022988251856132524,
+  "max_drawdown_duration_bars": 621,
+  "max_drawdown_duration_days": 103.5,
+  "time_underwater_pct": 0.9190997566909975,
+  "omega": 1.146698846498894,
+  "martin_ratio": 13.842976115709655,
+  "recovery_factor": 17.354613658142156,
+  "gain_to_pain": 0.1466988464988943,
+  "var_95": -0.003989021284961175,
+  "cvar_95": -0.006602531625188561,
+  "var_99": -0.007655838744226836,
+  "cvar_99": -0.011455940834564837,
+  "tail_ratio": 1.10702118909168,
+  "win_rate": 0.5322834645669291,
+  "expectancy": 173.81247291734806,
+  "t_stat": 2.2328532546864293,
+  "profit_factor": 1.3127723676318181,
+  "payoff_ratio": 1.153530749072929,
+  "avg_win": 1370.5630293492907,
+  "avg_loss": -1188.1460727863443,
+  "largest_win": 16174.044075832,
+  "largest_loss": -6045.9101795080005,
+  "max_consec_wins": 7,
+  "max_consec_losses": 7,
+  "avg_trade_duration_hours": 237.555905511811,
+  "kelly_fraction": 0.12681829962965635,
+  "exposure_pct": 0.9726277372262774,
+  "trade_count": 641,
+  "turnover": 127.94871598050177,
+  "total_commissions": 7284.552350769995,
+  "fee_drag_pct": 0.07284552350769996,
+  "stop_hit_rate": 0.0421216848673947,
+  "total_funding_pnl": 14252.027067820041,
+  "skewness": 0.18150220641338136,
+  "kurtosis": 14.03500224557671,
+  "stop_hits": 27,
+  "tp_hits": 0,
+  "trail_hits": 0,
+  "max_hold_exits": 0,
+  "signal_exits": 0,
+  "session_flattens": 0,
+  "scale_outs": 0,
+  "rebalances": 260,
+  "dust_skips": 0,
+  "conflict_skips": 0,
+  "late_bars": 0,
+  "risk_blocks": 0,
+  "risk_trips": 0,
+  "emergency_flattens": 0,
+  "order_rejections": 0,
+  "order_denials": 0,
+  "rebalance_timeouts": 0,
+  "universe_drop_exits": 0,
+  "diagnostics": {
+    "stop_hits": 27,
+    "tp_hits": 0,
+    "trail_hits": 0,
+    "max_hold_exits": 0,
+    "signal_exits": 0,
+    "session_flattens": 0,
+    "scale_outs": 0,
+    "rebalances": 260,
+    "dust_skips": 0,
+    "conflict_skips": 0,
+    "late_bars": 0,
+    "risk_blocks": 0,
+    "risk_trips": 0,
+    "emergency_flattens": 0,
+    "order_rejections": 0,
+    "order_denials": 0,
+    "rebalance_timeouts": 0,
+    "universe_drop_exits": 0
+  }
+}
+
+VALIDATE n_trials=150
+ValidationReport(psr=PSRResult(psr=0.999847734382671, z_score=3.6114147129521847, sharpe=2.0848339529170126, benchmark_sharpe=0.0, sr_std=0.5772900978222868, n_obs=6576, periods_per_year=2191.5, skewness=0.18150220641338136, kurtosis=17.03500224557671, excess_kurtosis=14.03500224557671, min_trl_bars=1364.9408751048304, min_trl_years=0.6228340748824231, confidence=0.95), dsr=DSRResult(dsr=0.8319807892820377, z_score=0.9620222618417048, sharpe=2.0848339529170126, expected_max_sharpe=1.529468027271197, n_trials=150, n_effective_trials=150.0, sr_variance=0.33330798479087453, n_obs=6576, periods_per_year=2191.5, skewness=0.18150220641338136, kurtosis=17.03500224557671, excess_kurtosis=14.03500224557671, min_trl_bars=19222.1791569975, min_trl_years=8.771243055896646, confidence=0.95, n_effective_trials_min=None), bootstrap=BootstrapResult(method='stationary', n_boot=1000, n_obs=6576, block_len=19, confidence=0.95, observed_sharpe=2.0848339529170126, sharpe_median=2.0938167975229014, sharpe_ci=(1.1084754976805018, 3.1450775925637418), sharpe_p_positive=1.0, observed_cagr=0.3182258213863607, cagr_median=0.3216476433431988, cagr_ci=(0.1522355524277741, 0.5244327509846236), total_return_ci=(0.5299104250453522, 2.543645478387378), observed_max_drawdown=0.07439749049820561, max_drawdown_median=0.1027273343033667, max_drawdown_ci=(0.06753193760341263, 0.16638867126471024), max_drawdown_q90=0.14180621407644375, max_drawdown_q95=0.1560960211364297, kelly_frac=0.5, geometric_mean_bps=1.2822041072680166, boot_gm_q10_bps=0.8746942301352245, boot_gm_q25_bps=1.0708419820492279, return_skew=0.18150220641338136, lower_tail_ratio=0.9089528656477868, tail_ratio=1.10702118909168, left_tail_ok=True), trade_mc=TradeMonteCarloResult(n_trades=635, n_sims=1000, initial_capital=100000.0, ruin_drawdown=0.25, observed_max_drawdown=0.13244516428319675, max_drawdown_median=0.17556372516140895, max_drawdown_q90=0.2682785426550623, max_drawdown_q95=0.3011143796920865, max_drawdown_q99=0.37307500583581676, risk_of_ruin=0.143), stability=StabilityResult(n_blocks=6, positive_blocks=6, block_returns=(0.09981906725399546, 0.1079719496995009, 0.14141465202133893, 0.1225584454842003, 0.1214593120127172, 0.3084756200201776), block_sharpes=(1.5725801670754138, 1.6851079537089009, 1.9275347294953797, 1.706971109025258, 1.9254535237487722, 3.4487446604042025), worst_block_return=0.09981906725399546, best_block_return=0.3084756200201776, lobo_mean_return=0.11864468529435057, lobo_mean_sharpe=1.7635294966107449, total_trades=635, total_trade_pnl=110370.92030251602, pnl_without_top_1=94196.87622668402, pnl_without_top_pct=-56659.57909349876, top_pct=0.05, top_pct_pnl_share=1.5133560446737269, outlier_dependent=True, long_trades=244, long_mean_pnl=249.63676055403923, long_win_rate=0.4959016393442623, short_trades=391, short_mean_pnl=126.49501464790397, short_win_rate=0.5549872122762148))
+
+PSR
+Probabilistic Sharpe Ratio (PSR)
++-------------------+---------+
+| PSR               |  99.98% |
+| Z-Score           |  +3.611 |
+| Sharpe (ann)      |  +2.085 |
+| Benchmark SR      |  +0.000 |
+| Observations      |    6576 |
+| Skewness          |  +0.182 |
+| Excess Kurtosis   | +14.035 |
+| MinTRL (95%)      |   0.62y |
++-------------------+---------+
+
+BOOTSTRAP
+Block Bootstrap (stationary, B=1000, L=19)
++----------------------+------------------+
+| Sharpe (obs / med)   |  +2.085 / +2.094 |
+| Sharpe 95% CI        | [+1.108, +3.145] |
+| P(Sharpe > 0)        |           100.0% |
+| CAGR 95% CI          | [+15.2%, +52.4%] |
+| MaxDD (obs / q95)    |   7.44% / 15.61% |
+| GM bps (obs / q10)   |    +1.28 / +0.87 |
+| Skew / LowerTail     |     +0.18 / 0.91 |
+| Left-Tail OK         |              YES |
++----------------------+------------------+
+
+STRESS
+Cost Stress Test (funding_carry)
++-----------------------+-----------------------------+
+| Breakeven Mult        |                         n/a |
+| Survives >=2x         |                         YES |
+| 1x (4.0bps taker)     | sharpe=+2.085, ret=+129.11% |
+| 1.5x (6.0bps taker)   | sharpe=+2.024, ret=+123.43% |
+| 2x (8.0bps taker)     | sharpe=+1.962, ret=+117.89% |
+| 3x (12.0bps taker)    | sharpe=+1.839, ret=+106.99% |
++-----------------------+-----------------------------+
+
+WALK_FORWARD
+Walk-Forward Analysis (funding_carry, rolling, K=5)
++-----------------------+-----------------+
+| Metric                |          sharpe |
+| Mean IS / OOS         | +1.703 / +2.228 |
+| WFE (OOS / IS)        |          130.8% |
+| Positive OOS Folds    |             5/5 |
+| Stitched OOS Ret      |         +85.53% |
+| Stitched OOS CAGR     |         +35.35% |
+| Stitched OOS Sharpe   |          +2.273 |
+| Stitched OOS MaxDD    |           7.02% |
++-----------------------+-----------------+
+
+WALK_FORWARD_FOLDS
+shape: (5, 8)
+┌──────┬─────────────┬────────────┬────────────┬────────────┬────────────┬────────────┬────────────┐
+│ fold ┆ train_score ┆ test_score ┆ efficiency ┆ oos_return ┆ oos_sharpe ┆ oos_max_dr ┆ oos_trades │
+│ ---  ┆ ---         ┆ ---        ┆ ---        ┆ ---        ┆ ---        ┆ awdown     ┆ ---        │
+│ i64  ┆ f64         ┆ f64        ┆ f64        ┆ f64        ┆ f64        ┆ ---        ┆ i64        │
+│      ┆             ┆            ┆            ┆            ┆            ┆ f64        ┆            │
+╞══════╪═════════════╪════════════╪════════════╪════════════╪════════════╪════════════╪════════════╡
+│ 0    ┆ 1.434223    ┆ 1.897028   ┆ 1.322688   ┆ 0.112932   ┆ 1.897028   ┆ 0.056382   ┆ 84         │
+│ 1    ┆ 1.734719    ┆ 1.40616    ┆ 0.810598   ┆ 0.059672   ┆ 1.40616    ┆ 0.06406    ┆ 86         │
+│ 2    ┆ 1.626821    ┆ 2.214478   ┆ 1.36123    ┆ 0.14671    ┆ 2.214478   ┆ 0.051341   ┆ 89         │
+│ 3    ┆ 1.549055    ┆ 2.148218   ┆ 1.386793   ┆ 0.106078   ┆ 2.148218   ┆ 0.040479   ┆ 85         │
+│ 4    ┆ 2.170548    ┆ 3.47548    ┆ 1.601199   ┆ 0.240351   ┆ 3.47548    ┆ 0.070158   ┆ 80         │
+└──────┴─────────────┴────────────┴────────────┴────────────┴────────────┴────────────┴────────────┘

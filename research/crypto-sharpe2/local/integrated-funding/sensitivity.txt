@@ -1,0 +1,25 @@
+Integrated funding sensitivity checks
+====================================
+
+These are diagnostics, not additional validation gates. The frozen candidate uses the fixed SYMBOLS list in strategy.py.
+
+Proper alpha-combination plateau on fixed 20-symbol development universe, 2023-2025:
+- momentum_weight 0.25 / lowvol_weight 0.25: Sharpe 1.832
+- momentum_weight 0.50 / lowvol_weight 0.15: Sharpe 2.115
+- momentum_weight 0.50 / lowvol_weight 0.25: Sharpe 2.085
+- momentum_weight 0.50 / lowvol_weight 0.35: Sharpe 2.012
+- momentum_weight 0.75 / lowvol_weight 0.25: Sharpe 1.658
+
+Universe sensitivity for momentum_weight 0.50 / lowvol_weight 0.15 unless noted:
+- fixed manual 20 symbols: Sharpe 2.115, return 142%, max drawdown 8%, turnover 130.2x
+- fixed point-in-time Dec-2022 top-20 quote-volume symbols: Sharpe 0.147, return 3%, max drawdown 30%
+- fixed broad pre-2023-listed 50 symbols: Sharpe 1.141, return 71%, max drawdown 16%
+- fixed broad 66 symbols, 30d minimum age: Sharpe 0.262, return 10%, max drawdown 32%
+- fixed broad 66 symbols, 180d minimum age: Sharpe 0.634, return 33%, max drawdown 21%
+- fixed broad 66 symbols, 365d minimum age: Sharpe 0.516, return 22%, max drawdown 15%
+- broad 66 with dynamic monthly top-20 by 42-bar quote volume: Sharpe 1.678, return 117%, max drawdown 11%
+- broad 66 with dynamic monthly top-20 by 168-bar quote volume: Sharpe 1.602, return 108%, max drawdown 12%
+- broad 66 with dynamic monthly top-30 by 42-bar quote volume: Sharpe 0.541, return 27%, max drawdown 34%
+- broad 66 with dynamic monthly top-30 by 168-bar quote volume: Sharpe 1.097, return 65%, max drawdown 13%
+
+Interpretation: the fixed-20 result is materially universe-selection sensitive. Dynamic top-20 liquidity filtering partially mitigates this but does not reproduce development Sharpe 2.0. The manually selected fixed universe is therefore a major caveat even though the 2026 holdout is strictly forward in time.
