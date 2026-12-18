@@ -21,6 +21,7 @@ lazy from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
 lazy from nautilus_trader.execution import FeeModel, MakerTakerFeeModel
 lazy from nautilus_trader.model import (
     AccountType,
+    Currency,
     InstrumentId,
     Money,
     OmsType,
@@ -196,7 +197,7 @@ def build_sandbox_exec_config(
     )
     return SandboxExecutionClientConfig(
         venue=resolved_venue,
-        starting_balances=[Money.from_str(f"{float(capital):.2f} {quote_currency}")],
+        starting_balances=[Money(float(capital), Currency.from_str(quote_currency))],
         oms_type=resolved_oms,
         account_type=resolved_acct,
         fee_model=resolved_fee_model,

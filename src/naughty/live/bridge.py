@@ -449,6 +449,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._sub_plan: LiveSubscriptionPlan = _DEFAULT_FULL_SUB_PLAN
         self._funding_ledger: FundingLedgerFSM | None = None
         self._ledger: LiveLedger | None = None
+        self._expected_paper_cash: float | None = None
         self._last_mark_sync_mono: float = 0.0
         self._latest_marks: dict[str, float] = {}
         self._latest_mark_ts: dict[str, int] = {}
@@ -534,6 +535,7 @@ class _LiveAuxBridgeActor(DataActor):
         subscription_plan: LiveSubscriptionPlan | None = None,
         funding_ledger: FundingLedgerFSM | None = None,
         ledger: LiveLedger | None = None,
+        expected_paper_cash: float | None = None,
         strategy_state_path: Path | None = None,
         ox_adapter: OxArchive | None = None,
         custom_aux_pollers: Sequence[LiveAuxPollerProtocol] = (),
@@ -615,6 +617,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._coin_to_symbol = {k: sym for sym in traded_symbols for k in (sym, canon_fn(sym))}
         self._funding_ledger = funding_ledger
         self._ledger = ledger
+        self._expected_paper_cash = expected_paper_cash
         self._last_mark_sync_mono = 0.0
         self._latest_marks.clear()
         self._latest_mark_ts.clear()
@@ -1413,7 +1416,21 @@ class _LiveAuxBridgeActor(DataActor):
             if wait_secs > 0.0:
                 self._stop_event.wait(wait_secs)
 
+    @property
+    def paper_cache_verified(self) -> bool:
+        return self._expected_paper_cash is None
+
     def _subscribe_on_start(self) -> None:
+        if self._expected_paper_cash is not None:
+            assert self._ledger is not None
+            self._ledger.validate_paper_cache(
+                self.cache,
+                strategy_id=self._compiled.strategy_id,
+                instruments=self._symbol_by_inst_id,
+                expected_cash=self._expected_paper_cash,
+            )
+            self._expected_paper_cash = None
+            self._logger.log("paper_cache_bound")
         self._logger.log(
             "session_start",
             mode=self._mode,
@@ -2214,6 +2231,8 @@ class _LiveAuxBridgeActor(DataActor):
     def _stop_resources(self, reason: str) -> None:
         self._stop_event.set()
         self._liveness.stop(reason=reason)
+        if not self.paper_cache_verified:
+            return
         for attr in (
             "_max_seconds_alert_name",
             "_trade_bar_timer_name",

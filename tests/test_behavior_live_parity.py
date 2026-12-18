@@ -67,7 +67,12 @@ from naughty.compiler._primitives import normalize_bar_close_ts_ns
 from naughty.compiler.barrier import FlushBatch
 from naughty.compiler.risk import RiskGuard, RiskLimits
 from naughty.expr import close
-from naughty.funding import FundingLedgerFSM, FundingLedgerPhase, FundingSettlementRecord
+from naughty.funding import (
+    FundingLedgerFSM,
+    FundingLedgerPhase,
+    FundingLedgerSnapshot,
+    FundingSettlementRecord,
+)
 from naughty.live import (
     LEDGER_FILENAME,
     RUN_MANIFEST_FILENAME,
@@ -108,6 +113,7 @@ from naughty.live import (
 )
 from naughty.live.bridge import _BridgeState, venue_supports_live_mark_prices
 from naughty.live.feed import _Serving
+from naughty.live.sinks import EventSeverity, LiveEvent
 from naughty.strategy import StrategyMode
 from naughty.streams import (
     AUX_STREAM_DATA_TYPE,
@@ -3627,3 +3633,162 @@ def test_report_renderer_alignment_unicode_ascii_and_color_env(
     assert "┌" not in ascii_text
     assert "+" in ascii_text
     assert (state_dir / RUN_MANIFEST_FILENAME).is_file()
+
+
+def test_flat_paper_restart_seeds_net_cash_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    strategy = nt.Strategy("demo").use(nt.Hyperliquid(hip3=False)).weights(close * 0.0)
+    with LiveLedger.for_state_dir(tmp_path) as ledger:
+        start_ledger_session(ledger, "demo", 50000, started_at_ns=T0_NS)
+        ledger.record_fill(**make_fill_kwargs(1, "BTC", 1, 50000, 1, T0_NS))
+        exit_fill = make_fill_kwargs(2, "BTC", 1, 49900, 1.123, T0_NS + 1, position_id="P-1")
+        exit_fill["side"] = "SELL"
+        ledger.record_fill(**exit_fill)
+        ledger.close_position(
+            position_id="P-1",
+            instrument_id="BTC-USD-PERP.HYPERLIQUID",
+            symbol="BTC",
+            side="LONG",
+            qty=1,
+            avg_px_open=50000,
+            avg_px_close=49900,
+            realized_pnl=-102.123,
+            commission=2.123,
+            ts_opened=T0_NS,
+            ts_closed=T0_NS + 1,
+        )
+        ledger.record_capital_flow(ts_event=T0_NS + 2, amount=50)
+        ledger.record_equity_snapshot(ts_event=T0_NS + 3, equity=50000)
+        ledger.record_funding(FundingSettlementRecord(1, T0_NS, "BTC", 0.0001, 1, 50000, -5, False))
+    compiled = strategy.compile(instruments={"BTC": str(_BTC_IID)}, timeframe="1h")
+    funding = FundingLedgerFSM(FundingLedgerSnapshot(settlement_seq=1, cumulative_funding=-5))
+    save_strategy_state(tmp_path / "strategy_state.json", compiled, funding)
+    for _ in range(2):
+        calls: list[tuple[str, Any]] = []
+        _patch_live_node(monkeypatch, builder_log=calls)
+        result = nt.paper(strategy, timeframe="1h", symbol="BTC", state_dir=tmp_path, capital=50000)
+        assert result.funding_pnl == -5
+        cfg = next(args[2] for name, (args, _) in calls if name == "add_simulated_exec_client")
+        assert str(cfg.starting_balances[0]) == "49947.87700000 USDC"
+        with LiveLedger.open_readonly(tmp_path) as reader:
+            meta = reader.meta()
+            assert meta and meta.initial_capital == 50000 and meta.started_at_ns == T0_NS
+
+
+@pytest.mark.parametrize(
+    "problem", ["open position", "unmatched fills", "funding checkpoint", "original capital"]
+)
+def test_paper_rejects_unsafe_restart_before_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    _patch_live_node(monkeypatch, builder_log=calls)
+    strategy = nt.Strategy("demo").use(nt.Hyperliquid(hip3=False)).weights(close * 0.0)
+    with LiveLedger.for_state_dir(tmp_path) as ledger:
+        start_ledger_session(ledger, "demo", 50000)
+        if problem == "open position":
+            upsert_open_position(ledger, "P", "BTC", -1, 50000, -1, 1, T0_NS, T0_NS)
+        elif problem == "unmatched fills":
+            ledger.record_fill(**make_fill_kwargs(1, "BTC", 1, 50000, 1, T0_NS))
+        elif problem == "funding checkpoint":
+            ledger.record_funding(
+                FundingSettlementRecord(1, T0_NS, "BTC", 0.0001, 1, 50000, -5, False)
+            )
+        ledger.record_session_stop(stopped_at_ns=T0_NS + 1)
+    with LiveLedger.open_readonly(tmp_path) as reader:
+        before = reader.query_report()
+    with pytest.raises(ValueError, match=problem):
+        nt.paper(
+            strategy,
+            timeframe="1h",
+            symbol="BTC",
+            state_dir=tmp_path,
+            run_name="restart",
+            capital=100000 if problem == "original capital" else 50000,
+        )
+    assert not calls
+    assert not (tmp_path / "run.json").exists()
+    with LiveLedger.open_readonly(tmp_path) as reader:
+        assert before == reader.query_report()
+
+
+def test_paper_cache_must_match_ledger_before_start(tmp_path: Path) -> None:
+    iid = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
+    store: dict[str, bytes] = {}
+    position = SimpleNamespace(
+        id="P",
+        instrument_id=iid,
+        signed_qty=1.0,
+        avg_px_open=50000.0,
+        ts_opened=T0_NS,
+        strategy_id="demo",
+        account_id="sandbox",
+    )
+    cash = {"USDC": 49999.0}
+    account = SimpleNamespace(id="sandbox", balances_total=lambda: cash)
+    positions = [position]
+    orders: list[Any] = []
+    cache = SimpleNamespace(
+        account_for_venue=lambda venue: account,
+        positions_open=lambda: positions,
+        orders_open=lambda: orders,
+        get=store.get,
+        add=store.__setitem__,
+    )
+    with LiveLedger.for_state_dir(tmp_path) as ledger:
+        start_ledger_session(ledger, "demo", 50000, started_at_ns=T0_NS)
+        ledger.record_fill(**make_fill_kwargs(1, "BTC", 1, 50000, 1, T0_NS, position_id="P"))
+        upsert_open_position(ledger, "P", "BTC", 1, 50000, -1, 1, T0_NS, T0_NS)
+        balance = ledger.paper_starting_balance(
+            mode="paper",
+            capital=50000,
+            quote_currency="USDC",
+            funding_ledger=None,
+            cache_trader_id="NAUGHTY-PAPER",
+        )
+        assert balance == 49999.0
+
+        def verify() -> None:
+            ledger.validate_paper_cache(
+                cache,
+                strategy_id="demo",
+                instruments={iid: "BTC"},
+                expected_cash=balance,
+            )
+
+        verify()
+        assert store
+        verify()
+        cash["USDC"] = 50000
+        with pytest.raises(RuntimeError, match="cash"):
+            verify()
+        cash["USDC"] = balance
+        position.avg_px_open += 10
+        with pytest.raises(RuntimeError, match="position P"):
+            verify()
+        position.avg_px_open -= 10
+        positions.clear()
+        with pytest.raises(RuntimeError, match="positions"):
+            verify()
+        positions.append(position)
+        orders.append(
+            SimpleNamespace(instrument_id=iid, strategy_id="foreign", account_id="sandbox")
+        )
+        with pytest.raises(RuntimeError, match="Foreign"):
+            verify()
+        orders.clear()
+        store["naughty:paper_session"] = b"other"
+        with pytest.raises(RuntimeError, match="different ledger"):
+            verify()
+        ledger.record_event(LiveEvent(T0_NS, EventSeverity.INFO, "paper_cache_bound"))
+        store.clear()
+        with pytest.raises(RuntimeError, match="Missing paper cache identity"):
+            verify()
+        with pytest.raises(ValueError, match="requires its persistent execution cache"):
+            ledger.paper_starting_balance(
+                mode="paper",
+                capital=50000,
+                quote_currency="USDC",
+                funding_ledger=None,
+            )

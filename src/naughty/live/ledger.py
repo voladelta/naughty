@@ -694,6 +694,138 @@ class LiveLedger:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def paper_starting_balance(
+        self,
+        *,
+        mode: str,
+        capital: float,
+        quote_currency: str,
+        funding_ledger: FundingLedgerFSM | None,
+        cache_trader_id: str | None = None,
+    ) -> float:
+        """Reconcile a sandbox restart before overwriting session metadata.
+
+        Only the native execution cache can restore positions. The bridge
+        applies checkpointed funding separately, so only realized net trades and
+        capital flows belong in the sandbox balance.
+        """
+
+        def reject(reason: str) -> None:
+            raise ValueError(
+                f"Cannot resume paper account {self.path}: {reason}. "
+                "Reconcile the saved account or choose a new state_dir for a fresh run."
+            )
+
+        with self._lock:
+            meta = self._conn.execute(
+                "SELECT trader_id, mode, initial_capital, quote_currency "
+                "FROM session_meta WHERE id = 1"
+            ).fetchone()
+            if meta is not None:
+                if cache_trader_id is not None and meta["trader_id"] != cache_trader_id:
+                    reject("cache trader ID differs from the saved session")
+                if meta["mode"] != mode or meta["quote_currency"] != quote_currency:
+                    reject("mode or quote currency differs from the saved session")
+                if meta["initial_capital"] != capital:
+                    reject(f"original capital was {meta['initial_capital']}, requested {capital}")
+
+            if cache_trader_id is None and self._paper_cache_bound():
+                reject("this account requires its persistent execution cache")
+            realized, _, funding, open_count = self._query_pnl_totals_locked()
+            if open_count and cache_trader_id is None:
+                reject(f"the sandbox cannot restore {open_count} open position(s)")
+            # A crash can commit a fill before the corresponding position callback.
+            unmatched = self._conn.execute(
+                """
+                SELECT instrument_id FROM (
+                    SELECT instrument_id, CASE side WHEN 'BUY' THEN qty WHEN 'SELL' THEN -qty END
+                        AS delta FROM fills
+                    UNION ALL SELECT instrument_id, -signed_qty FROM positions
+                ) GROUP BY instrument_id
+                HAVING ABS(SUM(delta)) > 1e-12 OR COUNT(delta) != COUNT(*)
+                LIMIT 1
+                """
+            ).fetchone()
+            if unmatched:
+                reject(f"unmatched fills for {unmatched[0]}")
+            seq = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM funding_settlements"
+            ).fetchone()[0]
+            saved_seq = funding_ledger.settlement_seq if funding_ledger else 0
+            saved_funding = funding_ledger.cumulative_funding if funding_ledger else 0.0
+            if seq != saved_seq or not math.isclose(funding, saved_funding, abs_tol=1e-8):
+                reject("funding checkpoint and settlement history disagree")
+            flows = self._conn.execute(
+                "SELECT COALESCE(SUM(amount), 0) FROM capital_flows"
+            ).fetchone()[0]
+            balance = capital + realized + flows
+            if not math.isfinite(balance) or balance <= 0:
+                reject(f"invalid restored balance {balance}")
+            return balance
+
+    def _paper_cache_bound(self) -> bool:
+        with self._lock:
+            return (
+                self._conn.execute(
+                    "SELECT 1 FROM events WHERE event = 'paper_cache_bound' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+
+    def validate_paper_cache(
+        self,
+        cache: Any,
+        *,
+        strategy_id: Any,
+        instruments: Mapping[InstrumentId, str],
+        expected_cash: float,
+    ) -> None:
+        """Validate native recovery before the strategy can reconcile or submit orders."""
+        venue = next(iter(instruments)).venue
+        account = cache.account_for_venue(venue)
+        with self.open_readonly(self.path) as reader:
+            meta = reader.meta()
+            expected = {p.position_id: p for p in reader.positions()}
+        if account is None or meta is None:
+            raise RuntimeError("Missing paper account during cache recovery")
+        balances = {str(c): _as_double(v, math.nan) for c, v in account.balances_total().items()}
+        cash = balances.get(meta.quote_currency, math.nan)
+        if not math.isclose(cash, expected_cash, abs_tol=1e-7, rel_tol=1e-12):
+            raise RuntimeError(f"Paper cache cash {cash} differs from ledger {expected_cash}")
+        restored = {str(p.id): p for p in cache.positions_open()}
+        if restored.keys() != expected.keys():
+            raise RuntimeError(
+                f"Paper cache positions {sorted(restored)} differ from ledger {sorted(expected)}"
+            )
+        for obj in (*restored.values(), *cache.orders_open()):
+            if (
+                obj.instrument_id not in instruments
+                or obj.strategy_id != strategy_id
+                or obj.account_id != account.id
+            ):
+                raise RuntimeError("Foreign paper position or order in restored cache")
+        for pid, row in expected.items():
+            position = restored[pid]
+            if (
+                str(position.instrument_id) != row.instrument_id
+                or float(position.signed_qty) != row.signed_qty
+                or not math.isclose(float(position.avg_px_open), row.avg_px_open, rel_tol=1e-12)
+                or int(position.ts_opened) != row.ts_opened
+            ):
+                raise RuntimeError(f"Paper cache position {pid} differs from ledger")
+
+        # A flat book alone cannot distinguish an empty database from a restored
+        # account. Keep a stable session key in both stores, even before the first fill.
+        key = "naughty:paper_session"
+        identity = f"{meta.trader_id}:{meta.started_at_ns}".encode()
+        prior = cache.get(key)
+        if prior is not None and bytes(prior) != identity:
+            raise RuntimeError("Paper cache belongs to a different ledger")
+        if prior is None:
+            if self._paper_cache_bound():
+                raise RuntimeError("Missing paper cache identity for an existing session")
+            cache.add(key, identity)
+
     def record_session_start(
         self,
         *,

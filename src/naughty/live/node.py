@@ -19,7 +19,13 @@ lazy from pathlib import Path
 lazy from typing import Unpack
 
 lazy from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
-lazy from nautilus_trader.common import DataActorConfig, Environment, LoggerConfig, LogLevel
+lazy from nautilus_trader.common import (
+    CacheConfig,
+    DataActorConfig,
+    Environment,
+    LoggerConfig,
+    LogLevel,
+)
 lazy from nautilus_trader.execution import FeeModel
 lazy from nautilus_trader.infrastructure import PostgresCacheConfig, RedisCacheConfig
 lazy from nautilus_trader.live import (
@@ -909,32 +915,6 @@ def _run_node(
 
         if state_root is not None:
             stack.enter_context(StateDirLock(state_root))
-            if (
-                _manifest_target is not None
-                or run_name is not None
-                or (state_root / RUN_MANIFEST_FILENAME).is_file()
-            ):
-                existing_manifest = load_run_manifest(state_root)
-                eff_target = (
-                    _manifest_target
-                    if _manifest_target is not None
-                    else (
-                        existing_manifest.target
-                        if existing_manifest is not None and existing_manifest.target
-                        else strategy.name
-                    )
-                )
-                mark_manifest_started(
-                    state_dir=state_root,
-                    name=eff_run_name,
-                    mode=eff_manifest_mode,
-                    strategy_name=strategy.name,
-                    target=eff_target,
-                    timeframe=timeframe,
-                    symbols=traded_syms,
-                )
-                manifest_cleanup.callback(mark_manifest_stopped, state_root)
-                stack.enter_context(manifest_cleanup)
             ledger = LiveLedger.for_state_dir(state_root)
             stack.callback(ledger.close)
             ledger_path = ledger.path
@@ -970,6 +950,7 @@ def _run_node(
         )
 
         funding_ledger: FundingLedgerFSM | None = None
+        saved_strat_bytes = None
         if strategy_state_path is not None and strategy_state_path.is_file():
             saved_strat_bytes, saved_ledger = load_strategy_state(
                 strategy_state_path,
@@ -979,7 +960,6 @@ def _run_node(
             )
             if saved_strat_bytes is not None:
                 compiled.on_load(saved_strat_bytes)
-                event_logger.log("state_restored", path=str(strategy_state_path))
             if saved_ledger is not None:
                 funding_ledger = saved_ledger
 
@@ -987,6 +967,46 @@ def _run_node(
             funding_ledger = FundingLedgerFSM(initial_watermark_ns=floor_hour_ns(time.time_ns()))
         if funding_ledger is not None:
             compiled.naughty_set_funding_pnl(funding_ledger.cumulative_funding)
+
+        cached_paper = mode == "paper" and cache_database_config is not None
+        sandbox_balance = capital
+        quote_currency = str(getattr(live_venue, "quote_currency", "USDT"))
+        if mode == "paper" and ledger is not None:
+            sandbox_balance = ledger.paper_starting_balance(
+                mode=eff_manifest_mode,
+                capital=capital,
+                quote_currency=quote_currency,
+                funding_ledger=funding_ledger,
+                cache_trader_id=trader_id if cached_paper else None,
+            )
+        if saved_strat_bytes is not None:
+            event_logger.log("state_restored", path=str(strategy_state_path))
+        if state_root is not None and (
+            _manifest_target is not None
+            or run_name is not None
+            or (state_root / RUN_MANIFEST_FILENAME).is_file()
+        ):
+            existing_manifest = load_run_manifest(state_root)
+            eff_target = (
+                _manifest_target
+                if _manifest_target is not None
+                else (
+                    existing_manifest.target
+                    if existing_manifest is not None and existing_manifest.target
+                    else strategy.name
+                )
+            )
+            mark_manifest_started(
+                state_dir=state_root,
+                name=eff_run_name,
+                mode=eff_manifest_mode,
+                strategy_name=strategy.name,
+                target=eff_target,
+                timeframe=timeframe,
+                symbols=traded_syms,
+            )
+            manifest_cleanup.callback(mark_manifest_stopped, state_root)
+            stack.enter_context(manifest_cleanup)
 
         symbol_by_inst_id = {InstrumentId.from_str(inst_map[sym]): sym for sym in traded_syms}
         if ledger is not None:
@@ -1005,7 +1025,7 @@ def _run_node(
                 symbols=traded_syms,
                 reference_symbols=ref_syms,
                 initial_capital=init_cap,
-                quote_currency=str(getattr(live_venue, "quote_currency", "USDT")),
+                quote_currency=quote_currency,
             )
             compiled.naughty_set_observer(
                 LiveLedgerObserver(
@@ -1090,7 +1110,7 @@ def _run_node(
                 venue_name,
                 SandboxExecutionClientFactory(),
                 live_venue.build_sandbox_exec_config(
-                    capital=capital, fees=fees, fee_model=fee_model
+                    capital=sandbox_balance, fees=fees, fee_model=fee_model
                 ),
             )
         else:
@@ -1118,8 +1138,23 @@ def _run_node(
             )
         if cache_database_config is not None:
             builder.with_cache_database_factory(cache_database_config)
-            builder.with_load_state(True)
-            builder.with_save_state(True)
+            # Local checkpoint already restores the strategy and funding together.
+            # Redis/Postgres restores the native execution cache independently.
+            if not cached_paper or state_root is None:
+                builder.with_load_state(True)
+                builder.with_save_state(True)
+            if cached_paper:
+                # The sandbox returns empty venue reports. Its cache is authoritative.
+                builder.with_reconciliation(False)
+                builder.with_cache_config(
+                    CacheConfig(
+                        use_trader_prefix=True,
+                        use_instance_id=False,
+                        flush_on_start=False,
+                        save_market_data=False,
+                        persist_account_events=True,
+                    )
+                )
         if data_engine_config is not None:
             builder.with_data_engine_config(data_engine_config)
         if exec_engine_config is not None:
@@ -1227,6 +1262,7 @@ def _run_node(
             reference_symbols=ref_syms,
             subscription_plan=sub_plan,
             funding_ledger=funding_ledger,
+            expected_paper_cash=sandbox_balance if cached_paper and ledger is not None else None,
             ledger=ledger,
             strategy_state_path=strategy_state_path,
             ox_adapter=ox_adapter,
@@ -1300,7 +1336,7 @@ def _run_node(
                     ledger.record_session_stop(stopped_at_ns=time.time_ns())
                 except Exception as exc:
                     event_logger.log("ledger_stop_warning", error=str(exc))
-            if strategy_state_path is not None:
+            if strategy_state_path is not None and bridge.paper_cache_verified:
                 try:
                     save_strategy_state(strategy_state_path, compiled, funding_ledger)
                 except Exception as exc:
@@ -1424,6 +1460,11 @@ def paper(
     paired with ``SandboxExecutionClient``, capability-driven market data subscriptions,
     ``FundingLedgerFSM`` for hourly ``:00`` perpetual funding accounting, and
     atomic ``state_dir`` persistence protected by an exclusive ``.lock`` file.
+
+    Reusing a paper state directory resumes flat accounts with realized P&L and
+    capital flows. Funding stays in the funding checkpoint. The sandbox cannot
+    import positions from SQLite. Pass a persistent cache_database_config to
+    restore native positions and working orders. Mismatched history blocks startup.
 
     When ``signal_feed`` is provided (must have ``target_mode == "qty"``), position
     open/change/close events immediately publish updated per-symbol net quantities and

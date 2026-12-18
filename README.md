@@ -31,7 +31,7 @@ To add `naughty` to a `uv` project:
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.15.4"]
+dependencies = ["naughty>=0.15.5"]
 
 [tool.uv]
 prerelease = "allow"
@@ -103,6 +103,8 @@ live_res = nt.paper(
     state_dir="./state/ema_cross",
 )
 ```
+
+To resume with open positions or working orders, configure a [persistent execution cache](docs/4.1.2-checkpointing-and-state-persistence.md#paper-account-restarts) before the first trade. With only a local state directory, the sandbox can resume a flat account. Version 0.15.5 checks the recovered account against the SQLite ledger before trading starts.
 
 ### 2. Mode A: Microstructure + TradFi Guard on Hyperliquid HIP-3
 
