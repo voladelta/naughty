@@ -12,7 +12,7 @@ Use `import naughty as nt`. Follow the requested task through its endpoint. Load
 
 ## Choose the task
 
-- **Discuss** the [mechanism](references/trader-to-quant.md), assumptions and falsifying evidence. Keep exploration conversational. For builds, clarify material ambiguity that would change the experiment. State reversible defaults and proceed within delegated scope.
+- **Discuss** the [mechanism](references/trader-to-quant.md), assumptions and falsifying evidence, using [edge discovery](references/edge-discovery.md) when markets or hypotheses are open. Keep exploration conversational. For builds, clarify material ambiguity that would change the experiment. State reversible defaults and proceed within delegated scope.
 - **Build or review** using [expressions and streams](references/dsl-and-streams.md), [strategy rules](references/strategy-authoring.md) or [point-in-time portfolios](references/pit-and-portfolios.md). Deliver inspected code or specific findings. Start with the [offline example](examples/minimal_offline.py).
 - **Debug** by reproducing the symptom, checking [diagnostics](references/diagnostics.md) and [execution timing](references/execution-semantics.md), then verifying the fix against the original case.
 - **Backtest or sweep** with [adapters](references/data-and-adapters.md) or explicit data. [Audit inputs](references/data-integrity.md) before scoring. Report [results](references/backtesting.md), assumptions and unexplained diagnostics.
