@@ -1,4 +1,4 @@
-"""Check linear, unit-multiplier single-symbol equity from ordered CSV events.
+"""Check linear, unit-multiplier single-symbol equity from a trial or ordered CSV events.
 
 Columns: ts_ns,event,qty,price,fee,rate,equity. Leave unused fields empty.
 fill: signed quantity, execution price and quote fee (negative rebate).
@@ -9,9 +9,14 @@ Input order breaks timestamp ties. Start flat. No external cash flows.
 
 import argparse
 import csv
+import hashlib
+import json
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 lazy from collections.abc import Iterable
+
+import polars as pl
 
 
 def number(value: str) -> Decimal:
@@ -50,12 +55,106 @@ def reconcile(rows: Iterable[dict[str, str]], capital: str, atol: str) -> tuple[
     return count, position
 
 
+def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
+    """Infer market legs from simple round trips and verify every scored close."""
+    evidence = json.loads((trial / "result.json").read_text())
+    config = evidence["manifest"]
+    if evidence["terminal_qty"] is None:
+        raise ValueError("Need individual fills for weights, ladders or scale-outs")
+    with snapshot.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != config["sha256"]:
+            raise ValueError("Development snapshot changed")
+        stream.seek(0)
+        bars = pl.read_parquet(stream)
+    if "ts_init" in (name.lower() for name in bars.columns):
+        raise ValueError("Supply explicit events for delayed availability")
+    bars = bars.filter(pl.col("timestamp") >= datetime.fromisoformat(config["score_start"]))
+    marks = pl.read_parquet(trial / "equity.parquet")
+    if bars.height != evidence["scored_bars"] or not bars["timestamp"].dt.epoch("ns").equals(
+        marks["ts_event"]
+    ):
+        raise ValueError("Equity marks do not match the scored snapshot")
+    if config["settle_funding"] and "funding" in bars and "funding_settlement" not in bars:
+        raise ValueError("Need explicit sparse funding_settlement rates")
+    trades = pl.read_parquet(trial / "trades.parquet")
+    fills: dict[int, list[tuple[Decimal, Decimal]]] = {}
+    taker = number(str(config["fees"]["taker"]))
+    tolerance = number(atol)
+    fees = Decimal(0)
+    for trade in trades.iter_rows(named=True):
+        qty = number(str(trade["qty"]))
+        if qty <= 0:
+            raise ValueError("Invalid trade quantity")
+        qty *= {"BUY": 1, "SELL": -1}[trade["side"]]
+        legs = [(trade["ts_opened"], qty, trade["avg_px_open"])]
+        if trade["is_closed"]:
+            legs.append((trade["ts_closed"], -qty, trade["avg_px_close"]))
+        commission = Decimal(0)
+        for ts, signed, raw_price in legs:
+            price = number(str(raw_price))
+            fills.setdefault(ts, []).append((signed, price))
+            commission += abs(signed) * price * taker
+        if abs(commission - number(str(trade["commission"]))) > tolerance:
+            raise ValueError(f"Commission mismatch at {trade['ts_opened']}")
+        fees += commission
+
+    def events() -> Iterable[dict[str, str]]:
+        for i, (bar, mark) in enumerate(
+            zip(bars.iter_rows(named=True), marks.iter_rows(named=True), strict=True)
+        ):
+            ts = mark["ts_event"]
+            price = str(bar["close"])
+            common = {"ts_ns": str(ts), "price": price}
+            sample = dict(common, event="mark", equity=str(mark["equity"]))
+            # Intermediate marks precede settlement and fills. The final sample is refreshed.
+            final = i == bars.height - 1
+            if not final:
+                yield sample
+            if config["settle_funding"] and "funding_settlement" in bar:
+                yield dict(common, event="funding", rate=str(bar["funding_settlement"]))
+            for signed, execution in fills.pop(ts, []):
+                if number(str(bar["volume"])) <= 0:
+                    raise ValueError(f"Zero-volume fill at {ts}")
+                if execution != number(price):
+                    raise ValueError(f"Fill differs from close at {ts}")
+                yield dict(
+                    common, event="fill", qty=str(signed), fee=str(abs(signed) * execution * taker)
+                )
+            if final:
+                yield sample
+
+    count, terminal = reconcile(events(), str(config["capital"]), atol)
+    ledger = pl.read_parquet(trial / "returns.parquet", columns=["ts_event", "net_return"])
+    if not ledger["ts_event"].equals(marks["ts_event"]):
+        raise ValueError("Return timestamps do not match equity marks")
+    reconstructed = (ledger["net_return"] + 1).cum_prod() * config["capital"]
+    errors = (reconstructed - marks["equity"]).abs()
+    if errors.null_count() or not errors.is_finite().all() or (errors > float(tolerance)).any():
+        raise ValueError("Return ledger does not reproduce equity")
+    if fills or terminal != number(str(evidence["terminal_qty"])):
+        raise ValueError("Unmatched fills or terminal quantity")
+    diagnostics = evidence["diagnostics"]
+    if abs(fees - number(str(diagnostics["total_commissions"]))) > tolerance:
+        raise ValueError("Total commissions mismatch")
+    if abs(number(str(marks["equity"][-1])) - number(str(diagnostics["final_equity"]))) > tolerance:
+        raise ValueError("Final equity mismatch")
+    return count, terminal
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("events", type=Path)
-    parser.add_argument("--capital", required=True)
+    parser.add_argument("--capital")
+    parser.add_argument(
+        "--bars", type=Path, help="Frozen development Parquet for a trial directory"
+    )
     parser.add_argument("--atol", required=True)
     args = parser.parse_args()
-    with args.events.open(newline="") as stream:
-        marks, terminal = reconcile(csv.DictReader(stream), args.capital, args.atol)
+    if args.bars and args.capital is None:
+        marks, terminal = check_trial(args.events, args.bars, args.atol)
+    elif args.capital and args.bars is None:
+        with args.events.open(newline="") as stream:
+            marks, terminal = reconcile(csv.DictReader(stream), args.capital, args.atol)
+    else:
+        parser.error("Use --bars with a trial directory or --capital with an events CSV")
     print(f"Matched {marks} marks, terminal quantity {terminal}")

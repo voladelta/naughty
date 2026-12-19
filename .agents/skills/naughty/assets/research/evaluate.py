@@ -23,6 +23,30 @@ def boundary_ns(value: str) -> int:
     return _parse_time_bound_ns(value, bound="start")
 
 
+def instrument(strategy: nt.Strategy) -> tuple[nt.Strategy, list[str]]:
+    """Observe raw decision inputs separately from user telemetry and executed trades."""
+    fields = {}
+    for side, rule in (("long", strategy.long_rule), ("short", strategy.short_rule)):
+        if rule is not None:
+            fields[f"research_{side}_enter"] = rule.enter.as_float()
+            fields[f"research_{side}_exit"] = rule.exit.as_float()
+    weights = strategy.weights_spec
+    if weights is not None and weights.expr is not None:
+        fields["research_weight"] = weights.expr
+    if fields.keys() & dict(strategy.watched).keys():
+        raise ValueError("Reserved research signal name in strategy.watch()")
+    return (strategy.watch(**fields) if fields else strategy), list(fields)
+
+
+def fingerprint(frame: pl.DataFrame, fields: list[str]) -> str:
+    """Hash ordered names, nanosecond timestamps and numeric values without file metadata."""
+    digest = hashlib.sha256(json.dumps(fields).encode())
+    digest.update(frame["ts_event"].to_numpy().astype("<i8").tobytes())
+    for field in fields:
+        digest.update(frame[field].to_numpy().astype("<f8").tobytes())
+    return digest.hexdigest()
+
+
 def evaluate(candidate: Path, output: Path) -> None:
     root = Path(__file__).parent
     config = json.loads((root / "manifest.json").read_text())
@@ -37,6 +61,7 @@ def evaluate(candidate: Path, output: Path) -> None:
     if strategy.adapters:
         raise ValueError("Frozen evaluation forbids attached adapters")
     symbol, timeframe = config["symbol"], config["timeframe"]
+    strategy, fields = instrument(strategy)
     plan = strategy.inspect(symbol=symbol, timeframe=timeframe)
     if plan.min_resolution != "bar":
         raise ValueError("Frozen bars cannot score a strategy requiring tick data")
@@ -97,7 +122,32 @@ def evaluate(candidate: Path, output: Path) -> None:
     )
     ledger = nt.validation.ReturnLedger.from_runs(result, code_version=revision)
     ledger.save(output / "returns.parquet")
+    trades, equity, signals = result.trades(), result.equity_curve(), result.watched()
+    trades.write_parquet(output / "trades.parquet")
+    equity.write_parquet(output / "equity.parquet")
+    signals.write_parquet(output / "signals.parquet")
+    returns = ledger.to_polars()
+    aligned = fields and signals["ts_event"].equals(returns["ts_event"])
+    simple = (
+        strategy.weights_spec is None
+        and strategy.scale_out_spec is None
+        and not strategy.long_limit_levels
+    )
+    terminal = (
+        sum(
+            trade["qty"] * {"BUY": 1, "SELL": -1}[trade["side"]]
+            for trade in trades.iter_rows(named=True)
+            if not trade["is_closed"]
+        )
+        if simple
+        else None
+    )
     evidence = {
+        "signal_fields": fields,
+        "signals_sha256": fingerprint(signals, fields) if aligned else None,
+        "returns_sha256": fingerprint(returns, ["net_return"]),
+        "terminal_qty": terminal,
+        "open_trades": trades.filter(~pl.col("is_closed")).height,
         "candidate_sha256": revision,
         "evaluator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "naughty": nt.__version__,
@@ -108,7 +158,10 @@ def evaluate(candidate: Path, output: Path) -> None:
     }
     # Preserve undefined metrics as named strings so evidence remains valid JSON.
     evidence = json.loads(json.dumps(evidence), parse_constant=str)
-    (output / "result.json").write_text(json.dumps(evidence, indent=2, allow_nan=False) + "\n")
+    # Publish the completion marker only after all evidence files are closed.
+    marker = output / "result.json.tmp"
+    marker.write_text(json.dumps(evidence, indent=2, allow_nan=False) + "\n")
+    marker.replace(output / "result.json")
 
 
 if __name__ == "__main__":

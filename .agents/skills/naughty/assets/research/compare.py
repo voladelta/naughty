@@ -1,0 +1,153 @@
+"""Compare two frozen development trials using a prespecified paired Sharpe test."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+from evaluate import boundary_ns, fingerprint
+
+
+def validate(policy: dict) -> None:
+    blocks = policy["block_bars"]
+    starts = policy["fold_starts"]
+    folds = len(starts) + 1 if starts else 4
+    for key in ("budget", "prior_trials_including_baseline", "min_fold_wins", "draws", "seed"):
+        if type(policy[key]) is not int or policy[key] < (0 if key == "seed" else 1):
+            raise ValueError(f"Invalid {key}")
+    if not blocks or any(type(b) is not int or b < 1 for b in blocks):
+        raise ValueError("Choose positive block lengths")
+    if not 0 < policy["alpha"] < 1 or policy["min_fold_wins"] > folds:
+        raise ValueError("Invalid alpha or fold requirement")
+    if not math.isfinite(policy["min_sharpe_gain"]) or policy["min_sharpe_gain"] < 0:
+        raise ValueError("Invalid Sharpe margin")
+    if policy["draws"] * tail(policy) < 10:
+        raise ValueError("Increase draws for at least ten expected samples in the corrected tail")
+
+
+def tail(policy: dict) -> float:
+    return policy["alpha"] / (policy["prior_trials_including_baseline"] + policy["budget"])
+
+
+def load_trial(path: Path) -> tuple[dict, pl.DataFrame]:
+    meta = json.loads((path / "result.json").read_text())
+    frame = pl.read_parquet(path / "returns.parquet")
+    ts = frame["ts_event"]
+    if (
+        len(ts) != meta["scored_bars"]
+        or ts.null_count()
+        or not ts.is_sorted()
+        or ts.n_unique() != len(ts)
+        or frame["net_return"].null_count()
+        or not frame["net_return"].is_finite().all()
+        or frame["code_version"].unique().to_list() != [meta["candidate_sha256"]]
+        or fingerprint(frame, ["net_return"]) != meta["returns_sha256"]
+    ):
+        raise ValueError(f"Invalid return evidence in {path}")
+    if meta["signals_sha256"]:
+        signals = pl.read_parquet(path / "signals.parquet")
+        if (
+            not signals["ts_event"].equals(ts)
+            or fingerprint(signals, meta["signal_fields"]) != meta["signals_sha256"]
+        ):
+            raise ValueError(f"Invalid signal evidence in {path}")
+    return meta, frame
+
+
+def sharpe(x: np.ndarray, annual: float) -> float | None:
+    if np.ptp(x) == 0:
+        return None
+    sd = x.std(ddof=1)
+    return float(x.mean() * math.sqrt(annual) / sd) if sd > 0 else None
+
+
+def lower_bound(pair: np.ndarray, block: int, annual: float, policy: dict) -> float | None:
+    """Circular paired samples, truncated to original length. Batch to bound memory."""
+    n = len(pair)
+    sizes = np.full((n + block - 1) // block, block)
+    sizes[-1] = n - (len(sizes) - 1) * block
+    rng = np.random.default_rng(policy["seed"])
+    extended = np.concatenate((pair, pair[:block]))
+    moments = np.column_stack((extended, extended**2))
+    prefix = np.vstack((np.zeros(4), moments.cumsum(axis=0)))
+    batch = max(1, 200_000 // len(sizes))
+    gains = []
+    for start in range(0, policy["draws"], batch):
+        count = min(batch, policy["draws"] - start)
+        idx = rng.integers(n, size=(count, len(sizes)))
+        sums = (prefix[idx + sizes] - prefix[idx]).sum(axis=1)
+        means = sums[:, :2] / n
+        var = (sums[:, 2:] - n * means**2) / (n - 1)
+        if (var <= 0).any():
+            return None
+        scores = means * np.sqrt(annual / var)
+        gains.extend(scores[:, 1] - scores[:, 0])
+    return float(np.quantile(gains, tail(policy)))
+
+
+def fold_cuts(ts: np.ndarray, policy: dict) -> int | np.ndarray:
+    if max(policy["block_bars"]) >= len(ts):
+        raise ValueError("Block length must be shorter than the sample")
+    starts = [boundary_ns(t) for t in policy["fold_starts"]]
+    if starts and (starts != sorted(set(starts)) or not np.isin(starts, ts).all()):
+        raise ValueError("Use increasing fold starts on scored timestamps")
+    cuts = np.searchsorted(ts, starts) if starts else 4
+    if min(map(len, np.array_split(ts, cuts))) < 2:
+        raise ValueError("Each fold needs at least two observations")
+    return cuts
+
+
+def compare(
+    base: tuple[dict, pl.DataFrame], trial: tuple[dict, pl.DataFrame], policy: dict
+) -> dict:
+    validate(policy)
+    old, a = base
+    new, b = trial
+    if any(old[k] != new[k] for k in ("manifest", "evaluator_sha256", "naughty")):
+        raise ValueError("Different manifest, evaluator or engine")
+    if not a["ts_event"].equals(b["ts_event"]):
+        raise ValueError("Different scoring clocks")
+    annual = float(a["periods_per_year"][0])
+    if (
+        not math.isfinite(annual)
+        or annual <= 0
+        or any(f["periods_per_year"].unique().to_list() != [annual] for f in (a, b))
+    ):
+        raise ValueError("Different or invalid annualization")
+    cuts = fold_cuts(a["ts_event"].to_numpy(), policy)
+    pair = np.column_stack([f["net_return"].to_numpy() for f in (a, b)])
+    folds = np.array_split(pair, cuts)
+    scores = [sharpe(x, annual) for x in pair.T]
+    splits = [[sharpe(x, annual) for x in fold.T] for fold in folds]
+    drawdowns = [float(m["diagnostics"]["max_drawdown"]) for m in (old, new)]
+    if not all(math.isfinite(x) for x in drawdowns):
+        raise ValueError("Undefined drawdown")
+    result = {"sharpe": scores, "folds": splits, "drawdown": drawdowns, "tail": tail(policy)}
+    if any(x is None for row in [scores, *splits] for x in row):
+        return dict(result, decision="inconclusive", reason="Undefined Sharpe")
+    wins = sum(right is not None and left is not None and right > left for left, right in splits)
+    bounds = {str(b): lower_bound(pair, b, annual, policy) for b in policy["block_bars"]}
+    gates = {
+        "margin": scores[1] > scores[0] + policy["min_sharpe_gain"],
+        "drawdown": drawdowns[1] <= drawdowns[0],
+        "folds": wins >= policy["min_fold_wins"],
+    }
+    decision = "reject" if not all(gates.values()) else "review"
+    gates["paired"] = all(v is not None and v > 0 for v in bounds.values())
+    if decision == "review" and not gates["paired"]:
+        decision = "inconclusive"
+    return dict(result, wins=wins, lower=bounds, gates=gates, decision=decision)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline", type=Path)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("--policy", type=Path, default=Path("gates.json"))
+    args = parser.parse_args()
+    report = compare(
+        load_trial(args.baseline), load_trial(args.candidate), json.loads(args.policy.read_text())
+    )
+    print(json.dumps(report, indent=2, allow_nan=False))

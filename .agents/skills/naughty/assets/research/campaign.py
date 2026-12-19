@@ -1,0 +1,251 @@
+"""Single-writer campaign journal for a fixed baseline and trusted local strategies."""
+
+import argparse
+import csv
+import hashlib
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+from compare import compare, fold_cuts, load_trial, validate
+from evaluate import evaluate
+
+COLUMNS = [
+    "trial_id",
+    "parent_id",
+    "hypothesis",
+    "revision",
+    "parameters",
+    "command",
+    "scores",
+    "gates",
+    "decision",
+    "duplicate_of",
+    "evidence",
+    "error",
+]
+FROZEN = ("program.md", "manifest.json", "gates.json", "campaign.py", "compare.py", "evaluate.py")
+ARTIFACTS = (
+    "result.json",
+    "signals.parquet",
+    "trades.parquet",
+    "equity.parquet",
+    "returns.parquet",
+)
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def rows(db: sqlite3.Connection) -> list[dict]:
+    return [json.loads(row[0]) for row in db.execute("SELECT record FROM trials ORDER BY rowid")]
+
+
+def export(db: sqlite3.Connection, budget: int) -> dict:
+    # The TSV is a derived view. Recreate it even after a crash between commit and rename.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        records = rows(db)
+        temp = Path("results.tsv.tmp")
+        with temp.open("w", newline="") as stream:
+            writer = csv.DictWriter(
+                stream, fieldnames=COLUMNS, delimiter="\t", extrasaction="ignore"
+            )
+            writer.writeheader()
+            writer.writerows(records)
+        temp.replace("results.tsv")
+    used = max(0, len(records) - 1)
+    last = records[-1]
+    return {
+        "used": used,
+        "remaining": budget - used,
+        "trial": last["trial_id"],
+        "decision": last["decision"],
+        "evidence": last["evidence"],
+        "scores": json.loads(last.get("scores", "{}")),
+        "comparison": json.loads(last.get("gates", "{}")),
+        "duplicate_of": json.loads(last.get("duplicate_of") or "{}"),
+        "error": last.get("error"),
+    }
+
+
+def initialize(db: sqlite3.Connection, frozen: dict) -> None:
+    log = Path("results.tsv")
+    if log.exists() and log.read_text().strip() != "\t".join(COLUMNS):
+        raise ValueError("Existing results.tsv requires a separate campaign directory")
+    db.execute("CREATE TABLE protocol (config TEXT NOT NULL)")
+    db.execute("INSERT INTO protocol VALUES (?)", (json.dumps(frozen),))
+    db.execute("""CREATE TABLE trials (
+        id TEXT PRIMARY KEY, source BLOB NOT NULL, record TEXT NOT NULL,
+        reserved TEXT DEFAULT CURRENT_TIMESTAMP, finished TEXT
+    )""")
+
+
+def verify(record: dict) -> None:
+    if digest(Path(record["parameters"])) != record["revision"]:
+        raise ValueError("Saved candidate changed")
+    for name, expected in record.get("artifacts", {}).items():
+        if digest(Path(record["evidence"]) / name) != expected:
+            raise ValueError(f"Evidence changed for {record['trial_id']}: {name}")
+
+
+def reserve(
+    db: sqlite3.Connection, records: list[dict], args: argparse.Namespace, budget: int
+) -> dict:
+    if not args.hypothesis.strip():
+        raise ValueError("Provide a hypothesis before scoring")
+    if records and (records[-1]["decision"] == "pending" or records[0]["decision"] != "baseline"):
+        raise ValueError("Resolve the pending trial or failed baseline before continuing")
+    if len(records) > budget:
+        raise ValueError("Budget exhausted")
+    trial = f"T{len(records):03}"
+    parent = args.parent if records else ""
+    if records and not any(r["trial_id"] == parent and r["decision"] != "error" for r in records):
+        raise ValueError("Unknown or failed parent")
+    source = args.source.read_bytes()
+    saved = Path("revisions") / f"{trial}.py"
+    out = Path("evidence") / trial
+    if saved.exists() or out.exists():
+        raise ValueError("Trial path already exists")
+    record = {
+        "trial_id": trial,
+        "parent_id": parent,
+        "hypothesis": args.hypothesis,
+        "revision": hashlib.sha256(source).hexdigest(),
+        "parameters": str(saved),
+        "command": f"python evaluate.py {saved} {out}",
+        "decision": "pending",
+        "evidence": str(out),
+    }
+    db.execute(
+        "INSERT INTO trials(id,source,record) VALUES(?,?,?)", (trial, source, json.dumps(record))
+    )
+    return record
+
+
+def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> None:
+    verify(record)
+    out = Path(record["evidence"])
+    trial = load_trial(out)
+    meta, frame = trial
+    fold_cuts(frame["ts_event"].to_numpy(), policy)
+    if (
+        meta["manifest"] != json.loads(Path("manifest.json").read_text())
+        or meta["candidate_sha256"] != record["revision"]
+        or meta["evaluator_sha256"] != frozen["evaluate.py"]
+    ):
+        raise ValueError("Result does not match reservation")
+    record["artifacts"] = {name: digest(out / name) for name in ARTIFACTS}
+    record["scores"] = json.dumps(
+        {k: meta["diagnostics"][k] for k in ("sharpe", "max_drawdown", "trade_count")}
+    )
+    record["decision"] = "baseline"
+    duplicates = {}
+    for key in ("signals_sha256", "returns_sha256"):
+        record[key] = meta[key]
+        for earlier in records[:-1]:
+            if meta[key] and earlier.get(key) == meta[key]:
+                duplicates[key] = earlier["trial_id"]
+                break
+    record["duplicate_of"] = json.dumps(duplicates) if duplicates else ""
+    if len(records) > 1:
+        report = compare(load_trial(Path(records[0]["evidence"])), trial, policy)
+        record["decision"] = report["decision"]
+        record["gates"] = json.dumps(report, allow_nan=False)
+
+
+def update(db: sqlite3.Connection, args: argparse.Namespace, policy: dict) -> dict | None:
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        frozen = {name: digest(Path(name)) for name in FROZEN}
+        if args.action == "init":
+            initialize(db, frozen)
+        elif json.loads(db.execute("SELECT config FROM protocol").fetchone()[0]) != frozen:
+            raise ValueError("Frozen campaign files changed")
+        manifest = json.loads(Path("manifest.json").read_text())
+        if digest(Path(manifest["development"])) != manifest["sha256"]:
+            raise ValueError("Development snapshot changed")
+        records = rows(db)
+        for r in records:
+            if r["decision"] not in ("pending", "error"):
+                verify(r)
+        if args.action in ("init", "run"):
+            return reserve(db, records, args, policy["budget"])
+        if args.action == "status":
+            return None
+        latest = records[-1]
+        if args.trial != latest["trial_id"] or latest["decision"] != "pending":
+            raise ValueError("Expected the pending trial ID")
+        if args.action == "error":
+            if not args.reason.strip():
+                raise ValueError("Provide the failure reason")
+            if (Path(latest["evidence"]) / "result.json").exists():
+                raise ValueError("Recover completed evidence with finish")
+            latest.update(decision="error", error=args.reason)
+        else:
+            complete(latest, records, policy, frozen)
+        db.execute(
+            "UPDATE trials SET record=?,finished=CURRENT_TIMESTAMP WHERE id=?",
+            (json.dumps(latest), args.trial),
+        )
+    return None
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    init = sub.add_parser(
+        "init", help="Freeze settings and score T000 outside the candidate budget"
+    )
+    init.add_argument("source", type=Path)
+    init.set_defaults(hypothesis="Fixed baseline", parent="")
+    run = sub.add_parser("run", help="Reserve one attempt, score and record it")
+    run.add_argument("source", type=Path)
+    run.add_argument("hypothesis")
+    run.add_argument("--parent", default="T000")
+    sub.add_parser("status", help="Recover the export and display the remaining budget")
+    sub.add_parser("finish", help="Recover completed evidence without scoring").add_argument(
+        "trial"
+    )
+    fail = sub.add_parser("error", help="Close a failed or interrupted attempt")
+    fail.add_argument("trial")
+    fail.add_argument("reason")
+    args = parser.parse_args()
+    if Path.cwd() != Path(__file__).resolve().parent:
+        parser.error("Run inside the copied campaign directory")
+    policy = json.loads(Path("gates.json").read_text())
+    validate(policy)
+    journal = Path("campaign.sqlite3")
+    if args.action != "init" and not journal.is_file():
+        parser.error("Initialize a new campaign or restore the missing journal")
+    with closing(sqlite3.connect(journal, timeout=60)) as db:
+        record = update(db, args, policy)
+        status = export(db, policy["budget"])
+        if record:
+            args.trial = record["trial_id"]
+            print(f"Reserved {args.trial}", file=sys.stderr, flush=True)
+            saved = Path(record["parameters"])
+            saved.parent.mkdir(exist_ok=True)
+            source = db.execute("SELECT source FROM trials WHERE id=?", (args.trial,)).fetchone()[0]
+            with saved.open("xb") as stream:
+                stream.write(source)
+            try:
+                evaluate(saved, Path(record["evidence"]))
+            except Exception as exc:
+                args.action = "error"
+                args.reason = f"{type(exc).__name__}: {exc}"
+                update(db, args, policy)
+                export(db, policy["budget"])
+                raise
+            args.action = "finish"
+            update(db, args, policy)
+            status = export(db, policy["budget"])
+        print(json.dumps(status, indent=2))
+
+
+if __name__ == "__main__":
+    main()

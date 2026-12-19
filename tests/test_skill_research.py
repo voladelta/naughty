@@ -132,3 +132,92 @@ def test_skill_common_scoring_window(tmp_path: Path) -> None:
     manifest.write_text(json.dumps(config))
     with pytest.raises(ValueError, match="Insufficient warmup"):
         evaluate(candidate, tmp_path / "too_short")
+
+
+@pytest.mark.parametrize(("side", "terminal"), [("long", 1), ("short", -1)])
+def test_trial_accounting(tmp_path: Path, side: str, terminal: int) -> None:
+    """Carry a position through both an interior and the final settlement."""
+    shutil.copytree(SKILL / "assets/research", tmp_path, dirs_exist_ok=True)
+    evaluate = runpy.run_path(str(tmp_path / "evaluate.py"))["evaluate"]
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    data = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    rate = pl.when(pl.int_range(pl.len()).is_in([72, 80, 359])).then(0.001).otherwise(0.0)
+    bars = data.with_columns(
+        open=50000.0,
+        high=50001.0,
+        low=49999.0,
+        close=50000.0,
+        funding=0.001,
+        funding_settlement=rate,
+    )
+    snapshot = tmp_path / "development.parquet"
+    bars.write_parquet(snapshot)
+    manifest = tmp_path / "manifest.json"
+    config = json.loads(manifest.read_text())
+    config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(config))
+    candidate = tmp_path / "strategy.py"
+    candidate.write_text(
+        "import naughty as nt\n"
+        f"strategy = nt.Strategy('x').{side}(enter=nt.close > 0).size(qty=1).watch(px=nt.close)\n"
+    )
+    out = tmp_path / "trial"
+    evaluate(candidate, out)
+    evidence = json.loads((out / "result.json").read_text())
+    assert evidence["terminal_qty"] == terminal
+    assert evidence["open_trades"] == 1
+    assert evidence["diagnostics"]["final_equity"] == pytest.approx(100000 - 25 - terminal * 100)
+    assert check(out, snapshot, "0.01") == (288, terminal)
+    signals = pl.read_parquet(out / "signals.parquet")
+    assert signals["px"].to_list() == [50000.0] * 288
+    assert evidence["signal_fields"] == [f"research_{side}_enter", f"research_{side}_exit"]
+    assert evidence["signals_sha256"] and evidence["returns_sha256"]
+
+    equity = pl.read_parquet(out / "equity.parquet")
+    equity[8, "equity"] += 1
+    equity.write_parquet(out / "equity.parquet")
+    with pytest.raises(ValueError, match="discrepancy"):
+        check(out, snapshot, "0.01")
+    equity[8, "equity"] -= 1
+    equity.write_parquet(out / "equity.parquet")
+    ledger = pl.read_parquet(out / "returns.parquet")
+    ledger.with_columns(net_return=0.0).write_parquet(out / "returns.parquet")
+    with pytest.raises(ValueError, match="Return ledger"):
+        check(out, snapshot, "0.01")
+    ledger.write_parquet(out / "returns.parquet")
+    bars[72, "volume"] = 0
+    bars.write_parquet(snapshot)
+    with pytest.raises(ValueError, match="snapshot changed"):
+        check(out, snapshot, "0.01")
+    evidence["manifest"]["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    (out / "result.json").write_text(json.dumps(evidence))
+    with pytest.raises(ValueError, match="Zero-volume fill"):
+        check(out, snapshot, "0.01")
+
+
+def test_research_signal_and_return_duplicates(tmp_path: Path) -> None:
+    shutil.copytree(SKILL / "assets/research", tmp_path, dirs_exist_ok=True)
+    evaluate = runpy.run_path(str(tmp_path / "evaluate.py"))["evaluate"]
+    data = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    snapshot = tmp_path / "development.parquet"
+    data.write_parquet(snapshot)
+    manifest = tmp_path / "manifest.json"
+    config = json.loads(manifest.read_text())
+    config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(config))
+    candidate = tmp_path / "strategy.py"
+    evidence = []
+    for i, (threshold, qty) in enumerate([(0, 1), (0, 2), (60000, 1), (70000, 2)]):
+        candidate.write_text(
+            "import naughty as nt\n"
+            f"strategy = nt.Strategy('x').long(enter=nt.close > {threshold})"
+            f".size(qty={qty}).watch(extra={i})\n"
+        )
+        out = tmp_path / str(i)
+        evaluate(candidate, out)
+        evidence.append(json.loads((out / "result.json").read_text()))
+    a, b, c, d = evidence
+    assert a["signals_sha256"] == b["signals_sha256"] != c["signals_sha256"]
+    assert a["returns_sha256"] != b["returns_sha256"]
+    assert c["returns_sha256"] == d["returns_sha256"]
+    assert c["terminal_qty"] == c["open_trades"] == 0

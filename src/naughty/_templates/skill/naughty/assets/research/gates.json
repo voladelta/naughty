@@ -1,0 +1,11 @@
+{
+  "budget": 10,
+  "prior_trials_including_baseline": 1,
+  "min_sharpe_gain": 0.10,
+  "fold_starts": [],
+  "min_fold_wins": 3,
+  "block_bars": [24, 48],
+  "draws": 5000,
+  "seed": 42,
+  "alpha": 0.05
+}

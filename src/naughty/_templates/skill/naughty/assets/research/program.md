@@ -23,7 +23,54 @@ history for the longest candidate, including sparse inputs and higher timeframes
 Check indicator readiness separately for sparse or custom calculations. If the
 history is insufficient, extend the frozen snapshot and rerun all comparisons.
 
-Run `uv run python evaluate.py strategy.py evidence/T001` here for each new trial.
-Preserve each candidate and environment alongside its evidence. This evaluates one
-development window. Define separate fixed manifests per fold if needed. Adapt the
-harness before baseline for multiple symbols, other timestamps or custom costs.
+## Journal a fixed-baseline campaign
+
+Copy this entire directory into a new campaign folder. Set the mandate above,
+manifest.json and gates.json before scoring. Choose block lengths for the
+dependence horizon. Count all prior alternatives including the baseline.
+The example uses four chronological slices of similar length. To use calendar
+folds, supply fold_starts as the first scored UTC timestamps of folds 2 onward.
+Positions continue across folds. These comparisons do not refit a model.
+
+From the copied folder, after auditing the data and inspecting each strategy, run
+
+```sh
+uv run python campaign.py init strategy.py
+uv run python campaign.py run candidate.py "Require trend confirmation to reduce false entries"
+uv run python campaign.py status
+```
+
+T000 is the baseline and costs no candidate slot. Each run reserves one slot
+before evaluation. Use `--parent T001` for lineage. All comparisons stay
+relative to T000. Use one writer. Preserve campaign.sqlite3, revisions/ and
+evidence/ together. The journal regenerates results.tsv, so write research
+notes and final decisions in progress.md and report.md. Link external trial
+histories separately. The journal detects duplicates within this campaign.
+
+On restart, run status. For a pending T001 with result.json, run
+`uv run python campaign.py finish T001` to record existing evidence once.
+If the evaluator stopped without result.json, preserve partial files and use
+`uv run python campaign.py error T001 "interrupted before completion"`.
+Failed attempts consume budget. Restore altered frozen files from the original
+copies. If the baseline failed, keep the record and start a separate campaign.
+
+The statistical screen requires Sharpe gain above the margin, no increase in
+maximum drawdown, enough improved folds and positive paired lower bounds at
+every block length. The circular bootstrap uses the same draws for each pair
+and divides alpha by prior trials plus budget. Increase draws for small tails.
+A review result still needs the other mandate checks, including stress, OMS,
+signal timing, accounting and full-family validation. The tool never promotes
+a strategy or accesses the holdout. For standalone inspection use
+`uv run python compare.py evidence/T000 evidence/T001`.
+
+For a single development window without journaling, run
+`uv run python evaluate.py strategy.py evidence/example`. Adapt the harness
+before baseline for multiple symbols, other timestamps or custom costs.
+
+Each completed trial contains result.json, returns.parquet, equity.parquet,
+trades.parquet and signals.parquet. The last file includes user watches and
+automatic research_ fields for directional rules or a scalar weight. For
+other weight models instrument your own decision series. A missing signal
+digest or terminal quantity requires independent verification. Use the
+skill’s scripts/reconcile_equity.py with the trial directory and --bars
+before promoting a simple market candidate. Preserve partial output on errors.
