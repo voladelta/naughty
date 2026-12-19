@@ -1,0 +1,22 @@
+# Historical data preflight
+
+After structural inspection, check each immutable snapshot before scoring any strategy. Record the source, retrieval time, symbol mapping, data revision, and the following evidence.
+
+1. **Availability.** Confirm the provider's timestamp definition, timezone, and publication delays. For explicit OHLCV use `bar_timestamps="open"` for interval starts or `"close"` (default) for ends. The runner shifts opens by one interval and honors later `ts_init` values. Check a known event by hand, including higher-timeframe closes and reference publication times. Keep the same clock in validation.
+2. **Coverage.** Compare requested and actual first/last available bars per symbol against the session calendar. Investigate duplicate timestamps, gaps, unexpected cadence and zero volume. Count forward-filled bars after alignment and longest stale streaks. Record missing-bar policy and `ffill_limit`.
+3. **Inputs.** Match the bound plan's required streams to actual columns, derived streams and provider capabilities. Check finite coverage, units, publication lag and freshness during the scoring window. Verify funding settlement events separately from forward-filled rates.
+4. **Universe.** Record historical constituents, listings, delistings, discovery source and eligible counts through time. Flag current-only catalogs and incomplete caches. Check overlap across instruments and references.
+5. **Warmup.** Provide history for each `plan.warmup_by_tf` entry, universe seasoning and sparse windows. Confirm when each signal first becomes finite. Exclude warmup from comparisons. Keep sealed holdouts outside development files.
+
+## Local files
+
+Run [audit_data.py](../scripts/audit_data.py) once per single-symbol CSV or Parquet, using the installed Naughty version matching the skill.
+
+```sh
+uv run python .agents/skills/naughty/scripts/audit_data.py data/BTC.parquet \
+  --timeframe 1h --bar-timestamps open --require oi > BTC.audit.json
+```
+
+Repeat `--require` for raw numeric auxiliary columns. The helper reads the whole file, uses runner normalization and reports its SHA-256, UTC availability range, interval irregularities and finite auxiliary counts. Invalid bars, duplicate effective times and missing or wholly non-finite required columns produce a nonzero exit.
+
+Review partial coverage and gaps against expected closures and feed latency. Normalization sorts rows. The report cannot infer the timestamp convention, validate provider provenance, or measure subsequent engine fills. Resolve material issues or state which conclusions they prevent.

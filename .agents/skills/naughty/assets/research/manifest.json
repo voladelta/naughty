@@ -1,0 +1,11 @@
+{
+  "development": "development.parquet",
+  "sha256": "REPLACE_WITH_DEVELOPMENT_FILE_SHA256",
+  "score_start": "2026-01-04T00:00:00Z",
+  "holdout_start": "2026-02-01T00:00:00Z",
+  "symbol": "BTC",
+  "timeframe": "1h",
+  "capital": 100000,
+  "fees": {"maker": 0.0002, "taker": 0.0005},
+  "settle_funding": true
+}

@@ -70,13 +70,13 @@ Sources: [src/naughty/validation/runner.py#L22-L54](../src/naughty/validation/ru
 
 ## How the layers are used together
 
-The documented workflow gates deployment in order: inspect diagnostics, then run Layer-1 instant checks (`res.validate(n_trials=...)`, `grid.dsr()`, `grid.pbo()`, `grid.plateau()`), then the more expensive Layer-2 re-simulations (`nt.mcpt(...)`, `nt.walk_forward(...)`, `nt.stress_test(...)`) before paper/live [.agents/skills/naughty/SKILL.md#L21-L22](../.agents/skills/naughty/SKILL.md#L21-L22). The full signature catalogue for both layers is tabulated in the agent runbook [.agents/skills/naughty/SKILL.md#L75](../.agents/skills/naughty/SKILL.md#L75)
+Choose checks from the [validation guide](../.agents/skills/naughty/references/validation.md) according to the claim and available evidence. Inspect execution diagnostics first. Layer 1 reuses recorded returns. Layer 2 reruns the engine for permutation, walk-forward or cost tests. Review [parity and operational readiness](../.agents/skills/naughty/references/live-and-cli.md) before deployment.
 
 Guard-rail behavior is uniform across both layers: argument validation raises `InvalidExprError` (e.g. `_validate_int`, `_validate_finite_float`, `_validate_open_unit_float`, `_resolve_rng`) [src/naughty/validation/stats.py#L32-L74](../src/naughty/validation/stats.py#L32-L74) and Layer-2 adds domain checks such as minimum in-sample/out-of-sample bar counts for an MCPT OOS split [src/naughty/validation/runner.py#L626-L656](../src/naughty/validation/runner.py#L626-L656) and sufficient bars for the requested walk-forward geometry [src/naughty/validation/runner.py#L873-L882](../src/naughty/validation/runner.py#L873-L882)
 
 Metric direction is centralized: `_MINIMIZED_METRICS` (`max_drawdown`, `max_drawdown_pct`) flips `_should_maximize` / `_best_score_index` so the same ranking code serves sweeps, MCPT, walk-forward and plateau analysis [src/naughty/validation/stats.py#L23-L94](../src/naughty/validation/stats.py#L23-L94), [src/naughty/validation/runner.py#L56-L67](../src/naughty/validation/runner.py#L56-L67)
 
-Sources: [.agents/skills/naughty/SKILL.md#L21-L22](../.agents/skills/naughty/SKILL.md#L21-L22), [.agents/skills/naughty/SKILL.md#L75](../.agents/skills/naughty/SKILL.md#L75), [src/naughty/validation/stats.py#L23-L94](../src/naughty/validation/stats.py#L23-L94), [src/naughty/validation/runner.py#L56-L67](../src/naughty/validation/runner.py#L56-L67), [src/naughty/validation/runner.py#L626-L656](../src/naughty/validation/runner.py#L626-L656), [src/naughty/validation/runner.py#L873-L882](../src/naughty/validation/runner.py#L873-L882)
+Sources: [src/naughty/validation/stats.py#L23-L94](../src/naughty/validation/stats.py#L23-L94), [src/naughty/validation/runner.py#L56-L67](../src/naughty/validation/runner.py#L56-L67), [src/naughty/validation/runner.py#L626-L656](../src/naughty/validation/runner.py#L626-L656), [src/naughty/validation/runner.py#L873-L882](../src/naughty/validation/runner.py#L873-L882)
 
 ## Child pages
 

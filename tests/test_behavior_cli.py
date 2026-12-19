@@ -169,66 +169,43 @@ def test_bundled_skill_matches_repo_agents_skill() -> None:
     """Bundled skill files shipped in wheel templates stay byte-identical to .agents/skills."""
     repo_dir = _REPO_ROOT / ".agents" / "skills" / "naughty"
     bundled_dir = _REPO_ROOT / "src" / "naughty" / "_templates" / "skill" / "naughty"
-    repo_files = sorted(p.relative_to(repo_dir) for p in repo_dir.rglob("*") if p.is_file())
-    bundled_files = sorted(
-        p.relative_to(bundled_dir) for p in bundled_dir.rglob("*") if p.is_file()
-    )
-    assert repo_files == bundled_files
+
+    def assets(root: Path) -> dict[Path, bytes]:
+        return {
+            path.relative_to(root): path.read_bytes()
+            for path in root.rglob("*")
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+        }
+
+    repo_files = assets(repo_dir)
     assert repo_files
-    for rel in repo_files:
-        assert (bundled_dir / rel).read_bytes() == (repo_dir / rel).read_bytes()
+    assert repo_files == assets(bundled_dir)
 
 
-def test_skill_blueprints_pass_static_inspect() -> None:
-    """Every strategy blueprint in references/blueprints.md constructs and passes .inspect()."""
-    blueprints_md = (
-        _REPO_ROOT / ".agents" / "skills" / "naughty" / "references" / "blueprints.md"
-    ).read_text(encoding="utf-8")
-    blocks = re.findall(r"```python\n(.*?)```", blueprints_md, flags=re.DOTALL)
-    assert len(blocks) == 6
-
-    runtime_prefixes = (
-        "res = nt.run(",
-        "print(res.summary())",
-        "grid = nt.sweep(",
-        "best = grid.best(",
-        "live_res = nt.paper(",
-    )
-    inspected: dict[str, nt.StrategyPlan] = {}
-    for block in blocks:
-        body = block.split("# Fragment:", 1)[0]
-        lines = body.splitlines()
-        kept: list[str] = []
-        skip_parens = 0
-        for line in lines:
-            stripped = line.lstrip()
-            if skip_parens > 0:
-                skip_parens += line.count("(") - line.count(")")
+def test_skill_local_links_and_doc_paths(starter_project: tuple[Path, Path]) -> None:
+    """Resolve relative assets in a fresh scaffold and named manuals in the checkout."""
+    root = starter_project[0] / ".agents/skills/naughty"
+    for page in root.rglob("*.md"):
+        content = page.read_text(encoding="utf-8")
+        for href in re.findall(r"\]\(([^)]+)\)", content):
+            if href.startswith("https://"):
                 continue
-            if stripped.startswith(runtime_prefixes):
-                skip_parens = line.count("(") - line.count(")")
-                continue
-            kept.append(line)
-        ns: dict[str, object] = {}
-        exec("\n".join(kept), ns)
-        tf_by_name = {"pit_cs_momentum": "4h", "squeeze_fade": "1h"}
-        for val in ns.values():
-            if isinstance(val, nt.Strategy):
-                inspected[val.name] = val.inspect(timeframe=tf_by_name.get(val.name, "3m"))
-        if "cme_lead_hl" in ns and callable(ns["cme_lead_hl"]):
-            tpl_strat = ns["cme_lead_hl"]()
-            assert isinstance(tpl_strat, nt.Strategy)
-            inspected[tpl_strat.name] = tpl_strat.inspect(timeframe="3m")
+            target = (page.parent / href.split("#")[0]).resolve()
+            assert target.is_relative_to(root) and target.exists(), (page, href)
+        for manual in re.findall(r"`(docs/[\w.-]+\.md)`", content):
+            assert (_REPO_ROOT / manual).is_file(), (page, manual)
 
-    assert set(inspected) == {
-        "xyz100_fade",
-        "cme_lead_hl",
-        "hl_post_only_pullback",
-        "pit_cs_momentum",
-        "eth_btc_statarb",
-        "xau_asian_orb_oco",
-        "squeeze_fade",
-    }
+
+def test_skill_incoming_documentation_links() -> None:
+    skill = _REPO_ROOT / ".agents/skills/naughty"
+    for page in [_REPO_ROOT / "README.md", *(_REPO_ROOT / "docs").rglob("*.md")]:
+        for href in re.findall(r"\]\(([^)]*\.agents/skills/naughty/[^)]*)\)", page.read_text()):
+            path, _, fragment = href.partition("#")
+            target = (page.parent / path).resolve()
+            assert target.is_relative_to(skill) and target.exists(), (page, href)
+            if fragment.startswith("L"):
+                last = int(fragment.split("-")[-1].removeprefix("L"))
+                assert last <= len(target.read_text().splitlines()), (page, href)
 
 
 def test_cli_version_and_help_examples(capsys: CaptureFixture[str]) -> None:
@@ -317,10 +294,12 @@ def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
         ".agents/skills/naughty/SKILL.md",
         ".agents/skills/naughty/references/trader-to-quant.md",
         ".agents/skills/naughty/references/dsl-and-streams.md",
-        ".agents/skills/naughty/references/strategy-and-pit.md",
-        ".agents/skills/naughty/references/adapters-backtest-validation.md",
+        ".agents/skills/naughty/references/strategy-authoring.md",
+        ".agents/skills/naughty/references/validation.md",
         ".agents/skills/naughty/references/live-and-cli.md",
-        ".agents/skills/naughty/references/blueprints.md",
+        ".agents/skills/naughty/examples/minimal_offline.py",
+        ".agents/skills/naughty/scripts/audit_data.py",
+        ".agents/skills/naughty/assets/research/evaluate.py",
     ):
         assert (target / rel).is_file(), f"Missing scaffolded file: {rel}"
 

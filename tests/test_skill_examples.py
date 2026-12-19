@@ -1,0 +1,64 @@
+"""Exercise the skill as shipped, using only offline fixtures."""
+
+import runpy
+from pathlib import Path
+
+import pytest
+
+import naughty as nt
+
+EXAMPLES = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "naughty" / "examples"
+
+
+@pytest.mark.parametrize(
+    ("example", "traded", "references"),
+    [
+        ("mode_a", {"xyz:XYZ100"}, {"^VIX", "^VXN"}),
+        ("cross_venue", {"xyz:XYZ100"}, {"NQ=F", "^VIX", "^VXN"}),
+        ("post_only", {"xyz:XYZ100"}, set()),
+        ("mode_b", {"ETHUSDT", "BTCUSDT"}, set()),
+        ("pit_momentum", set(), set()),  # Pool resolved after discovery.
+        ("session_oco", {"XAUUSDT"}, set()),
+        ("custom_indicator", {"ETH"}, set()),
+    ],
+)
+def test_skill_strategy_plans(example: str, traded: set[str], references: set[str]) -> None:
+    plan = runpy.run_path(str(EXAMPLES / f"{example}.py"), run_name="__main__")["plan"]
+    assert set(plan.traded_symbols) == traded
+    assert set(plan.reference_symbols) == references
+    assert not plan.warnings
+
+
+def test_skill_offline_backtest() -> None:
+    result = runpy.run_path(str(EXAMPLES / "minimal_offline.py"), run_name="__main__")["result"]
+    assert result.diagnose()["trade_count"] > 0
+    assert result.diagnose()["order_rejections"] == 0
+
+
+def test_skill_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    demo = runpy.run_path(str(EXAMPLES / "validation.py"), run_name="__main__")
+    assert len(demo["restored"].records) == len(demo["grid"].results) == 3
+    assert demo["parity"].passed and demo["parity"].trade_parity_checked
+
+
+def test_skill_unbound_plan_requires_resolution() -> None:
+    strategy = runpy.run_path(str(EXAMPLES / "cross_venue.py"))["cme_lead_hl"]()
+    unbound = strategy.inspect(timeframe="3m")
+    assert unbound.tradable_symbols is None
+    assert unbound.traded_symbols == ()
+    bound = strategy.inspect(timeframe="3m", symbol="xyz:XYZ100")
+    assert bound.traded_symbols == ("xyz:XYZ100",)
+    assert set(bound.reference_symbols) == {"NQ=F", "^VIX", "^VXN"}
+
+
+def test_skill_missing_stream_fails_before_loading() -> None:
+    strategy = (
+        nt.Strategy("missing_stream")
+        .use(nt.Binance())
+        .long(enter=nt.stream("unavailable_metric") > 0)
+        .size(qty=1)
+    )
+    with pytest.raises(nt.CompilationError, match="unavailable_metric"):
+        strategy.inspect(timeframe="1h", symbol="BTCUSDT")

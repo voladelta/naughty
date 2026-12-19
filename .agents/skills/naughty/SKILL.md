@@ -1,49 +1,31 @@
 ---
 name: naughty
 description: >-
-  naughty (Python 3.15 trading DSL on NautilusTrader v2). Use when authoring
-  nt.Strategy ASTs, backtesting or sweeping parameters, running validation gates,
-  conducting autonomous strategy research (autoresearch), or operating paper/live/signal-feed runs.
+  Use for naughty (Python 3.15 trading DSL on NautilusTrader v2) strategy design,
+  authoring, review, debugging, market data audits, backtests, sweeps, validation,
+  autonomous research, parity, paper trading, signal feeds and live operations.
 ---
 
-# `naughty` Agent Skill
+# Naughty
 
-`naughty` (`import naughty as nt`) compiles one immutable, strictly causal `nt.Strategy` AST into native NautilusTrader v2 strategies across backtest, sweep, validation, paper, signal-feed, and live runs.
+Use `import naughty as nt`. Follow the requested task through its endpoint. Load only relevant links below.
 
-## Workflow
+## Choose the task
 
-0. **Gate on user intent before writing code:**
-   - **Discuss / explore:** stay in conversation; do not write code or files until asked to build.
-   - **Build from informal or ambiguous intuition:** translate into quant concepts and concrete mechanics via [references/trader-to-quant.md](references/trader-to-quant.md), then confirm with the user before coding.
-   - **Build with exact terms and clear mechanics:** proceed directly to step 1.
-   - **Explicit autoresearch request:** after resolving intent above, follow [references/autoresearch.md](references/autoresearch.md). Repeat steps 1–4 within the research budget and stop before deployment.
-1. **Author AST & attach adapters:** Build `nt.Strategy` (or `@nt.strategy` template) and attach data feeds with `.use(...)`.
-2. **Validate statically first:** Run `plan = strat.inspect(timeframe=...)` (or `naughty run dry`). Done when `plan` succeeds with expected `traded_symbols`, `reference_symbols`, `required_streams`, `min_resolution`, and no unresolved warnings.
-3. **Run backtest or sweep:** Execute `nt.run(strat, timeframe=...)` or `nt.sweep(template, timeframe=..., where=...)` (or `naughty backtest` / `naughty sweep`). For sweeps, select `res = grid.best()` or iterate `grid.results`. Done when `res.summary()` and `res.diagnose()` confirm expected trades and zero OMS anomalies.
-4. **Gate overfitting:** Run Layer-1 (`res.validate(n_trials=...)`, `grid.dsr()`, `grid.rademacher()`, `grid.pbo()`, `grid.plateau()`) and Layer-2 (`nt.mcpt`, `nt.walk_forward`, `nt.stress_test`). Done when statistical and cost-stress gates hold.
-5. **Verify parity & deploy:** For custom UDFs, stateful ops, or multi-sleeve models, require `parity = nt.verify_parity(...)` with `parity.passed and parity.trade_parity_checked` (inspect `parity.warmup_trades_skipped` if skipped). Deploy via `nt.paper(...)` or `nt.signal_feed(...)` before `nt.live(..., confirm_live=True)`.
+- **Discuss** the [mechanism](references/trader-to-quant.md), assumptions and falsifying evidence. Keep exploration conversational. For builds, clarify material ambiguity that would change the experiment. State reversible defaults and proceed within delegated scope.
+- **Build or review** using [expressions and streams](references/dsl-and-streams.md), [strategy rules](references/strategy-authoring.md) or [point-in-time portfolios](references/pit-and-portfolios.md). Deliver inspected code or specific findings. Start with the [offline example](examples/minimal_offline.py).
+- **Debug** by reproducing the symptom, checking [diagnostics](references/diagnostics.md) and [execution timing](references/execution-semantics.md), then verifying the fix against the original case.
+- **Backtest or sweep** with [adapters](references/data-and-adapters.md) or explicit data. [Audit inputs](references/data-integrity.md) before scoring. Report [results](references/backtesting.md), assumptions and unexplained diagnostics.
+- **Validate or optimize** with [applicable tests](references/validation.md). Count all scored alternatives. Distinguish exploratory winners from verified improvements.
+- **Autoresearch** only when requested. Follow the [campaign protocol](references/autoresearch.md) through a reproducible report. Stop before deployment.
+- **Prepare or operate** using [parity and operations](references/live-and-cli.md). Check parity for custom indicators, stateful operations and multi-sleeve models. Readiness ends with evidence and blockers. Start paper, signal feed or real execution only within explicit authorization for that mode.
 
 ## Invariants
 
-- **DSL boolean logic:** Combine `Expr[bool]` with `nt.all_of`, `nt.any_of`, `nt.not_`, `nt.when(c, v).otherwise(d)`, and `.as_float()` (`Expr.__bool__` raises `TypeError`; avoid Python `and`/`or`/`not`/`if expr:` and arithmetic on `Expr[bool]`).
-- **Explicit units:** `pct=`, `Fees(...)`, and `RiskLimits(max_*_pct)` are **decimal ratios** (`0.02` = 2%, `nt.bps(1.0)` = `0.0001`); `offset=`, `be_offset`, `stop_slip_offset`, and `spread` are **quote price points**; `*_usd` and `allocated_capital` are **USD**.
-- **Explicit price keyword:** Pass `pct=`, `offset=`, or `at=` to `Order.limit`, `Order.stop`, and Mode A `.stop_loss`/`.take_profit` (Mode A `.stop_loss`/`.take_profit` also accept directional `long_*`/`short_*` or `long=`/`short=`, separate from shared kwargs). `.trailing_stop` accepts only `pct=` or `offset=`, and Mode B `.stop_loss` rejects `at=`.
-- **Scoping & causality:** Subscript leaves with `field["SYM"]` and scope compound exprs with `.on("SYM")`; apply `.tf(...)` once at `tf >= timeframe` and `.lag(n >= 1)`. TradFi adapter symbols are read-only `plan.reference_symbols`.
-- **`.tf()` before `.cs.*`:** In Stage 2, write `expr.tf("1d").cs.rank()` so HTF sub-tapes align to the base-TF PIT universe mask.
-- **Seasoning vs streak:** Use `nt.listing_age()` / `nt.Universe(min_age=...)` for monotonic listing seasoning (gap-immune); `nt.active_age()` advances across forward-filled bars within `ffill_limit` and resets to `0` once a bar is missing/non-finite; `nt.stale_bars()` counts consecutive forward-fills.
-- **One intent mode:** Choose Mode A (`.long`/`.short` + `.size`) or Mode B (`.weights`), mutually exclusive.
+- Choose Mode A (`.long`/`.short` plus `.size`) or Mode B (`.weights`). Combine immutable expressions with `nt.all_of`, `nt.any_of`, `nt.not_` and `nt.when`. Python truth testing raises. Convert boolean expressions with `.as_float()` before arithmetic.
+- Percentages and fee rates are decimal ratios (`0.02` means 2%). Price offsets use quote points. Preserve causality. Explicit bars default to close timestamps. Set `bar_timestamps="open"` for open stamps.
+- Before loading data, call `strat.inspect(timeframe=tf)` or `naughty run dry`. Bind known symbols immediately with `symbol=` or `instruments=`. Repeat after discovery. Unbound symbol lists can be empty. Verify traded and reference symbols, streams, resolution, warmup and warnings against the intended run. Investigate discrepancies before interpreting results.
 
-## Router
+## Look up details
 
-Load only the branch needed for the current task. Full API signatures, internals, and exhaustive flags live in `docs/` (read `docs/<file>` directly in the `naughty` repo, or `https://github.com/voladelta/naughty/blob/main/docs/<file>` using `docs/README.md` to map numbered sub-pages to exact filenames, plus `naughty <cmd> --help` in scaffolded projects).
-
-| Branch | Skill Reference (gotchas & contracts) | Canonical Docs (full spec) |
-| :--- | :--- | :--- |
-| Autonomous strategy experiments, research handoffs and reviews | [references/autoresearch.md](references/autoresearch.md) | `docs/7-validation-and-robustness.md` |
-| Informal / chart / group-chat ideas -> quant concepts & primitives | [references/trader-to-quant.md](references/trader-to-quant.md) | `docs/10-glossary.md` |
-| Expressions, aux stream units, `.cs.*`, session clocks, TA & custom UDFs | [references/dsl-and-streams.md](references/dsl-and-streams.md) | `docs/2-expression-dsl.md` (`2.1`–`2.5` via `docs/README.md`) |
-| Mode A orders/exits/sizing, Mode B weights, PIT `Universe`, multi-sleeve, `@nt.strategy` | [references/strategy-and-pit.md](references/strategy-and-pit.md) | `docs/3-strategy-authoring.md`, `docs/4.2-order-management-mode-a-executor.md`, `docs/4.3-order-management-mode-b-executor-and-rebalancer.md` |
-| Adapters, `nt.run`/`nt.sweep`, fees, tearsheets, Layer-1 & Layer-2 validation | [references/adapters-backtest-validation.md](references/adapters-backtest-validation.md) | `docs/5-data-adapters.md`, `docs/6-backtesting-and-results.md`, `docs/7-validation-and-robustness.md` |
-| `nt.paper`, `nt.signal_feed`, `nt.live`, `RiskLimits`, `verify_parity`, ledger & CLI | [references/live-and-cli.md](references/live-and-cli.md) | `docs/1.1-getting-started-and-cli.md`, `docs/8-live-and-paper-trading.md` (`8.1`–`8.6`) |
-| Copy-pasteable strategy & validation patterns | [references/blueprints.md](references/blueprints.md) | `docs/README.md` |
-| Compiler runtime, tapes, checkpointing, risk invariants, glossary | *(read docs directly)* | `docs/4-compiler-and-execution-engine.md`, `docs/10-glossary.md` |
+Prefer installed signatures, `naughty <cmd> --help` and matching source/tests. Search relevant sections via `docs/README.md` in a matching checkout or the [upstream index](https://github.com/voladelta/naughty/blob/main/docs/README.md). Check version differences against `nt.__version__`.

@@ -1,0 +1,10 @@
+# Trace a signal through execution
+
+1. **Availability.** Trace one entry and one exit by symbol and UTC time. Verify the source observation and publication time, the aligned bar close, indicator warmup and lag. A final high, low or close cannot inform a decision at the start of that bar. Check higher-timeframe closes, reference alignment and stale values separately.
+2. **Decision.** Record the signal, eligible universe, account state, sizing and risk checks at evaluation. In Mode A inspect competing entries, re-entry, session flatten and working-order expiry. In Mode B distinguish scheduled rebalances from emergency stops and forced exits.
+3. **Submission.** Record order type, submission time, quantity after lot rounding, price after tick rounding, minimum notional, margin and venue bounds. Distinguish wall-clock expiry from bar counts. A submitted limit may never fill.
+4. **Fill.** Identify the first executable event under the actual venue and fill model. Compare timestamps, prices, partial fills, cancellation and rejection events. Never infer an automatic next-open fill or reuse an earlier crossing inside the decision bar. Inspect event order when timestamps tie.
+5. **Intrabar uncertainty.** OHLC cannot establish which barrier was crossed first. Check `VenueSpec.bar_execution` and `bar_adaptive_high_low_ordering`. Test sensitivity when stop and target both fall within the range. Get finer data if the conclusion depends on the path. Post-only limits at automatic resolution require tick support.
+6. **Accounting.** Check bracket activation, stop anchor, remaining size after scale-out and reduce-only exits. Distinguish synthetic bar-close stops from resting orders. Reconcile signed fills, fees, funding at settlement and marked terminal holdings. State whether liquidation costs are included. Compare with [diagnostics](diagnostics.md).
+
+Look up the relevant state transition in `docs/4.2-order-management-mode-a-executor.md`, `docs/4.3-order-management-mode-b-executor-and-rebalancer.md` or `docs/4.5-instrument-primitives-and-quantization.md`.

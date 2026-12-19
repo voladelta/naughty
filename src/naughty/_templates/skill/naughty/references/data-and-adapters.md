@@ -1,0 +1,8 @@
+# Historical adapters
+
+Adapters: `docs/5-data-adapters.md` (`5.1` base, `5.2` Hyperliquid, `5.3` Binance, `5.4` OxArchive, `5.5` TradFi)
+
+- **Auto-loading:** omit `data=` in `nt.run` / `nt.sweep` to load from `.use(...)` adapters automatically.
+- **Pool discovery caveat:** omitting `symbol=` / `symbols=` on PIT/CS strategies requests adapter discovery (`nt.Binance().discover_symbols()` or `nt.OxArchive().discover_symbols()`, instance methods). `OxArchive` uses configured symbols or local cache contents and `Binance` can fall back to cached coverage, so always verify historical coverage and pool size rather than assuming survivorship-free data.
+- **TradFi reference feeds (`ParquetTradFi`, `YahooTradFi`, `TradFi`):** always `tradeable=False` (`plan.reference_symbols`) and causally backward-aligned (`ref_ts <= bar_ts`). Pass an explicit dict map to `ParquetTradFi` when mixing `1h` futures (`NQ=F`) with `1d` indices (`^VIX`, `^VXN`).
+- **Binance 5m Open Interest & symbol filtering:** pass `include_oi=True` (opt-in, non-spot only) with optional `oi_lag="5m"` and `oi_max_age="20m"` to load daily Binance Vision `metrics` archives into the standard `nt.oi` stream (native coin units, strictly causal `oi_ts <= bar_ts - oi_lag`, stale readings emit `NaN`). Use `nt.BinanceSymbolFilter.usdt_perps()` (or `BinanceSymbolFilter(quote=..., perpetual_only=..., exclude_stablecoins=..., exclude=..., predicate=...)`) and/or `exclude_symbols=...` on `nt.Binance(...)` or inline kwargs on `adapter.discover_symbols(...)` to filter out quarterly delivery contracts (`_YYMMDD`), non-USDT quotes, stablecoin bases, and unwanted symbols; `catalog_symbols.json` stays raw so filtered and unfiltered instances share cache safely.

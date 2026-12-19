@@ -29,3 +29,7 @@ Read canonical docs for full AST specs, error types, and complete function signa
 - **`weekday_mask(tz="UTC", *, closed_bar=True)`:** `closed_bar=True` requires `tz="UTC"` for `00:00Z`-closing `.tf("1d")` bars; pass `closed_bar=False` for intraday or non-UTC bars.
 - **`@nt.indicator(window=W, *, min_periods=None)`:** `1 <= min_periods <= window` emits causal prefix slices once `valid_count >= min_periods`.
 - **`@nt.stateful_indicator`:** `Expr[float]` inputs bind to `update(*args) -> float`; scalar config goes in named `__init__()` kwargs with no name overlap with `update()`.
+
+## Binding
+
+Subscript leaves with `close["BTC"]` and scope compound expressions with `.on("BTC")`. Apply `.tf(...)` once at or above the base timeframe. Use `.lag(n)` for past values with `n >= 1`. Check [custom indicator](../examples/custom_indicator.py) for a worked example.
