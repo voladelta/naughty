@@ -28,18 +28,25 @@ def test_journal_recovery(tmp_path: Path) -> None:
     config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
     path.write_text(json.dumps(config))
     policy = tmp_path / "gates.json"
-    policy.write_text(json.dumps(dict(json.loads(policy.read_text()), budget=3)))
+    policy.write_text(json.dumps(dict(json.loads(policy.read_text()), budget=5)))
     candidate = tmp_path / "strategy.py"
     candidate.write_text(
         "import naughty as nt\nstrategy=nt.Strategy('hold').long(enter=nt.close>0).size(qty=1)\n"
     )
 
-    def cli(*args: str, failure: str = "", crash: str = "") -> dict:
+    def cli(*args: str, failure: str = "", crash: str = "", drift: bool = False) -> dict:
         command = [sys.executable, "campaign.py"]
+        if drift:
+            hook = "import campaign; campaign.nt.__version__='changed'; campaign.main()"
+            command = [sys.executable, "-c", hook]
         if crash:
             # Kill the interpreter at a deterministic boundary without running cleanup.
             hook = "import os,campaign; "
-            if crash == "after":
+            if crash == "mismatch":
+                hook += "ev=campaign.evaluate; "
+                hook += "campaign.evaluate=lambda *a:(setattr(campaign.nt,'__version__','x'),"
+                hook += "ev(*a),os._exit(42)); "
+            elif crash == "after":
                 hook += "ev=campaign.evaluate; "
                 hook += "campaign.evaluate=lambda *args:(ev(*args),os._exit(42)); "
             else:
@@ -57,29 +64,58 @@ def test_journal_recovery(tmp_path: Path) -> None:
             return json.loads(proc.stdout)
         return {}
 
-    assert cli("init", "strategy.py")["remaining"] == 3
+    assert cli("init", "strategy.py")["remaining"] == 5
     run = ("run", "strategy.py", "replay baseline")
+    cli(*run, drift=True, failure="before reserving a trial")
+    assert cli("status")["used"] == 0
     cli(*run, crash="after")
     marker = tmp_path / "evidence/T001/result.json"
-    saved = marker.stat().st_mtime_ns
     (tmp_path / "results.tsv").write_text("partial")
     assert cli("status")["decision"] == "pending"
     cli(*run, failure="pending trial")
     cli("error", "T001", "stop", failure="Recover completed")
+    metadata = marker.read_bytes()
+    altered = json.loads(metadata)
+    altered["diagnostics"]["max_drawdown"] = 0.99
+    marker.write_text(json.dumps(altered))
+    cli("finish", "T001", failure="Invalid result metadata")
+    marker.write_bytes(metadata)
+    saved = marker.stat().st_mtime_ns
     report = cli("finish", "T001")
     assert marker.stat().st_mtime_ns == saved
     assert report["comparison"]["decision"] == "reject"
     assert report["duplicate_of"] == {"signals_sha256": "T000", "returns_sha256": "T000"}
     cli("finish", "T001", failure="pending trial ID")
     cli(*run, crash="before")
-    assert cli("error", "T002", "interrupted")["remaining"] == 1
+    assert cli("error", "T002", "interrupted")["remaining"] == 3
+    cli(*run, crash="mismatch")
+    cli("finish", "T003", failure="does not match reservation")
+    invalid = cli("error", "T003", "different runtime")
+    assert invalid["decision"] == "invalid" and invalid["remaining"] == 2
+    assert (tmp_path / "evidence/T003/result.json").is_file()
+    cli(*run, crash="after")
+    damaged = tmp_path / "evidence/T004/equity.parquet"
+    damaged.write_bytes(b"empty")
+    cli("finish", "T004", failure="Invalid evidence files")
+    invalid = cli("error", "T004", "corrupt equity")
+    assert invalid["decision"] == "invalid" and invalid["remaining"] == 1
+    assert damaged.read_bytes() == b"empty"
+    assert (damaged.parent / "result.json").is_file()
+    cli(*run, "--parent", "T004", failure="failed parent")
     candidate.write_text("raise ValueError('bad strategy')")
     cli(*run, failure="bad strategy")
     assert cli("status")["remaining"] == 0
     cli(*run, failure="Budget exhausted")
     with (tmp_path / "results.tsv").open() as stream:
         records = list(csv.DictReader(stream, delimiter="\t"))
-    assert [r["decision"] for r in records] == ["baseline", "reject", "error", "error"]
+    assert [r["decision"] for r in records] == [
+        "baseline",
+        "reject",
+        "error",
+        "invalid",
+        "invalid",
+        "error",
+    ]
     assert "bad strategy" in records[-1]["error"]
     frozen_manifest = path.read_bytes()
     path.write_text(json.dumps(dict(config, development="never-read.parquet")))

@@ -141,7 +141,14 @@ def test_trial_accounting(tmp_path: Path, side: str, terminal: int) -> None:
     evaluate = runpy.run_path(str(tmp_path / "evaluate.py"))["evaluate"]
     check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
     data = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
-    rate = pl.when(pl.int_range(pl.len()).is_in([72, 80, 359])).then(0.001).otherwise(0.0)
+    index = pl.int_range(pl.len())
+    rate = (
+        pl.when(index.is_in([72, 80, 359]))
+        .then(0.001)
+        .when(index == 81)
+        .then(float("nan"))
+        .otherwise(None)
+    )
     bars = data.with_columns(
         open=50000.0,
         high=50001.0,
@@ -149,6 +156,7 @@ def test_trial_accounting(tmp_path: Path, side: str, terminal: int) -> None:
         close=50000.0,
         funding=0.001,
         funding_settlement=rate,
+        mark_px=pl.when(index == 80).then(51000.0).otherwise(float("nan")),
     )
     snapshot = tmp_path / "development.parquet"
     bars.write_parquet(snapshot)
@@ -166,7 +174,7 @@ def test_trial_accounting(tmp_path: Path, side: str, terminal: int) -> None:
     evidence = json.loads((out / "result.json").read_text())
     assert evidence["terminal_qty"] == terminal
     assert evidence["open_trades"] == 1
-    assert evidence["diagnostics"]["final_equity"] == pytest.approx(100000 - 25 - terminal * 100)
+    assert evidence["diagnostics"]["final_equity"] == pytest.approx(100000 - 25 - terminal * 101)
     assert check(out, snapshot, "0.01") == (288, terminal)
     signals = pl.read_parquet(out / "signals.parquet")
     assert signals["px"].to_list() == [50000.0] * 288
@@ -216,8 +224,40 @@ def test_research_signal_and_return_duplicates(tmp_path: Path) -> None:
         out = tmp_path / str(i)
         evaluate(candidate, out)
         evidence.append(json.loads((out / "result.json").read_text()))
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    first = tmp_path / "0"
+    trades = pl.read_parquet(first / "trades.parquet")
+    assert trades["avg_px_open"][0] != data["close"][72]
+    assert check(first, snapshot, "0.01") == (288, 1)
+    trades[0, "avg_px_open"] += 0.0001
+    trades.write_parquet(first / "trades.parquet")
+    with pytest.raises(ValueError, match="Fill differs"):
+        check(first, snapshot, "0.01")
     a, b, c, d = evidence
     assert a["signals_sha256"] == b["signals_sha256"] != c["signals_sha256"]
     assert a["returns_sha256"] != b["returns_sha256"]
     assert c["returns_sha256"] == d["returns_sha256"]
     assert c["terminal_qty"] == c["open_trades"] == 0
+
+
+def test_decimal_price_roundtrip(tmp_path: Path) -> None:
+    """Converting a fixed-price close back through float can introduce a spurious tick mismatch."""
+    shutil.copytree(SKILL / "assets/research", tmp_path, dirs_exist_ok=True)
+    evaluate = runpy.run_path(str(tmp_path / "evaluate.py"))["evaluate"]
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    data = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    snapshot = tmp_path / "development.parquet"
+    data.with_columns(open=43753.3, high=43753.4, low=43753.2, close=43753.3).write_parquet(
+        snapshot
+    )
+    path = tmp_path / "manifest.json"
+    config = json.loads(path.read_text())
+    config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    path.write_text(json.dumps(config))
+    strategy = tmp_path / "strategy.py"
+    strategy.write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('x').long(enter=nt.close>0).size(qty=1)"
+    )
+    trial = tmp_path / "trial"
+    evaluate(strategy, trial)
+    assert check(trial, snapshot, "0.01") == (288, 1)

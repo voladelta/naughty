@@ -10,7 +10,9 @@ from contextlib import closing
 from pathlib import Path
 
 from compare import compare, fold_cuts, load_trial, validate
-from evaluate import evaluate
+from evaluate import digest, evaluate
+
+import naughty as nt
 
 COLUMNS = [
     "trial_id",
@@ -27,18 +29,6 @@ COLUMNS = [
     "error",
 ]
 FROZEN = ("program.md", "manifest.json", "gates.json", "campaign.py", "compare.py", "evaluate.py")
-ARTIFACTS = (
-    "result.json",
-    "signals.parquet",
-    "trades.parquet",
-    "equity.parquet",
-    "returns.parquet",
-)
-
-
-def digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def rows(db: sqlite3.Connection) -> list[dict]:
@@ -104,7 +94,9 @@ def reserve(
         raise ValueError("Budget exhausted")
     trial = f"T{len(records):03}"
     parent = args.parent if records else ""
-    if records and not any(r["trial_id"] == parent and r["decision"] != "error" for r in records):
+    if records and not any(
+        r["trial_id"] == parent and r["decision"] not in ("error", "invalid") for r in records
+    ):
         raise ValueError("Unknown or failed parent")
     source = args.source.read_bytes()
     saved = Path("revisions") / f"{trial}.py"
@@ -135,11 +127,12 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
     fold_cuts(frame["ts_event"].to_numpy(), policy)
     if (
         meta["manifest"] != json.loads(Path("manifest.json").read_text())
+        or meta["naughty"] != frozen["engine"]
         or meta["candidate_sha256"] != record["revision"]
         or meta["evaluator_sha256"] != frozen["evaluate.py"]
     ):
         raise ValueError("Result does not match reservation")
-    record["artifacts"] = {name: digest(out / name) for name in ARTIFACTS}
+    record["artifacts"] = {**meta["artifacts"], "result.json": digest(out / "result.json")}
     record["scores"] = json.dumps(
         {k: meta["diagnostics"][k] for k in ("sharpe", "max_drawdown", "trade_count")}
     )
@@ -163,15 +156,23 @@ def update(db: sqlite3.Connection, args: argparse.Namespace, policy: dict) -> di
         db.execute("BEGIN IMMEDIATE")
         frozen = {name: digest(Path(name)) for name in FROZEN}
         if args.action == "init":
+            frozen["engine"] = nt.__version__
             initialize(db, frozen)
-        elif json.loads(db.execute("SELECT config FROM protocol").fetchone()[0]) != frozen:
-            raise ValueError("Frozen campaign files changed")
+        else:
+            original = json.loads(db.execute("SELECT config FROM protocol").fetchone()[0])
+            if "engine" not in original:
+                raise ValueError("Use the original frozen scripts for a pre-0.16.1 journal")
+            frozen["engine"] = original["engine"]
+            if original != frozen:
+                raise ValueError("Frozen campaign files changed")
+            if args.action == "run" and nt.__version__ != frozen["engine"]:
+                raise ValueError(f"Restore naughty {frozen['engine']} before reserving a trial")
         manifest = json.loads(Path("manifest.json").read_text())
         if digest(Path(manifest["development"])) != manifest["sha256"]:
             raise ValueError("Development snapshot changed")
         records = rows(db)
         for r in records:
-            if r["decision"] not in ("pending", "error"):
+            if r["decision"] not in ("pending", "error", "invalid"):
                 verify(r)
         if args.action in ("init", "run"):
             return reserve(db, records, args, policy["budget"])
@@ -184,8 +185,15 @@ def update(db: sqlite3.Connection, args: argparse.Namespace, policy: dict) -> di
             if not args.reason.strip():
                 raise ValueError("Provide the failure reason")
             if (Path(latest["evidence"]) / "result.json").exists():
-                raise ValueError("Recover completed evidence with finish")
-            latest.update(decision="error", error=args.reason)
+                # Preserve valid evidence even when a caller mistakenly requests an error.
+                try:
+                    complete(latest.copy(), records, policy, frozen)
+                except (ValueError, KeyError, TypeError, FileNotFoundError) as exc:
+                    latest.update(decision="invalid", error=f"{args.reason}: {exc}")
+                else:
+                    raise ValueError("Recover completed evidence with finish")
+            else:
+                latest.update(decision="error", error=args.reason)
         else:
             complete(latest, records, policy, frozen)
         db.execute(

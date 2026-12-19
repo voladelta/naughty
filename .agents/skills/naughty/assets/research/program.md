@@ -47,11 +47,19 @@ evidence/ together. The journal regenerates results.tsv, so write research
 notes and final decisions in progress.md and report.md. Link external trial
 histories separately. The journal detects duplicates within this campaign.
 
+Keep the original scripts and Naughty version for each frozen campaign.
+Version drift blocks new reservations before spending budget. Trials from
+older evaluators without file checksums require their original tools.
+
 On restart, run status. For a pending T001 with result.json, run
 `uv run python campaign.py finish T001` to record existing evidence once.
 If the evaluator stopped without result.json, preserve partial files and use
 `uv run python campaign.py error T001 "interrupted before completion"`.
-Failed attempts consume budget. Restore altered frozen files from the original
+If finish detects incompatible or damaged evidence, first try to restore the
+original files. Otherwise use the same error command with the actual reason.
+It revalidates completed evidence, refuses to discard a valid result and
+records an invalid trial while preserving its files. Failed and invalid
+attempts consume budget. Restore altered frozen files from the original
 copies. If the baseline failed, keep the record and start a separate campaign.
 
 The statistical screen requires Sharpe gain above the margin, no increase in

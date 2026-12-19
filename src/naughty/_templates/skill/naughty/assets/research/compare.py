@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
-from evaluate import boundary_ns, fingerprint
+from evaluate import SIDECARS, boundary_ns, digest, fingerprint, metadata_digest
 
 
 def validate(policy: dict) -> None:
@@ -33,6 +33,13 @@ def tail(policy: dict) -> float:
 
 def load_trial(path: Path) -> tuple[dict, pl.DataFrame]:
     meta = json.loads((path / "result.json").read_text())
+    if not isinstance(meta, dict) or "metadata_sha256" not in meta:
+        raise ValueError(f"Missing result checksum in {path}. Use matching evaluator scripts.")
+    expected = meta.pop("metadata_sha256")
+    if expected != metadata_digest(meta):
+        raise ValueError(f"Invalid result metadata in {path}")
+    if meta.get("artifacts") != {name: digest(path / name) for name in SIDECARS}:
+        raise ValueError(f"Invalid evidence files in {path}")
     frame = pl.read_parquet(path / "returns.parquet")
     ts = frame["ts_event"]
     if (

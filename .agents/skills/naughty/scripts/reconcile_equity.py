@@ -11,12 +11,16 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 lazy from collections.abc import Iterable
 
 import polars as pl
+lazy from nautilus_trader.model import Price
+
+lazy from naughty.runner.data import infer_price_precision
 
 
 def number(value: str) -> Decimal:
@@ -68,6 +72,11 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
         bars = pl.read_parquet(stream)
     if "ts_init" in (name.lower() for name in bars.columns):
         raise ValueError("Supply explicit events for delayed availability")
+    precision = evidence.get("price_precision")
+    if precision is None:  # Earlier evaluator output did not store the instrument precision.
+        precision = infer_price_precision(
+            *(bars[k].to_numpy() for k in ("open", "high", "low", "close"))
+        )
     bars = bars.filter(pl.col("timestamp") >= datetime.fromisoformat(config["score_start"]))
     marks = pl.read_parquet(trial / "equity.parquet")
     if bars.height != evidence["scored_bars"] or not bars["timestamp"].dt.epoch("ns").equals(
@@ -103,15 +112,19 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
             zip(bars.iter_rows(named=True), marks.iter_rows(named=True), strict=True)
         ):
             ts = mark["ts_event"]
-            price = str(bar["close"])
+            price = str(Price(float(bar["close"]), precision))
             common = {"ts_ns": str(ts), "price": price}
             sample = dict(common, event="mark", equity=str(mark["equity"]))
             # Intermediate marks precede settlement and fills. The final sample is refreshed.
             final = i == bars.height - 1
             if not final:
                 yield sample
-            if config["settle_funding"] and "funding_settlement" in bar:
-                yield dict(common, event="funding", rate=str(bar["funding_settlement"]))
+            rate = bar.get("funding_settlement")
+            if config["settle_funding"] and rate is not None and math.isfinite(rate) and rate:
+                mark_px = bar.get("mark_px")
+                if mark_px is None or not math.isfinite(mark_px) or mark_px <= 0:
+                    mark_px = bar["close"]
+                yield dict(common, event="funding", price=str(mark_px), rate=str(rate))
             for signed, execution in fills.pop(ts, []):
                 if number(str(bar["volume"])) <= 0:
                     raise ValueError(f"Zero-volume fill at {ts}")

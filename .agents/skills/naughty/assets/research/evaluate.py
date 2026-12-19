@@ -15,6 +15,18 @@ from naughty.runner.data import _extract_timestamps_ns, _parse_time_bound_ns, _p
 from naughty.runner.session import execute_nautilus_backtest
 from naughty.runner.venues import resolve_venue_spec
 
+SIDECARS = ("signals.parquet", "trades.parquet", "equity.parquet", "returns.parquet")
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def metadata_digest(meta: dict) -> str:
+    content = json.dumps(meta, sort_keys=True, allow_nan=False).encode()
+    return hashlib.sha256(content).hexdigest()
+
 
 def boundary_ns(value: str) -> int:
     boundary = datetime.fromisoformat(value)
@@ -143,6 +155,8 @@ def evaluate(candidate: Path, output: Path) -> None:
         else None
     )
     evidence = {
+        "artifacts": {name: digest(output / name) for name in SIDECARS},
+        "price_precision": dataset.price_precisions[symbol],
         "signal_fields": fields,
         "signals_sha256": fingerprint(signals, fields) if aligned else None,
         "returns_sha256": fingerprint(returns, ["net_return"]),
@@ -158,6 +172,7 @@ def evaluate(candidate: Path, output: Path) -> None:
     }
     # Preserve undefined metrics as named strings so evidence remains valid JSON.
     evidence = json.loads(json.dumps(evidence), parse_constant=str)
+    evidence["metadata_sha256"] = metadata_digest(evidence)
     # Publish the completion marker only after all evidence files are closed.
     marker = output / "result.json.tmp"
     marker.write_text(json.dumps(evidence, indent=2, allow_nan=False) + "\n")
