@@ -16,15 +16,19 @@ Start from the expectation already embedded in price. Even a high hit rate can l
 
 - **Risk premium.** Who values transferring the risk? Identify the adverse state in which the position loses and capital is scarce. Attribute returns to systematic exposures before calling the residual alpha.
 - **Liquidity provision.** Who needs immediacy, in which direction and under what constraint? Urgent flow can move prices temporarily when it overwhelms available liquidity. Inventory risk and adverse selection are the cost of absorbing it. Informed flow can produce a lasting repricing.
-- **Behavioral demand.** Trace a belief or institutional convention to an observable decision, then to signed order flow. Ask what those participants would do differently without that belief. Price and volume alone rarely identify motives. Label proxies and competing explanations explicitly.
+- **Behavioral demand.** Trace a belief or institutional convention to an observable decision, then to signed order flow. Ask what those participants would do differently without that belief.
 
 ## What observation would separate the explanations?
 
-Before tuning, predict the sign, horizon and conditions under which the effect should weaken. Choose a control that preserves the strongest rival explanation while removing the proposed driver. If a story explains a rebound after an extreme observation, compare equally extreme cases without the suspected catalyst. Regression to the mean may explain both.
+Separate the **mechanism** that could generate returns, the **proxy** you can observe and the **rule** that trades it. High volume can accompany urgent liquidation or informed repricing. A profitable volume filter alone cannot identify either process.
+
+Before tuning, predict how the explanations differ in sign, horizon or conditional loss distribution. What should change when the suspected driver is weak? Match controls on relevant pre-existing conditions. A rebound after an extreme observation may reflect regression to the mean. Compare equally extreme cases without the proposed catalyst. Consider whether price moves themselves caused the proxy to change.
+
+Two rules can both trail the benchmark while their underlying prediction holds. Where permitted, compare matched forward returns at the predicted horizon. Separate evidence about the prediction from the effects of sizing, exits and costs.
 
 For a **cross-sectional** hypothesis, compare subsequent relative returns among peers eligible at each decision time, including assets that later disappeared. Common market moves can obscure the effect. Equal long and short dollars can still leave substantial market or sector beta. Estimate those exposures and check whether the return spread survives adjustment.
 
-For a **single asset**, compare historical states matched on relevant conditions such as volatility and liquidity. Use only information available at the decision time to select controls. If the data cannot distinguish the explanations, say which inference remains unsupported.
+For a **single asset**, compare historical states matched on relevant conditions such as volatility and liquidity. Use only information available at the decision time to select controls. If rival explanations remain observationally equivalent, describe the empirical regularity and leave the mechanism unresolved.
 
 ## How much edge survives execution?
 
@@ -32,10 +36,18 @@ Measure **signal decay** from information availability through the first realist
 
 For passive orders, a bar touching the limit says little about queue priority. Fills may concentrate precisely when prices are moving against the order. If plausible fill assumptions reverse the result, capture remains unverified.
 
+## Does this idea add a different exposure?
+
+Compare the proposed source of return, information set and holding horizon with earlier trials. Different rules can load on the same latent factor. Check position overlap, return covariance and joint losses under stress. Low correlation alone can reflect sparse trading.
+
+At comparable ex ante risk, does the gain survive matching market exposure or accounting for the incumbent's returns? A correlated refinement can earn its place through lower turnover, better execution or smaller tail losses. For portfolios, assess marginal risk contribution and incremental net benefit under the user's objective.
+
 ## What is the next trial worth?
 
-Favor the cheapest test that could eliminate a plausible explanation. Start with a simple expression of the mechanism. Add complexity to address a measured failure. If a credible control erases the effect, revisit the premise before spending trials on nearby thresholds.
+Weigh **expected information gain** against the remaining budget. Which plausible result would change the decision? Favor inexpensive tests that separate competing explanations. A decisive rejection can save more trials than a small Sharpe gain.
 
-For portfolio research, compare candidates at similar ex ante risk. Distinct signals can carry the same factor exposure or lose together under stress. Check return covariance, co-drawdowns and marginal contribution to portfolio risk. Judge the addition by its incremental net benefit under the user's objective.
+Start simple. When a constraint blocks promotion, check whether the proposed change addresses its cause. If drawdown is binding, did the trades a revised exit would affect materially contribute to the peak-to-trough loss? Compare the case for refining with the strongest alternative in scope.
+
+Discount the best observed gain for selection bias, especially after many noisy comparisons. If improvements hinge on one episode, fragile thresholds or repeated variations of the same exposure, consider a different mechanism with a distinct prediction when scope permits.
 
 Count every scored alternative against the campaign budget and record it, including rejected screens. Keep selection on development data and the final holdout sealed during exploration. Stop when no credible test remains within scope. Finding no verified edge is a valid result.

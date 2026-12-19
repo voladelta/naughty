@@ -33,7 +33,7 @@ For delayed data, partial fills, custom costs or other execution models, provide
 
 ## Run one experiment at a time
 
-1. State a falsifiable hypothesis and the expected change. Save a reproducible candidate based on a known trial. Keep unrelated user edits intact.
+1. When hypothesis selection is delegated, use the evidence so far to weigh the [economic premise](edge-discovery.md), what the next test could teach and which alternative it would displace. State a falsifiable hypothesis and the expected change. Save a reproducible candidate based on a known trial. Keep unrelated user edits intact.
 2. Follow [backtesting](backtesting.md) and [validation](validation.md). Run `uv run python evaluate.py candidate.py --check-only` in the copied campaign before spending a slot. Inspect the plan, run `nt.run` or `nt.sweep` on development data, then check trades and OMS diagnostics. Record broken runs as errors and diagnose them separately from poor performance.
 3. Compare against the incumbent on identical folds and costs. Use the agreed statistical checks, walk-forward evaluation and cost stress. Treat every fold used for selection as development data. For noisy differences, compare paired fold outcomes or block-bootstrap the return differences. For stochastic tests use the same prespecified seeds for both candidates. Repeating an identical deterministic backtest adds no evidence.
 4. Keep a candidate only if it clears every required gate and the improvement exceeds both the agreed margin and measurement uncertainty. Otherwise retain the incumbent. Mark ambiguous results inconclusive. Never relax a gate to manufacture a winner.
