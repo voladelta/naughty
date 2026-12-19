@@ -5,6 +5,7 @@ import hashlib
 import json
 import runpy
 from datetime import datetime
+from itertools import zip_longest
 from pathlib import Path
 
 import polars as pl
@@ -59,7 +60,84 @@ def fingerprint(frame: pl.DataFrame, fields: list[str]) -> str:
     return digest.hexdigest()
 
 
-def evaluate(candidate: Path, output: Path) -> None:
+def verify_signals(
+    strategy: nt.Strategy, signals: pl.DataFrame, trades: pl.DataFrame, clock: pl.Series
+) -> dict:
+    """Replay simple Mode A decisions independently of the engine's position state."""
+    sides = {
+        name: rule
+        for name, rule in (("long", strategy.long_rule), ("short", strategy.short_rule))
+        if rule is not None
+    }
+    overlays = (
+        strategy.stop_loss_spec,
+        strategy.long_stop_loss_spec,
+        strategy.short_stop_loss_spec,
+        strategy.take_profit_rule,
+        strategy.long_take_profit_rule,
+        strategy.short_take_profit_rule,
+        strategy.trailing_stop_rule,
+        strategy.max_hold_spec,
+        strategy.long_max_hold_spec,
+        strategy.short_max_hold_spec,
+        strategy.session_flatten_spec,
+        strategy.scale_out_spec,
+        strategy.runtime_cls,
+    )
+    if (
+        not sides
+        or any(x is not None for x in overlays)
+        or strategy.long_limit_levels
+        or strategy.universe_spec != nt.Universe()
+        or any(r.order.kind != "market" or r.on_opposite != "ignore" for r in sides.values())
+    ):
+        return {"status": "manual", "reason": "Requires execution-specific replay"}
+    if not signals["ts_event"].equals(clock):
+        return {"status": "failed", "reason": "Signal clock differs from return clock"}
+
+    expected = []
+    held = locked = None
+    suppressed = 0
+    for row in signals.iter_rows(named=True):
+        ts = row["ts_event"]
+        if any(
+            row[f"research_{side}_{action}"] not in (0, 1)
+            for side in sides
+            for action in ("enter", "exit")
+        ):
+            return {"status": "failed", "reason": "Invalid watched decision", "ts_event": ts}
+        if held is not None:
+            if row[f"research_{held}_exit"]:
+                expected.append((ts, held, "exit"))
+                locked = held if sides[held].reenter == "on_reset" else None
+                held = None
+            continue
+        # ON_RESET needs a false entry on a later flat bar, not on the exit bar.
+        entries = [side for side in sides if row[f"research_{side}_enter"]]
+        if locked in entries:
+            entries.remove(locked)
+            suppressed += 1
+        else:
+            locked = None
+        if len(entries) == 1:
+            held = entries[0]
+            locked = None
+            expected.append((ts, held, "enter"))
+
+    actual = []
+    for trade in trades.sort("ts_opened").iter_rows(named=True):
+        side = {"BUY": "long", "SELL": "short"}[trade["side"]]
+        actual.append((trade["ts_opened"], side, "enter"))
+        if trade["is_closed"]:
+            actual.append((trade["ts_closed"], side, "exit"))
+    report = {"expected_legs": len(expected), "actual_legs": len(actual), "locked_bars": suppressed}
+    for wanted, observed in zip_longest(expected, actual):
+        if wanted != observed:
+            return dict(report, status="failed", expected=wanted, observed=observed)
+    return dict(report, status="matched")
+
+
+def evaluate(candidate: Path, output: Path | None) -> None:
     root = Path(__file__).parent
     config = json.loads((root / "manifest.json").read_text())
     if "score_start" not in config:
@@ -77,7 +155,7 @@ def evaluate(candidate: Path, output: Path) -> None:
     plan = strategy.inspect(symbol=symbol, timeframe=timeframe)
     if plan.min_resolution != "bar":
         raise ValueError("Frozen bars cannot score a strategy requiring tick data")
-    if plan.traded_symbols != (symbol,) or plan.reference_symbols or plan.warnings:
+    if plan.traded_symbols != (symbol,) or plan.reference_symbols:
         raise ValueError(f"Review bindings and warnings before scoring: {plan}")
     source = root / config["development"]
     with source.open("rb") as stream:
@@ -122,13 +200,38 @@ def evaluate(candidate: Path, output: Path) -> None:
         required_timeframes=plan.timeframes,
         venue_spec=resolve_venue_spec("BINANCE_PERP", fees=nt.Fees(**config["fees"])),
     )
+    scored = _slice_prepared_dataset(dataset, ts_min=score_start)
+    aux = scored.bars_by_symbol_tf[symbol][timeframe].aux
+    coverage = {
+        name: int(pl.Series(aux[name]).is_finite().sum()) if name in aux else 0
+        for name in sorted(plan.required_streams)
+    }
+    missing = [name for name, count in coverage.items() if not count]
+    if missing:
+        raise ValueError(
+            f"Required streams missing, nonnumeric or entirely nonfinite during scoring: {missing}"
+        )
+    warnings = plan.warnings_for_streams(frozenset(coverage))
+    if warnings:
+        raise ValueError(f"Review warnings before scoring: {warnings}")
+    if output is None:
+        print(
+            json.dumps(
+                {
+                    "required_stream_finite_rows": coverage,
+                    "warmup_bars": history.height,
+                    "scored_bars": bars.height - history.height,
+                }
+            )
+        )
+        return
     compiled = strategy.compile(instruments=dataset.instrument_id_strs, timeframe=timeframe)
     compiled.naughty_hydrate_warmup_frames({symbol: history}, base_timeframe=timeframe)
     output.mkdir(parents=True, exist_ok=False)
     result = execute_nautilus_backtest(
         compiled,
         strategy_name=strategy.name,
-        dataset=_slice_prepared_dataset(dataset, ts_min=score_start),
+        dataset=scored,
         capital=config["capital"],
         settle_funding=config["settle_funding"],
     )
@@ -158,6 +261,8 @@ def evaluate(candidate: Path, output: Path) -> None:
         "artifacts": {name: digest(output / name) for name in SIDECARS},
         "price_precision": dataset.price_precisions[symbol],
         "signal_fields": fields,
+        "required_stream_finite_rows": coverage,
+        "signal_check": verify_signals(strategy, signals, trades, returns["ts_event"]),
         "signals_sha256": fingerprint(signals, fields) if aligned else None,
         "returns_sha256": fingerprint(returns, ["net_return"]),
         "terminal_qty": terminal,
@@ -182,6 +287,9 @@ def evaluate(candidate: Path, output: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, nargs="?")
+    parser.add_argument("--check-only", action="store_true", help="Validate inputs without scoring")
     args = parser.parse_args()
+    if args.check_only != (args.output is None):
+        parser.error("Provide an output directory or --check-only")
     evaluate(args.candidate, args.output)

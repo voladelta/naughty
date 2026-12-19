@@ -261,3 +261,78 @@ def test_decimal_price_roundtrip(tmp_path: Path) -> None:
     trial = tmp_path / "trial"
     evaluate(strategy, trial)
     assert check(trial, snapshot, "0.01") == (288, 1)
+
+
+def test_explicit_funding_preflight(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    shutil.copytree(SKILL / "assets/research", tmp_path, dirs_exist_ok=True)
+    evaluate = runpy.run_path(str(tmp_path / "evaluate.py"))["evaluate"]
+    candidate = tmp_path / "strategy.py"
+    candidate.write_text(
+        "import naughty as nt\n"
+        "strategy=nt.Strategy('x').long(enter=nt.funding.lag(1)<0.0005).size(qty=1)"
+    )
+    bars = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    manifest = tmp_path / "manifest.json"
+    snapshot = tmp_path / "development.parquet"
+
+    def freeze(frame: pl.DataFrame) -> None:
+        frame.write_parquet(snapshot)
+        config = json.loads(manifest.read_text())
+        config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+        manifest.write_text(json.dumps(config))
+
+    for bad in (
+        bars,
+        bars.with_columns(funding=pl.lit("0.001")),
+        bars.with_columns(
+            funding=pl.when(pl.int_range(pl.len()) < 72).then(0.0).otherwise(float("nan"))
+        ),
+    ):
+        freeze(bad)
+        with pytest.raises(ValueError, match=r"Required streams.*funding"):
+            evaluate(candidate, None)
+    freeze(bars.with_columns(funding=0.0001, funding_settlement=0.0))
+    evaluate(candidate, None)
+    assert json.loads(capsys.readouterr().out)["required_stream_finite_rows"] == {"funding": 288}
+    out = tmp_path / "trial"
+    evaluate(candidate, out)
+    result = json.loads((out / "result.json").read_text())
+    assert result["signal_check"]["status"] == "matched"
+    assert result["diagnostics"]["trade_count"] == 1
+    candidate.write_text(
+        "import naughty as nt\n"
+        "strategy=nt.Strategy('x').long(enter=nt.hold(nt.funding>0,nt.close<0)).size(qty=1)"
+    )
+    with pytest.raises(ValueError, match="HoldExpr"):
+        evaluate(candidate, None)
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("reset", ["on_reset", "immediate"])
+def test_signal_replay(side: str, reset: str) -> None:
+    verify = runpy.run_path(str(SKILL / "assets/research/evaluate.py"))["verify_signals"]
+    strategy = getattr(nt.Strategy("test"), side)(
+        enter=nt.close > 1, exit=nt.close < 1, reenter=reset
+    ).size(qty=1)
+    clock = pl.Series("ts_event", range(6))
+    signals = pl.DataFrame(
+        {
+            "ts_event": clock,
+            f"research_{side}_enter": [1, 0, 1, 1, 0, 1],
+            f"research_{side}_exit": [0, 1, 0, 0, 0, 0],
+        }
+    )
+    trades = pl.DataFrame(
+        {
+            "side": ["BUY" if side == "long" else "SELL"] * 2,
+            "ts_opened": [0, 5 if reset == "on_reset" else 2],
+            "ts_closed": [1, None],
+            "is_closed": [True, False],
+        }
+    )
+    result = verify(strategy, signals, trades, clock)
+    assert result["status"] == "matched" and result["expected_legs"] == 3
+    assert result["locked_bars"] == (2 if reset == "on_reset" else 0)
+    assert verify(strategy, signals, trades.head(1), clock)["status"] == "failed"
+    assert verify(strategy, signals, trades, clock.reverse())["status"] == "failed"
+    assert verify(strategy.max_hold("2b"), signals, trades, clock)["status"] == "manual"

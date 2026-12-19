@@ -57,6 +57,7 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
         "decision": last["decision"],
         "evidence": last["evidence"],
         "scores": json.loads(last.get("scores", "{}")),
+        "signal_check": last.get("signal_check"),
         "comparison": json.loads(last.get("gates", "{}")),
         "duplicate_of": json.loads(last.get("duplicate_of") or "{}"),
         "error": last.get("error"),
@@ -136,6 +137,7 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
     record["scores"] = json.dumps(
         {k: meta["diagnostics"][k] for k in ("sharpe", "max_drawdown", "trade_count")}
     )
+    record["signal_check"] = meta["signal_check"]
     record["decision"] = "baseline"
     duplicates = {}
     for key in ("signals_sha256", "returns_sha256"):

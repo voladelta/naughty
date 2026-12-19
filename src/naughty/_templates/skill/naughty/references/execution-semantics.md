@@ -8,3 +8,20 @@
 6. **Accounting.** Check bracket activation, stop anchor, remaining size after scale-out and reduce-only exits. Distinguish synthetic bar-close stops from resting orders. Reconcile signed fills, fees, funding at settlement and marked terminal holdings. State whether liquidation costs are included. Compare with [diagnostics](diagnostics.md).
 
 Look up the relevant state transition in `docs/4.2-order-management-mode-a-executor.md`, `docs/4.3-order-management-mode-b-executor-and-rebalancer.md` or `docs/4.5-instrument-primitives-and-quantization.md`.
+
+## Replaying market entries
+
+After a close, the default `reenter="on_reset"` blocks the closed side until
+a **later flat bar** has a false entry. A false entry on the exit bar does
+not reset the lock. For example, after exiting on Monday, a true entry on
+Tuesday is suppressed. A false Wednesday rearms that side for Thursday.
+The opposite side remains eligible. With `reenter="immediate"`, the next
+eligible bar can enter without a reset. While holding, an exit takes
+precedence over a same-side entry.
+
+The campaign evaluator compares expected entry and exit times and sides
+with recorded position legs. Inspect `signal_check` in result.json. A failed
+check reports the first difference or an invalid clock or signal. Manual
+checks are required for weights, explicit risk exits, reversals, custom
+universes and other execution rules beyond simple market entries and exits.
+Review quantities, execution prices, costs and missing data separately.

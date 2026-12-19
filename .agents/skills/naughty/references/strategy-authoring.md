@@ -4,6 +4,8 @@ See `docs/3.1-strategy-builder-and-specs.md` and `docs/3.3-strategy-plan-and-sta
 
 ## Mode A Constraints
 
+By default, closing a position locks its side until entry is false on a later flat bar. See [re-entry and signal replay](execution-semantics.md#replaying-market-entries).
+
 - **`Order.limit(post_only=True)`** auto-sets `plan.min_resolution == "tick"` when `resolution="auto"` (fails `inspect()` if attached adapters lack tick support).
 - **`Order.limit(at=..., dynamic=True)`** requires `at=` and `sl_anchor="fill_price"`. Pass `modify_deadband_bps=` / `modify_qty_deadband_pct=` to skip tiny live equity-tick amends and preserve queue priority.
 - **`.entry_conflict("oco")`** submits paired resting OCO straddles when both sides fire on a flat bar; requires non-market orders on both sides and `sl_anchor="fill_price"`.

@@ -35,10 +35,18 @@ Positions continue across folds. These comparisons do not refit a model.
 From the copied folder, after auditing the data and inspecting each strategy, run
 
 ```sh
+uv run python evaluate.py strategy.py --check-only
 uv run python campaign.py init strategy.py
+uv run python evaluate.py candidate.py --check-only
 uv run python campaign.py run candidate.py "Require trend confirmation to reduce false entries"
 uv run python campaign.py status
 ```
+
+Use --check-only before each reservation to verify bindings, data, warmup
+and required streams without scoring. It reports finite rows in the scored
+window. A numeric stream with some gaps still needs a coverage audit.
+A supplied funding column resolves the missing-adapter advisory. Settlement
+events are separate. Verify their expected schedule including zero rates.
 
 T000 is the baseline and costs no candidate slot. Each run reserves one slot
 before evaluation. Use `--parent T001` for lineage. All comparisons stay
@@ -74,6 +82,12 @@ a strategy or accesses the holdout. For standalone inspection use
 For a single development window without journaling, run
 `uv run python evaluate.py strategy.py evidence/example`. Adapt the harness
 before baseline for multiple symbols, other timestamps or custom costs.
+
+Read signal_check for both baseline and candidate. For simple market rules,
+the evaluator replays watched signals against the side and timestamp of
+every trade leg. Default on_reset re-entry requires a false signal on a
+later flat bar after exit. A mismatch blocks review. For manual results,
+reconstruct the relevant order lifecycle before promoting a strategy.
 
 Each completed trial contains result.json, returns.parquet, equity.parquet,
 trades.parquet and signals.parquet. The last file includes user watches and

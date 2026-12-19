@@ -24,6 +24,15 @@ lazy from naughty.strategy.specs import InstrumentsInput, PriceRule, StrategyMod
 lazy from naughty.streams import ResolutionLiteral
 
 
+def _auxiliary_warning(name: str, streams: frozenset[str]) -> str:
+    return (
+        f"Strategy {name!r} references auxiliary stream(s) "
+        f"{sorted(streams)} without attached .use(...) adapters; "
+        "ensure these columns are present in data= or attach an adapter "
+        "(e.g. OxArchive() or Hyperliquid())."
+    )
+
+
 @lru_cache(maxsize=4096)
 def _parse_instrument_id_str(raw: str) -> InstrumentId:
     try:
@@ -284,6 +293,13 @@ class StrategyPlan:
     def reference_symbols(self) -> tuple[str, ...]:
         """Tuple of data-only reference symbol aliases (``tradeable=False``)."""
         return self.reference_only_symbols
+
+    def warnings_for_streams(self, available: frozenset[str]) -> tuple[str, ...]:
+        """Resolve only the explicit-data advisory when all required streams are supplied."""
+        if not self.required_streams or not self.required_streams <= available:
+            return self.warnings
+        advisory = _auxiliary_warning(self.strategy_name, self.required_streams)
+        return tuple(warning for warning in self.warnings if warning != advisory)
 
     def _active_mode_a_slots(self) -> tuple[list[tuple[str, int]], list[tuple[str, int]]]:
         """Return active ``(bool_slots, float_slots)`` ``(name, slot_id)`` pairs for Mode A."""

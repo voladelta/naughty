@@ -153,6 +153,8 @@ def test_paired_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
     report = compare(a, b, policy)
     assert report["decision"] == "review"
     assert report["wins"] == 4
+    mismatch = dict(b[0], signal_check={"status": "failed"})
+    assert compare(a, (mismatch, b[1]), policy)["decision"] == "inconclusive"
     # Independent direct resampling, including a partial final block.
     starts = np.random.default_rng(42).integers(n, size=(policy["draws"], 10))
     indices = ((starts[:, :, None] + np.arange(7)) % n).reshape(len(starts), -1)[:, :n]

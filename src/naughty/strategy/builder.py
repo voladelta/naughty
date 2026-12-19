@@ -78,6 +78,7 @@ lazy from naughty.portfolio import (
 lazy from naughty.strategy.plan import (
     StrategyPlan,
     UniverseSelectExpr,
+    _auxiliary_warning,
     _collect_by_timeframes,
     _SlotBuilder,
     resolve_instrument_map,
@@ -987,12 +988,7 @@ class Strategy:
     ) -> tuple[list[str], set[str]]:
         if not self.adapters:
             if required_streams:
-                warnings.append(
-                    f"Strategy {self.name!r} references auxiliary stream(s) "
-                    f"{sorted(required_streams)} without attached .use(...) adapters; "
-                    "ensure these columns are present in data= or attach an adapter "
-                    "(e.g. OxArchive() or Hyperliquid())."
-                )
+                warnings.append(_auxiliary_warning(self.name, required_streams))
             return [], set()
 
         caps = [a.capabilities() for a in self.adapters]

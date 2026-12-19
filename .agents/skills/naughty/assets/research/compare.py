@@ -131,7 +131,14 @@ def compare(
     drawdowns = [float(m["diagnostics"]["max_drawdown"]) for m in (old, new)]
     if not all(math.isfinite(x) for x in drawdowns):
         raise ValueError("Undefined drawdown")
-    result = {"sharpe": scores, "folds": splits, "drawdown": drawdowns, "tail": tail(policy)}
+    checks = [m.get("signal_check", {}).get("status", "manual") for m in (old, new)]
+    result = {
+        "signal_checks": checks,
+        "sharpe": scores,
+        "folds": splits,
+        "drawdown": drawdowns,
+        "tail": tail(policy),
+    }
     if any(x is None for row in [scores, *splits] for x in row):
         return dict(result, decision="inconclusive", reason="Undefined Sharpe")
     wins = sum(right is not None and left is not None and right > left for left, right in splits)
@@ -143,7 +150,7 @@ def compare(
     }
     decision = "reject" if not all(gates.values()) else "review"
     gates["paired"] = all(v is not None and v > 0 for v in bounds.values())
-    if decision == "review" and not gates["paired"]:
+    if decision == "review" and (not gates["paired"] or "failed" in checks):
         decision = "inconclusive"
     return dict(result, wins=wins, lower=bounds, gates=gates, decision=decision)
 
