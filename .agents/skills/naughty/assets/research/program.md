@@ -12,12 +12,12 @@
 ## Development harness
 
 For a single symbol with complete UTC close-stamped bars, copy a trusted self-contained
-candidate exposing `strategy` into this directory. Keep the holdout in a separate file
-outside the search workspace. Set the example values in `manifest.json` before scoring,
-including the development file digest from `sha256sum development.parquet`.
-Use a bar strategy without attached adapters. The evaluator uses the BINANCE_PERP
-preset and manifest fees. It rejects tick plans and observations available at or
-after `holdout_start`. Pin `score_start` to the same first available bar for all
+candidate exposing `strategy` into this directory (sibling module imports are not hashed
+into `candidate_sha256`). Keep the holdout in a separate file outside the search workspace.
+Set the example values in `manifest.json` before scoring, including `sha256` from the
+`audit_data.py` JSON report, `venue` (default `BINANCE_PERP`), and `fees` (including any
+optional `Fees` spread or stop-slip fields). Use a bar strategy without attached adapters.
+It rejects tick plans and observations available at or after `holdout_start`. Pin `score_start` to the same first available bar for all
 candidates, accounting for delayed `ts_init`. Earlier rows initialize indicators
 without orders. The account starts flat at the scoring boundary. Reserve enough
 history for the longest candidate, including sparse inputs and higher timeframes.
@@ -27,11 +27,11 @@ history is insufficient, extend the frozen snapshot and rerun all comparisons.
 ## Journal a fixed-baseline campaign
 
 Copy this entire directory into a new campaign folder. Set the mandate above,
-manifest.json and gates.json before scoring. Choose block lengths for the
-dependence horizon. Count all prior alternatives including the baseline.
-The example uses four chronological slices of similar length. To use calendar
-folds, supply fold_starts as the first scored UTC timestamps of folds 2 onward.
-Positions continue across folds. These comparisons do not refit a model.
+manifest.json and gates.json (including `max_drawdown_increase`, default `0.0`) before scoring.
+Choose block lengths for the dependence horizon. Count all prior alternatives including the
+baseline and any external screens or sweeps. The example uses four chronological slices of
+similar length. To use calendar folds, supply fold_starts as the first scored UTC timestamps
+of folds 2 onward. Positions continue across folds. These comparisons do not refit a model.
 
 From the copied folder, after auditing the data and inspecting each strategy, run
 
@@ -49,12 +49,18 @@ window. A numeric stream with some gaps still needs a coverage audit.
 A supplied funding column resolves the missing-adapter advisory. Settlement
 events are separate. Verify their expected schedule including zero rates.
 
-T000 is the baseline and costs no candidate slot. Each run reserves one slot
-before evaluation. Use `--parent T001` for lineage. All comparisons stay
-relative to T000. Use one writer. Preserve campaign.sqlite3, revisions/ and
-evidence/ together. The journal regenerates results.tsv, so write research
-notes and final decisions in progress.md and report.md. Link external trial
-histories separately. The journal detects duplicates within this campaign.
+T000 is the baseline and costs no candidate slot. `campaign.py init` checks manifest
+digests and fold cuts before creating `campaign.sqlite3`, and verifies that `T000` has
+defined Sharpe on at least `min_fold_wins` folds. Each `run` reserves one slot before
+evaluation. Use `--parent T001` for lineage. All `campaign.py` comparisons stay relative
+to `T000`; to compare a child against a passing parent (`T001`), run
+`uv run python compare.py evidence/T001 evidence/T002` explicitly and disclose selection
+effects. Use one writer. Preserve campaign.sqlite3, revisions/ and evidence/ together.
+The journal regenerates results.tsv, so never hand-edit results.tsv: record research
+notes, external screens, `nt.sweep` cells and final decisions in separate logs
+(such as `screens.tsv`, `progress.md` and `report.md`), and count external screens or
+sweep cells in `prior_trials_including_baseline` and full-family validation. The journal
+detects duplicates within this campaign.
 
 Keep the original scripts and Naughty version for each frozen campaign.
 Version drift blocks new reservations before spending budget. Trials from
@@ -71,14 +77,18 @@ records an invalid trial while preserving its files. Failed and invalid
 attempts consume budget. Restore altered frozen files from the original
 copies. If the baseline failed, keep the record and start a separate campaign.
 
-The statistical screen requires Sharpe gain above the margin, no increase in
-maximum drawdown, enough improved folds and positive paired lower bounds at
-every block length. The circular bootstrap uses the same draws for each pair
-and divides alpha by prior trials plus budget. Increase draws for small tails.
-A review result still needs the other mandate checks, including stress, OMS,
-signal timing, accounting and full-family validation. The tool never promotes
-a strategy or accesses the holdout. For standalone inspection use
-`uv run python compare.py evidence/T000 evidence/T001`.
+The statistical screen requires Sharpe gain above `min_sharpe_gain`, maximum drawdown
+within `max_drawdown_increase` of baseline, enough improved folds and positive paired
+lower bounds at every block length. The circular bootstrap uses the same draws for each
+pair and divides alpha by prior trials plus budget. Increase draws for small tails. A
+failed `signal_check` always marks the comparison `inconclusive` (never `reject`) and is
+recorded in `results.tsv`. A `review` result still needs the other mandate checks,
+including stress, OMS, signal timing, accounting and full-family validation. `campaign.py`
+never promotes a strategy or accesses the holdout. For standalone inspection use
+`uv run python compare.py evidence/T000 evidence/T001`. For a one-time sealed holdout
+evaluation of a frozen finalist without editing any frozen campaign files, run
+`uv run python evaluate.py revisions/Txxx.py holdout_eval/Txxx --holdout /path/to/sealed_holdout.parquet`
+(the holdout file must include warmup bars before `holdout_start`).
 
 For a single development window without journaling, run
 `uv run python evaluate.py strategy.py evidence/example`. Adapt the harness
@@ -94,6 +104,7 @@ Each completed trial contains result.json, returns.parquet, equity.parquet,
 trades.parquet and signals.parquet. The last file includes user watches and
 automatic research_ fields for directional rules or a scalar weight. For
 other weight models instrument your own decision series. A missing signal
-digest or terminal quantity requires independent verification. Use the
-skill’s scripts/reconcile_equity.py with the trial directory and --bars
-before promoting a simple market candidate. Preserve partial output on errors.
+digest or terminal quantity requires independent verification. Run
+`uv run python .agents/skills/naughty/scripts/reconcile_equity.py` from the project root
+with the trial directory (development or holdout) and `--bars` before promoting a simple
+market candidate. Preserve partial output on errors.

@@ -17,7 +17,7 @@ from decimal import Decimal
 from pathlib import Path
 lazy from collections.abc import Iterable
 
-import polars as pl
+lazy import polars as pl
 lazy from nautilus_trader.model import Price
 
 lazy from naughty.runner.data import infer_price_precision
@@ -65,19 +65,28 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
     config = evidence["manifest"]
     if evidence["terminal_qty"] is None:
         raise ValueError("Need individual fills for weights, ladders or scale-outs")
+    is_holdout = "holdout_sha256" in evidence
+    expected_sha = evidence["holdout_sha256"] if is_holdout else config["sha256"]
+    start_iso = config["holdout_start"] if is_holdout else config["score_start"]
     with snapshot.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != config["sha256"]:
-            raise ValueError("Development snapshot changed")
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected_sha:
+            raise ValueError(
+                "Holdout snapshot changed" if is_holdout else "Development snapshot changed"
+            )
         stream.seek(0)
         bars = pl.read_parquet(stream)
-    if "ts_init" in (name.lower() for name in bars.columns):
+    lower = {name.lower(): name for name in bars.columns}
+    if "ts_init" in lower:
         raise ValueError("Supply explicit events for delayed availability")
+    open_col, high_col, low_col, close_col, vol_col = (
+        lower[k] for k in ("open", "high", "low", "close", "volume")
+    )
     precision = evidence.get("price_precision")
     if precision is None:  # Earlier evaluator output did not store the instrument precision.
         precision = infer_price_precision(
-            *(bars[k].to_numpy() for k in ("open", "high", "low", "close"))
+            *(bars[k].to_numpy() for k in (open_col, high_col, low_col, close_col))
         )
-    bars = bars.filter(pl.col("timestamp") >= datetime.fromisoformat(config["score_start"]))
+    bars = bars.filter(pl.col("timestamp") >= datetime.fromisoformat(start_iso))
     marks = pl.read_parquet(trial / "equity.parquet")
     if bars.height != evidence["scored_bars"] or not bars["timestamp"].dt.epoch("ns").equals(
         marks["ts_event"]
@@ -112,7 +121,7 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
             zip(bars.iter_rows(named=True), marks.iter_rows(named=True), strict=True)
         ):
             ts = mark["ts_event"]
-            price = str(Price(float(bar["close"]), precision))
+            price = str(Price(float(bar[close_col]), precision))
             common = {"ts_ns": str(ts), "price": price}
             sample = dict(common, event="mark", equity=str(mark["equity"]))
             # Intermediate marks precede settlement and fills. The final sample is refreshed.
@@ -123,10 +132,10 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
             if config["settle_funding"] and rate is not None and math.isfinite(rate) and rate:
                 mark_px = bar.get("mark_px")
                 if mark_px is None or not math.isfinite(mark_px) or mark_px <= 0:
-                    mark_px = bar["close"]
+                    mark_px = bar[close_col]
                 yield dict(common, event="funding", price=str(mark_px), rate=str(rate))
             for signed, execution in fills.pop(ts, []):
-                if number(str(bar["volume"])) <= 0:
+                if number(str(bar[vol_col])) <= 0:
                     raise ValueError(f"Zero-volume fill at {ts}")
                 if execution != number(price):
                     raise ValueError(f"Fill differs from close at {ts}")
@@ -151,6 +160,17 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
         raise ValueError("Total commissions mismatch")
     if abs(number(str(marks["equity"][-1])) - number(str(diagnostics["final_equity"]))) > tolerance:
         raise ValueError("Final equity mismatch")
+    if "metadata_sha256" in evidence:
+        meta = {k: v for k, v in evidence.items() if k != "metadata_sha256"}
+        digest_str = hashlib.sha256(
+            json.dumps(meta, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest()
+        if digest_str != evidence["metadata_sha256"]:
+            raise ValueError(f"Invalid result metadata in {trial}")
+    for name, expected in evidence.get("artifacts", {}).items():
+        with (trial / name).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError(f"Invalid evidence files in {trial}: {name}")
     return count, terminal
 
 

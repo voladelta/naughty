@@ -56,7 +56,9 @@ def fingerprint(frame: pl.DataFrame, fields: list[str]) -> str:
     digest = hashlib.sha256(json.dumps(fields).encode())
     digest.update(frame["ts_event"].to_numpy().astype("<i8").tobytes())
     for field in fields:
-        digest.update(frame[field].to_numpy().astype("<f8").tobytes())
+        values = frame[field].to_numpy().astype("<f8", copy=True)
+        values[values == 0.0] = 0.0
+        digest.update(values.tobytes())
     return digest.hexdigest()
 
 
@@ -137,7 +139,7 @@ def verify_signals(
     return dict(report, status="matched")
 
 
-def evaluate(candidate: Path, output: Path | None) -> None:
+def evaluate(candidate: Path, output: Path | None, *, holdout: Path | None = None) -> None:
     root = Path(__file__).parent
     config = json.loads((root / "manifest.json").read_text())
     if "score_start" not in config:
@@ -157,9 +159,10 @@ def evaluate(candidate: Path, output: Path | None) -> None:
         raise ValueError("Frozen bars cannot score a strategy requiring tick data")
     if plan.traded_symbols != (symbol,) or plan.reference_symbols:
         raise ValueError(f"Review bindings and warnings before scoring: {plan}")
-    source = root / config["development"]
+    source = holdout if holdout is not None else root / config["development"]
     with source.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != config["sha256"]:
+        source_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        if holdout is None and source_sha != config["sha256"]:
             raise ValueError("Development snapshot changed")
         stream.seek(0)
         bars = pl.read_parquet(stream)
@@ -182,25 +185,30 @@ def evaluate(candidate: Path, output: Path | None) -> None:
         raise ValueError("Expected strictly increasing timestamps")
     # Split on availability, including delayed ts_init, just as the runner does.
     available = _extract_timestamps_ns(bars)
-    if available.max() >= holdout_start:
+    start_ns = holdout_start if holdout is not None else score_start
+    if holdout is None and available.max() >= holdout_start:
         raise ValueError("Development snapshot overlaps holdout")
-    if score_start not in available:
+    if start_ns not in available:
+        if holdout is not None:
+            raise ValueError("holdout_start must match an available holdout bar")
         raise ValueError("score_start must match an available development bar")
-    history = bars.filter(available < score_start)
+    history = bars.filter(available < start_ns)
     required = _required_checkpoint_warmup_bars(plan, strategy, base_timeframe=timeframe)
     if history.height < required:
-        raise ValueError(f"Insufficient warmup before score_start: need {required} bars")
+        label = "holdout_start" if holdout is not None else "score_start"
+        raise ValueError(f"Insufficient warmup before {label}: need {required} bars")
 
     # Preserve higher-timeframe rollups across the split. Hydrate only the tape,
     # then start the engine flat with fresh capital on the first scored bar.
+    venue = config.get("venue", "BINANCE_PERP")
     dataset = _prepare_dataset(
         bars,
         symbol=symbol,
         timeframe=timeframe,
         required_timeframes=plan.timeframes,
-        venue_spec=resolve_venue_spec("BINANCE_PERP", fees=nt.Fees(**config["fees"])),
+        venue_spec=resolve_venue_spec(venue, fees=nt.Fees(**config["fees"])),
     )
-    scored = _slice_prepared_dataset(dataset, ts_min=score_start)
+    scored = _slice_prepared_dataset(dataset, ts_min=start_ns)
     aux = scored.bars_by_symbol_tf[symbol][timeframe].aux
     coverage = {
         name: int(pl.Series(aux[name]).is_finite().sum()) if name in aux else 0
@@ -246,6 +254,7 @@ def evaluate(candidate: Path, output: Path | None) -> None:
     simple = (
         strategy.weights_spec is None
         and strategy.scale_out_spec is None
+        and strategy.runtime_cls is None
         and not strategy.long_limit_levels
     )
     terminal = (
@@ -275,6 +284,8 @@ def evaluate(candidate: Path, output: Path | None) -> None:
         "scored_bars": bars.height - history.height,
         "diagnostics": result.diagnose(),
     }
+    if holdout is not None:
+        evidence["holdout_sha256"] = source_sha
     # Preserve undefined metrics as named strings so evidence remains valid JSON.
     evidence = json.loads(json.dumps(evidence), parse_constant=str)
     evidence["metadata_sha256"] = metadata_digest(evidence)
@@ -289,7 +300,12 @@ if __name__ == "__main__":
     parser.add_argument("candidate", type=Path)
     parser.add_argument("output", type=Path, nargs="?")
     parser.add_argument("--check-only", action="store_true", help="Validate inputs without scoring")
+    parser.add_argument(
+        "--holdout",
+        type=Path,
+        help="One-time sealed holdout Parquet scored from holdout_start with prior warmup",
+    )
     args = parser.parse_args()
     if args.check_only != (args.output is None):
         parser.error("Provide an output directory or --check-only")
-    evaluate(args.candidate, args.output)
+    evaluate(args.candidate, args.output, holdout=args.holdout)

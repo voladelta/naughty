@@ -9,10 +9,13 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from compare import compare, fold_cuts, load_trial, validate
-from evaluate import digest, evaluate
+import numpy as np
+import polars as pl
+from compare import compare, fold_cuts, load_trial, sharpe, validate
+from evaluate import boundary_ns, digest, evaluate
 
 import naughty as nt
+from naughty.runner.data import _extract_timestamps_ns
 
 COLUMNS = [
     "trial_id",
@@ -22,6 +25,7 @@ COLUMNS = [
     "parameters",
     "command",
     "scores",
+    "signal_check",
     "gates",
     "decision",
     "duplicate_of",
@@ -46,7 +50,17 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
                 stream, fieldnames=COLUMNS, delimiter="\t", extrasaction="ignore"
             )
             writer.writeheader()
-            writer.writerows(records)
+            writer.writerows(
+                {
+                    **row,
+                    "signal_check": (
+                        json.dumps(row["signal_check"], allow_nan=False)
+                        if isinstance(row.get("signal_check"), dict)
+                        else row.get("signal_check", "")
+                    ),
+                }
+                for row in records
+            )
         temp.replace("results.tsv")
     used = max(0, len(records) - 1)
     last = records[-1]
@@ -109,10 +123,10 @@ def reserve(
         "parent_id": parent,
         "hypothesis": args.hypothesis,
         "revision": hashlib.sha256(source).hexdigest(),
-        "parameters": str(saved),
-        "command": f"python evaluate.py {saved} {out}",
+        "parameters": saved.as_posix(),
+        "command": f"uv run python evaluate.py {saved.as_posix()} {out.as_posix()}",
         "decision": "pending",
-        "evidence": str(out),
+        "evidence": out.as_posix(),
     }
     db.execute(
         "INSERT INTO trials(id,source,record) VALUES(?,?,?)", (trial, source, json.dumps(record))
@@ -125,14 +139,23 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
     out = Path(record["evidence"])
     trial = load_trial(out)
     meta, frame = trial
-    fold_cuts(frame["ts_event"].to_numpy(), policy)
     if (
         meta["manifest"] != json.loads(Path("manifest.json").read_text())
+        or "holdout_sha256" in meta
         or meta["naughty"] != frozen["engine"]
         or meta["candidate_sha256"] != record["revision"]
         or meta["evaluator_sha256"] != frozen["evaluate.py"]
     ):
         raise ValueError("Result does not match reservation")
+    cuts = fold_cuts(frame["ts_event"].to_numpy(), policy)
+    if len(records) == 1:
+        annual = float(frame["periods_per_year"][0])
+        rets = frame["net_return"].to_numpy()
+        active_folds = sum(sharpe(fold, annual) is not None for fold in np.array_split(rets, cuts))
+        if sharpe(rets, annual) is None or active_folds < policy["min_fold_wins"]:
+            raise ValueError(
+                "Baseline Sharpe is undefined or has fewer active folds than min_fold_wins"
+            )
     record["artifacts"] = {**meta["artifacts"], "result.json": digest(out / "result.json")}
     record["scores"] = json.dumps(
         {k: meta["diagnostics"][k] for k in ("sharpe", "max_drawdown", "trade_count")}
@@ -190,7 +213,7 @@ def update(db: sqlite3.Connection, args: argparse.Namespace, policy: dict) -> di
                 # Preserve valid evidence even when a caller mistakenly requests an error.
                 try:
                     complete(latest.copy(), records, policy, frozen)
-                except (ValueError, KeyError, TypeError, FileNotFoundError) as exc:
+                except (ValueError, KeyError, TypeError, OSError, pl.exceptions.PolarsError) as exc:
                     latest.update(decision="invalid", error=f"{args.reason}: {exc}")
                 else:
                     raise ValueError("Recover completed evidence with finish")
@@ -203,6 +226,31 @@ def update(db: sqlite3.Connection, args: argparse.Namespace, policy: dict) -> di
             (json.dumps(latest), args.trial),
         )
     return None
+
+
+def preflight_init(source: Path, policy: dict) -> None:
+    """Validate frozen inputs and fold boundaries before creating campaign.sqlite3."""
+    if not source.is_file():
+        raise ValueError(f"Baseline strategy not found: {source}")
+    log = Path("results.tsv")
+    if log.exists() and log.read_text().strip() != "\t".join(COLUMNS):
+        raise ValueError("Existing results.tsv requires a separate campaign directory")
+    manifest = json.loads(Path("manifest.json").read_text())
+    snapshot = Path(manifest["development"])
+    if digest(snapshot) != manifest["sha256"]:
+        raise ValueError("Development snapshot changed")
+    score_start = boundary_ns(manifest["score_start"])
+    holdout_start = boundary_ns(manifest["holdout_start"])
+    if score_start >= holdout_start:
+        raise ValueError("score_start must precede holdout_start")
+    bars = pl.read_parquet(snapshot)
+    available = _extract_timestamps_ns(bars)
+    if available.max() >= holdout_start:
+        raise ValueError("Development snapshot overlaps holdout")
+    if score_start not in available:
+        raise ValueError("score_start must match an available bar")
+    scored_ts = np.sort(available[available >= score_start])
+    fold_cuts(scored_ts, policy)
 
 
 def main() -> None:
@@ -230,7 +278,11 @@ def main() -> None:
     policy = json.loads(Path("gates.json").read_text())
     validate(policy)
     journal = Path("campaign.sqlite3")
-    if args.action != "init" and not journal.is_file():
+    if args.action == "init":
+        if journal.exists():
+            parser.error("Campaign journal already exists")
+        preflight_init(args.source, policy)
+    elif not journal.is_file():
         parser.error("Initialize a new campaign or restore the missing journal")
     with closing(sqlite3.connect(journal, timeout=60)) as db:
         record = update(db, args, policy)

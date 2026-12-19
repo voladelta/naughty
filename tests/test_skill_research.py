@@ -336,3 +336,61 @@ def test_signal_replay(side: str, reset: str) -> None:
     assert verify(strategy, signals, trades.head(1), clock)["status"] == "failed"
     assert verify(strategy, signals, trades, clock.reverse())["status"] == "failed"
     assert verify(strategy.max_hold("2b"), signals, trades, clock)["status"] == "manual"
+
+
+def test_holdout_venue_casing_and_fingerprint(tmp_path: Path) -> None:
+    shutil.copytree(SKILL / "assets/research", tmp_path, dirs_exist_ok=True)
+    eval_mod = runpy.run_path(str(tmp_path / "evaluate.py"))
+    evaluate = eval_mod["evaluate"]
+    fingerprint = eval_mod["fingerprint"]
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+
+    # Signed zero must hash identically to +0.0.
+    pos = pl.DataFrame({"ts_event": [1, 2], "net_return": [0.0, 1.0]})
+    neg = pl.DataFrame({"ts_event": [1, 2], "net_return": [-0.0, 1.0]})
+    assert fingerprint(pos, ["net_return"]) == fingerprint(neg, ["net_return"])
+
+    # Mixed-case OHLCV columns and custom venue work through evaluate and reconcile_equity.
+    data = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    split_ts = data["timestamp"][240]
+    dev = data.slice(0, 240).rename(
+        {"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
+    )
+    holdout_data = data.rename(
+        {"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
+    )
+    dev_path = tmp_path / "development.parquet"
+    holdout_path = tmp_path / "sealed_holdout.parquet"
+    dev.write_parquet(dev_path)
+    holdout_data.write_parquet(holdout_path)
+
+    manifest = tmp_path / "manifest.json"
+    config = json.loads(manifest.read_text())
+    config["sha256"] = hashlib.sha256(dev_path.read_bytes()).hexdigest()
+    config["holdout_start"] = split_ts.isoformat().replace("+00:00", "Z")
+    config["venue"] = "BINANCE_SPOT"
+    config["settle_funding"] = False
+    manifest.write_text(json.dumps(config))
+
+    candidate = tmp_path / "strategy.py"
+    candidate.write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('hold').long(enter=nt.close>0).size(qty=1)\n"
+    )
+    dev_out = tmp_path / "dev_trial"
+    evaluate(candidate, dev_out)
+    assert check(dev_out, dev_path, "0.01") == (168, 1)
+
+    # One-time holdout evaluation uses holdout_start and reconciles cleanly.
+    ho_out = tmp_path / "holdout_trial"
+    evaluate(candidate, ho_out, holdout=holdout_path)
+    ho_meta = json.loads((ho_out / "result.json").read_text())
+    assert ho_meta["holdout_sha256"] == hashlib.sha256(holdout_path.read_bytes()).hexdigest()
+    assert ho_meta["warmup_bars"] == 240
+    assert ho_meta["scored_bars"] == 120
+    assert check(ho_out, holdout_path, "0.01") == (120, 1)
+
+    # Tampering with result.json metadata is rejected by standalone reconcile_equity.
+    ho_meta["metadata_sha256"] = "0" * 64
+    (ho_out / "result.json").write_text(json.dumps(ho_meta))
+    with pytest.raises(ValueError, match="Invalid result metadata"):
+        check(ho_out, holdout_path, "0.01")

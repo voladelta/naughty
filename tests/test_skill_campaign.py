@@ -116,6 +116,8 @@ def test_journal_recovery(tmp_path: Path) -> None:
         "invalid",
         "error",
     ]
+    assert json.loads(records[0]["signal_check"])["status"] == "matched"
+    assert records[0]["command"].startswith("uv run python evaluate.py ")
     assert "bad strategy" in records[-1]["error"]
     frozen_manifest = path.read_bytes()
     path.write_text(json.dumps(dict(config, development="never-read.parquet")))
@@ -173,3 +175,82 @@ def test_paired_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
         compare(a, (b[0], b[1].reverse()), policy)
     with pytest.raises(ValueError, match="manifest"):
         compare(a, (dict(b[0], manifest={"fees": 0}), b[1]), policy)
+
+    # Signal replay mismatch must never be masked as a performance rejection.
+    bad_losing = (
+        dict(a[0], signal_check={"status": "failed"}),
+        a[1],
+    )
+    mismatch_losing = compare(a, bad_losing, policy)
+    assert mismatch_losing["decision"] == "inconclusive"
+    assert mismatch_losing["reason"] == "Signal replay mismatch"
+
+    # max_drawdown_increase allows prespecified slack without editing compare.py.
+    higher_dd = (dict(b[0], diagnostics={"max_drawdown": 0.21}), b[1])
+    assert compare(a, higher_dd, policy)["decision"] == "reject"
+    assert compare(a, higher_dd, dict(policy, max_drawdown_increase=0.02))["decision"] == "review"
+    with pytest.raises(ValueError, match="drawdown tolerance"):
+        compare(a, higher_dd, dict(policy, max_drawdown_increase=-0.01))
+
+    # A single flat fold does not stall the comparison when min_fold_wins folds remain active.
+    old_flat = old.copy()
+    new_flat = new.copy()
+    old_flat[:17] = 0.0
+    new_flat[:17] = 0.0
+    flat_report = compare(trial(old_flat), trial(new_flat), dict(policy, min_fold_wins=3))
+    assert flat_report["wins"] == 3
+    assert flat_report["decision"] == "review"
+    old_two_flat = old_flat.copy()
+    new_two_flat = new_flat.copy()
+    old_two_flat[17:34] = 0.0
+    new_two_flat[17:34] = 0.0
+    few_folds = compare(trial(old_two_flat), trial(new_two_flat), dict(policy, min_fold_wins=3))
+    assert few_folds["decision"] == "inconclusive"
+    assert few_folds["reason"] == "Insufficient active folds"
+
+
+def test_init_preflight_and_inactive_baseline(tmp_path: Path) -> None:
+    shutil.copytree(TEMPLATE, tmp_path, dirs_exist_ok=True)
+    snapshot = tmp_path / "development.parquet"
+    runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]().write_parquet(
+        snapshot
+    )
+    candidate = tmp_path / "strategy.py"
+    candidate.write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('flat').long(enter=nt.close<0).size(qty=1)\n"
+    )
+
+    def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "campaign.py", *args],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    # Placeholder sha256 fails before creating an empty SQLite journal.
+    bad_sha = run_cli("init", "strategy.py")
+    assert bad_sha.returncode != 0 and "snapshot changed" in bad_sha.stderr
+    assert not (tmp_path / "campaign.sqlite3").exists()
+
+    manifest = tmp_path / "manifest.json"
+    config = json.loads(manifest.read_text())
+    config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(config))
+
+    # Bad fold_starts fails before creating campaign.sqlite3 or running T000.
+    gates = tmp_path / "gates.json"
+    orig_gates = json.loads(gates.read_text())
+    gates.write_text(
+        json.dumps(dict(orig_gates, fold_starts=["2024-01-01T00:00:00Z"], min_fold_wins=1))
+    )
+    bad_folds = run_cli("init", "strategy.py")
+    assert bad_folds.returncode != 0 and "fold starts" in bad_folds.stderr
+    assert not (tmp_path / "campaign.sqlite3").exists()
+    gates.write_text(json.dumps(orig_gates))
+
+    # An inactive baseline fails finish rather than freezing a broken T000.
+    flat = run_cli("init", "strategy.py")
+    assert flat.returncode != 0 and "Baseline Sharpe is undefined" in flat.stderr

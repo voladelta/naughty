@@ -23,6 +23,14 @@ def validate(policy: dict) -> None:
         raise ValueError("Invalid alpha or fold requirement")
     if not math.isfinite(policy["min_sharpe_gain"]) or policy["min_sharpe_gain"] < 0:
         raise ValueError("Invalid Sharpe margin")
+    dd_slack = policy.get("max_drawdown_increase", 0.0)
+    if (
+        isinstance(dd_slack, bool)
+        or not isinstance(dd_slack, int | float)
+        or not math.isfinite(dd_slack)
+        or dd_slack < 0
+    ):
+        raise ValueError("Invalid drawdown tolerance")
     if policy["draws"] * tail(policy) < 10:
         raise ValueError("Increase draws for at least ten expected samples in the corrected tail")
 
@@ -76,7 +84,9 @@ def lower_bound(pair: np.ndarray, block: int, annual: float, policy: dict) -> fl
     sizes = np.full((n + block - 1) // block, block)
     sizes[-1] = n - (len(sizes) - 1) * block
     rng = np.random.default_rng(policy["seed"])
-    extended = np.concatenate((pair, pair[:block]))
+    center = pair.mean(axis=0)
+    shifted = pair - center
+    extended = np.concatenate((shifted, shifted[:block]))
     moments = np.column_stack((extended, extended**2))
     prefix = np.vstack((np.zeros(4), moments.cumsum(axis=0)))
     batch = max(1, 200_000 // len(sizes))
@@ -85,8 +95,9 @@ def lower_bound(pair: np.ndarray, block: int, annual: float, policy: dict) -> fl
         count = min(batch, policy["draws"] - start)
         idx = rng.integers(n, size=(count, len(sizes)))
         sums = (prefix[idx + sizes] - prefix[idx]).sum(axis=1)
-        means = sums[:, :2] / n
-        var = (sums[:, 2:] - n * means**2) / (n - 1)
+        dmeans = sums[:, :2] / n
+        means = dmeans + center
+        var = (sums[:, 2:] - n * dmeans**2) / (n - 1)
         if (var <= 0).any():
             return None
         scores = means * np.sqrt(annual / var)
@@ -139,20 +150,40 @@ def compare(
         "drawdown": drawdowns,
         "tail": tail(policy),
     }
-    if any(x is None for row in [scores, *splits] for x in row):
+    if "failed" in checks:
+        return dict(result, decision="inconclusive", reason="Signal replay mismatch")
+    if any(x is None for x in scores):
         return dict(result, decision="inconclusive", reason="Undefined Sharpe")
+    defined_folds = sum(left is not None and right is not None for left, right in splits)
     wins = sum(right is not None and left is not None and right > left for left, right in splits)
     bounds = {str(b): lower_bound(pair, b, annual, policy) for b in policy["block_bars"]}
+    dd_slack = float(policy.get("max_drawdown_increase", 0.0))
     gates = {
         "margin": scores[1] > scores[0] + policy["min_sharpe_gain"],
-        "drawdown": drawdowns[1] <= drawdowns[0],
+        "drawdown": drawdowns[1] <= drawdowns[0] + dd_slack,
         "folds": wins >= policy["min_fold_wins"],
     }
-    decision = "reject" if not all(gates.values()) else "review"
     gates["paired"] = all(v is not None and v > 0 for v in bounds.values())
-    if decision == "review" and (not gates["paired"] or "failed" in checks):
+    reason: str | None = None
+    if not (gates["margin"] and gates["drawdown"]):
+        decision = "reject"
+    elif not gates["folds"]:
+        if defined_folds < policy["min_fold_wins"]:
+            decision = "inconclusive"
+            reason = "Insufficient active folds"
+        else:
+            decision = "reject"
+    elif not gates["paired"]:
         decision = "inconclusive"
-    return dict(result, wins=wins, lower=bounds, gates=gates, decision=decision)
+        reason = (
+            "Zero-variance bootstrap draw"
+            if any(v is None for v in bounds.values())
+            else "Paired uncertainty overlaps zero"
+        )
+    else:
+        decision = "review"
+    out = dict(result, wins=wins, lower=bounds, gates=gates, decision=decision)
+    return dict(out, reason=reason) if reason else out
 
 
 if __name__ == "__main__":
