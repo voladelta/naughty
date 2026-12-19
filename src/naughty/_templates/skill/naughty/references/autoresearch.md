@@ -47,5 +47,3 @@ If progress stalls, check execution errors, data alignment, measurement uncertai
 Stop at the agreed limit, when the goal is met or when no credible test remains within budget. Recheck the selected candidate against the full campaign. If it qualifies, freeze it and evaluate the sealed holdout once. Report failure without tuning or trying another candidate on that holdout. If no candidate qualifies, leave the holdout sealed.
 
 Use the [report template](../assets/research/report.md) to report baseline versus selected results, trial counts, resource use, failed gates, uncertainty, holdout status and reproduction paths. State explicitly when no improvement was verified.
-
-Methodology adapted from [autoresearch](https://github.com/karpathy/autoresearch) and [Scaling Laws for Autoresearch Agents](https://nonlinearity.net/autoresearch-scaling/index.html).

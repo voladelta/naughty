@@ -1,33 +1,41 @@
 # Choosing what to research
 
-When the user delegates idea selection, favor a question where the trader has a plausible advantage and the available data could prove the idea wrong. These principles draw on Robot James’s writing. Use them selectively within the mandate.
+Follow the user's thesis and constraints. Explore only the choices they delegate. A fixed market can leave the mechanism open. Permission to optimize an exit keeps the entry thesis fixed.
 
-## Where can this trader compete?
+The central idea from Robot James’s writing is **game selection**. Favor opportunities where you can explain why this account could earn a positive expected return after costs, why competitors might leave it available and what evidence would change your mind.
 
-[Game selection](https://www.robotjames.blog/posts/stop-trying-to-beat-djokovic-at-tennis/) starts with the marginal competitor. Who can trade the same opportunity at a better price? What keeps them from absorbing it? A mandate restriction, inventory limit or small dollar profit pool can leave room for a smaller trader. Check whether the same obstacle also binds this account. Thin markets can exhaust capacity well below the intended size.
+## Where does small size help?
 
-Separate **predictability** from **mispricing**. What expectation is already embedded in the price? A widely anticipated outcome can be highly predictable and offer zero excess return. For a directional forecast, identify the incremental information or risk exposure that could justify taking the trade.
+Consider the best-equipped competitor for this particular trade. What limits their willingness or ability to take the other side? A small annual dollar profit pool may barely cover a firm's fixed costs. Mandates, inventory limits and fragmented liquidity can also restrict arbitrage. Check which constraints apply to this account.
 
-## Who pays, and why?
+**Capacity** is the size at which scaling up erodes the required net return. Compare intended orders with executable depth and volume over the signal's lifetime. A neglected market offers little advantage if the account's own impact consumes the edge.
 
-Distinguish [compensation for bearing risk](https://www.robotjames.blog/posts/how-to-make-money-as-a-random-dickhead/) from temporary price pressure. For a risk premium, name the loss state in which capital is scarce and the position hurts most. Attribute systematic exposure before claiming alpha.
+## What generates the expected return?
 
-For [constrained demand](https://robotjames.substack.com/p/three-dead-simple-edges-in-macro), trace the incentive to a signed order imbalance, the liquidity available to absorb it and the expected duration of impact. For a [behavioral explanation](https://robotjames.substack.com/p/a-truly-idiotic-crypto-trade), ask whose orders would change if the belief disappeared. Label inferred flow as a hypothesis. A price move alone cannot identify the trader or their motive.
+Start from the expectation already embedded in price. Even a high hit rate can lose money when the payoff is asymmetric or the forecast is already priced in. Look for a reason the available price compensates this trader.
 
-## What would distinguish the explanations?
+- **Risk premium.** Who values transferring the risk? Identify the adverse state in which the position loses and capital is scarce. Attribute returns to systematic exposures before calling the residual alpha.
+- **Liquidity provision.** Who needs immediacy, in which direction and under what constraint? Urgent flow can move prices temporarily when it overwhelms available liquidity. Inventory risk and adverse selection are the cost of absorbing it. Informed flow can produce a lasting repricing.
+- **Behavioral demand.** Trace a belief or institutional convention to an observable decision, then to signed order flow. Ask what those participants would do differently without that belief. Price and volume alone rarely identify motives. Label proxies and competing explanations explicitly.
 
-Turn the [mechanism](trader-to-quant.md) into a contrast before tuning. Predict the sign, horizon and conditions under which the effect should weaken. Would similar observations without the proposed constraint behave the same way? A rebound after selecting extreme observations may reflect regression to the mean. Compare with equally extreme controls matched on information available at decision time.
+## What observation would separate the explanations?
 
-For [cross-sectional hypotheses](https://robotjames.substack.com/p/short-scamtrash-long-distinguished), compare relative returns across eligible [point-in-time peers](pit-and-portfolios.md). Measure residual market and factor betas even in a dollar-neutral portfolio. For a single-symbol mandate, use comparable historical states. If the data cannot separate competing explanations, report that limitation.
+Before tuning, predict the sign, horizon and conditions under which the effect should weaken. Choose a control that preserves the strongest rival explanation while removing the proposed driver. If a story explains a rebound after an extreme observation, compare equally extreme cases without the suspected catalyst. Regression to the mean may explain both.
 
-## Can the account capture it?
+For a **cross-sectional** hypothesis, compare subsequent relative returns among peers eligible at each decision time, including assets that later disappeared. Common market moves can obscure the effect. Equal long and short dollars can still leave substantial market or sector beta. Estimate those exposures and check whether the return spread survives adjustment.
 
-Compare [signal decay](https://www.robotjames.blog/posts/kwant-signal-trade-offs-in-the-real-world/) with the first feasible fill. Estimate break-even round-trip cost at the intended turnover and size. Stress spread, impact, funding and borrow where relevant. If profitability depends on [unobserved fills](https://www.robotjames.blog/posts/simulations-in-illiquid-markets-are-mostly-useless/), explain how queue position and adverse selection could erase it. Bar touches cannot establish passive execution.
+For a **single asset**, compare historical states matched on relevant conditions such as volatility and liquidity. Use only information available at the decision time to select controls. If the data cannot distinguish the explanations, say which inference remains unsupported.
 
-## What would another trial teach us?
+## How much edge survives execution?
 
-When ideas compete for budget, favor the cheapest test that could rule out a plausible explanation. Run scored comparisons inside the campaign’s development budget and trial log.
+Measure **signal decay** from information availability through the first realistic fill. A weaker, slower signal may retain more value after latency and turnover. Compare expected gross profit per unit of traded notional with fees, spread and market impact on the same basis. Include funding and borrow over the holding period where applicable.
 
-Start with the simplest expression of the hypothesis. Add complexity when a measured failure suggests a specific correction. If the predicted contrast disappears under a credible control, reconsider the mechanism before tweaking thresholds. Prefer a different explanation with a distinct prediction when scope permits. Stop if no credible test remains.
+For passive orders, a bar touching the limit says little about queue priority. Fills may concentrate precisely when prices are moving against the order. If plausible fill assumptions reverse the result, capture remains unverified.
 
-For portfolio research, compare simple candidates at comparable ex ante risk. Assess [joint risk](https://www.robotjames.blog/posts/anatomy-of-a-stat-arb-trading-strategy/) through marginal risk contribution, factor overlap and co-drawdowns in stress. Different indicators can express the same bet. Judge diversification by incremental portfolio performance after costs under the agreed validation rules.
+## What is the next trial worth?
+
+Favor the cheapest test that could eliminate a plausible explanation. Start with a simple expression of the mechanism. Add complexity to address a measured failure. If a credible control erases the effect, revisit the premise before spending trials on nearby thresholds.
+
+For portfolio research, compare candidates at similar ex ante risk. Distinct signals can carry the same factor exposure or lose together under stress. Check return covariance, co-drawdowns and marginal contribution to portfolio risk. Judge the addition by its incremental net benefit under the user's objective.
+
+Count every scored alternative against the campaign budget and record it, including rejected screens. Keep selection on development data and the final holdout sealed during exploration. Stop when no credible test remains within scope. Finding no verified edge is a valid result.
