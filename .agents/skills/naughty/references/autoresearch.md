@@ -2,6 +2,8 @@
 
 Use this workflow when the user requests autonomous experiments or asks to resume a campaign. Keep ordinary backtests and sweeps on the standard workflow. Research ends with a report. Never start paper trading, a signal feed or live execution from this loop.
 
+Follow the user's research direction by default. Keep their thesis and constraints fixed even when execution is autonomous. When the user delegates market or hypothesis selection, use [edge discovery](edge-discovery.md) only for those open choices. For example, “find an edge on BNB” leaves the mechanism open and fixes the instrument. On resume, preserve the recorded mandate and frozen protocol.
+
 ## Set up a reproducible baseline
 
 Reuse project conventions or copy the campaign templates in `assets/research/` into a new `research/<campaign>/` directory. Complete [program.md](../assets/research/program.md) and [manifest.json](../assets/research/manifest.json). For a sequential fixed-baseline search, set [gates.json](../assets/research/gates.json) and follow the journal commands in program.md. [campaign.py](../assets/research/campaign.py) reserves attempts, recovers completed runs and exports results.tsv. [compare.py](../assets/research/compare.py) checks matched ledgers, chronological folds and paired uncertainty. Record any additional gates and the final decision in progress.md.

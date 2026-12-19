@@ -1,5 +1,6 @@
 # Campaign mandate
 
+- User-specified research direction and choices delegated to the agent
 - Objective, primary metric and direction, minimum meaningful change and uncertainty rule
 - Baseline revision, editable files, forbidden changes, frozen evaluator and dependency lock
 - Development snapshot and provenance, timezone, universe eligibility, gaps and delistings
