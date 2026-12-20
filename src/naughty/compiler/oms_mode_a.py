@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from math import ceil as _ceil
+from math import floor as _floor
 from math import fmax as _fmax
 from math import fmin as _fmin
 from math import isfinite as _isfinite
@@ -84,28 +86,12 @@ lazy from naughty.strategy.specs import EntryConflictPolicy, _pick_directional
 
 
 class _StrategyOmsHost(_OmsHostBase, Protocol):
+    """Mode A host: the shared ports plus batch submission and trader identity."""
+
     @property
     def trader_id(self) -> TraderId | None: ...
 
     def submit_order_list(self, order_list: Any) -> None: ...
-    def modify_order(
-        self,
-        client_order_id: ClientOrderId,
-        quantity: Quantity | None = ...,
-        price: Price | None = ...,
-        trigger_price: Price | None = ...,
-    ) -> None: ...
-    def naughty_can_open_positions(self) -> bool: ...
-    def naughty_risk_max_gross(self) -> float | None: ...
-    def naughty_check_new_order(
-        self,
-        symbol: str,
-        *,
-        order_notional: float,
-        current_gross_notional: float,
-        equity: float,
-        is_reduce_only: bool = False,
-    ) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -599,7 +585,7 @@ class _ModeAExecutor:
         return StopMarketOrder(**common, trigger_price=price, trigger_type=TriggerType.DEFAULT)
 
     def _net_abs_decimal(self, iid: InstrumentId) -> Decimal | None:
-        return _to_qty_decimal(abs(self._host.portfolio.net_position(iid)))
+        return _to_qty_decimal(abs(self._host.net_position(iid)))
 
     def _submit_protection_order(
         self, idx: int, slot: ProtectionSlot, order: Any, qty_f: float
@@ -660,7 +646,116 @@ class _ModeAExecutor:
         return order_fn(cid) if callable(order_fn) else None
 
     def _is_open(self, cid: ClientOrderId | None) -> TypeGuard[ClientOrderId]:
-        return cid is not None and bool(self._host.cache.is_order_open(cid))
+        return cid is not None and bool(self._host.is_order_open(cid))
+
+    # --- LadderPort implementation ---
+
+    def level_slots(self) -> tuple[int, ...]:
+        return self._plan.long_limit_slots
+
+    def level_value(self, slot: int, precomp: PrecomputedTapeState) -> float:
+        return self._read_float(precomp, slot, 0)
+
+    def _ladder_limit_price(
+        self, level: float, instrument: Any, precomp: PrecomputedTapeState
+    ) -> Price:
+        """Round an absolute level away from the closed bar that set it."""
+        reference = self._valuation.latest_mark_price(
+            0, tape=self._tape, precomp=precomp, cache=self._host.cache
+        )
+        tick = float(instrument.price_increment)
+        if tick <= 0.0 or not _isfinite(reference) or abs(level - reference) < 1e-12:
+            return instrument.make_price(level)
+        steps = _ceil(level / tick - 1e-9) if level > reference else _floor(level / tick + 1e-9)
+        return instrument.make_price(steps * tick)
+
+    def resolve_level(
+        self, level: float, precomp: PrecomputedTapeState
+    ) -> tuple[Price, Quantity] | None:
+        meta = self._valuation.get_inst_meta(0, self._host.cache)
+        if meta is None:
+            return None
+        price = self._ladder_limit_price(level, meta.inst, precomp)
+        quantity, _, _ = self._compute_qty(
+            idx=0,
+            meta=meta,
+            entry_ref_px=float(price.as_double()),
+            sl_px=_NAN,
+            precomp=precomp,
+            is_live=False,
+        )
+        return None if quantity is None else (price, quantity)
+
+    def take_profit_target(self, precomp: PrecomputedTapeState) -> Price | None:
+        target = self._read_float(precomp, self._plan.take_profit_slot, 0)
+        if not (_isfinite(target) and target > 0.0):
+            return None
+        meta = self._valuation.get_inst_meta(0, self._host.cache)
+        if meta is None:
+            return None
+        return self._ladder_limit_price(target, meta.inst, precomp)
+
+    def enter_signal(self, precomp: PrecomputedTapeState) -> bool:
+        return precomp.read_bool(self._tape, self._plan.long_enter_slot, 0)
+
+    def allocation(self, precomp: PrecomputedTapeState) -> float:
+        return self._read_float(precomp, self._plan.size_slot, 0)
+
+    def max_gross(self) -> float:
+        size = self._spec.size_spec
+        assert size is not None
+        risk_max_gross = self._host.naughty_risk_max_gross()
+        return size.max_gross if risk_max_gross is None else min(size.max_gross, risk_max_gross)
+
+    def net_position(self) -> float:
+        return float(self._host.net_position(self._tradable_inst_ids[0]))
+
+    def order(self, cid: ClientOrderId) -> Any | None:
+        return self._cache_order(cid)
+
+    def is_open(self, cid: ClientOrderId | None) -> TypeGuard[ClientOrderId]:
+        return self._is_open(cid)
+
+    def is_fully_filled(self, cid: ClientOrderId) -> bool:
+        return self.is_order_fully_filled(cid)
+
+    def make_qty(self, qty: float) -> Quantity:
+        meta = self._valuation.get_inst_meta(0, self._host.cache)
+        assert meta is not None
+        return meta.inst.make_qty(qty)
+
+    def submit_limit(
+        self,
+        *,
+        side: OrderSide,
+        quantity: Quantity,
+        price: Price,
+        reduce_only: bool = False,
+    ) -> ClientOrderId:
+        order = self._host.order_factory.limit(
+            instrument_id=self._tradable_inst_ids[0],
+            order_side=side,
+            quantity=quantity,
+            price=price,
+            time_in_force=TimeInForce.GTC,
+            reduce_only=reduce_only,
+        )
+        self._host.submit_order(order)
+        return order.client_order_id
+
+    def modify(
+        self,
+        cid: ClientOrderId,
+        *,
+        quantity: Quantity | None = None,
+        price: Price | None = None,
+    ) -> bool:
+        return self.safe_modify_order(
+            cid, quantity=quantity, price=price, track_pending=False
+        )
+
+    def cancel(self, cid: ClientOrderId | None) -> None:
+        self.safe_cancel_order(cid)
 
     def _manages_contingent_orders(self) -> bool:
         cfg = getattr(self._host, "config", None)
@@ -691,6 +786,7 @@ class _ModeAExecutor:
         trigger_price: Price | None = None,
         price_deadband_bps: float = 0.0,
         qty_deadband_pct: float = 0.0,
+        track_pending: bool = True,
     ) -> bool:
         """Issue ``modify_order`` only when requested fields change beyond any deadband."""
         kwargs: dict[str, Any] = {
@@ -702,7 +798,7 @@ class _ModeAExecutor:
             return False
         req = (quantity, price, trigger_price)
         if (ord_obj := self._cache_order(cid)) is not None:
-            if self._host.cache.is_order_pending_cancel_local(cid):
+            if self._host.is_order_pending_cancel_local(cid):
                 return False
             if all(getattr(ord_obj, k, None) == v for k, v in kwargs.items()):
                 return False
@@ -730,7 +826,8 @@ class _ModeAExecutor:
                     return False
             else:
                 self._pending_modify_req.pop(cid, None)
-        self._pending_modify_req[cid] = req
+        if track_pending:
+            self._pending_modify_req[cid] = req
         self._host.modify_order(cid, **kwargs)
         return True
 
@@ -825,7 +922,7 @@ class _ModeAExecutor:
         old_ord = self._cache_order(old_cid)
         if old_ord is None or old_ord.is_closed:
             return False
-        if self._host.cache.is_order_pending_cancel_local(old_cid):
+        if self._host.is_order_pending_cancel_local(old_cid):
             return False
         ctx = self._lifecycles[idx].ctx
         if ctx.side is None:
@@ -932,7 +1029,7 @@ class _ModeAExecutor:
         )
 
     def is_order_fully_filled(self, cid: ClientOrderId) -> bool:
-        ord_obj = self._host.cache.order(cid)
+        ord_obj = self._host.get_order(cid)
         return ord_obj is None or float(ord_obj.leaves_qty.as_double()) <= _QTY_EPS
 
     def resolve_tradable_idx(self, cid: ClientOrderId, inst_id: InstrumentId) -> int | None:
@@ -1179,7 +1276,7 @@ class _ModeAExecutor:
         for idx, lfsm in enumerate(lifecycles):
             if stray_retry and idx in stray_retry:
                 iid = self._tradable_inst_ids[idx]
-                net_pos = self._host.portfolio.net_position(iid)
+                net_pos = self._host.net_position(iid)
                 if abs(float(net_pos)) <= _QTY_EPS or self._submit_stray_flatten(
                     idx, iid, net_pos, abs(net_pos), detail="stray_retry"
                 ):
@@ -1647,10 +1744,10 @@ class _ModeAExecutor:
             return
         iid = self._tradable_inst_ids[idx]
 
-        net_pos = self._host.portfolio.net_position(iid)
+        net_pos = self._host.net_position(iid)
         if abs(float(net_pos)) <= _QTY_EPS:
             self.cancel_lifecycle_orders(lfsm.ctx, track_canceling_entry_idx=idx)
-            self.handle_position_flat(idx, int(self._host.clock.timestamp_ns()), precomp, is_live)
+            self.handle_position_flat(idx, int(self._host.timestamp_ns()), precomp, is_live)
             return
 
         close_order = self._build_checked_reduce_only_market(idx, iid, net_pos, detail="close")
@@ -1865,7 +1962,7 @@ class _ModeAExecutor:
         )
         if not _isfinite(close_px) or close_px <= 0.0:
             return None
-        return iid, meta, close_px, int(self._host.clock.timestamp_ns())
+        return iid, meta, close_px, int(self._host.timestamp_ns())
 
     def _prepare_entry_leg(
         self,
@@ -2269,7 +2366,7 @@ class _ModeAExecutor:
         else:
             # Stop-entry bracket (OrderFactory.bracket rejects STOP_MARKET) or single-child OTO.
             ol_id = factory.generate_order_list_id()
-            now_ns = int(self._host.clock.timestamp_ns())
+            now_ns = int(self._host.timestamp_ns())
             exit_side = _opposite_side(leg.side)
             if tp_px_obj is not None and sl_px_obj is not None:
                 assert sl_cid is not None and tp_cid is not None
@@ -2532,7 +2629,7 @@ class _ModeAExecutor:
                     factory.generate_client_order_id(),
                 )
                 ol_id = factory.generate_order_list_id()
-                now_ns = int(self._host.clock.timestamp_ns())
+                now_ns = int(self._host.timestamp_ns())
                 oco_orders = [
                     self._make_contingent_order(
                         is_limit=is_lim,
@@ -2639,7 +2736,7 @@ class _ModeAExecutor:
         else:
             self.safe_cancel_order(cid)
         iid = self._tradable_inst_ids[idx]
-        net_pos = self._host.portfolio.net_position(iid)
+        net_pos = self._host.net_position(iid)
         net_qty = float(net_pos)
         if abs(net_qty) <= _QTY_EPS:
             if is_oco_sibling:
@@ -2688,7 +2785,7 @@ class _ModeAExecutor:
                 if cid == ctx.oco_entry_order_id
                 else lfsm.clear_oco_entry()
             )
-            ord_obj = self._host.cache.order(cid)
+            ord_obj = self._host.get_order(cid)
             fill_qty = float(event.last_qty.as_double())
             leaves = float(ord_obj.leaves_qty.as_double()) if ord_obj is not None else 0.0
             if ord_obj is not None and leaves <= _QTY_EPS:
@@ -2792,7 +2889,7 @@ class _ModeAExecutor:
                 if (ctx.scale_out_phase is not ScaleOutPhase.READY and ctx.protected_qty > 0.0)
                 else ctx.filled_qty
             )
-            ord_obj = self._host.cache.order(cid)
+            ord_obj = self._host.get_order(cid)
             if ord_obj is not None and bool(getattr(ord_obj, "is_pending_update", False)):
                 return
             qty_mismatch = (
@@ -2801,7 +2898,7 @@ class _ModeAExecutor:
             )
             if abs(expected_qty - ctx.protected_qty) > _QTY_EPS or qty_mismatch:
                 self.spawn_or_resize_fill_protection(idx, precomp=precomp)
-                ord_obj = self._host.cache.order(cid)
+                ord_obj = self._host.get_order(cid)
                 if ord_obj is not None and bool(getattr(ord_obj, "is_pending_update", False)):
                     return
             if self._has_dynamic_risk:
@@ -2838,6 +2935,7 @@ class _ModeAExecutor:
         cid = event.client_order_id
         self._pending_modify_req.pop(cid, None)
         if self._ladder is not None:
+            self._ladder.on_order_updated(cid)
             return
         idx = self.resolve_tradable_idx(cid, event.instrument_id)
         if idx is None:
@@ -2985,6 +3083,7 @@ class _ModeAExecutor:
         reason: str = "",
     ) -> None:
         if self._ladder is not None:
+            self._pending_modify_req.pop(cid, None)
             self._ladder.forget(cid)
             return
         idx = self.resolve_tradable_idx(cid, inst_id)
@@ -2997,7 +3096,7 @@ class _ModeAExecutor:
             return
         lfsm = self._lifecycles[idx]
         iid = self._tradable_inst_ids[idx]
-        net_qty = float(self._host.portfolio.net_position(iid))
+        net_qty = float(self._host.net_position(iid))
         is_flat = abs(net_qty) <= _QTY_EPS
         if was_stray:
             if not is_flat and lfsm.ctx.state in (
@@ -3019,7 +3118,7 @@ class _ModeAExecutor:
         prev_state = lfsm.ctx.state
         outcome = lfsm.on_order_terminated_unfilled(cid, is_position_flat=is_flat)
         if outcome is UnfilledTerminationOutcome.RECOVER_FLAT_POSITION:
-            self.handle_position_flat(idx, int(self._host.clock.timestamp_ns()), precomp, is_live)
+            self.handle_position_flat(idx, int(self._host.timestamp_ns()), precomp, is_live)
             return
         if outcome is UnfilledTerminationOutcome.RECOVER_OPEN_POSITION and not is_flat:
             lfsm.ctx.side = OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL

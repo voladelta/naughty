@@ -59,6 +59,8 @@ lazy from naughty.strategy import (
 
 
 class _ModeBHost(_OmsHostBase, Protocol):
+    """Mode B host: the shared ports plus bulk order/position control and telemetry."""
+
     def cancel_all_orders(self, instrument_id: InstrumentId) -> None: ...
     def close_all_positions(
         self,
@@ -66,17 +68,6 @@ class _ModeBHost(_OmsHostBase, Protocol):
         *,
         reduce_only: bool | None = ...,
     ) -> None: ...
-    def naughty_can_open_positions(self) -> bool: ...
-    def naughty_risk_max_gross(self) -> float | None: ...
-    def naughty_check_new_order(
-        self,
-        symbol: str,
-        *,
-        order_notional: float,
-        current_gross_notional: float,
-        equity: float,
-        is_reduce_only: bool = False,
-    ) -> bool: ...
     def naughty_emit_operational_event(self, event: str, **fields: Any) -> None: ...
     def naughty_track_order_tca(
         self,
@@ -496,7 +487,7 @@ class _ModeBExecutor:
                 continue
             task.leg_idx = new_idx
             target._exec_tasks[cid] = task
-            delay = task.next_alert_delay_ns(is_order_open=target._host.cache.is_order_open(cid))
+            delay = task.next_alert_delay_ns(is_order_open=target._host.is_order_open(cid))
             if delay is not None:
                 target._schedule_exec_alert(cid, task, delay)
         for old_idx, flat_cid in list(self._stale_flatten_cids.items()):
@@ -521,7 +512,7 @@ class _ModeBExecutor:
         task.alert_name = alert_name
         self._host.clock.set_time_alert_ns(
             alert_name,
-            int(self._host.clock.timestamp_ns()) + delay_ns,
+            int(self._host.timestamp_ns()) + delay_ns,
             self._on_exec_alert,
         )
 
@@ -594,7 +585,7 @@ class _ModeBExecutor:
         elif stage is RebalanceStage.DRAINED:
             self._rebalancer.finish_phase2()
             if precomp is not None:
-                self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+                self._sync_resting_stops(int(self._host.timestamp_ns()), precomp=precomp)
         else:
             return False
         return True
@@ -706,7 +697,7 @@ class _ModeBExecutor:
         if not self._settle_phase_if_empty(
             task.phase, precomp=self._last_precomp, is_live=task.is_live
         ):
-            delay = task.next_alert_delay_ns(is_order_open=self._host.cache.is_order_open(new_cid))
+            delay = task.next_alert_delay_ns(is_order_open=self._host.is_order_open(new_cid))
             if delay is not None:
                 self._schedule_exec_alert(new_cid, task, delay)
 
@@ -720,7 +711,7 @@ class _ModeBExecutor:
     ) -> bool:
         if self._rebalancer.ctx.phase is not task.phase:
             return False
-        ord_old = self._host.cache.order(old_cid)
+        ord_old = self._host.get_order(old_cid)
         if ord_old is None:
             return False
         leaves_f = float(ord_old.leaves_qty.as_double())
@@ -751,7 +742,7 @@ class _ModeBExecutor:
         """Cancel a working order and submit its replacement only after cancel is confirmed."""
         self._exec_tasks[cid] = task
         _safe_cancel_order(self._host, cid)
-        if cid in self._exec_tasks and not self._host.cache.is_order_open(cid):
+        if cid in self._exec_tasks and not self._host.is_order_open(cid):
             self._exec_tasks.pop(cid, None)
             task.state = ExecTaskState.FALLBACK_MARKET if force_market else ExecTaskState.WORKING
             self._replace_working_order(cid, task, force_market=force_market, cancel_old=False)
@@ -768,7 +759,7 @@ class _ModeBExecutor:
             task.state = ExecTaskState.COMPLETED
             return
 
-        action = task.on_timer(is_order_open=self._host.cache.is_order_open(cid))
+        action = task.on_timer(is_order_open=self._host.is_order_open(cid))
         match action:
             case _ExecTimerAction.NOOP:
                 return
@@ -783,7 +774,7 @@ class _ModeBExecutor:
                     qty_obj=next_qty,
                     force_market=False,
                     cancel_old=False,
-                    discard_old_pending=not self._host.cache.is_order_open(cid),
+                    discard_old_pending=not self._host.is_order_open(cid),
                 )
             case _ExecTimerAction.CHASE_REPRICE:
                 self._request_cancel_and_replace(cid, task, force_market=False)
@@ -826,7 +817,7 @@ class _ModeBExecutor:
             if leg_ctx.stop_close_order_id is not None:
                 self._cancel_resting_stop(idx)
                 continue
-            net_pos = self._host.portfolio.net_position(iid)
+            net_pos = self._host.net_position(iid)
             net_qty = float(net_pos)
             if abs(net_qty) <= _QTY_EPS:
                 self._cancel_resting_stop(idx)
@@ -853,7 +844,7 @@ class _ModeBExecutor:
             pos_sign = 1 if net_qty > 0.0 else -1
             if (
                 leg_ctx.resting_stop_order_id is not None
-                and self._host.cache.is_order_open(leg_ctx.resting_stop_order_id)
+                and self._host.is_order_open(leg_ctx.resting_stop_order_id)
                 and leg_ctx.resting_stop_side == pos_sign
                 and abs(leg_ctx.resting_stop_px - trig_f) <= 1e-12
                 and abs(leg_ctx.resting_stop_qty - qty_f) <= _QTY_EPS
@@ -902,7 +893,7 @@ class _ModeBExecutor:
         net_usd = 0.0
         gross_usd = 0.0
         for idx, iid in enumerate(self._tradable_inst_ids):
-            net_qty = float(self._host.portfolio.net_position(iid))
+            net_qty = float(self._host.net_position(iid))
             if abs(net_qty) <= _QTY_EPS:
                 continue
             mark_px = self._valuation.latest_mark_price(
@@ -975,7 +966,7 @@ class _ModeBExecutor:
             if on_timeout == "abort_increases":
                 self.cancel_all_exec_tasks()
                 self._rebalancer.reset_to_idle()
-                self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+                self._sync_resting_stops(int(self._host.timestamp_ns()), precomp=precomp)
                 return
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
 
@@ -990,13 +981,13 @@ class _ModeBExecutor:
         self._last_precomp = precomp
         stop_leg = self._rebalancer.leg_for_resting_stop(cid)
         if stop_leg is not None:
-            ord_obj = self._host.cache.order(cid)
+            ord_obj = self._host.get_order(cid)
             if ord_obj is None or float(ord_obj.leaves_qty.as_double()) <= _QTY_EPS:
                 leg_ctx = self._rebalancer.ctx.legs[stop_leg]
                 pos_sign = leg_ctx.resting_stop_side or 1
                 self._rebalancer.clear_resting_stop(stop_leg)
                 self._diagnostics["stop_hits"] += 1
-                eff_ts = int(self._host.clock.timestamp_ns()) if ts_event is None else ts_event
+                eff_ts = int(self._host.timestamp_ns()) if ts_event is None else ts_event
                 self._rebalancer.trigger_leg_stop(
                     leg_idx=stop_leg,
                     position_sign=pos_sign,
@@ -1006,7 +997,7 @@ class _ModeBExecutor:
                 check_mode_b_leg_invariant(leg_ctx, idx=stop_leg)
             return
 
-        ord_obj = self._host.cache.order(cid)
+        ord_obj = self._host.get_order(cid)
         if ord_obj is None or float(ord_obj.leaves_qty.as_double()) <= _QTY_EPS:
             self.on_order_terminal(cid, precomp=precomp, is_live=is_live, is_fill=True)
 
@@ -1108,7 +1099,7 @@ class _ModeBExecutor:
                 task = self._exec_tasks.get(cid)
                 if task is None:
                     continue
-                delay = task.next_alert_delay_ns(is_order_open=self._host.cache.is_order_open(cid))
+                delay = task.next_alert_delay_ns(is_order_open=self._host.is_order_open(cid))
                 if delay is not None:
                     self._schedule_exec_alert(cid, task, delay)
                 else:
@@ -1156,7 +1147,7 @@ class _ModeBExecutor:
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
             return
         if self._rebalancer.ctx.phase is RebalancePhase.IDLE:
-            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+            self._sync_resting_stops(int(self._host.timestamp_ns()), precomp=precomp)
         check_mode_b_phase_invariant(self._rebalancer.ctx)
 
     def check_stale_flattens(self, *, precomp: PrecomputedTapeState) -> None:
@@ -1192,10 +1183,10 @@ class _ModeBExecutor:
             if rebal_legs[idx].stop_close_order_id is not None:
                 continue
             if (pending_cid := self._stale_flatten_cids.get(idx)) is not None:
-                if self._host.cache.is_order_open(pending_cid):
+                if self._host.is_order_open(pending_cid):
                     continue
                 del self._stale_flatten_cids[idx]
-            net_pos = self._host.portfolio.net_position(iid)
+            net_pos = self._host.net_position(iid)
             if abs(float(net_pos)) <= _QTY_EPS:
                 continue
             self._submit_reduce_only_flatten(
@@ -1222,7 +1213,7 @@ class _ModeBExecutor:
                 flattened = [
                     iid
                     for iid in self._tradable_inst_ids
-                    if abs(float(self._host.portfolio.net_position(iid))) > _QTY_EPS
+                    if abs(float(self._host.net_position(iid))) > _QTY_EPS
                 ]
                 for iid in flattened:
                     self._host.cancel_all_orders(iid)
@@ -1296,7 +1287,7 @@ class _ModeBExecutor:
             sc.mark_prices[idx] = px
             if has_open_track and iid not in open_ids:
                 continue
-            net_pos_obj = self._host.portfolio.net_position(iid)
+            net_pos_obj = self._host.net_position(iid)
             raw_net_pos[idx] = net_pos_obj
             sqty = float(net_pos_obj)
             sc.signed_qtys[idx] = sqty
@@ -1326,7 +1317,7 @@ class _ModeBExecutor:
         stale_cids = self._stale_flatten_cids
         for idx, sym in enumerate(self._tradable_symbols):
             if (pending_flat_cid := stale_cids.get(idx)) is not None:
-                if self._host.cache.is_order_open(pending_flat_cid):
+                if self._host.is_order_open(pending_flat_cid):
                     sc.disposition[idx] = LegDisposition.SKIP
                     continue
                 del stale_cids[idx]
@@ -1535,7 +1526,7 @@ class _ModeBExecutor:
                     _cancel_timer_if_active(self._host.clock, alert_name)
                     self._host.clock.set_time_alert_ns(
                         alert_name,
-                        int(self._host.clock.timestamp_ns()) + timeout_ns,
+                        int(self._host.timestamp_ns()) + timeout_ns,
                         self._timeout_cb,
                     )
                     self._rebalancer.ctx.timeout_alert_name = alert_name
@@ -1565,7 +1556,7 @@ class _ModeBExecutor:
             <= 0.0
         ):
             self._rebalancer.finish_phase2()
-            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+            self._sync_resting_stops(int(self._host.timestamp_ns()), precomp=precomp)
             check_mode_b_phase_invariant(ctx)
             return False
 
@@ -1604,7 +1595,7 @@ class _ModeBExecutor:
             iid = self._tradable_inst_ids[leg_i]
 
             unit_not = _unit_notional(meta, px)
-            cur_qty = float(self._host.portfolio.net_position(iid))
+            cur_qty = float(self._host.net_position(iid))
             desired_signed_qty = (realized_eq * w_tgt) / unit_not
             delta_signed = desired_signed_qty - cur_qty
             if delta_signed * w_tgt <= 0.0:
@@ -1644,7 +1635,7 @@ class _ModeBExecutor:
 
         if not p2_orders:
             self._rebalancer.finish_phase2()
-            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+            self._sync_resting_stops(int(self._host.timestamp_ns()), precomp=precomp)
             check_mode_b_phase_invariant(ctx)
             return False
 
@@ -1694,7 +1685,7 @@ class _ModeBExecutor:
             if (
                 is_resting
                 and leg_ctx.resting_stop_order_id is not None
-                and self._host.cache.is_order_open(leg_ctx.resting_stop_order_id)
+                and self._host.is_order_open(leg_ctx.resting_stop_order_id)
             ):
                 continue
             close_px = close_lists[idx][prow] if use_precomp else _NAN
@@ -1731,7 +1722,7 @@ class _ModeBExecutor:
             if not (close_px <= sl_px if check_long else close_px >= sl_px):
                 continue
 
-            net_pos = self._host.portfolio.net_position(iid)
+            net_pos = self._host.net_position(iid)
             net_qty = float(net_pos)
             if abs(net_qty) <= _QTY_EPS or (net_qty > 0.0) != check_long:
                 continue
