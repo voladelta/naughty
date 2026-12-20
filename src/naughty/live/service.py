@@ -1,11 +1,9 @@
-"""Systemd ``--user`` service installation, run manifests, fleet inspection, logs, and stop."""
+"""Systemd ``--user`` service installation, fleet inspection, logs, and stop."""
 
-import fcntl
 import os
 import re
 import sys
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Literal
 lazy import collections
@@ -17,26 +15,28 @@ lazy import subprocess
 lazy import threading
 lazy import time
 lazy from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-lazy from dataclasses import asdict, replace
 lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
 from naughty.live.watchdog import DEFAULT_WATCHDOG_SECS, require_finite_secs
 lazy from naughty.adapters._http import atomic_write_file
 lazy from naughty.compiler.risk import RiskLimits, RiskOnTrip
-lazy from naughty.live.ledger import LEDGER_FILENAME, LiveLedgerReader
-lazy from naughty.live.state import (
-    EVENTS_FILENAME,
-    _atomic_write_json,
-    consume_flatten_request,
-    has_flatten_request,
-    read_strategy_halt_status,
-    write_flatten_request,
-    write_halt_request,
-    write_resume_request,
+lazy from naughty.live.ledger import LiveLedgerReader
+lazy from naughty.live.run_dir import (
+    RUN_MANIFEST_FILENAME,
+    ControlKind,
+    RunDirectory,
+    RunInspection,
+    RunManifest,
+    RunStatus,
+    load_run_manifest,
+    mark_manifest_started,
+    mark_manifest_stopped,
+    probe_state_lock,
+    save_run_manifest,
+    status_sort_key,
 )
 
-RUN_MANIFEST_FILENAME: Final[str] = "run.json"
 _SLUG_INVALID_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9_-]+")
 _MULTI_DASH_RE: Final[re.Pattern[str]] = re.compile(r"-{2,}")
 _MAX_RUN_NAME_LEN: Final[int] = 64
@@ -80,25 +80,6 @@ class ServiceError(NaughtyError, RuntimeError):
         self.hint = hint
 
 
-class RunStatus(StrEnum):
-    """Explicit lifecycle state of a managed paper/live run."""
-
-    RUNNING = "running"
-    STOPPED = "stopped"
-    STALE = "stale"
-    UNKNOWN = "unknown"
-
-
-_STATUS_SORT_ORDER: Final[frozendict[RunStatus, int]] = frozendict(
-    {
-        RunStatus.RUNNING: 0,
-        RunStatus.STALE: 1,
-        RunStatus.STOPPED: 2,
-        RunStatus.UNKNOWN: 3,
-    }
-)
-
-
 @dataclass(frozen=True, slots=True)
 class CommandResult:
     """Result returned by an injectable subprocess command runner."""
@@ -109,74 +90,6 @@ class CommandResult:
 
 
 type CommandRunner = Callable[[Sequence[str]], CommandResult]
-
-
-@dataclass(frozen=True, slots=True)
-class RunManifest:
-    """Atomic ``run.json`` manifest persisted in ``state_dir``."""
-
-    name: str
-    mode: str
-    strategy_name: str
-    target: str
-    timeframe: str
-    symbols: tuple[str, ...]
-    state_dir: str
-    pid: int | None = None
-    unit_name: str | None = None
-    created_at_utc: str = ""
-    started_at_utc: str | None = None
-    stopped_at_utc: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {**asdict(self), "symbols": list(self.symbols)}
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> RunManifest:
-        raw_syms = data.get("symbols")
-        symbols = (
-            tuple(str(s) for s in raw_syms)
-            if isinstance(raw_syms, Sequence) and not isinstance(raw_syms, str)
-            else ()
-        )
-        raw_pid = data.get("pid")
-        pid = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
-        raw_unit = data.get("unit_name")
-        unit_name = str(raw_unit) if isinstance(raw_unit, str) and raw_unit.strip() else None
-        raw_started = data.get("started_at_utc")
-        raw_stopped = data.get("stopped_at_utc")
-        return cls(
-            name=str(data.get("name", "")),
-            mode=str(data.get("mode", "")),
-            strategy_name=str(data.get("strategy_name", "")),
-            target=str(data.get("target", "")),
-            timeframe=str(data.get("timeframe", "")),
-            symbols=symbols,
-            state_dir=str(data.get("state_dir", "")),
-            pid=pid,
-            unit_name=unit_name,
-            created_at_utc=str(data.get("created_at_utc", "")),
-            started_at_utc=str(raw_started) if isinstance(raw_started, str) else None,
-            stopped_at_utc=str(raw_stopped) if isinstance(raw_stopped, str) else None,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class RunInspection:
-    """Explicit inspected status of a run directory."""
-
-    state_dir: Path
-    name: str
-    status: RunStatus
-    pid: int | None
-    lock_held: bool
-    unit_name: str | None
-    unit_path: Path | None
-    unit_active: bool
-    manifest: RunManifest | None
-    halted: bool = False
-    risk_tripped: bool = False
-    halt_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,88 +237,7 @@ def resolve_run_dir(target: str, *, runs_root: Path | None = None) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Atomic Manifest I/O
-# ---------------------------------------------------------------------------
-
-
-def load_run_manifest(state_dir: str | Path) -> RunManifest | None:
-    """Load ``<state_dir>/run.json`` if present and valid JSON."""
-    path = Path(state_dir) / RUN_MANIFEST_FILENAME
-    if not path.is_file():
-        return None
-    try:
-        payload = json.loads(path.read_text())
-    except OSError, json.JSONDecodeError:
-        return None
-    return RunManifest.from_dict(payload) if isinstance(payload, Mapping) else None
-
-
-def save_run_manifest(state_dir: str | Path, manifest: RunManifest) -> Path:
-    """Atomically write ``<state_dir>/run.json``."""
-    path = Path(state_dir) / RUN_MANIFEST_FILENAME
-    _atomic_write_json(path, manifest.to_dict())
-    return path
-
-
-def mark_manifest_started(
-    *,
-    state_dir: Path,
-    name: str,
-    mode: str,
-    strategy_name: str,
-    target: str,
-    timeframe: str,
-    symbols: Sequence[str],
-    pid: int | None = None,
-    unit_name: str | None = None,
-    _default_current_pid: bool = True,
-) -> RunManifest:
-    """Create or update ``run.json`` when a foreground or service-backed run starts."""
-    existing = load_run_manifest(state_dir)
-    now_iso = _utc_now_iso()
-    manifest = RunManifest(
-        name=name,
-        mode=mode,
-        strategy_name=strategy_name,
-        target=target,
-        timeframe=timeframe,
-        symbols=tuple(symbols),
-        state_dir=str(state_dir.resolve()),
-        pid=(os.getpid() if _default_current_pid else None) if pid is None else pid,
-        unit_name=(
-            unit_name if unit_name is not None else (existing.unit_name if existing else None)
-        ),
-        created_at_utc=(
-            existing.created_at_utc if existing and existing.created_at_utc else now_iso
-        ),
-        started_at_utc=now_iso,
-        stopped_at_utc=None,
-    )
-    save_run_manifest(state_dir, manifest)
-    return manifest
-
-
-def mark_manifest_stopped(
-    state_dir: Path,
-    *,
-    clear_unit_name: bool = False,
-) -> RunManifest | None:
-    """Update ``run.json`` on clean exit or stop, preserving history and optional unit link."""
-    existing = load_run_manifest(state_dir)
-    if existing is None:
-        return None
-    updated = replace(
-        existing,
-        pid=None,
-        unit_name=None if clear_unit_name else existing.unit_name,
-        stopped_at_utc=existing.stopped_at_utc or _utc_now_iso(),
-    )
-    save_run_manifest(state_dir, updated)
-    return updated
-
-
-# ---------------------------------------------------------------------------
-# Process, Lock & Systemd Status Inspection
+# Process & Systemd Status Inspection
 # ---------------------------------------------------------------------------
 
 
@@ -429,47 +261,6 @@ def default_command_runner(cmd: Sequence[str]) -> CommandResult:
         stdout=proc.stdout,
         stderr=proc.stderr,
     )
-
-
-def _read_pid_from_fd(fd: int) -> int | None:
-    try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        raw = os.read(fd, 64).decode("ascii", errors="ignore").strip()
-    except OSError:
-        return None
-    if not raw:
-        return None
-    first_tok = raw.splitlines()[0].strip()
-    try:
-        pid = int(first_tok)
-    except ValueError:
-        return None
-    return pid if pid > 0 else None
-
-
-def probe_state_lock(state_dir: Path) -> tuple[bool, int | None]:
-    """Non-destructively probe ``<state_dir>/.lock`` -> ``(is_held, recorded_pid)``."""
-    lock_path = state_dir / ".lock"
-    if not lock_path.is_file():
-        return False, None
-    try:
-        fd = os.open(lock_path, os.O_RDWR)
-    except OSError:
-        try:
-            fd = os.open(lock_path, os.O_RDONLY)
-        except OSError:
-            return False, None
-    try:
-        pid = _read_pid_from_fd(fd)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True, pid
-        except OSError:
-            return False, pid
-        return False, pid
-    finally:
-        os.close(fd)
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -512,61 +303,10 @@ def inspect_run_status(
     command_runner: CommandRunner | None = None,
 ) -> RunInspection:
     """Inspect ``state_dir`` and return an explicit ``RunStatus`` and runtime details."""
-    resolved_dir = Path(state_dir).expanduser().resolve()
     runner = command_runner or default_command_runner
-    manifest = load_run_manifest(resolved_dir)
-    lock_held, lock_pid = probe_state_lock(resolved_dir)
-
-    name = manifest.name if manifest and manifest.name else resolved_dir.name
-    unit_name = manifest.unit_name if manifest else None
-    eff_systemd_dir = systemd_dir or default_systemd_user_dir()
-    unit_path = (eff_systemd_dir / unit_name) if unit_name else None
-    unit_active = _query_systemd_unit_active(unit_name, runner) if unit_name else False
-
-    pid: int | None
-    if lock_held:
-        pid = lock_pid
-    elif manifest is not None and manifest.pid is not None:
-        pid = manifest.pid
-    else:
-        pid = lock_pid
-
-    status: RunStatus
-    if lock_held or unit_active:
-        status = RunStatus.RUNNING
-    elif manifest is not None:
-        if manifest.stopped_at_utc is not None:
-            status = RunStatus.STOPPED
-        elif (
-            manifest.started_at_utc is not None or manifest.pid is not None or lock_pid is not None
-        ):
-            status = RunStatus.STALE
-        else:
-            status = RunStatus.STOPPED
-    elif (resolved_dir / LEDGER_FILENAME).is_file():
-        stopped_ns: int | None = None
-        db_path = resolved_dir / LEDGER_FILENAME
-        with contextlib.suppress(Exception), LiveLedgerReader(db_path) as rdr:
-            meta = rdr.meta()
-            stopped_ns = meta.stopped_at_ns if meta is not None else None
-        status = RunStatus.STOPPED if stopped_ns is not None else RunStatus.STALE
-    else:
-        status = RunStatus.UNKNOWN
-
-    halted, risk_tripped, halt_reason = read_strategy_halt_status(resolved_dir)
-    return RunInspection(
-        state_dir=resolved_dir,
-        name=name,
-        status=status,
-        pid=pid,
-        lock_held=lock_held,
-        unit_name=unit_name,
-        unit_path=unit_path,
-        unit_active=unit_active,
-        manifest=manifest,
-        halted=halted,
-        risk_tripped=risk_tripped,
-        halt_reason=halt_reason,
+    return RunDirectory(state_dir).inspect(
+        systemd_dir=systemd_dir or default_systemd_user_dir(),
+        unit_active_probe=lambda unit: _query_systemd_unit_active(unit, runner),
     )
 
 
@@ -598,7 +338,7 @@ def list_runs(
         if allowed is not None and insp.status not in allowed:
             continue
         inspections.append(insp)
-    inspections.sort(key=lambda r: (_STATUS_SORT_ORDER[r.status], r.name))
+    inspections.sort(key=lambda r: (status_sort_key(r.status), r.name))
     return tuple(inspections)
 
 
@@ -899,7 +639,7 @@ def install_and_start_service(
         _default_current_pid=False,
     )
     _run_systemctl(runner, ["enable", "--now", unit_name], action=f"enable --now {unit_name}")
-    manifest_path = resolved_state / RUN_MANIFEST_FILENAME
+    manifest_path = RunDirectory(resolved_state).manifest_path
 
     return ServiceInstallResult(
         name=slug,
@@ -967,8 +707,9 @@ def stop_run(
 
     is_active = (unit_name is not None and inspection.unit_active) or inspection.lock_held
     flatten_written = False
+    run = RunDirectory(resolved_dir)
     if flatten and is_active:
-        write_flatten_request(resolved_dir, reason=flatten_reason)
+        run.control(ControlKind.FLATTEN).write(reason=flatten_reason)
         flatten_written = True
 
     signaled_pid: int | None = inspection.pid
@@ -982,7 +723,7 @@ def stop_run(
         elif live_pid is None:
             raise ServiceError(
                 f"Run {inspection.name!r} holds .lock but has no valid PID recorded in .lock.",
-                hint=f"Inspect {resolved_dir / '.lock'} and stop the process manually.",
+                hint=f"Inspect {run.lock_path} and stop the process manually.",
             )
         else:
             signaled_pid = live_pid
@@ -1007,7 +748,7 @@ def stop_run(
                     )
 
     if flatten_written and stopped_via in ("already_stopped", "sigkill"):
-        consume_flatten_request(resolved_dir)
+        run.control(ControlKind.FLATTEN).consume()
 
     removed_unit: Path | None = None
     if clean and unit_name is not None:
@@ -1035,7 +776,7 @@ def stop_run(
 
 
 def _count_ledger_open_positions(state_dir: Path) -> int:
-    db_path = state_dir / LEDGER_FILENAME
+    db_path = RunDirectory(state_dir).ledger_path
     if not db_path.is_file():
         return 0
     try:
@@ -1065,8 +806,8 @@ def _control_run(
     ) or inspection.lock_held
     req_path: Path | None = None
     if not require_active or is_active:
-        writer = write_halt_request if action == "halt" else write_resume_request
-        req_path = writer(resolved_dir, reason=reason)
+        kind = ControlKind.HALT if action == "halt" else ControlKind.RESUME
+        req_path = RunDirectory(resolved_dir).control(kind).write(reason=reason)
     return HaltResult(
         name=inspection.name,
         state_dir=resolved_dir,
@@ -1170,9 +911,10 @@ def flatten_run(
         systemd_dir=systemd_dir,
         command_runner=runner,
     )
-    still_pending = has_flatten_request(resolved_dir)
+    flatten_control = RunDirectory(resolved_dir).control(ControlKind.FLATTEN)
+    still_pending = flatten_control.exists()
     if still_pending:
-        consume_flatten_request(resolved_dir)
+        flatten_control.consume()
     open_positions = _count_ledger_open_positions(resolved_dir)
     flattened = bool(
         stop_res.flatten_requested
@@ -1222,7 +964,7 @@ def resolve_log_source(
     source: LogSource = "auto",
 ) -> tuple[ResolvedLogSource, Path | None, str | None]:
     """Resolve log source for a run -> ``(resolved_source, events_path, unit_name)``."""
-    events_path = inspection.state_dir / EVENTS_FILENAME
+    events_path = RunDirectory(inspection.state_dir).events_path
     has_events = events_path.is_file()
     has_nonempty_events = False
     if has_events:

@@ -72,8 +72,9 @@ lazy from naughty.live.ledger import (
     LiveLedger,
     LiveLedgerObserver,
 )
-lazy from naughty.live.service import (
-    RUN_MANIFEST_FILENAME,
+lazy from naughty.live.run_dir import (
+    ControlKind,
+    RunDirectory,
     load_run_manifest,
     mark_manifest_started,
     mark_manifest_stopped,
@@ -82,11 +83,8 @@ lazy from naughty.live.sinks import EventBus, EventSinkProtocol
 lazy from naughty.live.state import (
     DEFAULT_EVENTS_BACKUP_COUNT,
     DEFAULT_EVENTS_MAX_BYTES,
-    EVENTS_FILENAME,
-    StateDirLock,
     _atomic_write_json,
     _JsonlEventLogger,
-    consume_flatten_request,
     load_strategy_state,
     save_strategy_state,
 )
@@ -902,9 +900,10 @@ def _run_node(
         notifier.notify_status(f"Starting {strategy.name} ({timeframe})...")
 
     state_root = Path(state_dir) if state_dir is not None else None
-    state_path = (state_root / "state.json") if state_root is not None else None
-    strategy_state_path = (state_root / "strategy_state.json") if state_root is not None else None
-    events_path = (state_root / EVENTS_FILENAME) if state_root is not None else None
+    run = RunDirectory(state_root) if state_root is not None else None
+    state_path = run.state_path if run is not None else None
+    strategy_state_path = run.strategy_state_path if run is not None else None
+    events_path = run.events_path if run is not None else None
     ledger_path: Path | None = None
 
     with contextlib.ExitStack() as stack:
@@ -913,9 +912,9 @@ def _run_node(
         eff_manifest_mode = "signal-feed" if signal_feed is not None else mode
         manifest_cleanup = contextlib.ExitStack()
 
-        if state_root is not None:
-            stack.enter_context(StateDirLock(state_root))
-            ledger = LiveLedger.for_state_dir(state_root)
+        if run is not None:
+            stack.enter_context(run.lock())
+            ledger = LiveLedger.for_state_dir(run.root)
             stack.callback(ledger.close)
             ledger_path = ledger.path
 
@@ -984,9 +983,9 @@ def _run_node(
         if state_root is not None and (
             _manifest_target is not None
             or run_name is not None
-            or (state_root / RUN_MANIFEST_FILENAME).is_file()
+            or run.manifest_path.is_file()
         ):
-            existing_manifest = load_run_manifest(state_root)
+            existing_manifest = load_run_manifest(run.root)
             eff_target = (
                 _manifest_target
                 if _manifest_target is not None
@@ -997,7 +996,7 @@ def _run_node(
                 )
             )
             mark_manifest_started(
-                state_dir=state_root,
+                state_dir=run.root,
                 name=eff_run_name,
                 mode=eff_manifest_mode,
                 strategy_name=strategy.name,
@@ -1005,7 +1004,7 @@ def _run_node(
                 timeframe=timeframe,
                 symbols=traded_syms,
             )
-            manifest_cleanup.callback(mark_manifest_stopped, state_root)
+            manifest_cleanup.callback(mark_manifest_stopped, run.root)
             stack.enter_context(manifest_cleanup)
 
         symbol_by_inst_id = {InstrumentId.from_str(inst_map[sym]): sym for sym in traded_syms}
@@ -1180,9 +1179,9 @@ def _run_node(
 
         compiled.naughty_set_risk_callback(lambda ev, fields: event_logger.log(ev, **fields))
         compiled.naughty_set_stop_callback(_safe_stop)
-        if state_root is not None:
-            _sr = state_root
-            compiled.naughty_set_flatten_request_checker(lambda: consume_flatten_request(_sr))
+        if run is not None:
+            flatten_control = run.control(ControlKind.FLATTEN)
+            compiled.naughty_set_flatten_request_checker(flatten_control.consume)
         if isinstance(signal_feed, TradeGwSignalFeed):
             prev_disconnect_cb = signal_feed._on_disconnect_timeout
 
