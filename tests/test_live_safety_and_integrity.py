@@ -615,7 +615,7 @@ class TestCheckpointIntegrity:
         compiled = _simple_long_strategy("alpha", ema_period=3).compile(
             instruments={"BTC": _BTC_IID}, timeframe="1h"
         )
-        ctx = CheckpointContext(plan=compiled._plan, tape=compiled._tape)
+        ctx = CheckpointContext(tape=compiled._tape)
         tape_section = TapeArraysSection()
 
         compiled._tape.prev_close[0, 0] = 123.0
@@ -628,13 +628,12 @@ class TestCheckpointIntegrity:
 
         halt_section = HaltSection()
         halt_ctx = CheckpointContext(
-            plan=compiled._plan,
             tape=compiled._tape,
             halted=True,
             halt_reason="operator_halt",
         )
         halt_saved = halt_section.save_checkpoint(halt_ctx)
-        restored = CheckpointContext(plan=compiled._plan, tape=compiled._tape)
+        restored = CheckpointContext(tape=compiled._tape)
         halt_section.validate_checkpoint(halt_saved, restored)
         assert restored.halted is True
         assert restored.halt_reason == "operator_halt"
