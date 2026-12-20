@@ -116,6 +116,7 @@ def test_diagnose_supports_engine_and_cli_payloads(tmp_path: Path) -> None:
     manifest = tmp_path / "manifest.json"
     config = json.loads(manifest.read_text())
     config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    config["settle_funding"] = False
     manifest.write_text(json.dumps(config))
     cand = tmp_path / "s.py"
     cand.write_text(
@@ -243,6 +244,7 @@ def test_reconcile_cli_invalid_decimal_and_strict_mode(tmp_path: Path) -> None:
     manifest = camp / "manifest.json"
     cfg = json.loads(manifest.read_text())
     cfg["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    cfg["settle_funding"] = False
     manifest.write_text(json.dumps(cfg))
     cand = camp / "s.py"
     cand.write_text(
@@ -485,6 +487,7 @@ def test_reconcile_edge_cases_and_security_checks(tmp_path: Path) -> None:
     manifest = camp / "manifest.json"
     cfg = json.loads(manifest.read_text())
     cfg["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    cfg["settle_funding"] = False
     cfg["score_start"] = (start + timedelta(hours=10)).isoformat()
     cfg["holdout_start"] = (start + timedelta(hours=n)).isoformat()
     cfg["fees"] = {"maker": 0.0, "taker": 0.0}

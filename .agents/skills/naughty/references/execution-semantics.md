@@ -11,10 +11,13 @@ Look up the relevant state transition in `docs/4.2-order-management-mode-a-execu
 
 ## Replaying market entries
 
-After a close, the default `reenter="on_reset"` blocks the closed side until
+For market exits decided at the bar close, the default `reenter="on_reset"` blocks the closed side until
 its entry signal is false on a **later flat bar** or the opposite side enters. A false entry on the exit bar does
 not reset the lock. For example, after exiting on Monday, a true entry on
 Tuesday is suppressed. A false Wednesday rearms that side for Thursday.
+Resting SL or TP orders can fill **before** that bar’s strategy evaluation.
+A false entry while already flat then resets the lock on the fill bar itself.
+Check callback order when replaying such exits. The simple market replay excludes brackets.
 The opposite side remains eligible throughout. With `reenter="immediate"`, the next
 eligible bar can enter without a reset. While holding, an exit takes
 precedence over a same-side entry.

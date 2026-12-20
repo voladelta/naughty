@@ -33,6 +33,7 @@ def test_campaign_evaluator(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="snapshot changed"):
         evaluate(candidate, output)
     config["sha256"] = hashlib.sha256(development.read_bytes()).hexdigest()
+    config["settle_funding"] = False
     manifest.write_text(json.dumps(config))
     evaluate(candidate, output)
     evidence = json.loads((output / "result.json").read_text())
@@ -107,6 +108,7 @@ def test_skill_common_scoring_window(tmp_path: Path) -> None:
     manifest = tmp_path / "manifest.json"
     config = json.loads(manifest.read_text())
     config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    config["settle_funding"] = False
     manifest.write_text(json.dumps(config))
     candidate = tmp_path / "strategy.py"
     for period in (8, 16):
@@ -216,6 +218,7 @@ def test_research_signal_and_return_duplicates(tmp_path: Path) -> None:
     manifest = tmp_path / "manifest.json"
     config = json.loads(manifest.read_text())
     config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    config["settle_funding"] = False
     manifest.write_text(json.dumps(config))
     candidate = tmp_path / "strategy.py"
     evidence = []
@@ -257,6 +260,7 @@ def test_decimal_price_roundtrip(tmp_path: Path) -> None:
     path = tmp_path / "manifest.json"
     config = json.loads(path.read_text())
     config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    config["settle_funding"] = False
     path.write_text(json.dumps(config))
     strategy = tmp_path / "strategy.py"
     strategy.write_text(
@@ -465,7 +469,7 @@ def test_reconcile_venues_fees_and_evaluate_determinism(tmp_path: Path) -> None:
         return snap, case_dir
 
     # Warmup hydration quantization matches full batch nt.run() EMA values exactly.
-    _, dir_q = setup_case("quant_warmup", data)
+    _, dir_q = setup_case("quant_warmup", data, settle_funding=False)
     cand_q = dir_q / "s.py"
     cand_q.write_text(
         "import naughty as nt\n"
@@ -543,13 +547,14 @@ def test_reconcile_venues_fees_and_evaluate_determinism(tmp_path: Path) -> None:
     check(dir_eq / "out", snap_eq, "0.01")
 
     # fees={} and fees with include_spread=True + max_spread_bps reconcile cleanly.
-    snap_empty, dir_empty = setup_case("fees_empty", data, fees={})
+    snap_empty, dir_empty = setup_case("fees_empty", data, fees={}, settle_funding=False)
     evaluate(cand_hold, dir_empty / "out")
     assert check(dir_empty / "out", snap_empty, "0.01") == (288, 1)
 
     snap_sp, dir_sp = setup_case(
         "fees_spread",
         data.with_columns(spread=1000.0),
+        settle_funding=False,
         fees={"maker": 0.0002, "taker": 0.0005, "include_spread": True, "max_spread_bps": 50.0},
     )
     evaluate(cand_hold, dir_sp / "out")
@@ -651,6 +656,7 @@ def test_reconcile_case_ns_and_evaluator_hardening(tmp_path: Path) -> None:
     ns_df.write_parquet(ns_snap)
     ns_cfg = {
         **base_cfg,
+        "settle_funding": False,
         "development": "ns_bound/development.parquet",
         "sha256": hashlib.sha256(ns_snap.read_bytes()).hexdigest(),
         "score_start": "2026-01-04T00:00:00.000000999Z",
@@ -970,6 +976,7 @@ def test_evaluate_hardening_guards_and_holdout_pin(tmp_path: Path) -> None:
             {
                 **base_cfg,
                 "sha256": hashlib.sha256(dev_path.read_bytes()).hexdigest(),
+                "settle_funding": False,
                 "holdout_start": data["timestamp"][240].isoformat().replace("+00:00", "Z"),
             }
         )

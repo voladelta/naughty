@@ -715,7 +715,7 @@ def _cmd_halt_or_resume(args: argparse.Namespace, *, action: str) -> int:
                 "request_written": res.request_written,
             }
         )
-        return 0
+        return 0 if res.request_written else 1
     if not args.quiet:
         if not res.request_written:
             print(
@@ -732,7 +732,7 @@ def _cmd_halt_or_resume(args: argparse.Namespace, *, action: str) -> int:
                 f"{_style('Resume requested:', f'{_ANSI_BOLD}{_ANSI_GREEN}')} "
                 f"{res.name} (reason={res.reason})"
             )
-    return 0
+    return 0 if res.request_written else 1
 
 
 def _cmd_halt(args: argparse.Namespace) -> int:

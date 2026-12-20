@@ -22,6 +22,7 @@ lazy from nautilus_trader.model import Currency, Money, Price
 lazy import naughty as nt
 lazy from naughty.runner.data import (
     _parse_time_bound_ns,
+    _snapshot_funding_coverage,
     _validate_scored_spread,
     _validate_snapshot_costs,
     infer_price_precision,
@@ -128,22 +129,15 @@ def check_trial(
         bool(config["settle_funding"]) and venue_spec.asset_class is AssetClass.CRYPTO_PERP
     )
     _validate_snapshot_costs(bars, funding=settle_funding, spread=fee_spec.include_spread)
-    funding_col = "funding" if "funding" in bars.columns else None
-    settlement_col = (
-        "funding_settlement"
-        if "funding_settlement" in bars.columns and bars["funding_settlement"].dtype.is_numeric()
-        else None
-    )
+    if settle_funding:
+        window = "holdout" if is_holdout else "development"
+        no_events = window in config.get("no_funding_events", [])
+        counts = _snapshot_funding_coverage(bars, no_events=no_events)
+        if not no_events and not counts["funding_settlement"]:
+            raise ValueError("Need finite funding_settlement evidence on scored bars")
     mark_col = (
         "mark_px" if "mark_px" in bars.columns and bars["mark_px"].dtype.is_numeric() else None
     )
-    if (
-        settle_funding
-        and funding_col
-        and bars[funding_col].dtype.is_numeric()
-        and not settlement_col
-    ):
-        raise ValueError("Need explicit sparse funding_settlement rates")
     spread_by_ts: dict[int, Decimal] = {}
     if fee_spec.include_spread:
         _validate_scored_spread(bars)
@@ -203,7 +197,7 @@ def check_trial(
             final = i == bars.height - 1
             if not final:
                 yield sample
-            rate = bar.get(settlement_col) if settlement_col else None
+            rate = bar.get("funding_settlement")
             if settle_funding and rate is not None and math.isfinite(rate) and rate:
                 mark_px = bar.get(mark_col) if mark_col else None
                 funding_px = (

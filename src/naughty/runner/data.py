@@ -482,6 +482,23 @@ def _validate_snapshot_costs(frame: pl.DataFrame, *, funding: bool, spread: bool
             raise ValueError(f"Required streams for costs must be lowercase and numeric: {name}")
 
 
+def _snapshot_funding_coverage(frame: pl.DataFrame, *, no_events: bool = False) -> dict[str, int]:
+    """Count observed rates after schema validation. Null/NaN sparse gaps are valid."""
+    counts = {}
+    for name in ("funding", "funding_settlement"):
+        counts[name] = 0
+        if name in frame.columns:
+            rates = frame[name].cast(pl.Float64)
+            if rates.is_infinite().any():
+                raise ValueError(f"Infinite {name} rate in snapshot")
+            counts[name] = int(rates.is_finite().sum())
+    if no_events and ("funding_settlement" not in frame.columns or counts["funding_settlement"]):
+        raise ValueError(
+            "Declared no funding events requires an empty sparse funding_settlement column"
+        )
+    return counts
+
+
 def _validate_scored_spread(frame: pl.DataFrame) -> None:
     """Require usable quote spreads on every scored row when spread costs are enabled."""
     if "spread" not in frame.columns:

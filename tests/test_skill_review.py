@@ -14,7 +14,10 @@ import numpy as np
 import polars as pl
 import pytest
 
+import naughty as nt
+from naughty.cli import main as cli_main
 from naughty.cs import eval_cs_op
+from naughty.live.service import ServiceError, resolve_run_dir, unit_name_for_run
 from naughty.ta import close, volume
 
 SKILL = Path(__file__).resolve().parents[1] / ".agents/skills/naughty"
@@ -50,6 +53,8 @@ def freeze(bars, **updates):
     manifest.update(
         sha256=hashlib.sha256(file.read_bytes()).hexdigest(), holdout_start="2026-01-11T00:00:00Z"
     )
+    manifest["settle_funding"] = "funding_settlement" in bars.columns
+    manifest.pop("no_funding_events", None)
     manifest.update(updates)
     path.write_text(json.dumps(manifest))
 
@@ -93,8 +98,26 @@ def test_stale_prefix(case):
         ev.preflight_holdout(Path("ema10.py"), Path("hold.parquet"))
 
 
+def seed_review_pair(c, journal):
+    with sqlite3.connect(journal) as db:
+        c.initialize(db, {**{k: c.digest(Path(k)) for k in c.FROZEN}, "engine": c.nt.__version__})
+        for i, n in enumerate((50, 10)):
+            path = Path(f"ema{n}.py")
+            rec = {
+                "trial_id": f"T00{i}",
+                "parameters": str(path),
+                "evidence": f"evidence/T00{i}",
+                "revision": c.digest(path),
+                "decision": "review" if i else "baseline",
+            }
+            db.execute(
+                "INSERT INTO trials(id,source,record) VALUES(?,?,?)",
+                (rec["trial_id"], path.read_bytes(), json.dumps(rec)),
+            )
+
+
 @pytest.mark.parametrize("compare_baseline", [True, False])
-def test_baseline_required_before_seal(case, compare_baseline):
+def test_baseline_required_before_seal(case, compare_baseline, monkeypatch):
     c, ev, raw = case
     freeze(raw.head(240), compare_baseline=compare_baseline)
     raw.slice(220).write_parquet("hold.parquet")
@@ -104,21 +127,10 @@ def test_baseline_required_before_seal(case, compare_baseline):
         ev.preflight_holdout(Path("ema50.py"), ho)
     # Supply a qualified pair so the test isolates preflight from selection.
     policy = json.loads(Path("gates.json").read_text())
-    with sqlite3.connect("test.db") as db:
-        c.initialize(db, {**{k: c.digest(Path(k)) for k in c.FROZEN}, "engine": c.nt.__version__})
-        for i, n in enumerate((50, 10)):
-            path = Path(f"ema{n}.py")
-            rec = {
-                "trial_id": f"T00{i}",
-                "parameters": str(path),
-                "revision": c.digest(path),
-                "decision": "review" if i else "baseline",
-            }
-            db.execute(
-                "INSERT INTO trials(id,source,record) VALUES(?,?,?)",
-                (rec["trial_id"], path.read_bytes(), json.dumps(rec)),
-            )
-    args = Namespace(trial="T001", holdout=ho)
+    seed_review_pair(c, Path("test.db"))
+    monkeypatch.setattr(c, "load_trial", lambda path: path)
+    monkeypatch.setattr(c, "compare", lambda *args: {"decision": "review"})
+    args = Namespace(trial="T001", holdout=ho, extra_trials=0)
     if compare_baseline:
         with pytest.raises(ValueError, match="warmup"):
             c.preflight_holdout_action(Path("test.db"), args, policy)
@@ -131,6 +143,8 @@ def test_baseline_required_before_seal(case, compare_baseline):
                 "T000",
                 ho,
                 json.loads(Path("manifest.json").read_text()),
+                policy,
+                None,
             )
 
 
@@ -383,3 +397,227 @@ def test_final_count_blocks_disqualified_candidate(case, monkeypatch):
     report = cmp.compare(*map(series, small.T), policy)
     assert report["blocks_per_draw"]["48"] == 2
     assert report["warnings"]
+
+
+def test_disjoint_event_times(case):
+    _, ev, raw = case
+    freeze(raw.head(228))
+    ho = raw.slice(110, 130).with_columns(ts_init=pl.col("timestamp") + pl.duration(hours=120))
+    ho.write_parquet("ho.parquet")
+    assert len(set(ho["timestamp"][10:]) & set(raw["timestamp"][:228])) == 108
+    with pytest.raises(ValueError, match="event times overlap"):
+        ev.preflight_holdout(Path("ema10.py"), Path("ho.parquet"), policy={"block_bars": [48]})
+
+
+def test_infinite_settlement(case):
+    _, ev, raw = case
+    freeze(
+        raw.head(240).with_columns(
+            funding_settlement=pl.when(pl.int_range(pl.len()) < 72)
+            .then(0.0001)
+            .otherwise(float("inf"))
+        )
+    )
+    with pytest.raises(ValueError, match="Infinite funding_settlement"):
+        ev.evaluate(Path("ema10.py"), None)
+
+
+def test_audit_extreme_interval(tmp_path):
+    source = tmp_path / "data.csv"
+    source.write_text(
+        "timestamp,open,high,low,close,volume\n1700-01-01T00:00:00Z,1,1,1,1,1\n2200-01-01T00:00:00Z,1,1,1,1,1\n"
+    )
+    audit = runpy.run_path(str(SKILL / "scripts/audit_data.py"))["audit"]
+    report = audit(source, "1h", "close")
+    assert report["largest_interval_ns"] == 15778454400000000000
+    assert report["intervals_longer_than_step"] == 1
+
+
+@pytest.mark.parametrize("extra", [None, -1, 99])
+def test_count_before_holdout_read(case, monkeypatch, extra):
+    c, _, raw = case
+    ho = Path("sealed.parquet")
+    raw.slice(180).write_parquet(ho)
+    policy = json.loads(Path("gates.json").read_text())
+    journal = Path("test.db")
+    seed_review_pair(c, journal)
+
+    def unexpected(*a, **kw):
+        pytest.fail("Holdout preflight started before checking mandatory --extra-trials")
+
+    real_digest = c.digest
+
+    def guarded_digest(path):
+        if path == ho:
+            pytest.fail("Read holdout before confirming eligibility")
+        return real_digest(path)
+
+    monkeypatch.setattr(c, "digest", guarded_digest)
+    monkeypatch.setattr(c, "load_trial", lambda p: p)
+    monkeypatch.setattr(c, "compare", lambda *args: {"decision": "reject"})
+    monkeypatch.setattr(c, "preflight_holdout", unexpected)
+    with pytest.raises(ValueError, match=r"extra.trials|Full-search comparison blocked"):
+        c.preflight_holdout_action(
+            journal, Namespace(trial="T001", holdout=ho, extra_trials=extra), policy
+        )
+
+
+def test_skill_stop_timing(case):
+    _, _, raw = case
+
+    def simulate(closes, lows, **kwargs):
+        bars = raw.head(8).with_columns(
+            open=100.0, high=103.0, low=pl.Series(lows), close=pl.Series(closes)
+        )
+        s = nt.Strategy("s").long(enter=nt.close > 101).size(qty=1).stop_loss(at=97.0, **kwargs)
+        s.inspect(symbol="BTC", timeframe="1h")
+        return nt.run(s, data=bars, symbol="BTC", timeframe="1h").trades()
+
+    ts = raw["timestamp"].dt.epoch("ns")
+    closes = [100, 101, 102, 102, 102, 102, 102, 102]
+    lows = [99, 99, 99, 95, 95, 99, 99, 99]
+    for arm in (False, True):
+        trades = simulate(closes, lows, dynamic=True, arm_on_close=arm)
+        assert trades["ts_opened"][0] == ts[2]
+        assert trades["ts_closed"][0] == ts[4 if arm else 3]
+    lows[4] = 99
+    assert simulate(closes, lows).height == 1
+    closes[3] = 99
+    assert simulate(closes, lows)["ts_opened"].to_list() == [ts[2], ts[4]]
+
+
+def test_skill_exclusion():
+    s = nt.Strategy("s").weights({"BTC": 0.5, "ETH": 0.5})
+    bindings = {"BTC": "BTC.BINANCE", "ETH": "ETH.BINANCE"}
+    with pytest.raises(nt.InvalidExprError, match="cannot be excluded"):
+        s.universe(exclude=("BTC",)).inspect(timeframe="1h", instruments=bindings)
+    assert set(
+        s.inspect(timeframe="1h", instruments=bindings, reference_only=("BTC",)).traded_symbols
+    ) == set(bindings)
+
+
+def test_skill_inactive_control(tmp_path, capsys):
+    assert cli_main(["resume", str(tmp_path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["request_written"]
+    assert cli_main(["halt", str(tmp_path), "--json"]) == 1
+    assert not json.loads(capsys.readouterr().out)["request_written"]
+    assert cli_main(["halt", str(tmp_path), "-q"]) == 1
+    assert (tmp_path / ".resume_request").is_file()
+
+
+def test_skill_pool_after_interruption(case, monkeypatch, capsys):
+    c, _, _ = case
+    monkeypatch.setattr(sys, "argv", ["campaign.py", "init", "ema10.py"])
+    c.main()
+    original = c.nt.validation.ReturnLedger.save
+
+    def fail_after_save(*args, **kwargs):
+        original(*args, **kwargs)
+        raise OSError("interrupted after save")
+
+    monkeypatch.setattr(c.nt.validation.ReturnLedger, "save", fail_after_save)
+    monkeypatch.setattr(sys, "argv", ["campaign.py", "run", "ema50.py", "test longer history"])
+    with pytest.raises(OSError, match="interrupted after save"):
+        c.main()
+    with sqlite3.connect("campaign.sqlite3") as db:
+        assert c.rows(db)[1]["decision"] == "error"
+    assert not Path("evidence/T001/result.json").exists()
+    assert Path("evidence/T001/returns.parquet").exists()
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["campaign.py", "ledgers"])
+    c.main()
+    assert json.loads(capsys.readouterr().out) == {
+        "paths": {"T000": "evidence/T000/returns.parquet"},
+        "excluded": {"T001": "error"},
+    }
+    Path("evidence/T000/returns.parquet").write_bytes(b"bad")
+    with pytest.raises(ValueError, match="Evidence changed"):
+        c.main()
+
+
+def test_skill_names(tmp_path, monkeypatch):
+    assert unit_name_for_run("alpha one") == unit_name_for_run("Alpha-One")
+    monkeypatch.chdir(tmp_path)
+    Path("runs/alpha").mkdir(parents=True)
+    Path("alpha").mkdir()
+    with pytest.raises(ServiceError, match="Ambiguous run target"):
+        resolve_run_dir("alpha", runs_root=tmp_path / "runs")
+    assert (
+        resolve_run_dir(str(tmp_path / "alpha"), runs_root=tmp_path / "runs") == tmp_path / "alpha"
+    )
+
+
+def test_holdout_delay_and_event_identity(case):
+    _, ev, raw = case
+    ho = Path("hold.parquet")
+    candidate = Path("ema10.py")
+    delayed = raw.with_columns(ts_init=pl.col("timestamp") + pl.duration(minutes=10))
+    freeze(
+        delayed.head(240), score_start="2026-01-04T00:10:00Z", holdout_start="2026-01-11T00:10:00Z"
+    )
+    delayed.slice(210).write_parquet(ho)
+    assert ev.preflight_holdout(candidate, ho) == ev.digest(ho)
+    delayed.slice(210).with_columns(
+        timestamp=pl.col("timestamp") - pl.duration(minutes=1)
+    ).write_parquet(ho)
+    with pytest.raises(ValueError, match="warmup prefix event times"):
+        ev.preflight_holdout(candidate, ho)
+
+
+@pytest.mark.parametrize("rate", [None, float("nan"), float("-inf"), float("inf"), 0.0, 0.0001])
+def test_scored_settlement_coverage(case, rate):
+    c, ev, raw = case
+    bars = raw.head(240).with_columns(
+        funding=0.0001,
+        funding_settlement=pl.when(pl.int_range(pl.len()) < 72).then(0.0001).otherwise(rate),
+    )
+    freeze(bars)
+    out = Path("out")
+    strategy = Path("ema10.py")
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    if rate is None or not np.isfinite(rate):
+        if rate is None or np.isnan(rate):
+            summary = ev.evaluate(strategy, None, quiet=True)
+            assert summary["blocked"] and summary["funding_finite_rows"]["funding_settlement"] == 0
+        with pytest.raises(ValueError, match="funding_settlement"):
+            c.preflight_init(strategy, json.loads(Path("gates.json").read_text()))
+        with pytest.raises(ValueError, match="funding_settlement"):
+            ev.evaluate(strategy, out)
+        assert not out.exists()
+        freeze(bars.with_columns(funding_settlement=0.0))
+        ev.evaluate(strategy, out)
+        freeze(bars)
+        marker = out / "result.json"
+        meta = json.loads(marker.read_text())
+        meta["manifest"]["sha256"] = ev.digest(Path("development.parquet"))
+        marker.write_text(json.dumps(meta))
+        with pytest.raises(ValueError, match="funding_settlement"):
+            check(out, Path("development.parquet"), "0.01", strict=True)
+    else:
+        ev.evaluate(strategy, out)
+        assert check(out, Path("development.parquet"), "0.01", strict=True) == (168, 1)
+        meta = json.loads((out / "result.json").read_text())
+        assert meta["funding_finite_rows"]["funding_settlement"] == 168
+        assert meta["diagnostics"]["total_funding_pnl"] == pytest.approx(
+            -835.39918715 if rate else 0
+        )
+
+
+def test_empty_holdout_funding_requires_declared_schedule(case):
+    _, ev, raw = case
+    data = raw.with_columns(
+        funding=0.0001, funding_settlement=pl.when(pl.int_range(pl.len()) < 240).then(0.0001)
+    )
+    ho = Path("ho.parquet")
+    data.slice(220).write_parquet(ho)
+    strategy = Path("ema10.py")
+    freeze(data.head(240))
+    with pytest.raises(ValueError, match="funding_settlement"):
+        ev.preflight_holdout(strategy, ho)
+    freeze(data.head(240), no_funding_events=["holdout"])
+    ev.evaluate(strategy, Path("out"), holdout=ho)
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    assert check(Path("out"), ho, "0.01", strict=True)[0] == 120
+    data.slice(220).with_columns(pl.col("funding_settlement").fill_null(0.001)).write_parquet(ho)
+    with pytest.raises(ValueError, match="Declared no funding"):
+        ev.preflight_holdout(strategy, ho)

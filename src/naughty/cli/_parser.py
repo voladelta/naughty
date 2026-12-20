@@ -1061,7 +1061,7 @@ def _build_parser() -> argparse.ArgumentParser:
     halt_p = _add_subparser(
         subparsers,
         "halt",
-        help_text="Put a running session into reduce-only halt mode (keeps stops/exits active).",
+        help_text="Request reduce-only halt. Inactive runs exit 1 and retain any queued resume.",
         epilog="Examples:\n  `naughty halt ema_cross-live --reason manual_pause`\n",
         handler=_cmd_halt,
     )
@@ -1075,7 +1075,7 @@ def _build_parser() -> argparse.ArgumentParser:
     resume_p = _add_subparser(
         subparsers,
         "resume",
-        help_text="Clear halt state on a managed session so new entries may resume.",
+        help_text="Request new entries to resume. Inactive runs queue this request for restart.",
         epilog="Examples:\n  `naughty resume ema_cross-live`\n",
         handler=_cmd_resume,
     )

@@ -20,10 +20,12 @@ import polars as pl
 import naughty as nt
 from naughty.live.parity import _required_checkpoint_warmup_bars, _slice_prepared_dataset
 from naughty.runner.data import (
+    _extract_col_timestamps_ns,
     _extract_timestamps_ns,
     _parse_time_bound_ns,
     _prepare_dataset,
     _quantize_fixed_f64,
+    _snapshot_funding_coverage,
     _validate_scored_spread,
     _validate_snapshot_costs,
     _validate_snapshot_prices,
@@ -314,6 +316,7 @@ class _PreparedInputs(NamedTuple):
     dataset: Any
     scored: Any
     coverage: dict[str, int]
+    funding_counts: dict[str, int]
 
 
 def _prepare_inputs(
@@ -328,6 +331,11 @@ def _prepare_inputs(
         raise ValueError("compare_baseline must be a JSON boolean")
     if type(config.get("settle_funding")) is not bool:
         raise ValueError("settle_funding must be a JSON boolean")
+    empty_windows = config.get("no_funding_events", [])
+    if not isinstance(empty_windows, list) or any(
+        label not in ("development", "holdout") for label in empty_windows
+    ):
+        raise ValueError("no_funding_events must list development or holdout windows")
     min_ho = config.get("min_holdout_bars", 2)
     if type(min_ho) is not int or min_ho < 2:
         raise ValueError("Invalid min_holdout_bars in manifest.json")
@@ -408,9 +416,20 @@ def _prepare_inputs(
         if int(available.max()) <= int(dev_avail.max()):
             raise ValueError("Holdout snapshot must extend beyond development snapshot")
         dev_lower = {c.lower(): c for c in dev_bars.columns}
+        # Publication delays must never turn development events into new observations.
+        events = _extract_col_timestamps_ns(times, lower["timestamp"])
+        dev_events = _extract_col_timestamps_ns(
+            dev_bars[dev_lower["timestamp"]], dev_lower["timestamp"]
+        )
+        if events[available >= start_ns].min() <= dev_events.max():
+            raise ValueError("Scored holdout event times overlap development")
         dev_min, dev_max = int(dev_avail.min()), int(dev_avail.max())
         hist_avail = available[available < start_ns]
         overlap_mask = (hist_avail >= dev_min) & (hist_avail <= dev_max)
+        hist_events = events[available < start_ns]
+        event_overlap = (hist_events >= dev_events.min()) & (hist_events <= dev_events.max())
+        if not np.array_equal(event_overlap, overlap_mask):
+            raise ValueError("Holdout warmup prefix event times do not match development snapshot")
         # A prefix entirely before development cannot substitute for its known tail.
         if np.any(hist_avail < dev_min) and not np.isin(dev_avail, hist_avail).all():
             raise ValueError("Holdout warmup prefix does not match development snapshot")
@@ -422,6 +441,10 @@ def _prepare_inputs(
                 raise ValueError("Holdout warmup prefix does not match development snapshot")
             dev_map = {int(t): i for i, t in enumerate(dev_avail)}
             dev_idx = np.array([dev_map[int(t)] for t in ov_ts], dtype=np.int64)
+            if not np.array_equal(hist_events[overlap_mask], dev_events[dev_idx]):
+                raise ValueError(
+                    "Holdout warmup prefix event times do not match development snapshot"
+                )
             for col in ("open", "high", "low", "close", "volume"):
                 h_vals = ov_hist[lower[col]].cast(pl.Float64).to_numpy()
                 d_vals = dev_bars[dev_lower[col]].cast(pl.Float64).to_numpy()[dev_idx]
@@ -460,13 +483,22 @@ def _prepare_inputs(
     # then start the engine flat with fresh capital on the first scored bar.
     venue = config.get("venue", "BINANCE_PERP")
     venue_spec = resolve_venue_spec(venue, fees=nt.Fees(**config["fees"]))
+    settlement = config["settle_funding"] and venue_spec.asset_class is AssetClass.CRYPTO_PERP
     _validate_snapshot_costs(
         bars,
-        funding=config["settle_funding"] and venue_spec.asset_class is AssetClass.CRYPTO_PERP,
+        funding=settlement,
         spread=venue_spec.fees.include_spread,
     )
-    if venue_spec.fees.include_spread:
-        _validate_scored_spread(bars.filter(available >= start_ns))
+    funding_counts = {}
+    if settlement or venue_spec.fees.include_spread:
+        window = bars.filter(available >= start_ns)
+        if venue_spec.fees.include_spread:
+            _validate_scored_spread(window)
+        if settlement:
+            no_events = data_label in empty_windows
+            funding_counts = _snapshot_funding_coverage(window, no_events=no_events)
+            if holdout is not None and not no_events and not funding_counts["funding_settlement"]:
+                raise ValueError("Need finite funding_settlement evidence on scored holdout bars")
     dataset = _prepare_dataset(
         bars,
         symbol=symbol,
@@ -508,6 +540,7 @@ def _prepare_inputs(
         dataset=dataset,
         scored=scored,
         coverage=coverage,
+        funding_counts=funding_counts,
     )
 
 
@@ -548,33 +581,32 @@ def evaluate(
         dataset,
         scored,
         coverage,
+        funding_counts,
     ) = _prepare_inputs(candidate, holdout=holdout, expected_holdout_sha256=expected_holdout_sha256)
+    missing_funding = (
+        holdout is None
+        and bool(funding_counts)
+        and not funding_counts["funding_settlement"]
+        and "development" not in config.get("no_funding_events", [])
+    )
     if output is None:
-        check_warnings: list[str] = []
-        has_numeric_funding = "funding" in bars.columns and bars["funding"].dtype.is_numeric()
-        has_numeric_settlement = (
-            "funding_settlement" in bars.columns and bars["funding_settlement"].dtype.is_numeric()
-        )
-        if (
-            config["settle_funding"]
-            and venue_spec.asset_class is AssetClass.CRYPTO_PERP
-            and has_numeric_funding
-            and not has_numeric_settlement
-        ):
-            check_warnings.append(
-                "funding column present without sparse funding_settlement; "
-                "reconcile_equity.py --bars requires funding_settlement"
-            )
         summary: dict[str, object] = {
             "required_stream_finite_rows": coverage,
             "warmup_bars": history.height,
             "scored_bars": bars.height - history.height,
         }
-        if check_warnings:
-            summary["warnings"] = check_warnings
+        if funding_counts:
+            summary["funding_finite_rows"] = funding_counts
+        if missing_funding:
+            summary["warnings"] = [
+                "Need finite funding_settlement evidence on scored bars before scoring"
+            ]
+            summary["blocked"] = True
         if not quiet:
             print(json.dumps(summary))
         return summary
+    if missing_funding:
+        raise ValueError("Need finite funding_settlement evidence on scored bars")
     if history.height:
         p_prec = dataset.price_precisions[symbol]
         s_prec = 0 if venue_spec.asset_class is AssetClass.EQUITY else 6
@@ -632,6 +664,7 @@ def evaluate(
         "artifacts": {name: digest(output / name) for name in SIDECARS},
         "price_precision": dataset.price_precisions[symbol],
         "signal_fields": fields,
+        "funding_finite_rows": funding_counts,
         "required_stream_finite_rows": coverage,
         "signal_check": verify_signals(strategy, signals, trades, returns["ts_event"]),
         "signals_sha256": fingerprint(signals, fields) if aligned else None,
@@ -673,4 +706,6 @@ if __name__ == "__main__":
         parser.error("--check-only cannot inspect a sealed holdout")
     if args.check_only != (args.output is None):
         parser.error("Provide an output directory or --check-only")
-    evaluate(args.candidate, args.output, holdout=args.holdout)
+    report = evaluate(args.candidate, args.output, holdout=args.holdout)
+    if report and report.get("blocked"):
+        raise SystemExit(1)

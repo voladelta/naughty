@@ -187,20 +187,15 @@ def _check_holdout_reservation(
     trial_id: str,
     holdout_path: Path,
     manifest: dict,
+    policy: dict,
+    extra_trials: int | None,
     *,
     expected_holdout_sha256: str | None = None,
-) -> tuple[dict, str]:
+) -> tuple[dict, str, dict | None]:
     if not records or records[-1]["decision"] == "pending" or records[0]["decision"] != "baseline":
         raise ValueError("Resolve the pending trial or failed baseline before holdout")
     if ho_records and ho_records[-1]["decision"] == "pending":
         raise ValueError(f"Resolve the pending holdout for {ho_records[-1]['trial_id']}")
-    if not holdout_path.is_file():
-        raise ValueError(f"Holdout snapshot not found: {holdout_path}")
-    ho_sha = digest(holdout_path)
-    if expected_holdout_sha256 is not None and ho_sha != expected_holdout_sha256:
-        raise ValueError("Holdout snapshot changed since preflight")
-    if ho_sha == manifest["sha256"]:
-        raise ValueError("Holdout snapshot matches development snapshot")
     target = next((r for r in records if r["trial_id"] == trial_id), None)
     if target is None:
         raise ValueError(f"Unknown trial: {trial_id}")
@@ -213,7 +208,6 @@ def _check_holdout_reservation(
             manifest.get("compare_baseline", True)
             and trial_id == "T000"
             and first["decision"] == "evaluated"
-            and ho_sha == first["holdout_sha256"]
             and all(h["trial_id"] != "T000" for h in ho_records)
         )
         if not allow_baseline:
@@ -228,7 +222,31 @@ def _check_holdout_reservation(
         out = root / name
         if out.exists() or out.is_symlink():
             raise ValueError(f"Holdout output path already exists: {out}")
-    return target, ho_sha
+    # Never inspect holdout bytes until the full development search qualifies.
+    final = None
+    if not ho_records:
+        if extra_trials is None:
+            raise ValueError("Declare --extra-trials for the finalist (use 0 if none)")
+        corrected = apply_cli_overrides(policy, extra_trials=extra_trials)
+        final = compare(
+            load_trial(Path(records[0]["evidence"])),
+            load_trial(Path(target["evidence"])),
+            corrected,
+        )
+        if final["decision"] != "review":
+            raise ValueError(f"Full-search comparison blocked holdout: {json.dumps(final)}")
+    elif extra_trials is not None:
+        raise ValueError("T000 uses the finalist's frozen search count. Omit --extra-trials.")
+    if not holdout_path.is_file():
+        raise ValueError(f"Holdout snapshot not found: {holdout_path}")
+    ho_sha = digest(holdout_path)
+    if expected_holdout_sha256 is not None and ho_sha != expected_holdout_sha256:
+        raise ValueError("Holdout snapshot changed since preflight")
+    if ho_sha == manifest["sha256"]:
+        raise ValueError("Holdout snapshot matches development snapshot")
+    if ho_records and ho_sha != ho_records[0]["holdout_sha256"]:
+        raise ValueError(f"Sealed holdout already opened for {ho_records[0]['trial_id']}")
+    return target, ho_sha, final
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -265,12 +283,14 @@ def reserve_holdout(
     *,
     expected_holdout_sha256: str | None = None,
 ) -> dict:
-    target, ho_sha = _check_holdout_reservation(
+    target, ho_sha, final = _check_holdout_reservation(
         records,
         ho_records,
         args.trial,
         args.holdout,
         manifest,
+        policy,
+        args.extra_trials,
         expected_holdout_sha256=expected_holdout_sha256,
     )
     out = Path("holdout_eval") / args.trial
@@ -282,19 +302,8 @@ def reserve_holdout(
         "decision": "pending",
         "evidence": out.as_posix(),
     }
-    if not ho_records:
-        if args.extra_trials is None:
-            raise ValueError("Declare --extra-trials for the finalist (use 0 if none)")
-        final = compare(
-            load_trial(Path(records[0]["evidence"])),
-            load_trial(Path(target["evidence"])),
-            apply_cli_overrides(policy, extra_trials=args.extra_trials),
-        )
-        if final["decision"] != "review":
-            raise ValueError(f"Full-search comparison blocked holdout: {json.dumps(final)}")
+    if final is not None:
         record["final_comparison"] = final
-    elif args.extra_trials is not None:
-        raise ValueError("T000 uses the finalist's frozen search count. Omit --extra-trials.")
     out.parent.mkdir(exist_ok=True)
     ensure_holdout_table(db)
     db.execute(
@@ -421,6 +430,18 @@ def update(
                 policy,
                 expected_holdout_sha256=expected_holdout_sha256,
             )
+        if args.action == "ledgers":
+            paths = {}
+            excluded = {}
+            for record in records:
+                trial = record["trial_id"]
+                if record["decision"] not in ("baseline", "review", "reject", "inconclusive"):
+                    excluded[trial] = record["decision"]
+                    continue
+                out = Path(record["evidence"])
+                load_trial(out)  # verify() above also binds the files to the journal.
+                paths[trial] = str(out / "returns.parquet")
+            return {"paths": paths, "excluded": excluded}
         if args.action == "status":
             if records and records[-1]["decision"] == "pending":
                 _ensure_pending_revision(db, records[-1])
@@ -491,6 +512,11 @@ def preflight_init(source: Path, policy: dict) -> None:
     summary = evaluate(source, None, quiet=True)
     if isinstance(summary, dict):
         warnings = summary.get("warnings")
+        if summary.get("blocked"):
+            reason = (
+                " ".join(map(str, warnings)) if isinstance(warnings, list) else "Preflight blocked"
+            )
+            raise ValueError(reason)
         if isinstance(warnings, list):
             for warning in warnings:
                 print(f"warning: {warning}", file=sys.stderr)
@@ -527,10 +553,14 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
     for h in ho_records:
         if h["decision"] not in ("pending", "error", "invalid"):
             verify(h)
-    target, _ = _check_holdout_reservation(records, ho_records, args.trial, args.holdout, manifest)
+    target, expected, _ = _check_holdout_reservation(
+        records, ho_records, args.trial, args.holdout, manifest, policy, args.extra_trials
+    )
     verify(target)
     saved = Path(target["parameters"])
     snapshot = preflight_holdout(saved, args.holdout, policy=policy)
+    if snapshot != expected:
+        raise ValueError("Holdout snapshot changed since eligibility check")
     if not ho_records and manifest.get("compare_baseline", True):
         baseline = Path(records[0]["parameters"])
         if preflight_holdout(baseline, args.holdout, policy=policy) != snapshot:
@@ -560,6 +590,7 @@ def main() -> None:
         type=int,
         help="Required for the finalist. Count mid-campaign screens and sweep cells, even if zero.",
     )
+    sub.add_parser("ledgers", help="List verified development ledgers in trial order")
     sub.add_parser("status", help="Recover the export and display the remaining budget")
     sub.add_parser("finish", help="Recover completed evidence without scoring").add_argument(
         "trial"
@@ -585,6 +616,9 @@ def main() -> None:
     with closing(sqlite3.connect(journal, timeout=60)) as db:
         action = args.action
         record = update(db, args, policy, expected_holdout_sha256=expected_ho_sha)
+        if action == "ledgers":
+            print(json.dumps(record, indent=2))
+            return
         status = export(db, policy["budget"])
         if record:
             args.trial = record["trial_id"]

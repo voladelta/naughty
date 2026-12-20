@@ -751,6 +751,12 @@ def test_cli_run_dry_paper_signal_feed_and_live_dispatch(
 
     paper_flags = "--symbol BTC -t 1m --capital 25000 --max-seconds 15 --hydrate-warmup --json"
     assert _run_json(capsys, ["run", "paper", strat_arg, *paper_flags.split()])["mode"] == "paper"
+    assert calls[-1][1]["state_dir"] is None
+    managed = strat_file.parent / "managed"
+    _run_json(
+        capsys, ["run", "paper", strat_arg, *paper_flags.split(), "--state-dir", str(managed)]
+    )
+    assert calls[-1][1]["state_dir"] == managed.resolve()
     assert calls[-1][1]["capital"] == 25_000.0
     assert calls[-1][1]["hydrate_warmup"] is True
     assert isinstance(calls[-1][1]["stop_event"], threading.Event)
@@ -867,6 +873,33 @@ def test_cli_service_install_stop_clean_and_report_e2e(
         "--now",
         "naughty-btc-live-bot.service",
     ] in recorded_cmds
+
+    # Same normalized name with another state directory must not replace a unit.
+    before_collision = recorded_cmds.copy()
+    collision = [
+        "run",
+        "paper",
+        strat_arg,
+        "--service",
+        "--name",
+        "BTC Live Bot",
+        "--state-dir",
+        str(tmp_path / "other"),
+    ]
+    assert cli.main(collision) == 1
+    assert "not linked" in capsys.readouterr().err
+    assert recorded_cmds == before_collision
+    assert cli.main(live_svc_argv) == 1
+    assert "running service" in capsys.readouterr().err
+    with monkeypatch.context() as broken:
+        broken.setattr(
+            cli, "_SERVICE_COMMAND_RUNNER", lambda cmd: CommandResult(1, stderr="offline")
+        )
+        assert cli.main(live_svc_argv) == 1
+        assert "Cannot verify" in capsys.readouterr().err
+    assert unit_path.read_text() == unit_text
+    active_units.clear()
+    assert _run_json(capsys, live_svc_argv)["unit_path"] == str(unit_path)
 
     sig_flags = (
         "-s BTC --name sig-svc --port 9123 --exec-style passive_join "

@@ -11,7 +11,7 @@
 
 ## Bind and verify the pool
 
-Use `nt.listing_age()` or `min_age` for gap-immune seasoning. `nt.stale_bars()` counts consecutive forward-fills. Compare candidate, eligible, latched and held counts across a reconstitution and a data gap. Inspect with the actual `instruments=` map including references, marking data-only aliases with `reference_only=`. Fixed dictionary legs and a direct `symbol=` binding take precedence over exclusions and `reference_only=`. Remove conflicting legs or bindings and verify both the inspected and compiled tradable sets before running.
+Use `nt.listing_age()` or `min_age` for gap-immune seasoning. `nt.stale_bars()` counts consecutive forward-fills. Compare candidate, eligible, latched and held counts across a reconstitution and a data gap. Inspect with the actual `instruments=` map including references, marking data-only aliases with `reference_only=`. A direct `symbol=` binding takes precedence over exclusions and `reference_only=`. Fixed dictionary weights keep legs tradable even if marked `reference_only=`, but an explicit universe exclusion of a weighted leg raises `InvalidExprError`. Remove conflicting legs or bindings and verify both the inspected and compiled tradable sets before running.
 
 Mode B uses weights for sizing. Keep dictionary legs fully symbol-bound and free of cross-sectional operators. Use vector weights for a ranked pool. Emergency stops support `pct=` or `offset=`, with a reference and cooldown. Keep Mode A targets, scale-outs, trailing stops and hold limits out of Mode B.
 

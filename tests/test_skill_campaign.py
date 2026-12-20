@@ -30,6 +30,7 @@ def test_journal_recovery(tmp_path: Path) -> None:
     path = tmp_path / "manifest.json"
     config = json.loads(path.read_text())
     config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    config["settle_funding"] = False
     path.write_text(json.dumps(config))
     policy = tmp_path / "gates.json"
     policy.write_text(json.dumps(dict(json.loads(policy.read_text()), budget=5)))
@@ -350,6 +351,7 @@ def test_init_preflight_and_inactive_baseline(tmp_path: Path) -> None:
     manifest = tmp_path / "manifest.json"
     config = json.loads(manifest.read_text())
     config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    config["settle_funding"] = False
     manifest.write_text(json.dumps(config))
 
     # Attached adapter fails full evaluator preflight before creating campaign.sqlite3.
@@ -407,6 +409,7 @@ def test_journal_sealed_holdout(tmp_path: Path) -> None:
     manifest = camp / "manifest.json"
     config = json.loads(manifest.read_text())
     config["sha256"] = hashlib.sha256(dev_path.read_bytes()).hexdigest()
+    config["settle_funding"] = False
     config["holdout_start"] = split_ts.isoformat().replace("+00:00", "Z")
     manifest.write_text(json.dumps(config))
 
@@ -479,15 +482,36 @@ def test_journal_sealed_holdout(tmp_path: Path) -> None:
     # Baseline and rejected trials cannot open the sealed holdout; dev file is rejected too.
     cli("holdout", "T000", str(ho_path), failure="Only a 'review' candidate")
     cli("holdout", "T001", str(ho_path), failure="Only a 'review' candidate")
-    cli("holdout", "T002", str(dev_path), failure="matches development snapshot")
+    cli(
+        "holdout",
+        "T002",
+        str(dev_path),
+        "--extra-trials",
+        "0",
+        failure="matches development snapshot",
+    )
 
     # Malformed or warmup-short holdout fails preflight without sealing/bricking the campaign.
     ho_bad_sym = tmp_path / "bad_sym_holdout.parquet"
     full.with_columns(symbol=pl.lit("ETH")).write_parquet(ho_bad_sym)
-    cli("holdout", "T002", str(ho_bad_sym), failure="Unexpected symbol in holdout data")
+    cli(
+        "holdout",
+        "T002",
+        str(ho_bad_sym),
+        "--extra-trials",
+        "0",
+        failure="Unexpected symbol in holdout data",
+    )
     ho_no_warmup = tmp_path / "no_warmup_holdout.parquet"
     full.slice(240).write_parquet(ho_no_warmup)
-    cli("holdout", "T002", str(ho_no_warmup), failure="Insufficient warmup before holdout_start")
+    cli(
+        "holdout",
+        "T002",
+        str(ho_no_warmup),
+        "--extra-trials",
+        "0",
+        failure="Insufficient warmup before holdout_start",
+    )
     assert cli("status")["holdout"] is None
 
     root = camp / "holdout_eval"
@@ -571,6 +595,7 @@ def test_campaign_and_compare_hardening(tmp_path: Path, monkeypatch: pytest.Monk
     manifest = camp / "manifest.json"
     cfg = json.loads(manifest.read_text())
     cfg["sha256"] = hashlib.sha256(dev_path.read_bytes()).hexdigest()
+    cfg["settle_funding"] = False
     cfg["holdout_start"] = split_iso
     manifest.write_text(json.dumps(cfg))
     gates = camp / "gates.json"
@@ -640,7 +665,7 @@ def test_campaign_and_compare_hardening(tmp_path: Path, monkeypatch: pytest.Monk
     # Holdout with <= max(block_bars) scored bars fails preflight without sealing.
     ho_short = tmp_path / "ho_short.parquet"
     full.slice(0, 246).write_parquet(ho_short)
-    short_res = run_cmd(link2, "holdout", "T002", str(ho_short))
+    short_res = run_cmd(link2, "holdout", "T002", str(ho_short), "--extra-trials", "0")
     assert short_res.returncode != 0 and "more than 6 scored bars" in short_res.stderr
     assert json.loads(run_cmd(link2, "status").stdout)["holdout"] is None
 
@@ -713,6 +738,7 @@ def test_campaign_holdout_tamper_min_bars_and_compare_hardening(
     cfg = {
         **json.loads(manifest.read_text()),
         "sha256": hashlib.sha256(dev_path.read_bytes()).hexdigest(),
+        "settle_funding": False,
         "holdout_start": full["timestamp"][240].isoformat().replace("+00:00", "Z"),
     }
     manifest.write_text(json.dumps(cfg))
@@ -866,6 +892,7 @@ def test_compare_and_campaign_audit_fixes(tmp_path: Path, monkeypatch: pytest.Mo
             {
                 **json.loads(manifest.read_text()),
                 "sha256": hashlib.sha256(dev_path.read_bytes()).hexdigest(),
+                "settle_funding": False,
                 "holdout_start": full["timestamp"][240].isoformat().replace("+00:00", "Z"),
             }
         )
@@ -911,6 +938,6 @@ def test_compare_and_campaign_audit_fixes(tmp_path: Path, monkeypatch: pytest.Mo
         "campaign.preflight_holdout_action = wrapped\n"
         "campaign.main()\n"
     )
-    swapped = cli("holdout", "T001", str(ho_path), hook=swap_hook)
+    swapped = cli("holdout", "T001", str(ho_path), "--extra-trials", "0", hook=swap_hook)
     assert swapped.returncode != 0 and "changed since preflight" in swapped.stderr
     assert json.loads(cli("status").stdout)["holdout"] is None

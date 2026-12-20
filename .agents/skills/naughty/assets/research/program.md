@@ -23,14 +23,19 @@ placeholder—use multi-regime spans on historical data), including `sha256` fro
 `audit_data.py --bar-timestamps close` JSON report (convert any open-stamped feed to UTC
 close timestamps first), `venue` (default `BINANCE_PERP`), and `fees` (including any
 optional `Fees` spread or stop-slip fields). On perp snapshots with `settle_funding: true`,
-include explicit sparse `funding_settlement` if `funding` is present so
-`reconcile_equity.py --bars` can verify settlements. You may also set optional `min_holdout_bars`
+supply a numeric sparse `funding_settlement` column. Verify the scored schedule independently.
+A finite zero is an observed rate. Null and NaN mark gaps. Infinite rates block scoring.
+If a scored window has no scheduled events, freeze its name in `no_funding_events`
+(for example `["holdout"]`) and leave its settlement column entirely null or NaN.
+A declaration conflicts with any observed rate. For synthetic runs without funding,
+set `settle_funding` to false explicitly. Use explicit reconciliation events for files
+containing `ts_init`. You may also set optional `min_holdout_bars`
 (integer >= 2) to enforce a minimum scored holdout length in both `campaign.py holdout` and
 standalone `evaluate.py --holdout`. Journaled campaigns require at least
 `max(min_holdout_bars, max(block_bars) + 1)` scored bars (49 by default), in addition
 to warmup. Plan for sufficient independent blocks beyond that minimum. Use a bar strategy without attached adapters.
 It rejects tick plans, `reference_symbols` and observations available at or after `holdout_start` (adapt the harness before `init` if single-asset discovery requires a market-leader `reference_symbol` to strip market beta). Pin `score_start` to the same first available bar for all
-candidates, accounting for delayed `ts_init`. Earlier rows initialize indicators
+candidates, preserving delayed `ts_init`. Scored holdout event times must follow all development events. Overlapping warmup must match on event time and availability. Earlier rows initialize indicators
 without orders. The account starts flat at both `score_start` and `holdout_start` (check holding horizon against window length so dropped prior crossover positions or immediate bar-1 level fills do not dominate short windows). Reserve enough
 history for the longest candidate, including sparse inputs and higher timeframes.
 Check indicator readiness separately for sparse or custom calculations. If the
@@ -80,8 +85,11 @@ notes, raw-forecast checks, external screens, `nt.sweep` cells and final decisio
 returns into a `ReturnLedger` archive so correlation can be discounted. Because `gates.json` is frozen at
 `init`, carry any mid-campaign screens or sweep cells into close-of-campaign `n_trials`,
 `uv run python compare.py evidence/T000 evidence/Txxx --extra-trials <count>` and
-full-family validation (pool `evidence/T*/returns.parquet` and screen ledgers with
-`nt.validation.ReturnLedger.load(*paths)`). The journal detects duplicates within this campaign.
+full-family validation. Resolve pending records and run `uv run python campaign.py ledgers`.
+Use the JSON `paths` values in trial order with `nt.validation.ReturnLedger.load(*paths)`
+alongside comparable screen ledgers. Include completed losers and duplicates. Avoid
+directory globs because interrupted writes can leave partial results. Report the
+`excluded` entries and count them in nominal attempts.
 
 Keep the original scripts and Naughty version for each frozen campaign.
 Version drift blocks new reservations before spending budget. Trials from
@@ -120,7 +128,7 @@ matrix separately for the selected revision's correlation-adjusted DSR.
 
 To evaluate the selected finalist once on the sealed holdout, run
 `uv run python campaign.py holdout Txxx /path/to/sealed_holdout.parquet --extra-trials M`
-using the same M. The journal rechecks the corrected decision, blocks any result other
+using the same M. The journal checks the corrected decision before reading the holdout and again at reservation, blocks any result other
 than `review`, and records `final_comparison` in holdout status. Omit `--extra-trials`
 for the subsequent T000 run. The command preflights holdout schema, UTC timestamps, warmup and streams before committing the seal,
 locks the campaign against further development `run`s or second-candidate retries,

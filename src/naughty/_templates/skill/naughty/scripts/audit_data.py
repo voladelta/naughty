@@ -77,7 +77,8 @@ def audit(
     bars = normalize_ohlcv_frame(frame, timeframe=timeframe, bar_timestamps=bar_timestamps)
     ts = bars.ts_event
     origin_ns = _MONDAY_EPOCH_OFFSET_NS if unit == "w" else 0
-    spacing = np.diff(ts)
+    # Sorted int64 endpoints can span more than INT64_MAX nanoseconds.
+    spacing = np.diff(ts.astype(np.uint64))
     _validate_snapshot_prices(bars)
     _validate_snapshot_costs(frame, funding=True, spread=True)
     finite = {key: int(np.isfinite(values).sum()) for key, values in bars.aux.items()}
@@ -121,7 +122,7 @@ def audit(
         "last_available_utc": _format_ns_utc_iso(int(ts[-1])),
         "intervals_longer_than_step": int((spacing > step).sum()),
         "intervals_off_cadence": int((spacing % step != 0).sum()),
-        "timestamps_off_grid": int(((ts - origin_ns) % step != 0).sum()),
+        "timestamps_off_grid": int((ts % step != origin_ns % step).sum()),
         "largest_interval_ns": int(spacing.max()) if spacing.size else None,
         "zero_volume_bars": int((bars.volume == 0).sum()),
         "finite_aux_rows": finite,

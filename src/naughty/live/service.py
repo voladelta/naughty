@@ -307,17 +307,17 @@ def resolve_run_dir(target: str, *, runs_root: Path | None = None) -> Path:
     if not raw:
         raise FileNotFoundError("Run target cannot be empty.")
     direct = Path(raw).expanduser()
-    if direct.is_dir():
-        return direct.resolve()
     root = runs_root.resolve() if runs_root is not None else default_runs_root()
+    candidates = [direct]
     if "/" not in raw and "\\" not in raw and ".." not in raw:
-        by_name = root / raw
-        if by_name.is_dir():
-            return by_name.resolve()
+        candidates.append(root / raw)
         with contextlib.suppress(ValueError):
-            slug_dir = root / sanitize_run_name(raw)
-            if slug_dir.is_dir():
-                return slug_dir.resolve()
+            candidates.append(root / sanitize_run_name(raw))
+    matches = {path.resolve() for path in candidates if path.is_dir()}
+    if len(matches) > 1:
+        raise ServiceError(f"Ambiguous run target {target!r}. Pass the absolute state directory.")
+    if matches:
+        return matches.pop()
     raise FileNotFoundError(
         f"Run or state directory not found: {target!r} (checked path {direct} and {root / raw})."
     )
@@ -866,7 +866,6 @@ def install_and_start_service(
         resolved_env = candidate.resolve()
 
     resolved_state = state_dir.expanduser().resolve()
-    resolved_state.mkdir(parents=True, exist_ok=True)
     unit_name = unit_name_for_run(slug)
     eff_systemd_dir = (systemd_dir or default_systemd_user_dir()).expanduser().resolve()
     unit_path = eff_systemd_dir / unit_name
@@ -881,9 +880,29 @@ def install_and_start_service(
         env_file=resolved_env,
         watchdog_sec=watchdog_sec,
     )
+    runner = command_runner or default_command_runner
+    if unit_path.is_symlink():
+        raise ServiceError(f"Refusing to replace a symlinked unit: {unit_path}")
+    if unit_path.exists():
+        owner = load_run_manifest(resolved_state)
+        if (
+            not unit_path.is_file()
+            or owner is None
+            or owner.unit_name != unit_name
+            or owner.state_dir != str(resolved_state)
+        ):
+            raise ServiceError(
+                f"Existing unit {unit_name} is not linked to {resolved_state}.",
+                hint="Verify the existing service and choose a distinct run name.",
+            )
+        status = runner(["systemctl", "--user", "is-active", unit_name])
+        if status.returncode == 0 or probe_state_lock(resolved_state)[0]:
+            raise ServiceError(f"Refusing to reinstall a running service: {unit_name}")
+        if status.stdout.strip() not in {"inactive", "failed"}:
+            raise ServiceError(f"Cannot verify that the service is stopped: {unit_name}")
+    resolved_state.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(unit_path, unit_text)
 
-    runner = command_runner or default_command_runner
     _run_systemctl(runner, ["daemon-reload"], action="daemon-reload")
     # Persist unit_name before `enable --now` so failed Type=notify starts stay cleanable.
     mark_manifest_started(
