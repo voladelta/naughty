@@ -14,23 +14,20 @@ lazy from dataclasses import asdict
 lazy from datetime import UTC, datetime
 lazy from pathlib import Path
 
-from naughty.live.service import RunStatus
 lazy from naughty.live.ledger import (
-    LEDGER_FILENAME,
     FillRecord,
     LedgerReport,
     LiveLedgerReader,
     PositionRecord,
     TradeRecord,
 )
+lazy from naughty.live.run_dir import RunDirectory, RunInspection, RunStatus
 lazy from naughty.live.service import (
     CommandRunner,
-    RunInspection,
     default_runs_root,
     inspect_run_status,
     list_runs,
 )
-lazy from naughty.live.state import EVENTS_FILENAME
 
 type ReportSection = Literal["all", "summary", "positions", "trades", "fills"]
 type CellAlign = Literal["left", "right"]
@@ -273,7 +270,7 @@ def build_run_report(
         systemd_dir=systemd_dir,
         command_runner=command_runner,
     )
-    db_path = inspection.state_dir / LEDGER_FILENAME
+    db_path = RunDirectory(inspection.state_dir).ledger_path
     eff_now_ns = int(now_ns) if now_ns is not None else time.time_ns()
 
     manifest_stop_ns = (
@@ -673,9 +670,10 @@ def build_fleet_snapshot(
     )
     entries: list[FleetRunEntry] = []
     for insp in inspections:
-        db_path = insp.state_dir / LEDGER_FILENAME
+        run = RunDirectory(insp.state_dir)
+        db_path = run.ledger_path
         has_ledger = db_path.is_file()
-        has_events = (insp.state_dir / EVENTS_FILENAME).is_file()
+        has_events = run.events_path.is_file()
         manifest = insp.manifest
 
         mode: str | None = manifest.mode if manifest and manifest.mode else None
