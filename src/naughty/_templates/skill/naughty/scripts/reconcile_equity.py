@@ -15,6 +15,7 @@ import math
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 lazy from collections.abc import Callable, Iterable
+lazy from datetime import datetime
 
 lazy import polars as pl
 lazy from nautilus_trader.model import Currency, Money, Price, Quantity
@@ -203,7 +204,10 @@ def _portfolio(
             price = number(fill["price"])
             if qty <= 0 or fill["currency"] != str(ccy) or fill["side"] not in ("BUY", "SELL"):
                 raise ValueError(f"Invalid fill at {ts}")
-            if not Quantity(float(row[lower["volume"]]), size_precision).raw:
+            if (
+                float(row[lower["volume"]]) <= 0
+                or not Quantity(float(row[lower["volume"]]), size_precision).raw
+            ):
                 raise ValueError(f"Zero-volume fill at {ts}")
             if price != prices[name]:
                 raise ValueError(f"Fill differs from close for {name} at {ts}")
@@ -256,6 +260,8 @@ def check_trial(
         stream.seek(0)
         bars = pl.read_parquet(stream)
     lower = {name.lower(): name for name in bars.columns}
+    if datetime.fromisoformat(start_iso).tzinfo is None:
+        raise ValueError("Use timezone-aware scoring and holdout boundaries")
     start_ns = _parse_time_bound_ns(start_iso, bound="start")
     marks = pl.read_parquet(trial / "equity.parquet")
     venue_spec = resolve_venue_spec(

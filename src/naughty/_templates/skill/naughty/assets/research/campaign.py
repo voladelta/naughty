@@ -34,7 +34,15 @@ COLUMNS = [
     "evidence",
     "error",
 ]
-FROZEN = ("program.md", "manifest.json", "gates.json", "campaign.py", "compare.py", "evaluate.py")
+FROZEN = (
+    "program.md",
+    "manifest.json",
+    "gates.json",
+    "campaign.py",
+    "compare.py",
+    "evaluate.py",
+    "evaluate_pit.py",
+)
 
 
 def rows(db: sqlite3.Connection) -> list[dict]:
@@ -131,8 +139,13 @@ def verify(record: dict) -> None:
         raise ValueError(f"Missing saved candidate: {saved}")
     if digest(saved) != record["revision"]:
         raise ValueError("Saved candidate changed")
+    evidence_root = Path(record["evidence"]).resolve()
     for name, expected in record.get("artifacts", {}).items():
-        artifact = Path(record["evidence"]) / name
+        if not isinstance(name, str) or not name or Path(name).is_absolute():
+            raise ValueError(f"Invalid artifact path for {record['trial_id']}: {name!r}")
+        artifact = (evidence_root / name).resolve()
+        if not artifact.is_relative_to(evidence_root) or artifact == evidence_root:
+            raise ValueError(f"Artifact path escapes evidence for {record['trial_id']}: {name!r}")
         if not artifact.is_file():
             raise ValueError(f"Missing evidence for {record['trial_id']}: {name}")
         if digest(artifact) != expected:
@@ -651,10 +664,11 @@ def main() -> None:
                 update(db, args, policy)
             except Exception as exc:
                 args.action = "error"
+                detail = f"{type(exc).__name__}: {exc}"
                 args.reason = (
-                    f"{phase} failed"
+                    f"{phase} failed ({detail})"
                     if (Path(record["evidence"]) / "result.json").exists()
-                    else f"{type(exc).__name__}: {exc}"
+                    else detail
                 )
                 try:
                     update(db, args, policy)

@@ -363,7 +363,10 @@ def compare_pooled(
         raise ValueError("Effective trials require development evidence")
     if not paths or len({p.resolve() for p in paths}) != len(paths):
         raise ValueError("Supply each pooled development ledger once")
+    ledger_hashes = {str(p): digest(p) for p in paths}
     ledger = nt.validation.ReturnLedger.load(*paths)
+    if any(digest(p) != ledger_hashes[str(p)] for p in paths):
+        raise ValueError("Pooled ledger changed while loading")
     total = report["total_trials"]
     if len(ledger) > total:
         raise ValueError("Pooled candidates exceed nominal trials including budget")
@@ -408,7 +411,7 @@ def compare_pooled(
         "constant_paths": len(ledger) - count,
         "n_effective": effective + len(ledger) - count,
         "adjusted_denominator": adjusted,
-        "ledger_sha256": {str(p): digest(p) for p in paths},
+        "ledger_sha256": ledger_hashes,
     }
     return report
 

@@ -76,10 +76,9 @@ def _audit_frame(
     for name in frame.columns:
         if name.lower() == "symbol":
             symbols = frame[name]
-            if symbols.null_count() or symbols.n_unique() != 1:
-                raise ValueError("Expected one non-null symbol per file.")
-            sym_val = symbols[0]
-            if isinstance(sym_val, str) and not sym_val.strip():
+            if symbols.dtype != pl.String or symbols.null_count() or symbols.n_unique() != 1:
+                raise ValueError("Expected one non-null string symbol per file.")
+            if not symbols[0].strip():
                 raise ValueError("Symbol column cannot be blank or whitespace.")
     _, unit = parse_timeframe_spec(timeframe)
     step = parse_timeframe_ns(timeframe)
@@ -135,8 +134,11 @@ def _audit_frame(
         for field in ("funding", "funding_settlement")
         if field in bars.aux and np.isinf(bars.aux[field]).any()
     )
-    if "spread" in bars.aux and np.any(bars.aux["spread"] < 0):
-        warnings.append("Negative spread is invalid for campaign spread costs on scored rows.")
+    if "spread" in bars.aux:
+        if np.isinf(bars.aux["spread"]).any():
+            warnings.append("Infinite spread is invalid for campaign spread costs on scored rows.")
+        if np.any(bars.aux["spread"] < 0):
+            warnings.append("Negative spread is invalid for campaign spread costs on scored rows.")
     has_num_funding = "funding" in frame.columns and frame["funding"].dtype.is_numeric()
     has_num_settlement = (
         "funding_settlement" in frame.columns and frame["funding_settlement"].dtype.is_numeric()

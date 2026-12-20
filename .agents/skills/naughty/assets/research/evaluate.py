@@ -331,6 +331,7 @@ class _PreparedInputs(NamedTuple):
     scored: Any
     coverage: dict[str, int]
     funding_counts: dict[str, int]
+    missing_funding_symbols: tuple[str, ...]
 
 
 def bindings(config: dict) -> tuple[list[str], list[str]]:
@@ -561,6 +562,7 @@ def _prepare_inputs(
     settlement = config["settle_funding"] and venue_spec.asset_class is AssetClass.CRYPTO_PERP
     histories = {}
     funding_counts = {}
+    missing_funding_symbols: list[str] = []
     clocks = {}
     for name in names:
         frame = frames[name]
@@ -584,15 +586,13 @@ def _prepare_inputs(
             _snapshot_funding_coverage(history)
             no_events = data_label in empty_windows
             counts = _snapshot_funding_coverage(window, no_events=no_events)
-            if (
-                not no_events
-                and not counts["funding_settlement"]
-                and (holdout is not None or len(traded) > 1)
-            ):
-                raise ValueError(
-                    f"Need finite funding_settlement evidence on scored {data_label} bars "
-                    f"for {name}"
-                )
+            if not no_events and not counts["funding_settlement"]:
+                if holdout is not None:
+                    raise ValueError(
+                        f"Need finite funding_settlement evidence on scored {data_label} bars "
+                        f"for {name}"
+                    )
+                missing_funding_symbols.append(name)
             for key, value in counts.items():
                 funding_counts[key] = funding_counts.get(key, 0) + value
     precision = config.get("price_precision", 8)
@@ -659,6 +659,7 @@ def _prepare_inputs(
         scored=scored,
         coverage=coverage,
         funding_counts=funding_counts,
+        missing_funding_symbols=tuple(missing_funding_symbols),
     )
 
 
@@ -679,12 +680,11 @@ class FillRecorder:
 
     def __init__(self, instruments: dict[str, str], traded: list[str]) -> None:
         self.aliases = {instruments[name]: name for name in traded}
-        self.positions = dict.fromkeys(traded, 0.0)
+        self.positions = dict.fromkeys(traded, "0")
         self.rows: list[tuple] = []
 
     def on_order_filled(self, event: Any, *, strategy: Any) -> None:
         fee = event.commission
-        strategy.naughty_pop_order_tca(event.client_order_id)
         self.rows.append(
             (
                 int(event.ts_event),
@@ -700,12 +700,12 @@ class FillRecorder:
         )
 
     def on_position_opened(self, event: Any, *, strategy: Any) -> None:
-        self.positions[self.aliases[str(event.instrument_id)]] = float(event.signed_qty)
+        self.positions[self.aliases[str(event.instrument_id)]] = str(event.signed_qty)
 
     on_position_changed = on_position_opened
 
     def on_position_closed(self, event: Any, *, strategy: Any) -> None:
-        self.positions[self.aliases[str(event.instrument_id)]] = 0.0
+        self.positions[self.aliases[str(event.instrument_id)]] = "0"
 
     def frame(self) -> pl.DataFrame:
         schema = {
@@ -754,13 +754,9 @@ def evaluate(
         scored,
         coverage,
         funding_counts,
+        missing_funding_symbols,
     ) = _prepare_inputs(candidate, holdout=holdout, expected_holdout_sha256=expected_holdout_sha256)
-    missing_funding = (
-        holdout is None
-        and bool(funding_counts)
-        and not funding_counts["funding_settlement"]
-        and "development" not in config.get("no_funding_events", [])
-    )
+    missing_funding = holdout is None and bool(missing_funding_symbols)
     if output is None:
         summary: dict[str, object] = {
             "required_stream_finite_rows": coverage,
@@ -770,15 +766,18 @@ def evaluate(
         if funding_counts:
             summary["funding_finite_rows"] = funding_counts
         if missing_funding:
+            joined = ", ".join(missing_funding_symbols)
             summary["warnings"] = [
-                "Need finite funding_settlement evidence on scored bars before scoring"
+                f"Need finite funding_settlement evidence on scored bars for {joined} "
+                "before scoring"
             ]
             summary["blocked"] = True
         if not quiet:
             print(json.dumps(summary))
         return summary
     if missing_funding:
-        raise ValueError("Need finite funding_settlement evidence on scored bars")
+        joined = ", ".join(missing_funding_symbols)
+        raise ValueError(f"Need finite funding_settlement evidence on scored bars for {joined}")
     for symbol, history in histories.items():
         lower = {c.lower(): c for c in history.columns}
         p_prec = dataset.price_precisions[symbol]
