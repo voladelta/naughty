@@ -261,6 +261,30 @@ def test_paired_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="minimum Sharpe"):
         compare(a, b, dict(policy, min_sharpe=float("nan")))
 
+    # Underwater baselines (< min_sharpe) also require standalone candidate bounds > min_sharpe.
+    noisy_pos = old - old.mean() + 0.0002
+    strawman = compare(trial(old_neg), trial(noisy_pos), policy)
+    assert strawman["sharpe"][0] < 0 < strawman["sharpe"][1]
+    assert strawman["gates"]["floor"] and strawman["gates"]["paired"]
+    assert not strawman["gates"]["standalone"]
+    assert strawman["decision"] == "inconclusive"
+    assert strawman["reason"] == "Standalone uncertainty overlaps min_sharpe"
+    strong_vs_neg = compare(trial(old_neg), b, policy)
+    assert strong_vs_neg["gates"]["standalone"] and strong_vs_neg["decision"] == "review"
+    assert compare(trial(old_neg), trial(noisy_pos), dict(policy, min_sharpe=None))["decision"] == (
+        "review"
+    )
+
+    apply_cli_overrides = module["apply_cli_overrides"]
+    expanded = apply_cli_overrides(policy, extra_trials=200)
+    assert expanded["prior_trials_including_baseline"] == 201
+    assert expanded["draws"] * module["tail"](expanded) >= 10
+    assert apply_cli_overrides(policy, extra_trials=5, draws=8000)["draws"] == 8000
+    with pytest.raises(ValueError, match="extra_trials"):
+        apply_cli_overrides(policy, extra_trials=-1)
+    with pytest.raises(ValueError, match="extra_trials"):
+        apply_cli_overrides(policy, extra_trials=True)
+
     # min_trades blocks low-sample candidates without editing frozen compare.py.
     b_trades = (dict(b[0], diagnostics={"max_drawdown": 0.2, "trade_count": 5}), b[1])
     assert compare(a, b_trades, dict(policy, min_trades=10))["decision"] == "reject"
@@ -412,6 +436,19 @@ def test_journal_sealed_holdout(tmp_path: Path) -> None:
     assert cli("run", "base.py", "replay")["decision"] == "reject"
     assert cli("run", "win1.py", "flip long")["decision"] == "review"
     assert cli("run", "win2.py", "bigger long")["decision"] == "review"
+
+    # Mid-campaign screens can tighten the close recheck without editing frozen gates.json.
+    recheck = subprocess.run(
+        [sys.executable, "compare.py", "evidence/T000", "evidence/T002", "--extra-trials", "40"],
+        cwd=camp,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    recheck_json = json.loads(recheck.stdout)
+    assert recheck_json["tail"] == pytest.approx(0.05 / (1 + 5 + 40))
+    assert recheck_json["decision"] == "review"
 
     # Baseline and rejected trials cannot open the sealed holdout; dev file is rejected too.
     cli("holdout", "T000", str(ho_path), failure="Only a 'review' candidate")

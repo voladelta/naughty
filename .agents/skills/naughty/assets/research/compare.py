@@ -86,7 +86,9 @@ def sharpe(x: np.ndarray, annual: float) -> float | None:
     return float(x.mean() * math.sqrt(annual) / sd) if sd > 0 else None
 
 
-def lower_bound(pair: np.ndarray, block: int, annual: float, policy: dict) -> float | None:
+def bootstrap_bounds(
+    pair: np.ndarray, block: int, annual: float, policy: dict
+) -> tuple[float | None, float | None]:
     """Circular paired samples, truncated to original length. Batch to bound memory."""
     n = len(pair)
     sizes = np.full((n + block - 1) // block, block)
@@ -100,6 +102,7 @@ def lower_bound(pair: np.ndarray, block: int, annual: float, policy: dict) -> fl
     prefix = np.vstack((np.zeros(6), moments.cumsum(axis=0)))
     batch = max(1, 200_000 // len(sizes))
     gains = []
+    cand_scores = []
     for start in range(0, policy["draws"], batch):
         count = min(batch, policy["draws"] - start)
         idx = rng.integers(n, size=(count, len(sizes)))
@@ -111,10 +114,34 @@ def lower_bound(pair: np.ndarray, block: int, annual: float, policy: dict) -> fl
         flat = sums[:, 4:] == 0
         safe_var = np.where(flat, 1.0, var)
         if (safe_var <= 0).any():
-            return None
+            return None, None
         scores = np.where(flat, 0.0, means * np.sqrt(annual / safe_var))
         gains.extend(scores[:, 1] - scores[:, 0])
-    return float(np.quantile(gains, tail(policy)))
+        cand_scores.extend(scores[:, 1])
+    q = tail(policy)
+    return float(np.quantile(gains, q)), float(np.quantile(cand_scores, q))
+
+
+def lower_bound(pair: np.ndarray, block: int, annual: float, policy: dict) -> float | None:
+    return bootstrap_bounds(pair, block, annual, policy)[0]
+
+
+def apply_cli_overrides(policy: dict, *, extra_trials: int = 0, draws: int | None = None) -> dict:
+    if type(extra_trials) is not int or extra_trials < 0:
+        raise ValueError("Invalid extra_trials")
+    updated = dict(policy)
+    if extra_trials:
+        updated["prior_trials_including_baseline"] = (
+            updated["prior_trials_including_baseline"] + extra_trials
+        )
+    if draws is not None:
+        updated["draws"] = draws
+    elif extra_trials:
+        min_draws = math.ceil(10.0 / tail(updated))
+        if min_draws * tail(updated) < 10:
+            min_draws += 1
+        updated["draws"] = max(updated["draws"], min_draws)
+    return updated
 
 
 def fold_cuts(ts: np.ndarray, policy: dict) -> int | np.ndarray:
@@ -171,9 +198,13 @@ def compare(
         return dict(result, decision="inconclusive", reason="Undefined Sharpe")
     defined_folds = sum(left is not None and right is not None for left, right in splits)
     wins = sum(right is not None and left is not None and right > left for left, right in splits)
-    bounds = {str(b): lower_bound(pair, b, annual, policy) for b in policy["block_bars"]}
+    sampled = {str(b): bootstrap_bounds(pair, b, annual, policy) for b in policy["block_bars"]}
+    bounds = {k: v[0] for k, v in sampled.items()}
+    cand_bounds = {k: v[1] for k, v in sampled.items()}
     dd_slack = float(policy.get("max_drawdown_increase", 0.0))
     min_sr = policy.get("min_sharpe", 0.0)
+    floor_sr = None if min_sr is None else float(min_sr)
+    need_standalone = floor_sr is not None and base_sharpe < floor_sr
     min_trades = policy.get("min_trades", 0)
     trades_ok = True
     if min_trades > 0:
@@ -186,13 +217,15 @@ def compare(
             raise ValueError("Undefined trade_count")
         trades_ok = int(raw_trades) >= min_trades
     gates = {
-        "floor": True if min_sr is None else cand_sharpe > float(min_sr),
+        "floor": True if floor_sr is None else cand_sharpe > floor_sr,
         "margin": cand_sharpe > base_sharpe + policy["min_sharpe_gain"],
         "drawdown": drawdowns[1] <= drawdowns[0] + dd_slack,
         "trades": trades_ok,
         "folds": wins >= policy["min_fold_wins"],
     }
     gates["paired"] = all(v is not None and v > 0 for v in bounds.values())
+    if floor_sr is not None and base_sharpe < floor_sr:
+        gates["standalone"] = all(v is not None and v > floor_sr for v in cand_bounds.values())
     reason: str | None = None
     if not (gates["floor"] and gates["margin"] and gates["drawdown"] and gates["trades"]):
         decision = "reject"
@@ -209,9 +242,23 @@ def compare(
             if any(v is None for v in bounds.values())
             else "Paired uncertainty overlaps zero"
         )
+    elif need_standalone and not gates["standalone"]:
+        decision = "inconclusive"
+        reason = (
+            "Zero-variance bootstrap draw"
+            if any(v is None for v in cand_bounds.values())
+            else "Standalone uncertainty overlaps min_sharpe"
+        )
     else:
         decision = "review"
-    out = dict(result, wins=wins, lower=bounds, gates=gates, decision=decision)
+    out = dict(
+        result,
+        wins=wins,
+        lower=bounds,
+        cand_lower=cand_bounds,
+        gates=gates,
+        decision=decision,
+    )
     return dict(out, reason=reason) if reason else out
 
 
@@ -220,8 +267,18 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--policy", type=Path, default=Path("gates.json"))
-    args = parser.parse_args()
-    report = compare(
-        load_trial(args.baseline), load_trial(args.candidate), json.loads(args.policy.read_text())
+    parser.add_argument(
+        "--extra-trials",
+        type=int,
+        default=0,
+        help="Mid-campaign screens or sweep cells added to the Bonferroni denominator",
     )
+    parser.add_argument("--draws", type=int, help="Override bootstrap draw count")
+    args = parser.parse_args()
+    policy = apply_cli_overrides(
+        json.loads(args.policy.read_text()),
+        extra_trials=args.extra_trials,
+        draws=args.draws,
+    )
+    report = compare(load_trial(args.baseline), load_trial(args.candidate), policy)
     print(json.dumps(report, indent=2, allow_nan=False))
