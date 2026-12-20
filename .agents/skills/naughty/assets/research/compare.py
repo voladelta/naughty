@@ -7,7 +7,15 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
-from evaluate import SIDECARS, boundary_ns, digest, fingerprint, metadata_digest
+from evaluate import (
+    SIDECARS,
+    bindings,
+    boundary_ns,
+    digest,
+    fingerprint,
+    metadata_digest,
+    signal_clock_matches,
+)
 
 import naughty as nt
 
@@ -68,7 +76,8 @@ def load_trial(path: Path) -> tuple[dict, pl.DataFrame]:
     expected = meta.pop("metadata_sha256")
     if expected != metadata_digest(meta):
         raise ValueError(f"Invalid result metadata in {path}")
-    if meta.get("artifacts") != {name: digest(path / name) for name in SIDECARS}:
+    files = (*SIDECARS, "fills.parquet") if meta.get("terminal_positions") is not None else SIDECARS
+    if meta.get("artifacts") != {name: digest(path / name) for name in files}:
         raise ValueError(f"Invalid evidence files in {path}")
     frame = pl.read_parquet(path / "returns.parquet")
     ts = frame["ts_event"]
@@ -86,7 +95,7 @@ def load_trial(path: Path) -> tuple[dict, pl.DataFrame]:
     if meta["signals_sha256"]:
         signals = pl.read_parquet(path / "signals.parquet")
         if (
-            not signals["ts_event"].equals(ts)
+            not signal_clock_matches(signals, ts, bindings(meta["manifest"])[0])
             or fingerprint(signals, meta["signal_fields"]) != meta["signals_sha256"]
         ):
             raise ValueError(f"Invalid signal evidence in {path}")
@@ -108,7 +117,7 @@ def sharpe(x: np.ndarray, annual: float) -> float | None:
 
 
 def bootstrap_bounds(
-    pair: np.ndarray, block: int, annual: float, policy: dict
+    pair: np.ndarray, block: int, annual: float, policy: dict, *, quantile: float | None = None
 ) -> tuple[float | None, float | None]:
     """Circular paired samples, truncated to original length. Batch to bound memory."""
     n = len(pair)
@@ -162,7 +171,7 @@ def bootstrap_bounds(
             return None, None
         gains[start : start + count] = scores[:, 1] - scores[:, 0]
         cand_scores[start : start + count] = scores[:, 1]
-    q = tail(policy)
+    q = tail(policy) if quantile is None else quantile
     paired_q = None if (bad_base or bad_cand) else float(np.quantile(gains, q))
     cand_q = None if bad_cand else float(np.quantile(cand_scores, q))
     return paired_q, cand_q
@@ -206,7 +215,19 @@ def fold_cuts(ts: np.ndarray, policy: dict) -> int | np.ndarray:
 def compare(
     base: tuple[dict, pl.DataFrame], trial: tuple[dict, pl.DataFrame], policy: dict
 ) -> dict:
+    return _compare(base, trial, policy)
+
+
+def _compare(
+    base: tuple[dict, pl.DataFrame],
+    trial: tuple[dict, pl.DataFrame],
+    policy: dict,
+    *,
+    quantile: float | None = None,
+) -> dict:
     validate(policy)
+    if quantile is None:
+        quantile = tail(policy)
     old, a = base
     new, b = trial
     if any(old[k] != new[k] for k in ("manifest", "evaluator_sha256", "naughty")) or old.get(
@@ -243,7 +264,7 @@ def compare(
         "sharpe": scores,
         "folds": splits,
         "drawdown": drawdowns,
-        "tail": tail(policy),
+        "tail": quantile,
         "total_trials": policy["prior_trials_including_baseline"] + policy["budget"],
         "extra_trials": int(policy.get("extra_trials", 0)),
         "draws": policy["draws"],
@@ -275,7 +296,10 @@ def compare(
         return dict(result, decision="inconclusive", reason="Undefined Sharpe")
     defined_folds = sum(left is not None for left, _ in splits)
     wins = sum(right is not None and left is not None and right > left for left, right in splits)
-    sampled = {str(b): bootstrap_bounds(pair, b, annual, policy) for b in policy["block_bars"]}
+    sampled = {
+        str(b): bootstrap_bounds(pair, b, annual, policy, quantile=quantile)
+        for b in policy["block_bars"]
+    }
     bounds = {k: v[0] for k, v in sampled.items()}
     cand_bounds = {k: v[1] for k, v in sampled.items()}
     dd_slack = float(policy.get("max_drawdown_increase", 0.0))
@@ -327,6 +351,68 @@ def compare(
     return dict(out, reason=reason) if reason else out
 
 
+def compare_pooled(
+    base: tuple[dict, pl.DataFrame],
+    trial: tuple[dict, pl.DataFrame],
+    policy: dict,
+    paths: list[Path],
+) -> dict:
+    """Add a dependence sensitivity analysis without changing the frozen decision."""
+    report = compare(base, trial, policy)
+    if "holdout_sha256" in base[0]:
+        raise ValueError("Effective trials require development evidence")
+    if not paths or len({p.resolve() for p in paths}) != len(paths):
+        raise ValueError("Supply each pooled development ledger once")
+    ledger = nt.validation.ReturnLedger.load(*paths)
+    total = report["total_trials"]
+    if len(ledger) > total:
+        raise ValueError("Pooled candidates exceed nominal trials including budget")
+    # Verify the compared pair are present as distinct records, even for duplicates.
+    remaining = list(ledger.records)
+    for meta, frame in (base, trial):
+        for i, record in enumerate(remaining):
+            if (
+                record.code_version == meta["candidate_sha256"]
+                and np.array_equal(record.ts_event, frame["ts_event"].to_numpy())
+                and np.array_equal(record.net_returns, frame["net_return"].to_numpy())
+            ):
+                remaining.pop(i)
+                break
+        else:
+            raise ValueError("Pool must include both compared development ledgers")
+    clock, matrix, annual = ledger.aligned_return_matrix()
+    if not np.array_equal(clock, base[1]["ts_event"].to_numpy()) or annual != float(
+        base[1]["periods_per_year"][0]
+    ):
+        raise ValueError("Pool must align to the full comparison clock and annualization")
+    # Constant paths have no identifiable correlation. Count them at nominal weight.
+    variable = matrix.max(axis=0) != matrix.min(axis=0)
+    count = int(variable.sum())
+    estimate = (
+        nt.validation.effective_trials(
+            matrix[:, variable], confidence=1 - policy["alpha"], seed=policy["seed"]
+        )
+        if count
+        else None
+    )
+    effective = estimate.n_effective if estimate is not None else 0.0
+    adjusted = total - count + effective
+    if not math.isfinite(adjusted) or not 1 <= adjusted <= total:
+        raise ValueError("Invalid effective trial count")
+    sensitivity = _compare(base, trial, policy, quantile=policy["alpha"] / adjusted)
+    report["effective_trials"] = {
+        **sensitivity,
+        "sensitivity_only": True,
+        "pooled": len(ledger),
+        "unpooled_including_unused_budget": total - len(ledger),
+        "constant_paths": len(ledger) - count,
+        "n_effective": effective + len(ledger) - count,
+        "adjusted_denominator": adjusted,
+        "ledger_sha256": {str(p): digest(p) for p in paths},
+    }
+    return report
+
+
 def validate_saved(path: Path, *, n_trials: int, seed: int) -> dict:
     """Run the same Layer 1 bundle as BacktestResult.validate on verified evidence."""
     meta, frame = load_trial(path)
@@ -362,15 +448,30 @@ if __name__ == "__main__":
         metavar="N_TRIALS",
         help="Validate the saved candidate using the full nominal count including unpooled trials",
     )
+    parser.add_argument(
+        "--effective-trials",
+        nargs="+",
+        type=Path,
+        metavar="LEDGER",
+        help="Report additional correlation-adjusted bounds using pooled development ledgers",
+    )
     args = parser.parse_args()
     policy = apply_cli_overrides(
         json.loads(args.policy.read_text()),
         extra_trials=args.extra_trials,
         draws=args.draws,
     )
-    report = compare(load_trial(args.baseline), load_trial(args.candidate), policy)
+    baseline, candidate = load_trial(args.baseline), load_trial(args.candidate)
+    report = (
+        compare_pooled(baseline, candidate, policy, args.effective_trials)
+        if args.effective_trials
+        else compare(baseline, candidate, policy)
+    )
     if args.validate is not None:
-        if args.validate < policy["prior_trials_including_baseline"] + 1:
+        if args.validate < max(
+            policy["prior_trials_including_baseline"] + 1,
+            report.get("effective_trials", {}).get("pooled", 0),
+        ):
             parser.error("Include prior and extra trials, the baseline and the candidate")
         report["validation_trials"] = args.validate
         report["validation"] = validate_saved(

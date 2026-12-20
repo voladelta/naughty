@@ -8,7 +8,7 @@ Preserve the original inputs, parameters and diagnostics. Reproduce on the small
 uv run python .agents/skills/naughty/scripts/diagnose_run.py run.json
 ```
 
-The helper flags zero trades and selected nonzero execution counters for review. An empty list only means those counters raised no questions. Review fills, terminal positions and economics independently (use [reconcile_equity.py](../scripts/reconcile_equity.py) for independent equity/fill reconciliation on single-symbol runs).
+The helper flags zero trades and selected nonzero execution counters for review. An empty list only means those counters raised no questions. Review fills, terminal positions and economics independently (use [reconcile_equity.py](../scripts/reconcile_equity.py) for independent equity and fill reconciliation on simple Mode A or Mode B market runs).
 
 | Symptom | First checks |
 | --- | --- |

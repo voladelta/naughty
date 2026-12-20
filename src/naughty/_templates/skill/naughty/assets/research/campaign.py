@@ -526,7 +526,7 @@ def preflight_init(source: Path, policy: dict) -> None:
     manifest = json.loads(Path("manifest.json").read_text())
     score_start = boundary_ns(manifest["score_start"])
     available = _extract_timestamps_ns(pl.read_parquet(Path(manifest["development"])))
-    scored_ts = np.sort(available[available >= score_start])
+    scored_ts = np.unique(available[available >= score_start])
     fold_cuts(scored_ts, policy)
 
 

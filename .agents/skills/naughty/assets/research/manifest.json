@@ -4,6 +4,7 @@
   "score_start": "2026-01-04T00:00:00Z",
   "holdout_start": "2026-02-01T00:00:00Z",
   "symbol": "BTC",
+  "reference_symbols": [],
   "timeframe": "1h",
   "venue": "BINANCE_PERP",
   "compare_baseline": true,

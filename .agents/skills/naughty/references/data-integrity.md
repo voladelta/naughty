@@ -10,6 +10,8 @@ After structural inspection, check each immutable snapshot before scoring any st
 
 ## Local files
 
+For a multi-symbol campaign use `--panel` to report each symbol separately and hash the entire file. Each `--require` then applies to all symbols. Check symbol-specific streams separately.
+
 Run [audit_data.py](../scripts/audit_data.py) once per single-symbol CSV or Parquet, using the installed Naughty version matching the skill.
 
 ```sh

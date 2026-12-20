@@ -13,7 +13,7 @@
 
 Set `price_precision` to the instrument’s fixed number of decimal places (0–8) before initialization. The default 8 is a template value. Use positive finite capital and a JSON boolean for `settle_funding`. Use numeric OHLCV values whose prices remain positive at the selected precision. Store enabled cost columns in lowercase numeric form. With `include_spread=true`, every scored bar needs a finite nonnegative spread. Resolve gaps causally under the frozen protocol before creating either snapshot. Supply holdout warmup covering the required history and matching the development tail wherever they overlap. By default both the finalist and T000 must pass preflight on identical bytes before sealing. Freeze `compare_baseline` as false only if the mandate excludes the holdout baseline. That also disables the subsequent T000 run.
 
-For a single symbol with complete UTC close-stamped bars, copy a trusted self-contained
+For complete UTC close-stamped bars, copy a trusted self-contained
 candidate exposing a concrete `nt.Strategy` as `strategy` into this directory (`evaluate.py`
 performs best-effort static checks—not a security sandbox—against relative, local sibling, and
 dynamic imports so `candidate_sha256` covers candidate logic). Keep the holdout in a separate file outside the search workspace and never pass it
@@ -28,18 +28,54 @@ A finite zero is an observed rate. Null and NaN mark gaps. Infinite rates block 
 If a scored window has no scheduled events, freeze its name in `no_funding_events`
 (for example `["holdout"]`) and leave its settlement column entirely null or NaN.
 A declaration conflicts with any observed rate. For synthetic runs without funding,
-set `settle_funding` to false explicitly. Use explicit reconciliation events for files
+set `settle_funding` to false explicitly. Use explicit reconciliation events for Mode A files
 containing `ts_init`. You may also set optional `min_holdout_bars`
 (integer >= 2) to enforce a minimum scored holdout length in both `campaign.py holdout` and
 standalone `evaluate.py --holdout`. Journaled campaigns require at least
 `max(min_holdout_bars, max(block_bars) + 1)` scored bars (49 by default), in addition
 to warmup. Plan for sufficient independent blocks beyond that minimum. Use a bar strategy without attached adapters.
-It rejects tick plans, `reference_symbols` and observations available at or after `holdout_start` (adapt the harness before `init` if single-asset discovery requires a market-leader `reference_symbol` to strip market beta). Pin `score_start` to the same first available bar for all
+It rejects tick plans and development observations available at or after `holdout_start`. Pin `score_start` to the same first available bar for all
 candidates, preserving delayed `ts_init`. Scored holdout event times must follow all development events. Overlapping warmup must match on event time and availability. Earlier rows initialize indicators
 without orders. The account starts flat at both `score_start` and `holdout_start` (check holding horizon against window length so dropped prior crossover positions or immediate bar-1 level fills do not dominate short windows). Reserve enough
 history for the longest candidate, including sparse inputs and higher timeframes.
 Check indicator readiness separately for sparse or custom calculations. If the
 history is insufficient, extend the frozen snapshot and rerun all comparisons.
+
+## Reference data and point-in-time portfolios
+
+Keep `"symbol": "HYPE"` and add `"reference_symbols": ["BTC"]` to use
+`nt.close["BTC"]` as a data-only input. To actually trade the hedge, replace
+`symbol` with `"symbols": ["HYPE", "BTC"]`, remove BTC from `reference_symbols`
+and use Mode B weights. The two lists must be disjoint. A baseline can ignore a
+declared reference, so all trials can share identical snapshots.
+
+For more than one input, use one long-format Parquet file per window with a string
+`symbol` column and strictly increasing UTC timestamps **within each symbol**.
+Supply every declared traded and reference name, including warmup. Align availability
+clocks before freezing using only observations known by each decision time.
+Use one integer `price_precision` or a map covering all names. Costs apply only
+to traded names. Verify settlement coverage per traded name. A no-events declaration
+applies to every traded name in the window. Audit the full file with
+`audit_data.py development.parquet --panel --timeframe 1h --bar-timestamps close`.
+Copy its top-level SHA-256. Fold and holdout lengths count decision times once.
+
+For the hourly example, replace the manifest's `symbol` with
+`"symbols": ["BTC", "ETH", "SOL", "DOGE"]` and set the snapshot, dates, costs
+and precisions. Review [pit_strategy.py](pit_strategy.py) before running it.
+The example ranks trailing quote turnover and recomputes membership daily.
+Freeze the historical candidate pool and use contemporaneous eligibility in
+`where=`. Do not backfill pre-listing data or select today's survivors.
+The template expects aligned bars. Adapt it before initialization for sparse
+listing histories or asynchronous sessions.
+
+```sh
+uv run python evaluate_pit.py --check-only
+uv run python campaign.py init pit_strategy.py
+```
+
+[evaluate_pit.py](evaluate_pit.py) runs the same evaluator on that candidate.
+Use `evaluate.py candidate.py --check-only` and the normal journal commands
+for subsequent revisions. Avoid rescoring outside the journal.
 
 ## Journal a fixed-baseline campaign
 
@@ -126,6 +162,23 @@ Save the JSON. Check its decision even if the command succeeds. The validation b
 uses the scored ledger and closed trades without another engine run. Use the pooled
 matrix separately for the selected revision's correlation-adjusted DSR.
 
+For a dependence sensitivity check, add the verified development ledger paths
+to the comparison. The pool must include both compared revisions, cover the
+full comparison clock and use compatible annualization. Include comparable
+screens and losers exactly once, including genuine duplicate attempts.
+
+```sh
+uv run python compare.py evidence/T000 evidence/T001 --extra-trials 0 --effective-trials evidence/T000/returns.parquet evidence/T001/returns.parquet
+```
+
+The top-level bounds and decision still use raw Bonferroni. The nested
+`effective_trials` report uses the same draws and recomputes paired and
+standalone bounds at `alpha / (nominal - pooled + n_effective)`.
+Constant paths, unpooled attempts and unused budget retain nominal weight.
+The estimate uses the ledger's return correlations under a Gaussian dependence
+model at confidence `1 - alpha`. This sensitivity analysis does not establish
+equivalent family-wise error control or change holdout eligibility.
+
 To evaluate the selected finalist once on the sealed holdout, run
 `uv run python campaign.py holdout Txxx /path/to/sealed_holdout.parquet --extra-trials M`
 using the same M. The journal checks the corrected decision before reading the holdout and again at reservation, blocks any result other
@@ -139,7 +192,7 @@ only for unjournaled runs. Include warmup bars before `holdout_start` in both wo
 
 For a single development window without journaling, run
 `uv run python evaluate.py strategy.py evidence/example`. Adapt the harness
-before baseline for multiple symbols, `reference_symbols`, other timestamps or custom costs.
+before baseline for other timestamps or custom costs.
 
 Read signal_check for both baseline and candidate. For simple market rules,
 the evaluator replays watched signals against the side and timestamp of
@@ -154,8 +207,12 @@ reconstruct the relevant order lifecycle before promoting a strategy.
 Each completed trial contains result.json, returns.parquet, equity.parquet,
 trades.parquet and signals.parquet. The last file includes user watches and
 automatic research_ fields for directional rules or a scalar weight. For
-other weight models instrument your own decision series. A missing signal
-digest or terminal quantity requires independent verification. Run
+other weight models instrument your own decision series. Mode B also records
+checksummed `fills.parquet` and per-symbol `terminal_positions`. The checker
+replays the fills in event order, settles funding on carried inventory and checks
+fees, close prices, equity, returns and final inventory. Independently verify
+target weights, eligibility and order timing even when the accounting matches.
+Legacy position summaries cannot recover individual fills. Run
 `uv run python .agents/skills/naughty/scripts/reconcile_equity.py` from the project root
 with the trial directory (development or holdout), `--bars <snapshot.parquet> --atol <absolute_tolerance> --strict` before promoting a simple
-market candidate. Preserve partial output on errors.
+Mode A or Mode B market candidate. Preserve partial output on errors.

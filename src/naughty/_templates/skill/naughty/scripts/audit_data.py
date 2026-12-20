@@ -33,12 +33,38 @@ def audit(
     timeframe: str,
     bar_timestamps: BarTimestampAlignment,
     required: tuple[str, ...] = (),
+    *,
+    panel: bool = False,
 ) -> dict[str, object]:
     is_csv = path.suffix.lower() == ".csv"
     with path.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
         source.seek(0)
         frame = _read_ohlcv_csv(source) if is_csv else pl.read_parquet(source)
+    if panel:
+        col = next((c for c in frame.columns if c.lower() == "symbol"), None)
+        if col is None or frame[col].dtype != pl.String or frame[col].null_count():
+            raise ValueError("Panel requires a non-null string symbol column")
+        reports = {
+            key[0]: _audit_frame(part, timeframe, bar_timestamps, required)
+            for key, part in frame.partition_by(col, as_dict=True).items()
+        }
+        if not reports:
+            raise ValueError("Empty panel")
+        return {"file": str(path), "sha256": digest, "symbols": reports}
+    return {
+        "file": str(path),
+        "sha256": digest,
+        **_audit_frame(frame, timeframe, bar_timestamps, required),
+    }
+
+
+def _audit_frame(
+    frame: pl.DataFrame,
+    timeframe: str,
+    bar_timestamps: BarTimestampAlignment,
+    required: tuple[str, ...],
+) -> dict[str, object]:
     lower_map = {c.lower(): c for c in frame.columns}
     if len(lower_map) != frame.width:
         raise ValueError("Duplicate case-insensitive column names.")
@@ -121,8 +147,6 @@ def audit(
             "reconcile_equity.py --bars requires sparse funding_settlement."
         )
     return {
-        "file": str(path),
-        "sha256": digest,
         "timeframe": timeframe,
         "bar_timestamps": bar_timestamps,
         "timestamp_dtype": str(ts_dtype) if ts_dtype is not None else None,
@@ -156,9 +180,14 @@ def main() -> None:
         default=[],
         help="Case-sensitive auxiliary numeric column (excludes OHLCV)",
     )
+    parser.add_argument(
+        "--panel", action="store_true", help="Audit each symbol and hash the complete snapshot"
+    )
     args = parser.parse_args()
     try:
-        report = audit(args.file, args.timeframe, args.bar_timestamps, tuple(args.require))
+        report = audit(
+            args.file, args.timeframe, args.bar_timestamps, tuple(args.require), panel=args.panel
+        )
     except (
         nt.CompilationError,
         nt.InvalidExprError,

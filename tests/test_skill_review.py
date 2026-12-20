@@ -727,3 +727,161 @@ def test_event_chronology_across_epoch():
     assert reconcile(events, "100", "0") == (2, 0)
     with pytest.raises(ValueError, match="Invalid event time"):
         reconcile(reversed(events), "100", "0")
+
+
+def _panel(raw, symbols):
+    return pl.concat(
+        [
+            raw.with_columns(
+                *(
+                    pl.col(c).shift(i * 4, fill_value=50_000.0) / (i + 1)
+                    for c in ("open", "high", "low", "close")
+                ),
+                symbol=pl.lit(sym),
+                spread=0.15,
+                funding_settlement=pl.when(pl.int_range(pl.len()) % 8 == 0).then(0.0001),
+            )
+            for i, sym in enumerate(symbols)
+        ]
+    )
+
+
+def _freeze_pool(raw):
+    names = ["ETH", "BTC", "SOL", "DOGE"]
+    panel = _panel(raw, names)
+    freeze(
+        panel.filter(pl.col("timestamp") < raw["timestamp"][240]),
+        fees={"include_spread": True, "taker": 0.0004, "max_spread_bps": 0.05},
+        price_precision=dict(zip(names, [3, 4, 5, 6], strict=True)),
+    )
+    path = Path("manifest.json")
+    cfg = json.loads(path.read_text())
+    del cfg["symbol"]
+    path.write_text(json.dumps(dict(cfg, symbols=names)))
+    return panel
+
+
+def test_reference_symbol_campaign(case):
+    _, ev, raw = case
+    panel = _panel(raw, ["ETH", "BTC"])
+    panel = panel.with_columns(oi=pl.when(pl.col("symbol") == "BTC").then(pl.col("close")))
+    dev = panel.filter(pl.col("timestamp") < raw["timestamp"][240])
+    freeze(dev, symbol="ETH", reference_symbols=["BTC"])
+    s = Path("leader.py")
+    s.write_text(
+        "import naughty as nt\nb=nt.stream('oi','BTC')\n"
+        "strategy=nt.Strategy('x').long(enter=b>25000,exit=b<25000).size(qty=1)\n"
+    )
+    out = Path("ref")
+    ev.evaluate(s, out)
+    meta = json.loads((out / "result.json").read_text())
+    assert meta["required_stream_finite_rows"] == {"BTC:oi": 168}
+    assert meta["signal_check"]["status"] == "matched"
+    trades = pl.read_parquet(out / "trades.parquet")
+    assert trades.height and trades["instrument_id"].str.starts_with("ETH").all()
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    assert check(out, Path("development.parquet"), "0.01", strict=True)[0] == 168
+    hold = Path("hold.parquet")
+    panel.write_parquet(hold)
+    ev.preflight_holdout(s, hold)
+    panel.with_columns(oi=pl.col("oi") * 2).write_parquet(hold)
+    with pytest.raises(ValueError, match="warmup prefix stream"):
+        ev.preflight_holdout(s, hold)
+    freeze(dev.head(240), symbol="ETH", reference_symbols=["BTC"])
+    with pytest.raises(ValueError, match="symbol column"):
+        ev.evaluate(s, None)
+    freeze(dev, symbol="ETH", reference_symbols=["ETH"])
+    with pytest.raises(ValueError, match="distinct"):
+        ev.evaluate(s, None)
+
+
+def test_pit_journal_and_fill_accounting(case, monkeypatch, capsys):
+    c, ev, raw = case
+    panel = _freeze_pool(raw)
+    audit = runpy.run_path(str(SKILL / "scripts/audit_data.py"))["audit"]
+    dev = Path("development.parquet")
+    report = audit(dev, "1h", "close", panel=True)
+    assert report["sha256"] == ev.digest(dev) and len(report["symbols"]) == 4
+    monkeypatch.setattr(sys, "argv", ["evaluate_pit.py", "--check-only"])
+    runpy.run_path("evaluate_pit.py", run_name="__main__")
+    assert json.loads(capsys.readouterr().out)["scored_bars"] == 168
+    monkeypatch.setattr(sys, "argv", ["campaign.py", "init", "pit_strategy.py"])
+    c.main()
+    assert json.loads(capsys.readouterr().out)["decision"] == "baseline"
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    out = Path("evidence/T000")
+    meta, returns = c.load_trial(out)
+    assert meta["signals_sha256"] and returns.height == 168
+    assert meta["fill_count"] > meta["diagnostics"]["trade_count"]
+    assert meta["diagnostics"]["total_funding_pnl"] != 0
+    count, positions = check(out, dev, "0.01", strict=True)
+    assert count == 168 and set(positions) == set(meta["terminal_positions"])
+    hold = Path("holdout.parquet")
+    panel.write_parquet(hold)
+    ev.evaluate(Path("pit_strategy.py"), Path("test_hold"), holdout=hold)
+    assert check(Path("test_hold"), hold, "0.01", strict=True)[0] == 120
+    fills = out / "fills.parquet"
+    pl.read_parquet(fills).with_columns(commission=pl.lit("0")).write_parquet(fills)
+    with pytest.raises(ValueError, match="Commission mismatch"):
+        check(out, dev, "0.01", strict=True)
+    with pytest.raises(ValueError, match="Invalid evidence"):
+        c.load_trial(out)
+
+
+def test_pooled_sensitivity(case):
+    c, ev, _ = case
+    cmp = importlib.import_module("compare")
+    paths = []
+    for i, n in enumerate([10, 50, 10]):
+        out = Path(f"run{i}")
+        ev.evaluate(Path(f"ema{n}.py"), out)
+        paths.append(out / "returns.parquet")
+    policy = json.loads(Path("gates.json").read_text())
+    policy.update(block_bars=[4], draws=4000, budget=3)
+    a, b = (c.load_trial(p.parent) for p in paths[:2])
+    report = cmp.compare_pooled(a, b, policy, paths)
+    adjusted = report.pop("effective_trials")
+    assert report == c.compare(a, b, policy)
+    assert adjusted["sensitivity_only"] and adjusted["pooled"] == 3
+    assert adjusted["adjusted_denominator"] == pytest.approx(
+        1
+        + nt.validation.ReturnLedger.load(*paths).effective_trials(seed=policy["seed"]).n_effective
+    )
+    assert adjusted["tail"] > report["tail"]
+    pair = np.column_stack([f["net_return"].to_numpy() for _, f in (a, b)])
+    expected = cmp.bootstrap_bounds(
+        pair, 4, float(a[1]["periods_per_year"][0]), policy, quantile=adjusted["tail"]
+    )
+    assert (adjusted["lower"]["4"], adjusted["cand_lower"]["4"]) == expected
+    with pytest.raises(ValueError, match="both compared"):
+        cmp.compare_pooled(a, b, policy, paths[::2])
+    with pytest.raises(ValueError, match="once"):
+        cmp.compare_pooled(a, b, policy, [*paths, paths[0]])
+
+
+def test_reference_volume_precision_across_warmup(case):
+    _, ev, raw = case
+    panel = _panel(raw.head(240), ["ETH", "BTC"]).with_columns(volume=0.6)
+    freeze(panel, symbol="ETH", reference_symbols=["BTC"])
+    source = Path("previous_volume.py")
+    source.write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('v').long("
+        "enter=nt.volume['BTC'].lag(1)>0.9).size(qty=0.01)\n"
+    )
+    out = Path("previous")
+    ev.evaluate(source, out)
+    signal = pl.read_parquet(out / "signals.parquet")["research_long_enter"]
+    assert signal.to_list() == [1] * 168
+
+
+def test_single_weight_portfolio_without_fills(case):
+    _, ev, _ = case
+    strategy = Path("flat.py")
+    strategy.write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('flat').weights(nt.close*0.0)\n"
+    )
+    out = Path("flat")
+    ev.evaluate(strategy, out)
+    assert pl.read_parquet(out / "fills.parquet").is_empty()
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    assert check(out, Path("development.parquet"), "0.01", strict=True) == (168, {"BTC": 0})

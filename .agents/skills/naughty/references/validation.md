@@ -16,6 +16,8 @@ Combine comparable sweeps and vectorized strategy screens with `nt.validation.Re
 
 A directory scan can include partial returns from interrupted or invalid trials. Resolve pending trials and report every `excluded` attempt in the nominal count. Include verified losers and duplicates. For a journaled campaign, use the [campaign close procedure](autoresearch.md#close-the-campaign) to run the same validation bundle on verified evidence. Use the actual nominal count for `compare.py --validate`. Keep the pooled comparison separate and identify the selected revision.
 
+For an optional correlation sensitivity report, supply verified development paths to `compare.py --effective-trials LEDGER ...` after the two trial directories. The [campaign procedure](../assets/research/program.md#journal-a-fixed-baseline-campaign) explains how the pooled estimate changes both bootstrap tails. Unpooled trials still count. The top-level Bonferroni decision controls release.
+
 ## Engine reruns (Layer 2)
 
 Budget for grid size times folds or permutations. Preselect applicable checks. Use the same seeds and input snapshot across candidates.

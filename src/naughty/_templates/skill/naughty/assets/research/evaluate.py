@@ -1,4 +1,4 @@
-"""Single-symbol development evaluator. Run only trusted strategy modules."""
+"""Frozen bar development evaluator. Run only trusted strategy modules."""
 
 import argparse
 import ast
@@ -19,6 +19,7 @@ import polars as pl
 from nautilus_trader.model import Currency, Money, Price, Quantity
 
 import naughty as nt
+from naughty.expr.ast import StreamField
 from naughty.live.parity import _required_checkpoint_warmup_bars, _slice_prepared_dataset
 from naughty.runner.data import (
     _extract_col_timestamps_ns,
@@ -72,6 +73,8 @@ def instrument(strategy: nt.Strategy) -> tuple[nt.Strategy, list[str]]:
 def fingerprint(frame: pl.DataFrame, fields: list[str]) -> str:
     """Hash ordered names, nanosecond timestamps and numeric values without file metadata."""
     digest = hashlib.sha256(json.dumps(fields).encode())
+    if "symbol" in frame.columns and frame["symbol"].n_unique() > 1:
+        digest.update(json.dumps(frame["symbol"].to_list()).encode())
     digest.update(frame["ts_event"].to_numpy().astype("<i8").tobytes())
     for field in fields:
         values = frame[field].to_numpy().astype("<f8", copy=True)
@@ -81,10 +84,26 @@ def fingerprint(frame: pl.DataFrame, fields: list[str]) -> str:
     return digest.hexdigest()
 
 
+def signal_clock_matches(signals: pl.DataFrame, clock: pl.Series, traded: list[str]) -> bool:
+    if len(traded) == 1:
+        return signals["ts_event"].equals(clock)
+    return (
+        signals.height == len(clock) * len(traded)
+        and set(signals["symbol"].unique()) == set(traded)
+        and not signals.select("symbol", "ts_event").is_duplicated().any()
+        and signals["ts_event"].unique().sort().equals(clock)
+    )
+
+
 def verify_signals(
     strategy: nt.Strategy, signals: pl.DataFrame, trades: pl.DataFrame, clock: pl.Series
 ) -> dict:
     """Replay simple Mode A decisions independently of the engine's position state."""
+    if strategy.weights_spec is not None:
+        return {
+            "status": "manual",
+            "reason": "Verify weight decisions separately from fill reconciliation",
+        }
     sides = {
         name: rule
         for name, rule in (("long", strategy.long_rule), ("short", strategy.short_rule))
@@ -299,13 +318,14 @@ class _PreparedInputs(NamedTuple):
     config: dict[str, Any]
     revision: str
     strategy: nt.Strategy
-    symbol: str
+    traded: list[str]
+    references: list[str]
     timeframe: str
     fields: list[str]
     source_sha: str
-    bars: pl.DataFrame
-    lower: dict[str, str]
-    history: pl.DataFrame
+    histories: dict[str, pl.DataFrame]
+    warmup_bars: int
+    scored_bars: int
     venue_spec: Any
     dataset: Any
     scored: Any
@@ -313,54 +333,39 @@ class _PreparedInputs(NamedTuple):
     funding_counts: dict[str, int]
 
 
-def _prepare_inputs(
-    candidate: Path, *, holdout: Path | None = None, expected_holdout_sha256: str | None = None
-) -> _PreparedInputs:
-    root = Path(__file__).parent
-    config = json.loads((root / "manifest.json").read_text())
-    capital = config.get("capital")
-    if type(capital) not in (int, float) or not math.isfinite(capital) or capital <= 0:
-        raise ValueError("capital must be positive and finite")
-    if type(config.get("compare_baseline", True)) is not bool:
-        raise ValueError("compare_baseline must be a JSON boolean")
-    if type(config.get("settle_funding")) is not bool:
-        raise ValueError("settle_funding must be a JSON boolean")
-    empty_windows = config.get("no_funding_events", [])
-    if not isinstance(empty_windows, list) or any(
-        label not in ("development", "holdout") for label in empty_windows
-    ):
-        raise ValueError("no_funding_events must list development or holdout windows")
-    min_ho = config.get("min_holdout_bars", 2)
-    if type(min_ho) is not int or min_ho < 2:
-        raise ValueError("Invalid min_holdout_bars in manifest.json")
-    if "score_start" not in config:
-        raise ValueError("Set a common score_start in manifest.json and rerun all candidates")
-    score_start = boundary_ns(config["score_start"])
-    holdout_start = boundary_ns(config["holdout_start"])
-    if score_start >= holdout_start:
-        raise ValueError("score_start must precede holdout_start")
-    revision, strategy = load_candidate(candidate, root)
-    if strategy.adapters:
-        raise ValueError("Frozen evaluation forbids attached adapters")
-    symbol, timeframe = config["symbol"], config["timeframe"]
-    strategy, fields = instrument(strategy)
-    plan = strategy.inspect(symbol=symbol, timeframe=timeframe)
-    if plan.min_resolution != "bar":
-        raise ValueError("Frozen bars cannot score a strategy requiring tick data")
-    if plan.traded_symbols != (symbol,) or plan.reference_symbols:
-        raise ValueError(f"Review bindings and warnings before scoring: {plan}")
-    source = holdout if holdout is not None else root / config["development"]
-    with source.open("rb") as stream:
-        source_sha = hashlib.file_digest(stream, "sha256").hexdigest()
-        if holdout is None and source_sha != config["sha256"]:
-            raise ValueError("Development snapshot changed")
-        if holdout is not None:
-            if source_sha == config["sha256"]:
-                raise ValueError("Holdout snapshot matches development snapshot")
-            if expected_holdout_sha256 is not None and source_sha != expected_holdout_sha256:
-                raise ValueError("Holdout snapshot changed since preflight")
-        stream.seek(0)
-        bars = pl.read_parquet(stream)
+def bindings(config: dict) -> tuple[list[str], list[str]]:
+    if ("symbol" in config) == ("symbols" in config):
+        raise ValueError("Declare either symbol or symbols")
+    traded = config.get("symbols", [config.get("symbol")])
+    references = config.get("reference_symbols", [])
+    if not isinstance(traded, list) or not traded or not isinstance(references, list):
+        raise ValueError("Expected a nonempty traded pool and a reference_symbols list")
+    names = traded + references
+    if any(not isinstance(n, str) or not n.strip() or n.strip() != n for n in names) or len(
+        set(names)
+    ) != len(names):
+        raise ValueError("Traded and reference symbols must be distinct nonempty strings")
+    return traded, references
+
+
+def split_snapshot(bars: pl.DataFrame, names: list[str], label: str) -> dict[str, pl.DataFrame]:
+    if len(names) == 1:
+        return {names[0]: bars}
+    col = next((c for c in bars.columns if c.lower() == "symbol"), None)
+    if col is None or bars[col].null_count() or set(bars[col].unique()) != set(names):
+        raise ValueError(f"Expected symbol column matching traded and reference pool in {label}")
+    return {key[0]: frame for key, frame in bars.partition_by(col, as_dict=True).items()}
+
+
+def _history(
+    bars: pl.DataFrame,
+    symbol: str,
+    development: dict[str, pl.DataFrame] | None,
+    start_ns: int,
+    holdout_start: int,
+    min_ho: int,
+    plan: Any,
+) -> tuple[pl.DataFrame, np.ndarray]:
     lower = {col.lower(): col for col in bars.columns}
     if len(lower) != bars.width:
         raise ValueError("Ambiguous column names")
@@ -372,7 +377,7 @@ def _prepare_inputs(
         dtype = bars.schema[lower[col]]
         if not dtype.is_numeric():
             raise nt.CompilationError(f"Expected numeric OHLCV column {col!r}, got {dtype}")
-    data_label = "holdout" if holdout is not None else "development"
+    data_label = "holdout" if development is not None else "development"
     for col in bars.columns:
         if col.lower() == "ts_event":
             raise ValueError("Use timestamp as the sole event clock")
@@ -390,26 +395,18 @@ def _prepare_inputs(
         raise ValueError("Expected strictly increasing timestamps")
     # Split on availability, including delayed ts_init, just as the runner does.
     available = _extract_timestamps_ns(bars)
-    start_ns = holdout_start if holdout is not None else score_start
-    if holdout is None and available.max() >= holdout_start:
+    if development is None and available.max() >= holdout_start:
         raise ValueError("Development snapshot overlaps holdout")
     if start_ns not in available:
-        if holdout is not None:
+        if development is not None:
             raise ValueError("holdout_start must match an available holdout bar")
         raise ValueError("score_start must match an available development bar")
     history = bars.filter(available < start_ns)
     scored_bars = bars.height - history.height
-    if holdout is not None:
+    if development is not None:
         if scored_bars < min_ho:
             raise ValueError(f"Holdout requires at least {min_ho} scored bars (got {scored_bars})")
-        dev_path = root / config["development"]
-        if not dev_path.is_file():
-            raise ValueError(f"Development snapshot not found: {dev_path}")
-        with dev_path.open("rb") as dev_stream:
-            if hashlib.file_digest(dev_stream, "sha256").hexdigest() != config["sha256"]:
-                raise ValueError("Development snapshot changed")
-            dev_stream.seek(0)
-            dev_bars = pl.read_parquet(dev_stream)
+        dev_bars = development[symbol]
         dev_avail = _extract_timestamps_ns(dev_bars)
         if dev_avail.max() >= holdout_start:
             raise ValueError("Development snapshot overlaps holdout")
@@ -476,79 +473,187 @@ def _prepare_inputs(
                     raise ValueError(
                         f"Holdout warmup prefix stream {col!r} does not match development snapshot"
                     )
-    required = _required_checkpoint_warmup_bars(plan, strategy, base_timeframe=timeframe)
-    if history.height < required:
-        label = "holdout_start" if holdout is not None else "score_start"
-        raise ValueError(f"Insufficient warmup before {label}: need {required} bars")
+    return history, available
 
-    # Preserve higher-timeframe rollups across the split. Hydrate only the tape,
-    # then start the engine flat with fresh capital on the first scored bar.
-    venue = config.get("venue", "BINANCE_PERP")
-    venue_spec = resolve_venue_spec(venue, fees=nt.Fees(**config["fees"]))
+
+def _prepare_inputs(
+    candidate: Path, *, holdout: Path | None = None, expected_holdout_sha256: str | None = None
+) -> _PreparedInputs:
+    root = Path(__file__).parent
+    config = json.loads((root / "manifest.json").read_text())
+    capital = config.get("capital")
+    if type(capital) not in (int, float) or not math.isfinite(capital) or capital <= 0:
+        raise ValueError("capital must be positive and finite")
+    if type(config.get("compare_baseline", True)) is not bool:
+        raise ValueError("compare_baseline must be a JSON boolean")
+    if type(config.get("settle_funding")) is not bool:
+        raise ValueError("settle_funding must be a JSON boolean")
+    empty_windows = config.get("no_funding_events", [])
+    if not isinstance(empty_windows, list) or any(
+        label not in ("development", "holdout") for label in empty_windows
+    ):
+        raise ValueError("no_funding_events must list development or holdout windows")
+    min_ho = config.get("min_holdout_bars", 2)
+    if type(min_ho) is not int or min_ho < 2:
+        raise ValueError("Invalid min_holdout_bars in manifest.json")
+    if "score_start" not in config:
+        raise ValueError("Set a common score_start in manifest.json and rerun all candidates")
+    score_start = boundary_ns(config["score_start"])
+    holdout_start = boundary_ns(config["holdout_start"])
+    if score_start >= holdout_start:
+        raise ValueError("score_start must precede holdout_start")
+    revision, strategy = load_candidate(candidate, root)
+    if strategy.adapters:
+        raise ValueError("Frozen evaluation forbids attached adapters")
+    traded, references = bindings(config)
+    names = traded + references
+    timeframe = config["timeframe"]
+    strategy, fields = instrument(strategy)
+    if len(traded) > 1 and strategy.weights_spec is None:
+        raise ValueError("Multi-symbol campaigns require Mode B weights")
+    venue_spec = resolve_venue_spec(
+        config.get("venue", "BINANCE_PERP"), fees=nt.Fees(**config["fees"])
+    )
+    instruments = {
+        name: (
+            f"{name}.TRADFI"
+            if name in references
+            else f"{name}{venue_spec.symbol_suffix}.{venue_spec.name}"
+        )
+        for name in names
+    }
+    plan = strategy.inspect(instruments=instruments, reference_only=references, timeframe=timeframe)
+    if plan.min_resolution != "bar":
+        raise ValueError("Frozen bars cannot score a strategy requiring tick data")
+    if set(plan.traded_symbols) != set(traded) or not set(plan.reference_symbols) <= set(
+        references
+    ):
+        raise ValueError(f"Review bindings and warnings before scoring: {plan}")
+    source = holdout if holdout is not None else root / config["development"]
+    with source.open("rb") as stream:
+        source_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        if holdout is None and source_sha != config["sha256"]:
+            raise ValueError("Development snapshot changed")
+        if holdout is not None:
+            if source_sha == config["sha256"]:
+                raise ValueError("Holdout snapshot matches development snapshot")
+            if expected_holdout_sha256 is not None and source_sha != expected_holdout_sha256:
+                raise ValueError("Holdout snapshot changed since preflight")
+        stream.seek(0)
+        bars = pl.read_parquet(stream)
+    frames = split_snapshot(bars, names, "snapshot")
+    development = None
+    if holdout is not None:
+        dev_path = root / config["development"]
+        if not dev_path.is_file():
+            raise ValueError(f"Development snapshot not found: {dev_path}")
+        with dev_path.open("rb") as dev_stream:
+            if hashlib.file_digest(dev_stream, "sha256").hexdigest() != config["sha256"]:
+                raise ValueError("Development snapshot changed")
+            dev_stream.seek(0)
+            dev_bars = pl.read_parquet(dev_stream)
+        development = split_snapshot(dev_bars, names, "development")
+    start_ns = holdout_start if holdout is not None else score_start
+    data_label = "holdout" if holdout is not None else "development"
+    required = _required_checkpoint_warmup_bars(plan, strategy, base_timeframe=timeframe)
     if not Money(float(capital), Currency.from_str(venue_spec.base_currency)).raw:
         raise ValueError("capital rounds to zero in venue currency")
     settlement = config["settle_funding"] and venue_spec.asset_class is AssetClass.CRYPTO_PERP
-    _validate_snapshot_costs(
-        bars,
-        funding=settlement,
-        spread=venue_spec.fees.include_spread,
-    )
+    histories = {}
     funding_counts = {}
-    if settlement or venue_spec.fees.include_spread:
-        window = bars.filter(available >= start_ns)
+    clocks = {}
+    for name in names:
+        frame = frames[name]
+        history, available = _history(
+            frame, name, development, start_ns, holdout_start, min_ho, plan
+        )
+        clocks[name] = np.sort(available)
+        if not np.array_equal(clocks[name], clocks[traded[0]]):
+            raise ValueError(f"Expected aligned availability clocks for {name}")
+        if history.height < required:
+            label = "holdout_start" if holdout is not None else "score_start"
+            raise ValueError(f"Insufficient warmup before {label}: need {required} bars for {name}")
+        histories[name] = history
+        if name in references:
+            continue
+        _validate_snapshot_costs(frame, funding=settlement, spread=venue_spec.fees.include_spread)
+        window = frame.filter(available >= start_ns)
         if venue_spec.fees.include_spread:
             _validate_scored_spread(window)
         if settlement:
-            # Warmup rates may feed indicators but cannot count as scored settlements.
             _snapshot_funding_coverage(history)
             no_events = data_label in empty_windows
-            funding_counts = _snapshot_funding_coverage(window, no_events=no_events)
-            if holdout is not None and not no_events and not funding_counts["funding_settlement"]:
-                raise ValueError("Need finite funding_settlement evidence on scored holdout bars")
+            counts = _snapshot_funding_coverage(window, no_events=no_events)
+            if (
+                not no_events
+                and not counts["funding_settlement"]
+                and (holdout is not None or len(traded) > 1)
+            ):
+                raise ValueError(
+                    f"Need finite funding_settlement evidence on scored {data_label} bars "
+                    f"for {name}"
+                )
+            for key, value in counts.items():
+                funding_counts[key] = funding_counts.get(key, 0) + value
+    precision = config.get("price_precision", 8)
+    precisions = precision if isinstance(precision, dict) else dict.fromkeys(names, precision)
+    if set(precisions) != set(names):
+        raise ValueError("price_precision must cover every traded and reference symbol")
     dataset = _prepare_dataset(
-        bars,
-        symbol=symbol,
+        frames,
+        symbols=traded,
+        referenced_symbols=frozenset(references),
+        reference_symbols=frozenset(references),
         timeframe=timeframe,
         required_timeframes=plan.timeframes,
         venue_spec=venue_spec,
-        price_precisions={symbol: config.get("price_precision", 8)},
-    )
-    _validate_snapshot_prices(
-        dataset.bars_by_symbol_tf[symbol][timeframe],
-        price_precision=dataset.price_precisions[symbol],
+        price_precisions=precisions,
     )
     scored = _slice_prepared_dataset(dataset, ts_min=start_ns)
-    # Check the engine's fixed-point bounds before committing a holdout seal.
-    # Valid OHLC ranges make high the upper bound. Rollups can increase volume.
     size_precision = 0 if venue_spec.asset_class is AssetClass.EQUITY else 6
-    for series in scored.bars_by_symbol_tf[symbol].values():
-        if len(series):
-            Price(float(series.high.max()), dataset.price_precisions[symbol])
-            Quantity(float(series.volume.max()), size_precision)
-    aux = scored.bars_by_symbol_tf[symbol][timeframe].aux
-    coverage = {
-        name: int(pl.Series(aux[name]).is_finite().sum()) if name in aux else 0
-        for name in sorted(plan.required_streams)
-    }
-    missing = [name for name, count in coverage.items() if not count]
+    coverage = {}
+    for name in names:
+        _validate_snapshot_prices(
+            dataset.bars_by_symbol_tf[name][timeframe], price_precision=precisions[name]
+        )
+        for series in scored.bars_by_symbol_tf[name].values():
+            if len(series):
+                Price(float(series.high.max()), precisions[name])
+                Quantity(float(series.volume.max()), 0 if name in references else size_precision)
+    for stream_name in sorted(plan.required_streams):
+        scopes = {
+            slot.expr.symbol or slot.symbol_scope
+            for slot in plan.slots
+            if isinstance(slot.expr, StreamField) and slot.expr.name == stream_name
+        }
+        targets = {x for x in scopes if x is not None}
+        if not scopes or None in scopes:
+            targets.update(traded)
+        for name in sorted(targets):
+            aux = scored.bars_by_symbol_tf[name][timeframe].aux
+            key = f"{name}:{stream_name}" if len(names) > 1 else stream_name
+            coverage[key] = int(np.isfinite(aux[stream_name]).sum()) if stream_name in aux else 0
+    missing = [key for key, count in coverage.items() if not count]
     if missing:
         raise ValueError(
             f"Required streams missing, nonnumeric or entirely nonfinite during scoring: {missing}"
         )
-    warnings = plan.warnings_for_streams(frozenset(coverage))
+    warnings = plan.warnings_for_streams(plan.required_streams)
     if warnings:
         raise ValueError(f"Review warnings before scoring: {warnings}")
+    warmup_bars = histories[traded[0]].height
     return _PreparedInputs(
         config=config,
         revision=revision,
         strategy=strategy,
-        symbol=symbol,
+        traded=traded,
+        references=references,
         timeframe=timeframe,
         fields=fields,
         source_sha=source_sha,
-        bars=bars,
-        lower=lower,
-        history=history,
+        histories=histories,
+        warmup_bars=warmup_bars,
+        scored_bars=frames[traded[0]].height - warmup_bars,
         venue_spec=venue_spec,
         dataset=dataset,
         scored=scored,
@@ -560,13 +665,66 @@ def _prepare_inputs(
 def preflight_holdout(candidate: Path, holdout: Path, *, policy: dict | None = None) -> str:
     """Validate holdout schema, warmup, length, and bindings before committing a one-time seal."""
     prepared = _prepare_inputs(candidate, holdout=holdout)
-    scored_bars = prepared.bars.height - prepared.history.height
+    scored_bars = prepared.scored_bars
     if policy is not None and scored_bars <= max(policy["block_bars"]):
         raise ValueError(
             f"Holdout requires more than {max(policy['block_bars'])} scored bars "
             f"(got {scored_bars})"
         )
     return prepared.source_sha
+
+
+class FillRecorder:
+    """Capture engine events in callback order, independently of position summaries."""
+
+    def __init__(self, instruments: dict[str, str], traded: list[str]) -> None:
+        self.aliases = {instruments[name]: name for name in traded}
+        self.positions = dict.fromkeys(traded, 0.0)
+        self.rows: list[tuple] = []
+
+    def on_order_filled(self, event: Any, *, strategy: Any) -> None:
+        fee = event.commission
+        strategy.naughty_pop_order_tca(event.client_order_id)
+        self.rows.append(
+            (
+                int(event.ts_event),
+                self.aliases[str(event.instrument_id)],
+                str(event.client_order_id),
+                str(event.trade_id),
+                event.order_side.name,
+                str(event.last_qty),
+                str(event.last_px),
+                str(fee.as_decimal()) if fee is not None else "0",
+                str(fee.currency if fee is not None else event.currency),
+            )
+        )
+
+    def on_position_opened(self, event: Any, *, strategy: Any) -> None:
+        self.positions[self.aliases[str(event.instrument_id)]] = float(event.signed_qty)
+
+    on_position_changed = on_position_opened
+
+    def on_position_closed(self, event: Any, *, strategy: Any) -> None:
+        self.positions[self.aliases[str(event.instrument_id)]] = 0.0
+
+    def frame(self) -> pl.DataFrame:
+        schema = {
+            "ts_event": pl.Int64,
+            **dict.fromkeys(
+                (
+                    "symbol",
+                    "client_order_id",
+                    "trade_id",
+                    "side",
+                    "qty",
+                    "price",
+                    "commission",
+                    "currency",
+                ),
+                pl.String,
+            ),
+        }
+        return pl.DataFrame(self.rows, schema=schema, orient="row")
 
 
 def evaluate(
@@ -583,13 +741,14 @@ def evaluate(
         config,
         revision,
         strategy,
-        symbol,
+        traded,
+        references,
         timeframe,
         fields,
         source_sha,
-        bars,
-        lower,
-        history,
+        histories,
+        warmup_bars,
+        scored_bars,
         venue_spec,
         dataset,
         scored,
@@ -605,8 +764,8 @@ def evaluate(
     if output is None:
         summary: dict[str, object] = {
             "required_stream_finite_rows": coverage,
-            "warmup_bars": history.height,
-            "scored_bars": bars.height - history.height,
+            "warmup_bars": warmup_bars,
+            "scored_bars": scored_bars,
         }
         if funding_counts:
             summary["funding_finite_rows"] = funding_counts
@@ -620,23 +779,31 @@ def evaluate(
         return summary
     if missing_funding:
         raise ValueError("Need finite funding_settlement evidence on scored bars")
-    if history.height:
+    for symbol, history in histories.items():
+        lower = {c.lower(): c for c in history.columns}
         p_prec = dataset.price_precisions[symbol]
-        s_prec = 0 if venue_spec.asset_class is AssetClass.EQUITY else 6
+        # Session registers data-only references as synthetic equities.
+        s_prec = 0 if symbol in references or venue_spec.asset_class is AssetClass.EQUITY else 6
         op = history[lower["open"]].to_numpy().astype(np.float64)
         cl = history[lower["close"]].to_numpy().astype(np.float64)
         hi = np.maximum(history[lower["high"]].to_numpy().astype(np.float64), np.maximum(op, cl))
         lo = np.minimum(history[lower["low"]].to_numpy().astype(np.float64), np.minimum(op, cl))
         vol = history[lower["volume"]].to_numpy().astype(np.float64)
-        history = history.with_columns(
+        histories[symbol] = history.with_columns(
             pl.Series(lower["open"], _quantize_fixed_f64(op, p_prec)),
             pl.Series(lower["high"], _quantize_fixed_f64(hi, p_prec)),
             pl.Series(lower["low"], _quantize_fixed_f64(lo, p_prec)),
             pl.Series(lower["close"], _quantize_fixed_f64(cl, p_prec)),
             pl.Series(lower["volume"], _quantize_fixed_f64(vol, s_prec)),
         )
-    compiled = strategy.compile(instruments=dataset.instrument_id_strs, timeframe=timeframe)
-    compiled.naughty_hydrate_warmup_frames({symbol: history}, base_timeframe=timeframe)
+    compiled = strategy.compile(
+        instruments=dataset.instrument_id_strs, timeframe=timeframe, reference_only=references
+    )
+    compiled.naughty_hydrate_warmup_frames(histories, base_timeframe=timeframe)
+    recorder = None
+    if strategy.weights_spec is not None:
+        recorder = FillRecorder(dataset.instrument_id_strs, traded)
+        compiled.naughty_set_observer(recorder)
     output.mkdir(parents=True, exist_ok=False)
     result = execute_nautilus_backtest(
         compiled,
@@ -652,7 +819,7 @@ def evaluate(
     equity.write_parquet(output / "equity.parquet")
     signals.write_parquet(output / "signals.parquet")
     returns = ledger.to_polars()
-    aligned = bool(fields) and signals["ts_event"].equals(returns["ts_event"])
+    aligned = bool(fields) and signal_clock_matches(signals, returns["ts_event"], traded)
     simple = (
         strategy.weights_spec is None
         and strategy.scale_out_spec is None
@@ -673,9 +840,16 @@ def evaluate(
         if simple
         else None
     )
+    artifacts = {name: digest(output / name) for name in SIDECARS}
+    if recorder is not None:
+        recorder.frame().write_parquet(output / "fills.parquet")
+        artifacts["fills.parquet"] = digest(output / "fills.parquet")
     evidence = {
-        "artifacts": {name: digest(output / name) for name in SIDECARS},
-        "price_precision": dataset.price_precisions[symbol],
+        "artifacts": artifacts,
+        "terminal_positions": recorder.positions if recorder is not None else None,
+        "fill_count": len(recorder.rows) if recorder is not None else None,
+        "price_precision": dataset.price_precisions[traded[0]],
+        "price_precisions": dataset.price_precisions,
         "signal_fields": fields,
         "funding_finite_rows": funding_counts,
         "required_stream_finite_rows": coverage,
@@ -688,8 +862,8 @@ def evaluate(
         "evaluator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "naughty": nt.__version__,
         "manifest": config,
-        "warmup_bars": history.height,
-        "scored_bars": bars.height - history.height,
+        "warmup_bars": warmup_bars,
+        "scored_bars": scored_bars,
         "diagnostics": result.diagnose(),
     }
     if holdout is not None:
@@ -704,9 +878,12 @@ def evaluate(
     return None
 
 
-if __name__ == "__main__":
+def main(*, candidate: Path | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("candidate", type=Path)
+    if candidate is None:
+        parser.add_argument("candidate", type=Path)
+    else:
+        parser.set_defaults(candidate=candidate)
     parser.add_argument("output", type=Path, nargs="?")
     parser.add_argument("--check-only", action="store_true", help="Validate inputs without scoring")
     parser.add_argument(
@@ -722,3 +899,7 @@ if __name__ == "__main__":
     report = evaluate(args.candidate, args.output, holdout=args.holdout)
     if report and report.get("blocked"):
         raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

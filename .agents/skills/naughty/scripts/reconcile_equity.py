@@ -1,4 +1,4 @@
-"""Check linear, unit-multiplier single-symbol equity from a trial or ordered CSV events.
+"""Check linear unit-multiplier trial equity or single-symbol ordered CSV events.
 
 Columns: ts_ns,event,qty,price,fee,rate,equity. Leave unused fields empty.
 fill: signed quantity, execution price and quote fee (negative rebate).
@@ -21,6 +21,7 @@ lazy from nautilus_trader.model import Currency, Money, Price, Quantity
 
 lazy import naughty as nt
 lazy from naughty.runner.data import (
+    _extract_timestamps_ns,
     _parse_time_bound_ns,
     _snapshot_funding_coverage,
     _validate_scored_spread,
@@ -85,13 +86,140 @@ def reconcile(
     return count, position
 
 
+def _fill_fee(
+    qty: Decimal, price: Decimal, fees, quote_ccy, spread: Decimal = Decimal(0)
+) -> Decimal:
+    fee = abs(qty) * price * number(str(fees.taker))
+    if fees.include_spread:
+        if fees.max_spread_bps is not None:
+            spread = min(spread, price * number(str(fees.max_spread_bps)) * Decimal("1e-4"))
+        fee += abs(qty) * spread / 2
+    return Money(float(fee), quote_ccy).as_decimal()
+
+
+def _portfolio(
+    trial: Path,
+    bars: pl.DataFrame,
+    marks: pl.DataFrame,
+    evidence: dict,
+    tolerance: Decimal,
+    venue_spec,
+    start_ns: int,
+) -> tuple[dict[str, Decimal], Decimal, Decimal]:
+    """Replay ordered Mode B market fills against the scored panel and independent marks."""
+    config = evidence["manifest"]
+    names = config.get("symbols", [config.get("symbol")])
+    positions = dict.fromkeys(names, Decimal(0))
+    if set(evidence["terminal_positions"]) != set(names):
+        raise ValueError("Invalid terminal position pool")
+    if "fills.parquet" not in evidence["artifacts"]:
+        raise ValueError("Missing fills checksum")
+    fills = pl.read_parquet(trial / "fills.parquet")
+    if (
+        fills.height != evidence["fill_count"]
+        or not fills["ts_event"].is_sorted()
+        or fills.select("symbol", "trade_id").is_duplicated().any()
+    ):
+        raise ValueError("Invalid fill count, order or duplicate trade ID")
+    by_time: dict[int, list[dict]] = {}
+    for fill in fills.iter_rows(named=True):
+        if fill["symbol"] not in positions:
+            raise ValueError("Fill outside traded pool")
+        by_time.setdefault(fill["ts_event"], []).append(fill)
+    lower = {c.lower(): c for c in bars.columns}
+    window = "holdout" if "holdout_sha256" in evidence else "development"
+    settle = config["settle_funding"] and venue_spec.asset_class is AssetClass.CRYPTO_PERP
+    ccy = Currency.from_str(venue_spec.base_currency)
+    size_precision = 0 if venue_spec.asset_class is AssetClass.EQUITY else 6
+    frames = {}
+    for name in names:
+        frame = bars.filter(pl.col(lower["symbol"]) == name) if "symbol" in lower else bars
+        available = _extract_timestamps_ns(frame)
+        frame = (
+            frame.with_columns(pl.Series("__available", available))
+            .filter(pl.col("__available") >= start_ns)
+            .sort("__available")
+        )
+        if not frame["__available"].equals(marks["ts_event"]):
+            raise ValueError(f"Equity clock mismatch for {name}")
+        _validate_snapshot_costs(frame, funding=settle, spread=venue_spec.fees.include_spread)
+        if venue_spec.fees.include_spread:
+            _validate_scored_spread(frame)
+        if settle:
+            empty = window in config.get("no_funding_events", [])
+            counts = _snapshot_funding_coverage(frame, no_events=empty)
+            if not empty and not counts["funding_settlement"]:
+                raise ValueError(f"Missing funding_settlement for {name}")
+        frames[name] = frame.iter_rows(named=True)
+    cash = number(str(config["capital"]))
+    fees = funding = Decimal(0)
+    for i, (ts, equity) in enumerate(marks.select("ts_event", "equity").iter_rows()):
+        rows = {name: next(it) for name, it in frames.items()}
+        prices = {
+            name: number(str(Price(float(row[lower["close"]]), evidence["price_precisions"][name])))
+            for name, row in rows.items()
+        }
+        # The last equity sample replaces the pre-settlement mark.
+        final = i == marks.height - 1
+        if not final:
+            _check_mark(cash, positions, prices, ts, equity, tolerance)
+        if settle:
+            for name, row in rows.items():
+                rate = row.get("funding_settlement")
+                if rate is None or not math.isfinite(rate) or rate == 0:
+                    continue
+                px = row.get("mark_px")
+                if px is None or not math.isfinite(px) or px <= 0:
+                    px = row[lower["close"]]
+                flow = Money(
+                    float(-positions[name] * number(str(px)) * number(str(rate))), ccy
+                ).as_decimal()
+                cash += flow
+                funding += flow
+        for fill in by_time.pop(ts, []):
+            name = fill["symbol"]
+            row = rows[name]
+            qty = number(fill["qty"])
+            price = number(fill["price"])
+            if qty <= 0 or fill["currency"] != str(ccy) or fill["side"] not in ("BUY", "SELL"):
+                raise ValueError(f"Invalid fill at {ts}")
+            if not Quantity(float(row[lower["volume"]]), size_precision).raw:
+                raise ValueError(f"Zero-volume fill at {ts}")
+            if price != prices[name]:
+                raise ValueError(f"Fill differs from close for {name} at {ts}")
+            spread = number(str(row["spread"])) if venue_spec.fees.include_spread else Decimal(0)
+            expected = _fill_fee(qty, price, venue_spec.fees, ccy, spread)
+            fee = number(fill["commission"])
+            if abs(expected - fee) > tolerance:
+                raise ValueError(f"Commission mismatch at {ts}")
+            signed = qty if fill["side"] == "BUY" else -qty
+            positions[name] += signed
+            cash -= signed * price + fee
+            fees += fee
+        if final:
+            _check_mark(cash, positions, prices, ts, equity, tolerance)
+    if by_time or any(
+        abs(q - number(str(evidence["terminal_positions"][n]))) > Decimal("1e-9")
+        for n, q in positions.items()
+    ):
+        raise ValueError("Unmatched fills or terminal positions")
+    return positions, fees, funding
+
+
+def _check_mark(cash, positions, prices, ts, equity, tolerance):
+    difference = cash + sum(qty * prices[n] for n, qty in positions.items()) - number(str(equity))
+    if abs(difference) > tolerance:
+        raise ValueError(f"Equity discrepancy at {ts}: {difference}")
+
+
 def check_trial(
     trial: Path, snapshot: Path, atol: str, *, strict: bool = False
-) -> tuple[int, Decimal]:
-    """Infer market legs from simple round trips and verify every scored close."""
+) -> tuple[int, Decimal | dict[str, Decimal]]:
+    """Replay portfolio fills or simple round trips and verify every scored close."""
     evidence = json.loads((trial / "result.json").read_text())
     config = evidence["manifest"]
-    if evidence["terminal_qty"] is None:
+    portfolio = evidence.get("terminal_positions") is not None
+    if not portfolio and evidence["terminal_qty"] is None:
         raise ValueError("Need individual fills for weights, ladders or scale-outs")
     is_holdout = "holdout_sha256" in evidence
     expected_sha = evidence["holdout_sha256"] if is_holdout else config["sha256"]
@@ -104,6 +232,23 @@ def check_trial(
         stream.seek(0)
         bars = pl.read_parquet(stream)
     lower = {name.lower(): name for name in bars.columns}
+    start_ns = _parse_time_bound_ns(start_iso, bound="start")
+    marks = pl.read_parquet(trial / "equity.parquet")
+    venue_spec = resolve_venue_spec(
+        config.get("venue", "BINANCE_PERP"), fees=nt.Fees(**config["fees"])
+    )
+    tolerance = number(atol)
+    if tolerance < 0 or not marks.height or marks.height != evidence["scored_bars"]:
+        raise ValueError("Invalid tolerance or scored mark count")
+    if portfolio:
+        positions, fees, funding_total = _portfolio(
+            trial, bars, marks, evidence, tolerance, venue_spec, start_ns
+        )
+        _verify_totals(trial, marks, evidence, fees, funding_total, tolerance, strict)
+        return marks.height, positions
+    if config.get("reference_symbols"):
+        traded = config["symbol"] if "symbol" in config else config["symbols"][0]
+        bars = bars.filter(pl.col(lower["symbol"]) == traded)
     if "ts_init" in lower:
         raise ValueError("Supply explicit events for delayed availability")
     ts_col, open_col, high_col, low_col, close_col, vol_col = (
@@ -114,16 +259,11 @@ def check_trial(
         precision = infer_price_precision(
             *(bars[k].to_numpy() for k in (open_col, high_col, low_col, close_col))
         )
-    start_ns = _parse_time_bound_ns(start_iso, bound="start")
     bars = bars.filter(pl.col(ts_col).dt.epoch("ns") >= start_ns)
-    marks = pl.read_parquet(trial / "equity.parquet")
     if bars.height != evidence["scored_bars"] or not bars[ts_col].dt.epoch("ns").equals(
         marks["ts_event"]
     ):
         raise ValueError("Equity marks do not match the scored snapshot")
-    venue_spec = resolve_venue_spec(
-        config.get("venue", "BINANCE_PERP"), fees=nt.Fees(**config["fees"])
-    )
     size_precision = 0 if venue_spec.asset_class is AssetClass.EQUITY else 6
     fee_spec = venue_spec.fees
     quote_ccy = Currency.from_str(venue_spec.base_currency)
@@ -147,22 +287,10 @@ def check_trial(
             spread_by_ts[int(ts_val)] = number(str(raw_sp))
     trades = pl.read_parquet(trial / "trades.parquet")
     fills: dict[int, list[tuple[Decimal, Decimal]]] = {}
-    taker = number(str(fee_spec.taker))
-    max_spread_bps = (
-        number(str(fee_spec.max_spread_bps)) if fee_spec.max_spread_bps is not None else None
-    )
 
     def leg_fee(signed: Decimal, price: Decimal, ts: int) -> Decimal:
-        fee = abs(signed) * price * taker
-        if fee_spec.include_spread:
-            sp = spread_by_ts.get(ts)
-            if sp is not None and sp > 0:
-                if max_spread_bps is not None:
-                    sp = min(sp, price * max_spread_bps * Decimal("1e-4"))
-                fee += Decimal("0.5") * sp * abs(signed)
-        return Money(float(fee), quote_ccy).as_decimal()
+        return _fill_fee(signed, price, fee_spec, quote_ccy, spread_by_ts.get(ts, Decimal(0)))
 
-    tolerance = number(atol)
     fees = Decimal(0)
     for trade in trades.iter_rows(named=True):
         qty = number(str(trade["qty"]))
@@ -242,6 +370,14 @@ def check_trial(
         atol,
         quantize_funding=quantize_funding,
     )
+    if fills or abs(terminal - number(str(evidence["terminal_qty"]))) > Decimal("1e-9"):
+        raise ValueError("Unmatched fills or terminal quantity")
+    _verify_totals(trial, marks, evidence, fees, funding_total, tolerance, strict)
+    return count, terminal
+
+
+def _verify_totals(trial, marks, evidence, fees, funding_total, tolerance, strict):
+    config = evidence["manifest"]
     ledger = pl.read_parquet(trial / "returns.parquet", columns=["ts_event", "net_return"])
     if not ledger["ts_event"].equals(marks["ts_event"]):
         raise ValueError("Return timestamps do not match equity marks")
@@ -256,8 +392,6 @@ def check_trial(
     ledger_tol = max(float(tolerance), 64.0 * math.ulp(max(1.0, scale)))
     if errors.null_count() or not errors.is_finite().all() or (errors > ledger_tol).any():
         raise ValueError("Return ledger does not reproduce equity")
-    if fills or abs(terminal - number(str(evidence["terminal_qty"]))) > Decimal("1e-9"):
-        raise ValueError("Unmatched fills or terminal quantity")
     diagnostics = evidence["diagnostics"]
     if abs(fees - number(str(diagnostics["total_commissions"]))) > tolerance:
         raise ValueError("Total commissions mismatch")
@@ -295,7 +429,6 @@ def check_trial(
         with artifact_path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
                 raise ValueError(f"Invalid evidence files in {trial}: {name}")
-    return count, terminal
 
 
 if __name__ == "__main__":
