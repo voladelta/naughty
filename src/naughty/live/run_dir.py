@@ -457,8 +457,8 @@ class RunDirectory:
         return dict(json.loads(self.state_path.read_text()))
 
     def strategy_halt_status(self) -> HaltStatus:
-        """Read typed halt state from ``strategy_state.json``."""
-        return read_strategy_halt_status(self._root)
+        """Read typed halt state from this run's strategy checkpoint."""
+        return read_strategy_halt_status(self.strategy_state_path)
 
     # -- Inspection -------------------------------------------------------------
     def inspect(

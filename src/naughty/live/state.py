@@ -68,13 +68,14 @@ def load_strategy_state(
     return dict(envelope.strategy_state), ledger
 
 
-def read_strategy_halt_status(state_dir: str | Path) -> HaltStatus:
-    """Read typed halt state from a run directory's checkpoint.
+def read_strategy_halt_status(checkpoint_path: str | Path) -> HaltStatus:
+    """Read typed halt state from a strategy checkpoint file.
 
     A corrupt checkpoint yields ``HaltStatus(corrupt=True)`` with ``halted=None`` (unknown),
-    never a false "not halted".
+    never a false "not halted". Callers that hold a run directory pass
+    ``RunDirectory.strategy_state_path`` so the filename has one owner.
     """
-    status = StrategyStateEnvelope.peek_halt(Path(state_dir) / "strategy_state.json")
+    status = StrategyStateEnvelope.peek_halt(Path(checkpoint_path))
     return status if status is not None else HaltStatus(False, False, None)
 
 
