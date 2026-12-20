@@ -100,7 +100,7 @@ Sources: [src/naughty/streams.py#L22-L298](../src/naughty/streams.py#L22-L298), 
 
 ## Live Runtime Artifacts
 
-Sources: [src/naughty/live/state.py#L33-L37](../src/naughty/live/state.py#L33-L37), [src/naughty/live/state.py#L111-L128](../src/naughty/live/state.py#L111-L128), [src/naughty/live/state.py#L175-L239](../src/naughty/live/state.py#L175-L239), [src/naughty/live/state.py#L242-L300](../src/naughty/live/state.py#L242-L300), [src/naughty/live/service.py#L26-L47](../src/naughty/live/service.py#L26-L47), [src/naughty/live/ledger.py#L44-L45](../src/naughty/live/ledger.py#L44-L45), [src/naughty/live/report.py#L17-L32](../src/naughty/live/report.py#L17-L32)
+Sources: [src/naughty/live/state.py#L33-L37](../src/naughty/live/state.py#L33-L37), [src/naughty/live/state.py#L111-L128](../src/naughty/live/state.py#L111-L128), [src/naughty/live/state.py#L175-L239](../src/naughty/live/state.py#L175-L239), [src/naughty/live/state.py](../src/naughty/live/state.py), [src/naughty/live/service.py#L26-L47](../src/naughty/live/service.py#L26-L47), [src/naughty/live/ledger.py#L44-L45](../src/naughty/live/ledger.py#L44-L45), [src/naughty/live/report.py#L17-L32](../src/naughty/live/report.py#L17-L32)
 
 | Term | Definition | Code |
 | --- | --- | --- |
@@ -115,7 +115,7 @@ Sources: [src/naughty/live/state.py#L33-L37](../src/naughty/live/state.py#L33-L3
 | **`TradeGwSignalFeed`** | Thread-safe WebSocket server broadcasting trade-gw `desired_position` intents; naughty hosts the endpoint and trade-gw's `ws_client` connects out. Monotonic `seq`/`source_seq` with a per-start `source_epoch`, optional bearer `auth_token`, `symbol_map`, `target_mode` (`qty`/`notional_usd`/`equity_pct`), `exec_style` (`market`/`passive_join`/`chase_limit`), and a disconnect guard (`IDLE → CONNECTED → GRACE_PERIOD → TIMED_OUT`) with `disconnect_flatten_after_ms`. `import_token()` emits a pasteable trade-gw source config without the secret. | [src/naughty/live/feed.py#L1-L10](../src/naughty/live/feed.py#L1-L10), [src/naughty/live/feed.py#L38-L43](../src/naughty/live/feed.py#L38-L43), [src/naughty/live/feed.py#L150-L163](../src/naughty/live/feed.py#L150-L163), [src/naughty/live/feed.py#L242-L264](../src/naughty/live/feed.py#L242-L264), [src/naughty/live/feed.py#L315-L331](../src/naughty/live/feed.py#L315-L331) |
 | **Secret redaction in units** | systemd unit generation rejects embedded secrets listed in `_FORBIDDEN_UNIT_SECRETS` / matched by `_FORBIDDEN_UNIT_SECRET_RE`. | [src/naughty/live/service.py#L53-L78](../src/naughty/live/service.py#L53-L78) |
 
-Sources: [src/naughty/live/state.py#L16-L300](../src/naughty/live/state.py#L16-L300), [src/naughty/live/service.py#L26-L188](../src/naughty/live/service.py#L26-L188), [src/naughty/live/ledger.py#L1-L100](../src/naughty/live/ledger.py#L1-L100), [src/naughty/funding.py#L1-L59](../src/naughty/funding.py#L1-L59), [src/naughty/live/feed.py#L1-L331](../src/naughty/live/feed.py#L1-L331)
+Sources: [src/naughty/live/state.py](../src/naughty/live/state.py), [src/naughty/live/service.py#L26-L188](../src/naughty/live/service.py#L26-L188), [src/naughty/live/ledger.py#L1-L100](../src/naughty/live/ledger.py#L1-L100), [src/naughty/funding.py#L1-L59](../src/naughty/funding.py#L1-L59), [src/naughty/live/feed.py#L1-L331](../src/naughty/live/feed.py#L1-L331)
 
 ---
 

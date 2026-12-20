@@ -33,6 +33,11 @@ from naughty.live.ledger import (
     LiveLedgerReader,
 )
 from naughty.live.report import build_run_report, format_run_report
+from naughty.live.run_dir import (
+    FLATTEN_REQUEST_FILENAME,
+    ControlKind,
+    RunDirectory,
+)
 from naughty.live.service import (
     CommandResult,
     RunManifest,
@@ -42,12 +47,6 @@ from naughty.live.service import (
     flatten_run,
     save_run_manifest,
     stop_run,
-)
-from naughty.live.state import (
-    FLATTEN_REQUEST_FILENAME,
-    consume_flatten_request,
-    has_flatten_request,
-    write_flatten_request,
 )
 from naughty.live.state import load_strategy_state as load_envelope_state
 from naughty.live.state import save_strategy_state as save_envelope_state
@@ -322,9 +321,10 @@ class TestStrategyRiskIntegration:
         compiled = strat.compile(
             instruments={"BTC": _BTC_IID}, timeframe="1h", flatten_on_stop=False
         )
-        write_flatten_request(tmp_path, reason="operator_emergency")
-        assert has_flatten_request(tmp_path)
-        compiled.naughty_set_flatten_request_checker(lambda: consume_flatten_request(tmp_path))
+        flatten_control = RunDirectory(tmp_path).control(ControlKind.FLATTEN)
+        flatten_control.write(reason="operator_emergency")
+        assert flatten_control.exists()
+        compiled.naughty_set_flatten_request_checker(flatten_control.consume)
 
         events: list[tuple[str, dict[str, Any]]] = []
         compiled.naughty_set_risk_callback(lambda ev, fields: events.append((ev, fields)))
@@ -332,7 +332,7 @@ class TestStrategyRiskIntegration:
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(type(compiled), "clock", property(lambda _self: None))
             compiled.on_stop()
-        assert not has_flatten_request(tmp_path)
+        assert not flatten_control.exists()
         assert compiled.flattened_on_stop is True
         assert compiled.naughty_diagnostics()["emergency_flattens"] == 1
         flatten_ev = [f for ev, f in events if ev == "emergency_flatten"]
@@ -370,18 +370,19 @@ class TestStrategyRiskIntegration:
 
 class TestEmergencyFlattenAndCli:
     def test_flatten_request_atomic_helpers(self, tmp_path: Path) -> None:
-        assert not has_flatten_request(tmp_path)
-        assert consume_flatten_request(tmp_path) is None
+        flatten_control = RunDirectory(tmp_path).control(ControlKind.FLATTEN)
+        assert not flatten_control.exists()
+        assert flatten_control.consume() is None
 
-        req_path = write_flatten_request(tmp_path, reason="panic_button")
+        req_path = flatten_control.write(reason="panic_button")
         assert req_path == tmp_path / FLATTEN_REQUEST_FILENAME
-        assert has_flatten_request(tmp_path)
+        assert flatten_control.exists()
 
-        payload = consume_flatten_request(tmp_path)
+        payload = flatten_control.consume()
         assert payload is not None
         assert payload["reason"] == "panic_button"
-        assert not has_flatten_request(tmp_path)
-        assert consume_flatten_request(tmp_path) is None
+        assert not flatten_control.exists()
+        assert flatten_control.consume() is None
 
     def test_build_service_exec_start_serializes_risk_and_allocation_flags(
         self, tmp_path: Path
@@ -453,8 +454,9 @@ class TestEmergencyFlattenAndCli:
                 )
             if cmd[2:3] == ["stop"]:
                 # Simulate running NaughtyStrategy.on_stop() consuming .flatten_request
-                assert has_flatten_request(active_dir)
-                consume_flatten_request(active_dir)
+                active_control = RunDirectory(active_dir).control(ControlKind.FLATTEN)
+                assert active_control.exists()
+                active_control.consume()
                 state["active"] = False
                 return CommandResult(0)
             return CommandResult(0)
@@ -468,7 +470,7 @@ class TestEmergencyFlattenAndCli:
         assert res.flattened is True
         assert res.stopped_via == "systemd"
         assert res.status == RunStatus.STOPPED
-        assert not has_flatten_request(active_dir)
+        assert not RunDirectory(active_dir).control(ControlKind.FLATTEN).exists()
 
         # Case B: already-stopped run with an open position in ledger.db
         stopped_dir = tmp_path / "stopped_run"
@@ -504,7 +506,7 @@ class TestEmergencyFlattenAndCli:
         assert res_stopped.flattened is False
         assert res_stopped.stopped_via == "not_running"
         assert res_stopped.ledger_open_positions == 1
-        assert not has_flatten_request(stopped_dir)
+        assert not RunDirectory(stopped_dir).control(ControlKind.FLATTEN).exists()
 
         # CLI `naughty flatten <state_dir> --json` returns exit code 1 when stopped with open pos
         rc = cli_main(["flatten", str(stopped_dir), "--json"])
@@ -536,7 +538,7 @@ class TestEmergencyFlattenAndCli:
         res = stop_run(tmp_path, flatten=True)
         assert res.stopped_via == "already_stopped"
         assert res.flatten_requested is False
-        assert not has_flatten_request(tmp_path)
+        assert not RunDirectory(tmp_path).control(ControlKind.FLATTEN).exists()
 
 
 # =============================================================================
@@ -855,7 +857,7 @@ class TestReviewHardeningRegressions:
             flatten_reason: str = "cli_stop",
         ) -> StopResult:
             del clean, timeout_s, flatten_reason
-            consume_flatten_request(state_dir)
+            RunDirectory(state_dir).control(ControlKind.FLATTEN).consume()
             return StopResult(
                 name="open-pos-run",
                 state_dir=state_dir,
