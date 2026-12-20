@@ -562,7 +562,20 @@ def _slice_prepared_dataset(
         sym: [t for t in ticks if start_ts_ns <= int(t.ts_event) <= end_ts_ns]
         for sym, ticks in dataset.ticks_by_symbol.items()
     }
-    return replace(dataset, bars_by_symbol_tf=new_bars, ticks_by_symbol=new_ticks)
+    # Stage 1 stores only membership changes. Carry the active cohort into the slice.
+    overrides = {}
+    for key, schedule in dataset.stage1_universe_overrides.items():
+        active = max((ts for ts in schedule if ts <= start_ts_ns), default=None)
+        changes = {ts: cohort for ts, cohort in schedule.items() if start_ts_ns < ts <= end_ts_ns}
+        if active is not None and start_ts_ns <= end_ts_ns:
+            changes[start_ts_ns] = schedule[active]
+        overrides[key] = changes
+    return replace(
+        dataset,
+        bars_by_symbol_tf=new_bars,
+        ticks_by_symbol=new_ticks,
+        stage1_universe_overrides=overrides,
+    )
 
 
 def _run_mcpt_worker_chunk(

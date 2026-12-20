@@ -62,6 +62,12 @@ def _clamp_0_100(val: float) -> float:
     return 0.0 if val < 0.0 else (100.0 if val > 100.0 else val)
 
 
+def _median_midpoint(a: float, b: float) -> float:
+    # Only halve first on overflow so subnormal inputs retain precision.
+    total = a + b
+    return 0.5 * total if _isfinite(total) else 0.5 * a + 0.5 * b
+
+
 def _bar_return(x: float, prev: float, is_log: bool) -> float:
     if is_log:
         if x <= 0.0 or prev <= 0.0:
@@ -499,7 +505,9 @@ class StreamingRollingStats:
                         _insort(s, x)
                         if not ring.full:
                             return self._emit_nan()
-                        return self._emit(s[mid] if odd_win else 0.5 * (s[mid - 1] + s[mid]))
+                        return self._emit(
+                            s[mid] if odd_win else _median_midpoint(s[mid - 1], s[mid])
+                        )
 
                     def _reset_median_bisect() -> None:
                         ring.reset()
@@ -521,7 +529,7 @@ class StreamingRollingStats:
                         arr.partition(mid)
                         return self._emit(float(arr[mid]))
                     arr.partition((mid - 1, mid))
-                    return self._emit(0.5 * (float(arr[mid - 1]) + float(arr[mid])))
+                    return self._emit(_median_midpoint(float(arr[mid - 1]), float(arr[mid])))
 
                 return _update_median_partition, ring.reset
 

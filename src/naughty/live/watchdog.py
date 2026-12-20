@@ -302,6 +302,7 @@ class LivenessMonitor:
         return min(candidates) if candidates else None
 
     def start(self, now_mono: float, *, status: str) -> None:
+        self.stale_elapsed_secs = None
         self._last_activity_mono = now_mono
         self._last_ping_mono = now_mono
         self._state = LivenessState.RUNNING

@@ -253,8 +253,6 @@ def extract_ts_ms(row: Mapping[str, Any], keys: Sequence[str]) -> int | None:
             continue
         if isinstance(val, str) and not val.strip():
             continue
-        if isinstance(val, float) and not math.isfinite(val):
-            continue
         if not isinstance(val, (int, float, str, np.integer, np.floating)):
             continue
         try:
@@ -318,6 +316,8 @@ def parse_ts_ms(val: object) -> int:
     """Parse epoch milliseconds (int/float/numeric str) or ISO-8601 timestamp into UTC ms."""
     if isinstance(val, bool):
         raise TypeError(f"Expected timestamp int/float/str, got bool: {val!r}")
+    if isinstance(val, (float, np.floating)) and not np.isfinite(val):
+        raise ValueError(f"Expected a finite timestamp, got {val!r}")
     if isinstance(val, (int, float, np.integer, np.floating)):
         return int(val)
     s = str(val).strip()
@@ -353,7 +353,7 @@ def parse_liquidation_row(
             usd = float(row["notional_usd"])
         else:
             return None
-    except KeyError, TypeError, ValueError:
+    except KeyError, OverflowError, TypeError, ValueError:
         return None
 
     if not (math.isfinite(usd) and usd > 0.0):

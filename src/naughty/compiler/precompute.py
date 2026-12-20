@@ -409,11 +409,6 @@ def sorted_ts_union(parts: Sequence[np.ndarray]) -> np.ndarray:
     if not parts:
         return np.empty(0, dtype=np.int64)
     first = parts[0]
-    if len(parts) == 1 or all(
-        a.shape == first.shape and bool(np.array_equal(a, first)) for a in parts[1:]
-    ):
-        return np.ascontiguousarray(first, dtype=np.int64)
-
     longest_idx = 0
     longest_len = int(first.shape[0])
     for i in range(1, len(parts)):

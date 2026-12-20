@@ -449,6 +449,14 @@ def _normalize_fee_schedule(
                 f"TieredFeeModel.{param_name}[{sym!r}] timestamps must be integer nanoseconds, "
                 f"got dtype {ts_raw_arr.dtype}."
             )
+        if (
+            ts_raw_arr.size
+            and np.issubdtype(ts_raw_arr.dtype, np.unsignedinteger)
+            and int(ts_raw_arr.max()) > np.iinfo(np.int64).max
+        ):
+            raise InvalidExprError(
+                f"TieredFeeModel.{param_name}[{sym!r}] timestamps must fit in int64 nanoseconds."
+            )
         ts_arr = np.ascontiguousarray(ts_raw_arr, dtype=np.int64)
 
         val_raw_arr = np.asarray(raw_vals)
