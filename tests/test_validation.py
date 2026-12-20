@@ -18,7 +18,13 @@ import naughty.validation.runner as val_runner
 from conftest import HOUR_NS, T0_NS
 from naughty.expr import InvalidExprError
 from naughty.runner.data import BarArraySeries, _prepare_execution_dataset
-from naughty.runner.results import BacktestResult, SweepResult
+from naughty.runner.results import (
+    BacktestResult,
+    LedgerRunSummary,
+    LedgerSource,
+    ReturnLedger,
+    SweepResult,
+)
 from naughty.runner.session import _ReusableBacktestSession
 from naughty.validation.permute import _DatasetPermuter, _permute_prepared_dataset
 from naughty.validation.runner import (
@@ -1059,6 +1065,94 @@ def test_return_ledger_persistence_multi_run_and_mixed_timeframe(tmp_path: Any) 
         (led_1h + led_eq).aligned_return_matrix()
 
 
+def test_return_ledger_accepts_ledger_source_protocol() -> None:
+    ts = T0_NS + np.arange(3, dtype=np.int64) * HOUR_NS
+    summary = LedgerRunSummary(
+        name="fake_wf",
+        timeframe="1h",
+        initial_capital=100.0,
+        oos_metrics={"sharpe": 1.5, "total_return": 0.21},
+        anchored=True,
+        embargo_bars=3,
+        metric="sharpe",
+        n_splits=2,
+        warmup_bars=5,
+        asset_class=None,
+        ts_event=ts,
+        equity=np.array([110.0, 121.0, 108.9]),
+        total_commissions=1.0,
+        total_funding_pnl=-0.5,
+    )
+
+    class FakeLedgerSource:
+        def ledger_summary(self) -> LedgerRunSummary:
+            return summary
+
+    source = FakeLedgerSource()
+    assert isinstance(source, LedgerSource)
+    ledger = ReturnLedger.from_runs(
+        source, code_version="v-fake", recorded_at_utc="2026-12-12T00:00:00Z"
+    )
+    assert len(ledger) == 1
+    rec = ledger[0]
+    assert rec.source_kind == "walk_forward"
+    assert rec.strategy_name == "fake_wf"
+    assert rec.params == {
+        "anchored": True,
+        "embargo_bars": 3,
+        "metric": "sharpe",
+        "n_splits": 2,
+        "warmup_bars": 5,
+    }
+    assert rec.initial_capital == pytest.approx(100.0)
+    assert rec.sharpe == pytest.approx(1.5)
+    assert rec.total_return == pytest.approx(0.21)
+    assert rec.fee_drag_pct == pytest.approx(0.01)
+    assert rec.total_commissions == pytest.approx(1.0)
+    assert rec.total_funding_pnl == pytest.approx(-0.5)
+    assert rec.periods_per_year == pytest.approx(365.25 * 24.0)
+    assert np.array_equal(rec.ts_event, ts)
+    assert np.allclose(rec.net_returns, [0.1, 0.1, -0.1])
+
+
+def test_walk_forward_result_conforms_to_ledger_source() -> None:
+    df = _make_ohlcv_df(200, seed=83)
+    wf = _wf(_EMA, df, n_splits=2, train_ratio=0.5)
+    assert isinstance(wf, LedgerSource)
+    summary = wf.ledger_summary()
+    assert summary.name == wf.name
+    assert summary.timeframe == wf.timeframe
+    assert summary.initial_capital == pytest.approx(wf.initial_capital)
+    assert summary.oos_metrics == wf.oos_metrics
+    assert summary.anchored is wf.anchored
+    assert summary.embargo_bars == wf.embargo_bars
+    assert summary.metric == wf.metric
+    assert summary.n_splits == wf.n_splits
+    assert summary.warmup_bars == wf.warmup_bars
+    assert summary.asset_class == (wf.folds[0].test_result.asset_class() if wf.folds else None)
+    assert np.array_equal(summary.ts_event, wf._oos_eq_ts)
+    assert np.array_equal(summary.equity, wf._oos_eq_vals)
+    assert summary.total_commissions == pytest.approx(
+        sum(float(f.test_result.metrics.get("total_commissions", 0.0)) for f in wf.folds)
+    )
+    assert summary.total_funding_pnl == pytest.approx(
+        sum(float(f.test_result.metrics.get("total_funding_pnl", 0.0)) for f in wf.folds)
+    )
+    recorded = "2026-12-12T00:00:00Z"
+    assert ReturnLedger.from_runs(wf, recorded_at_utc=recorded) == wf.to_ledger(
+        recorded_at_utc=recorded
+    )
+
+
+def test_runner_results_does_not_import_validation_runner() -> None:
+    code = (
+        "import sys; import naughty.runner.results; "
+        "assert 'naughty.validation.runner' not in sys.modules, sorted(sys.modules)"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_sweep_aligned_return_matrix_and_metric_guards() -> None:
     rng = np.random.default_rng(123)
     rets_full = 0.001 + 0.01 * rng.standard_normal(50)
@@ -1251,7 +1345,7 @@ def test_walk_forward_bankruptcy_clamp_and_dd_pct(monkeypatch: pytest.MonkeyPatc
     )
 
     call_count = 0
-    real_run = val_runner._run_prepared_items
+    real_run = val_runner.run_prepared_items
 
     def _fake_run(cfg: Any, items: Any, **kwargs: Any) -> list[BacktestResult]:
         nonlocal call_count
@@ -1278,7 +1372,7 @@ def test_walk_forward_bankruptcy_clamp_and_dd_pct(monkeypatch: pytest.MonkeyPatc
             ]
         return out
 
-    monkeypatch.setattr(val_runner, "_run_prepared_items", _fake_run)
+    monkeypatch.setattr(val_runner, "run_prepared_items", _fake_run)
     wf_bankrupt = _wf(_EMA, df, n_splits=2, train_ratio=0.5)
     assert bool(np.all(wf_bankrupt.oos_equity_curve()["equity"].to_numpy() >= 0.0))
     assert wf_bankrupt.final_equity == 0.0
