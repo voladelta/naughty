@@ -10,13 +10,15 @@ from enum import StrEnum
 from math import isfinite as _isfinite
 from math import log as _log
 from math import nan as _NAN
-from typing import Any, Final
+from typing import Any, Final, Protocol
+lazy from collections.abc import Mapping, Sequence
 
 import numpy as np
 
 from naughty.compiler._primitives import _COOLDOWN_NEVER_FIRED, _eval_unary_arr
 from naughty.expr import UnaryOp
 from naughty.expr.session import _NO_SESSION
+lazy from naughty.strategy import DurationSpec
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +123,7 @@ def cooldown_step(
     return new_state, fire
 
 
-def cooldown_final(state: CooldownState) -> Any:
+def cooldown_final(state: CooldownState) -> CooldownState:
     return state
 
 
@@ -209,7 +211,15 @@ def session_range_final(state: SessionRangeState) -> SessionRangeState:
 # ---------------------------------------------------------------------------
 # streaming
 # ---------------------------------------------------------------------------
-def streaming_update(evaluator: Any, values: Any) -> float:
+class StreamingEvaluator(Protocol):
+    """One stateful streaming TA evaluator (EWMA, ADX, rolling stats or UDF)."""
+
+    def update(self, *values: float) -> float: ...
+
+    def save_state(self) -> dict[str, Any]: ...
+
+
+def streaming_update(evaluator: StreamingEvaluator, values: Sequence[float]) -> float:
     """Advance one streaming evaluator with one step of inputs."""
     if len(values) == 1:
         return float(evaluator.update(float(values[0])))
@@ -217,8 +227,8 @@ def streaming_update(evaluator: Any, values: Any) -> float:
 
 
 def streaming_step(
-    evaluators: Any,
-    inputs: Any,
+    evaluators: Sequence[StreamingEvaluator],
+    inputs: Sequence[np.ndarray],
     active: np.ndarray,
 ) -> np.ndarray:
     lanes = len(evaluators)
@@ -229,7 +239,7 @@ def streaming_step(
     return out
 
 
-def streaming_final(evaluators: Any) -> list[dict[str, Any]]:
+def streaming_final(evaluators: Sequence[StreamingEvaluator]) -> list[dict[str, Any]]:
     return [ev.save_state() for ev in evaluators]
 
 
@@ -327,9 +337,9 @@ class UniverseCohortState:
     @classmethod
     def from_payload(
         cls,
-        entry: Any,
+        entry: Mapping[str, object],
         *,
-        tradable_sym_to_idx: Any,
+        tradable_sym_to_idx: Mapping[str, int],
         excluded_mask: np.ndarray,
     ) -> UniverseCohortState:
         phase = UniverseCohortPhase(entry.get("phase"))
@@ -398,11 +408,11 @@ def _compute_universe_candidate_mask(
     stale_base: np.ndarray,
     live_base: np.ndarray,
     excluded_mask: np.ndarray,
-    htf_fresh_masks: Any,
-    min_age_spec: Any,
+    htf_fresh_masks: Sequence[np.ndarray],
+    min_age_spec: DurationSpec | None,
     valid_bars_base: np.ndarray,
     first_valid_ts_base: np.ndarray,
-    ts_ns: Any,
+    ts_ns: int | np.ndarray,
     where_vals: np.ndarray | None,
     by_vals: np.ndarray | None,
 ) -> np.ndarray:
@@ -464,7 +474,7 @@ class UniverseSelectConfig:
     eff_min_size: int
     every_ns: int | None
     anchor_ns: int
-    min_age_spec: Any
+    min_age_spec: DurationSpec | None
     max_stale_bars: int | None
     tradable_symbols: tuple[str, ...]
     excluded_mask: np.ndarray
