@@ -31,7 +31,7 @@ def _sanitize_project_name(raw: str) -> str:
 def _walk_traversable(src: Traversable, dest: Path) -> list[tuple[Path, bytes]]:
     files: list[tuple[Path, bytes]] = []
     for child in sorted(src.iterdir(), key=lambda p: p.name):
-        if child.name == "__pycache__" or child.name.endswith(".pyc"):
+        if child.name in {"__pycache__", ".DS_Store"} or child.name.endswith((".pyc", ".pyo")):
             continue
         if child.is_dir():
             files.extend(_walk_traversable(child, dest / child.name))
@@ -71,7 +71,7 @@ def _scaffold_project(
             src_node = project_src.joinpath(*src_rel.split("/"))
             if not src_node.is_file():
                 raise CliError(f"Bundled template file is missing: {src_rel}", hint=reinstall_hint)
-            text = src_node.read_text()
+            text = src_node.read_text(encoding="utf-8")
             if should_render:
                 for key, val in replacements.items():
                     text = text.replace(f"{{{{{key}}}}}", val)

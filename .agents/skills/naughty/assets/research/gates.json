@@ -8,7 +8,7 @@
   "fold_starts": [],
   "min_fold_wins": 3,
   "block_bars": [24, 48],
-  "draws": 5000,
+  "draws": 20000,
   "seed": 42,
   "alpha": 0.05
 }

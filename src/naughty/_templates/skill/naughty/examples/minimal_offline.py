@@ -11,7 +11,9 @@ from naughty.ta import close, ema
 
 TIMEFRAME = "1h"
 SYMBOL = "BTC"
-FEES = nt.Fees(taker=nt.bps(4.0))
+FEES = nt.Fees(
+    taker=nt.bps(4.0)
+)  # Direct Python / validation.py; CLI reads FEE_MODEL / build_fee_model.
 
 
 @nt.strategy

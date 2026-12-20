@@ -2,16 +2,20 @@
 
 import csv
 import hashlib
+import inspect
 import json
 import runpy
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 import pytest
+
+import naughty as nt
 
 SKILL = Path(__file__).resolve().parents[1] / ".agents/skills/naughty"
 TEMPLATE = SKILL / "assets/research"
@@ -616,3 +620,150 @@ def test_campaign_and_compare_hardening(tmp_path: Path, monkeypatch: pytest.Monk
     short_res = run_cmd(link2, "holdout", "T002", str(ho_short))
     assert short_res.returncode != 0 and "more than 6 scored bars" in short_res.stderr
     assert json.loads(run_cmd(link2, "status").stdout)["holdout"] is None
+
+
+def test_campaign_holdout_tamper_min_bars_and_compare_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ReturnLedger.from_runs annotation must resolve cleanly under inspect.signature().
+    sig = inspect.signature(nt.validation.ReturnLedger.from_runs)
+    assert "runs" in sig.parameters
+
+    # compare.py MIN_TAIL_SAMPLES=50, valid fold_starts happy path, float trade_count rejection.
+    monkeypatch.syspath_prepend(str(TEMPLATE))
+    cmp_mod = runpy.run_path(str(TEMPLATE / "compare.py"))
+    base_policy: dict = dict(json.loads((TEMPLATE / "gates.json").read_text()), block_bars=[7])
+    assert base_policy["draws"] == 20000
+    assert cmp_mod["MIN_TAIL_SAMPLES"] == 50
+    with pytest.raises(ValueError, match="at least 50 expected samples"):
+        cmp_mod["validate"](dict(base_policy, draws=5000))
+    expanded = cmp_mod["apply_cli_overrides"](base_policy, extra_trials=200)
+    assert expanded["draws"] * cmp_mod["tail"](expanded) >= 50
+
+    n = 65
+    rng = np.random.default_rng(3)
+    old = rng.normal(0, 0.01, n)
+    new = old * 0.6 + 0.01
+
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    ts = [int((t0 + timedelta(hours=i)).timestamp() * 1_000_000_000) for i in range(n)]
+    a = (
+        {
+            "manifest": {},
+            "evaluator_sha256": "x",
+            "naughty": "x",
+            "diagnostics": {"max_drawdown": 0.2},
+        },
+        pl.DataFrame({"net_return": old, "ts_event": ts, "periods_per_year": 8766}),
+    )
+    b = (
+        {
+            "manifest": {},
+            "evaluator_sha256": "x",
+            "naughty": "x",
+            "diagnostics": {"max_drawdown": 0.2, "trade_count": 9.9},
+        },
+        pl.DataFrame({"net_return": new, "ts_event": ts, "periods_per_year": 8766}),
+    )
+    fold_policy = dict(
+        base_policy,
+        fold_starts=[(t0 + timedelta(hours=32)).isoformat().replace("+00:00", "Z")],
+        min_fold_wins=2,
+    )
+    assert cmp_mod["compare"](a, b, fold_policy)["wins"] == 2
+    with pytest.raises(ValueError, match="Undefined trade_count"):
+        cmp_mod["compare"](a, b, dict(base_policy, min_trades=5))
+
+    # Tampered revisions/T001.py during campaign.py holdout MUST be rejected without executing it.
+    camp = tmp_path / "camp_tamper"
+    shutil.copytree(TEMPLATE, camp)
+    raw = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    trend_px = 50000.0 + 30.0 * np.arange(raw.height) + 40.0 * np.sin(np.arange(raw.height) * 0.5)
+    full = raw.with_columns(
+        open=trend_px, high=trend_px + 10.0, low=trend_px - 10.0, close=trend_px
+    )
+    dev_path = camp / "development.parquet"
+    ho_path = tmp_path / "ho.parquet"
+    full.slice(0, 240).write_parquet(dev_path)
+    full.write_parquet(ho_path)
+    manifest = camp / "manifest.json"
+    cfg = {
+        **json.loads(manifest.read_text()),
+        "sha256": hashlib.sha256(dev_path.read_bytes()).hexdigest(),
+        "holdout_start": full["timestamp"][240].isoformat().replace("+00:00", "Z"),
+    }
+    manifest.write_text(json.dumps(cfg))
+    gates = camp / "gates.json"
+    gates.write_text(
+        json.dumps(
+            dict(
+                json.loads(gates.read_text()),
+                budget=3,
+                min_sharpe_gain=0.0,
+                max_drawdown_increase=1.0,
+                min_fold_wins=1,
+                block_bars=[6],
+            )
+        )
+    )
+    (camp / "base.py").write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('b').short(enter=nt.close>0).size(qty=1)\n"
+    )
+    (camp / "win.py").write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('w').long(enter=nt.close>0).size(qty=1)\n"
+    )
+
+    def cli(*args: str, hook: str = "") -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, "-c", hook] if hook else [sys.executable, "campaign.py"]
+        return subprocess.run(
+            [*cmd, *args], cwd=camp, capture_output=True, text=True, timeout=60, check=False
+        )
+
+    assert cli("init", "base.py").returncode == 0
+    win = cli("run", "win.py", "flip long")
+    assert win.returncode == 0 and json.loads(win.stdout)["decision"] == "review"
+
+    # compare.py CLI --policy / --draws execution.
+    cli_cmp = subprocess.run(
+        [
+            sys.executable,
+            "compare.py",
+            "evidence/T000",
+            "evidence/T001",
+            "--policy",
+            "gates.json",
+            "--draws",
+            "25000",
+        ],
+        cwd=camp,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert cli_cmp.returncode == 0 and json.loads(cli_cmp.stdout)["decision"] == "review"
+
+    # Tamper T001.py with a side-effect marker and confirm holdout refuses without running it.
+    marker = tmp_path / "pwned_marker"
+    rev = camp / "revisions/T001.py"
+    orig_rev = rev.read_bytes()
+    rev.write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n" + orig_rev.decode()
+    )
+    tamper_res = cli("holdout", "T001", str(ho_path))
+    assert tamper_res.returncode != 0 and "Saved candidate changed" in tamper_res.stderr
+    assert not marker.exists()
+
+    # Deleted saved candidate yields ValueError ("Missing saved candidate"), not FileNotFoundError.
+    rev.unlink()
+    miss_res = cli("status")
+    assert miss_res.returncode != 0 and "Missing saved candidate" in miss_res.stderr
+    rev.write_bytes(orig_rev)
+
+    # campaign.py error recovery on a pending holdout without result.json.
+    crash_hook = "import os,campaign; campaign.evaluate=lambda *a,**k:os._exit(42); campaign.main()"
+    crashed = cli("holdout", "T001", str(ho_path), hook=crash_hook)
+    assert crashed.returncode == 42
+    err_ho = cli("error", "T001", "holdout interrupted")
+    assert err_ho.returncode == 0
+    assert json.loads(err_ho.stdout)["holdout"][0]["decision"] == "error"

@@ -123,10 +123,16 @@ def initialize(db: sqlite3.Connection, frozen: dict) -> None:
 
 
 def verify(record: dict) -> None:
-    if digest(Path(record["parameters"])) != record["revision"]:
+    saved = Path(record["parameters"])
+    if not saved.is_file():
+        raise ValueError(f"Missing saved candidate: {saved}")
+    if digest(saved) != record["revision"]:
         raise ValueError("Saved candidate changed")
     for name, expected in record.get("artifacts", {}).items():
-        if digest(Path(record["evidence"]) / name) != expected:
+        artifact = Path(record["evidence"]) / name
+        if not artifact.is_file():
+            raise ValueError(f"Missing evidence for {record['trial_id']}: {name}")
+        if digest(artifact) != expected:
             raise ValueError(f"Evidence changed for {record['trial_id']}: {name}")
 
 
@@ -215,6 +221,8 @@ def _ensure_pending_revision(db: sqlite3.Connection, record: dict) -> None:
         return
     saved = Path(record["parameters"])
     if saved.exists():
+        if digest(saved) != record["revision"]:
+            raise ValueError("Saved candidate changed")
         return
     row = db.execute("SELECT source FROM trials WHERE id=?", (record["trial_id"],)).fetchone()
     if row is None:
@@ -420,7 +428,12 @@ def preflight_init(source: Path, policy: dict) -> None:
     log = Path("results.tsv")
     if log.exists() and log.read_text().strip() != "\t".join(COLUMNS):
         raise ValueError("Existing results.tsv requires a separate campaign directory")
-    evaluate(source, None, quiet=True)
+    summary = evaluate(source, None, quiet=True)
+    if isinstance(summary, dict):
+        warnings = summary.get("warnings")
+        if isinstance(warnings, list):
+            for warning in warnings:
+                print(f"warning: {warning}", file=sys.stderr)
     manifest = json.loads(Path("manifest.json").read_text())
     score_start = boundary_ns(manifest["score_start"])
     available = _extract_timestamps_ns(pl.read_parquet(Path(manifest["development"])))
@@ -445,14 +458,16 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
             raise ValueError("Development snapshot changed")
         records = rows(db)
         ho_records = holdout_rows(db)
+    for r in records:
+        if r["decision"] not in ("pending", "error", "invalid"):
+            verify(r)
+    for h in ho_records:
+        if h["decision"] not in ("pending", "error", "invalid"):
+            verify(h)
     target, _ = _check_holdout_reservation(records, ho_records, args.trial, args.holdout, manifest)
+    verify(target)
     saved = Path(target["parameters"])
-    orig_argv = sys.argv[:]
-    try:
-        sys.argv = ["evaluate.py", str(saved)]
-        preflight_holdout(saved, args.holdout, policy=policy)
-    finally:
-        sys.argv = orig_argv
+    preflight_holdout(saved, args.holdout, policy=policy)
 
 
 def main() -> None:
@@ -516,12 +531,7 @@ def main() -> None:
             try:
                 out = Path(record["evidence"])
                 if action == "holdout":
-                    orig_argv = sys.argv[:]
-                    try:
-                        sys.argv = ["evaluate.py", str(saved), str(out)]
-                        evaluate(saved, out, holdout=args.holdout)
-                    finally:
-                        sys.argv = orig_argv
+                    evaluate(saved, out, holdout=args.holdout)
                 else:
                     evaluate(saved, out)
                 phase = "Finish"

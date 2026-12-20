@@ -4,6 +4,8 @@ import hashlib
 import json
 import runpy
 import shutil
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -726,3 +728,131 @@ def test_reconcile_case_ns_and_evaluator_hardening(tmp_path: Path) -> None:
     (full_dir / "out/result.json").write_text(json.dumps(meta))
     with pytest.raises(ValueError, match="Total funding PnL mismatch"):
         check(full_dir / "out", f_snap, "0.01")
+
+
+def test_evaluate_holdout_overlap_min_bars_and_import_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shutil.copytree(SKILL / "assets/research", tmp_path, dirs_exist_ok=True)
+    eval_path = tmp_path / "evaluate.py"
+    eval_mod = runpy.run_path(str(eval_path))
+    evaluate = eval_mod["evaluate"]
+    verify = eval_mod["verify_signals"]
+    data = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]().with_columns(
+        funding=0.0001, funding_settlement=0.0
+    )
+    dev_path = tmp_path / "development.parquet"
+    data.slice(0, 240).write_parquet(dev_path)
+    split_iso = data["timestamp"][240].isoformat().replace("+00:00", "Z")
+    manifest = tmp_path / "manifest.json"
+    base_cfg = {
+        **json.loads(manifest.read_text()),
+        "sha256": hashlib.sha256(dev_path.read_bytes()).hexdigest(),
+        "holdout_start": split_iso,
+    }
+    manifest.write_text(json.dumps(base_cfg))
+    cand = tmp_path / "s.py"
+    cand.write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('s').long(enter=nt.close>0).size(qty=1)\n"
+    )
+
+    # min_holdout_bars enforced in both evaluate() and standalone CLI --holdout.
+    manifest.write_text(json.dumps({**base_cfg, "min_holdout_bars": 200}))
+    ho_valid = tmp_path / "ho_valid.parquet"
+    data.write_parquet(ho_valid)
+    with pytest.raises(ValueError, match="at least 200 scored bars"):
+        evaluate(cand, tmp_path / "out_min", holdout=ho_valid)
+    cli_min = subprocess.run(
+        [
+            sys.executable,
+            str(eval_path),
+            str(cand),
+            str(tmp_path / "out_cli"),
+            "--holdout",
+            str(ho_valid),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_min.returncode != 0 and "at least 200 scored bars" in cli_min.stderr
+
+    # Warmup overlap rejects mutated funding, dropped dev bar, missing dev, and bad dev SHA-256.
+    manifest.write_text(json.dumps(base_cfg))
+    ho_mut_fund = tmp_path / "ho_mut_fund.parquet"
+    data.with_columns(
+        funding=pl.when(pl.int_range(pl.len()) == 20).then(0.05).otherwise(pl.col("funding"))
+    ).write_parquet(ho_mut_fund)
+    with pytest.raises(ValueError, match="funding"):
+        evaluate(cand, tmp_path / "out_fund", holdout=ho_mut_fund)
+
+    ho_dropped = tmp_path / "ho_dropped.parquet"
+    data.filter(pl.int_range(pl.len()) != 50).write_parquet(ho_dropped)
+    with pytest.raises(ValueError, match="warmup prefix does not match"):
+        evaluate(cand, tmp_path / "out_drop", holdout=ho_dropped)
+
+    dev_backup = dev_path.read_bytes()
+    dev_path.write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="Development snapshot changed"):
+        evaluate(cand, tmp_path / "out_bad_dev", holdout=ho_valid)
+    dev_path.unlink()
+    with pytest.raises(ValueError, match="Development snapshot not found"):
+        evaluate(cand, tmp_path / "out_missing_dev", holdout=ho_valid)
+    dev_path.write_bytes(dev_backup)
+
+    # PYTHONPATH / extra sys.path sibling imports and aliased/from dynamic imports are rejected.
+    ext_dir = tmp_path / "ext_helpers"
+    ext_dir.mkdir()
+    (ext_dir / "extmod.py").write_text("V = 1\n")
+    monkeypatch.syspath_prepend(str(ext_dir))
+    ext_cand = tmp_path / "ext_cand.py"
+    ext_cand.write_text(
+        "import naughty as nt\nimport extmod\n"
+        "strategy = nt.Strategy('e').long(enter=nt.close > extmod.V).size(qty=1)\n"
+    )
+    with pytest.raises(ValueError, match="Inline local module 'extmod'"):
+        evaluate(ext_cand, None, quiet=True)
+
+    from_dyn = tmp_path / "from_dyn.py"
+    from_dyn.write_text(
+        "import naughty as nt\nfrom importlib import import_module as im\nim('math')\n"
+        "strategy = nt.Strategy('fd').long(enter=nt.close > 0).size(qty=1)\n"
+    )
+    with pytest.raises(ValueError, match=r"importlib\.import_module"):
+        evaluate(from_dyn, None, quiet=True)
+
+    alias_dyn = tmp_path / "alias_dyn.py"
+    alias_dyn.write_text(
+        "import importlib as il, naughty as nt\nil.import_module('math')\n"
+        "strategy = nt.Strategy('ad').long(enter=nt.close > 0).size(qty=1)\n"
+    )
+    with pytest.raises(ValueError, match=r"importlib\.import_module"):
+        evaluate(alias_dyn, None, quiet=True)
+
+    # verify_signals skips simultaneous long+short entry conflicts and handles locked + opposite.
+    both = (
+        nt.Strategy("both")
+        .long(enter=nt.close > 0, exit=nt.close < 0)
+        .short(enter=nt.close > 0, exit=nt.close < 0)
+        .size(qty=1)
+    )
+    clock = pl.Series("ts_event", [0, 1, 2, 3])
+    sig = pl.DataFrame(
+        {
+            "ts_event": clock,
+            "research_long_enter": [1, 1, 0, 1],
+            "research_long_exit": [0, 0, 1, 0],
+            "research_short_enter": [1, 0, 0, 1],
+            "research_short_exit": [0, 0, 0, 0],
+        }
+    )
+    trades = pl.DataFrame(
+        {
+            "side": ["BUY", "SELL"],
+            "ts_opened": [1, 3],
+            "ts_closed": [2, None],
+            "is_closed": [True, False],
+        }
+    )
+    res = verify(both, sig, trades, clock)
+    assert res["status"] == "matched" and res["locked_bars"] == 1 and res["expected_legs"] == 3

@@ -19,11 +19,12 @@ The opposite side remains eligible. With `reenter="immediate"`, the next
 eligible bar can enter without a reset. While holding, an exit takes
 precedence over a same-side entry.
 
-The campaign evaluator compares expected entry and exit times and sides
-with recorded position legs. Inspect `signal_check` in result.json. A failed
+The [campaign evaluator](autoresearch.md) (`assets/research/evaluate.py`) compares expected entry and exit times and sides
+with recorded position legs. Inspect `signal_check` in `result.json`. A failed
 check reports the first difference or an invalid clock or signal. Manual
-checks are required for weights, explicit risk exits, reversals, custom
-universes and other execution rules beyond simple market entries and exits.
+checks are required for weights, explicit risk exits, `on_opposite != "ignore"`,
+`long_limit_levels`, `runtime_cls`, non-default `universe_spec`, and other
+execution rules beyond simple market entries and exits.
 Sizing, margin, or lot skips (`dust_skips`, `order_denials`, `order_rejections`,
 or dynamic zero-size expressions) stay on the automatic `signal_check` path
 rather than `"manual"` and surface as `status="failed"` (`inconclusive` in

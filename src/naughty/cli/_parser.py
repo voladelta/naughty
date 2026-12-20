@@ -385,9 +385,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "  `naughty run dry strategies/ema_cross.py --symbol BTC`\n"
             "  `naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --service`\n"
             "  `naughty ps`\n"
-            "  `naughty logs ema-cross-paper -f`\n"
-            "  `naughty report ema-cross-paper --duration 24h`\n"
-            "  `naughty stop ema-cross-paper --clean`\n"
+            "  `naughty logs ema_cross-paper -f`\n"
+            "  `naughty report ema_cross-paper --duration 24h`\n"
+            "  `naughty stop ema_cross-paper --clean`\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -957,10 +957,10 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Examples:\n"
-            "  `naughty logs ema-cross-paper`\n"
-            "  `naughty logs ema-cross-paper -n 100 -f`\n"
-            "  `naughty logs ema-cross-paper --event poll_warning --since 1h`\n"
-            "  `naughty logs ema-cross-paper --source journal -f`\n"
+            "  `naughty logs ema_cross-paper`\n"
+            "  `naughty logs ema_cross-paper -n 100 -f`\n"
+            "  `naughty logs ema_cross-paper --event poll_warning --since 1h`\n"
+            "  `naughty logs ema_cross-paper --source journal -f`\n"
             "  `naughty logs /path/to/state_dir --raw --lines 0`\n"
         ),
         handler=_cmd_logs,
@@ -1014,8 +1014,8 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Examples:\n"
-            "  `naughty stop ema-cross-paper`\n"
-            "  `naughty stop ema-cross-paper --clean`\n"
+            "  `naughty stop ema_cross-paper`\n"
+            "  `naughty stop ema_cross-paper --clean`\n"
             "  `naughty stop /path/to/state_dir --timeout 10 --force`\n"
         ),
         handler=_cmd_stop,
@@ -1049,7 +1049,7 @@ def _build_parser() -> argparse.ArgumentParser:
         subparsers,
         "halt",
         help_text="Put a running session into reduce-only halt mode (keeps stops/exits active).",
-        epilog="Examples:\n  `naughty halt ema-cross-live --reason manual_pause`\n",
+        epilog="Examples:\n  `naughty halt ema_cross-live --reason manual_pause`\n",
         handler=_cmd_halt,
     )
     halt_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
@@ -1063,7 +1063,7 @@ def _build_parser() -> argparse.ArgumentParser:
         subparsers,
         "resume",
         help_text="Clear halt state on a managed session so new entries may resume.",
-        epilog="Examples:\n  `naughty resume ema-cross-live`\n",
+        epilog="Examples:\n  `naughty resume ema_cross-live`\n",
         handler=_cmd_resume,
     )
     resume_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
@@ -1081,7 +1081,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  `naughty ops serve --port 8790`\n"
             "  `naughty ops schema`\n"
-            '  `naughty ops sql ema-cross-live "SELECT * FROM v_execution_tca"`\n'
+            '  `naughty ops sql ema_cross-live "SELECT * FROM v_execution_tca"`\n'
         ),
     )
     ops_p.set_defaults(help_parser=ops_p)
@@ -1134,7 +1134,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ops_sub,
         "sql",
         help_text="Execute a C-sandboxed read-only SQL query against a run's `ledger.db`.",
-        epilog='Examples:\n  `naughty ops sql ema-cross-live "SELECT * FROM v_daily_pnl"`\n',
+        epilog='Examples:\n  `naughty ops sql ema_cross-live "SELECT * FROM v_daily_pnl"`\n',
         handler=_cmd_ops_sql,
     )
     ops_sql_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
@@ -1163,9 +1163,9 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Examples:\n"
-            "  `naughty flatten ema-cross-live`\n"
+            "  `naughty flatten ema_cross-live`\n"
             "  `naughty flatten /path/to/state_dir --timeout 20`\n"
-            "  `naughty flatten ema-cross-live --clean --json`\n"
+            "  `naughty flatten ema_cross-live --clean --json`\n"
         ),
         handler=_cmd_flatten,
     )
@@ -1205,11 +1205,11 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Examples:\n"
-            "  `naughty report ema-cross-paper`\n"
-            "  `naughty report ema-cross-paper --duration 24h`\n"
+            "  `naughty report ema_cross-paper`\n"
+            "  `naughty report ema_cross-paper --duration 24h`\n"
             "  `naughty report /path/to/state_dir --section trades --limit 50`\n"
             "  `naughty report /path/to/state_dir --section fills --limit 20`\n"
-            "  `naughty report ema-cross-paper --export-csv ./out_csv --json`\n"
+            "  `naughty report ema_cross-paper --export-csv ./out_csv --json`\n"
         ),
         handler=_cmd_report,
     )

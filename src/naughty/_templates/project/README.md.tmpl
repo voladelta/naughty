@@ -45,9 +45,9 @@ uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --m
 
 # Inspect managed runs, tail logs, query ledger, and stop runs
 uv run naughty ps
-uv run naughty logs ema-cross-paper -f
-uv run naughty report ema-cross-paper
-uv run naughty stop ema-cross-paper --clean
+uv run naughty logs ema_cross-paper -f
+uv run naughty report ema_cross-paper
+uv run naughty stop ema_cross-paper --clean
 
 # Live trading: requires HL_PRIVATE_KEY in environment + explicit --confirm-live
 uv run naughty run live strategies/ema_cross.py --symbol BTC --timeframe 1m --confirm-live

@@ -22,7 +22,9 @@ placeholder—use multi-regime spans on historical data), including `sha256` fro
 close timestamps first), `venue` (default `BINANCE_PERP`), and `fees` (including any
 optional `Fees` spread or stop-slip fields). On perp snapshots with `settle_funding: true`,
 include explicit sparse `funding_settlement` if `funding` is present so
-`reconcile_equity.py --bars` can verify settlements. Use a bar strategy without attached adapters.
+`reconcile_equity.py --bars` can verify settlements. You may also set optional `min_holdout_bars`
+(integer >= 2) to enforce a minimum scored holdout length in both `campaign.py holdout` and
+standalone `evaluate.py --holdout`. Use a bar strategy without attached adapters.
 It rejects tick plans, `reference_symbols` and observations available at or after `holdout_start` (adapt the harness before `init` if single-asset discovery requires a market-leader `reference_symbol` to strip market beta). Pin `score_start` to the same first available bar for all
 candidates, accounting for delayed `ts_init`. Earlier rows initialize indicators
 without orders. The account starts flat at both `score_start` and `holdout_start` (check holding horizon against window length so dropped prior crossover positions or immediate bar-1 level fills do not dominate short windows). Reserve enough

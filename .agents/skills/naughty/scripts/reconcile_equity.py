@@ -12,7 +12,7 @@ import csv
 import hashlib
 import json
 import math
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 lazy from collections.abc import Callable, Iterable
 
@@ -23,9 +23,14 @@ lazy import naughty as nt
 lazy from naughty.runner.data import _parse_time_bound_ns, infer_price_precision
 lazy from naughty.runner.venues import AssetClass, resolve_venue_spec
 
+SIDECARS = ("signals.parquet", "trades.parquet", "equity.parquet", "returns.parquet")
+
 
 def number(value: str) -> Decimal:
-    parsed = Decimal(value)
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation:
+        raise ValueError(f"Invalid numeric value: {value!r}") from None
     if not parsed.is_finite():
         raise ValueError("Nonfinite event value")
     return parsed
@@ -67,7 +72,9 @@ def reconcile(
     return count, position
 
 
-def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
+def check_trial(
+    trial: Path, snapshot: Path, atol: str, *, strict: bool = False
+) -> tuple[int, Decimal]:
     """Infer market legs from simple round trips and verify every scored close."""
     evidence = json.loads((trial / "result.json").read_text())
     config = evidence["manifest"]
@@ -232,7 +239,7 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
     errors = (reconstructed - marks["equity"]).abs()
     if errors.null_count() or not errors.is_finite().all() or (errors > float(tolerance)).any():
         raise ValueError("Return ledger does not reproduce equity")
-    if fills or terminal != number(str(evidence["terminal_qty"])):
+    if fills or abs(terminal - number(str(evidence["terminal_qty"]))) > Decimal("1e-9"):
         raise ValueError("Unmatched fills or terminal quantity")
     diagnostics = evidence["diagnostics"]
     if abs(fees - number(str(diagnostics["total_commissions"]))) > tolerance:
@@ -246,6 +253,8 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
         raise ValueError("Total funding PnL mismatch")
     if abs(number(str(marks["equity"][-1])) - number(str(diagnostics["final_equity"]))) > tolerance:
         raise ValueError("Final equity mismatch")
+    if strict and "metadata_sha256" not in evidence:
+        raise ValueError(f"Missing metadata_sha256 in {trial}")
     if "metadata_sha256" in evidence:
         meta = {k: v for k, v in evidence.items() if k != "metadata_sha256"}
         digest_str = hashlib.sha256(
@@ -253,7 +262,11 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
         ).hexdigest()
         if digest_str != evidence["metadata_sha256"]:
             raise ValueError(f"Invalid result metadata in {trial}")
-    for name, expected in evidence.get("artifacts", {}).items():
+    artifacts = evidence.get("artifacts", {})
+    if strict and set(SIDECARS) - set(artifacts):
+        missing = sorted(set(SIDECARS) - set(artifacts))
+        raise ValueError(f"Missing artifact checksums in {trial}: {missing}")
+    for name, expected in artifacts.items():
         with (trial / name).open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
                 raise ValueError(f"Invalid evidence files in {trial}: {name}")
@@ -268,11 +281,18 @@ if __name__ == "__main__":
         "--bars", type=Path, help="Frozen development or holdout Parquet for a trial directory"
     )
     parser.add_argument("--atol", required=True)
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Require metadata_sha256 and all sidecar artifact checksums in trial mode",
+    )
     args = parser.parse_args()
     try:
         if args.bars is not None and args.capital is None:
-            marks, terminal = check_trial(args.events, args.bars, args.atol)
+            marks, terminal = check_trial(args.events, args.bars, args.atol, strict=args.strict)
         elif args.capital is not None and args.bars is None:
+            if args.strict:
+                parser.error("--strict is only supported with --bars")
             with args.events.open(newline="") as stream:
                 marks, terminal = reconcile(csv.DictReader(stream), args.capital, args.atol)
         else:

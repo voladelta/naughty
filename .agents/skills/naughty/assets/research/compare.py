@@ -9,6 +9,8 @@ import numpy as np
 import polars as pl
 from evaluate import SIDECARS, boundary_ns, digest, fingerprint, metadata_digest
 
+MIN_TAIL_SAMPLES = 50
+
 
 def validate(policy: dict) -> None:
     blocks = policy["block_bars"]
@@ -47,8 +49,10 @@ def validate(policy: dict) -> None:
         or dd_slack < 0
     ):
         raise ValueError("Invalid drawdown tolerance")
-    if policy["draws"] * tail(policy) < 10:
-        raise ValueError("Increase draws for at least ten expected samples in the corrected tail")
+    if policy["draws"] * tail(policy) < MIN_TAIL_SAMPLES:
+        raise ValueError(
+            f"Increase draws for at least {MIN_TAIL_SAMPLES} expected samples in the corrected tail"
+        )
 
 
 def tail(policy: dict) -> float:
@@ -163,8 +167,8 @@ def apply_cli_overrides(policy: dict, *, extra_trials: int = 0, draws: int | Non
     if draws is not None:
         updated["draws"] = draws
     elif extra_trials:
-        min_draws = math.ceil(10.0 / tail(updated))
-        if min_draws * tail(updated) < 10:
+        min_draws = math.ceil(MIN_TAIL_SAMPLES / tail(updated))
+        if min_draws * tail(updated) < MIN_TAIL_SAMPLES:
             min_draws += 1
         updated["draws"] = max(updated["draws"], min_draws)
     return updated
@@ -239,6 +243,7 @@ def compare(
             or not isinstance(raw_trades, int | float)
             or not math.isfinite(raw_trades)
             or raw_trades < 0
+            or not float(raw_trades).is_integer()
         ):
             raise ValueError("Undefined trade_count")
         trades_ok = int(raw_trades) >= min_trades

@@ -18,6 +18,7 @@ import pytest
 import naughty as nt
 from conftest import HOUR_NS, make_fill_kwargs, start_ledger_session, upsert_open_position
 from naughty import cli
+from naughty.cli._init_cmd import _walk_traversable
 from naughty.live import (
     EVENTS_FILENAME,
     LEDGER_FILENAME,
@@ -184,14 +185,29 @@ def test_bundled_skill_matches_repo_agents_skill() -> None:
 
 def test_skill_local_links_and_doc_paths(starter_project: tuple[Path, Path]) -> None:
     """Resolve relative assets in a fresh scaffold and named manuals in the checkout."""
+
+    def _slugs(md_path: Path) -> set[str]:
+        out: set[str] = set()
+        for line in md_path.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^#{1,6}\s+(.*)$", line)
+            if not m:
+                continue
+            title = re.sub(r"`([^`]*)`", r"\1", m.group(1)).strip().lower()
+            slug = re.sub(r"[^a-z0-9\s-]", "", title)
+            out.add(re.sub(r"\s+", "-", slug.strip()))
+        return out
+
     root = starter_project[0] / ".agents/skills/naughty"
     for page in root.rglob("*.md"):
         content = page.read_text(encoding="utf-8")
         for href in re.findall(r"\]\(([^)]+)\)", content):
             if href.startswith("https://"):
                 continue
-            target = (page.parent / href.split("#")[0]).resolve()
+            path_part, _, fragment = href.partition("#")
+            target = (page.parent / path_part).resolve()
             assert target.is_relative_to(root) and target.exists(), (page, href)
+            if fragment:
+                assert fragment in _slugs(target), (page, href)
         for manual in re.findall(r"`(docs/[\w.-]+\.md)`", content):
             assert (_REPO_ROOT / manual).is_file(), (page, manual)
 
@@ -199,13 +215,15 @@ def test_skill_local_links_and_doc_paths(starter_project: tuple[Path, Path]) -> 
 def test_skill_incoming_documentation_links() -> None:
     skill = _REPO_ROOT / ".agents/skills/naughty"
     for page in [_REPO_ROOT / "README.md", *(_REPO_ROOT / "docs").rglob("*.md")]:
-        for href in re.findall(r"\]\(([^)]*\.agents/skills/naughty/[^)]*)\)", page.read_text()):
+        for href in re.findall(
+            r"\]\(([^)]*\.agents/skills/naughty/[^)]*)\)", page.read_text(encoding="utf-8")
+        ):
             path, _, fragment = href.partition("#")
             target = (page.parent / path).resolve()
             assert target.is_relative_to(skill) and target.exists(), (page, href)
             if fragment.startswith("L"):
                 last = int(fragment.split("-")[-1].removeprefix("L"))
-                assert last <= len(target.read_text().splitlines()), (page, href)
+                assert last <= len(target.read_text(encoding="utf-8").splitlines()), (page, href)
 
 
 def test_cli_version_and_help_examples(capsys: CaptureFixture[str]) -> None:
@@ -343,6 +361,34 @@ def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
     ).is_file()
     assert custom_readme.read_text(encoding="utf-8") == "# Keep me intact\n"
     assert not (skill_dir / "pyproject.toml").exists()
+
+    # --skill-only with explicit directory argument.
+    explicit_skill_dir = tmp_path / "explicit_skill"
+    assert cli.main(["init", "--skill-only", str(explicit_skill_dir)]) == 0
+    assert (explicit_skill_dir / ".agents" / "skills" / "naughty" / "SKILL.md").is_file()
+
+    # Non-directory target path is rejected cleanly.
+    conflict_file = tmp_path / "not_a_dir"
+    conflict_file.write_text("file", encoding="utf-8")
+    assert cli.main(["init", str(conflict_file)]) == 1
+    assert "not a directory" in capsys.readouterr().err
+
+    # Fresh scaffold passes its own `ruff check .` (bundled .agents excluded).
+    ruff_proc = subprocess.run(
+        ["ruff", "check", "."], cwd=target, capture_output=True, text=True, check=False
+    )
+    assert ruff_proc.returncode == 0, ruff_proc.stdout + ruff_proc.stderr
+
+    # _walk_traversable skips __pycache__, .pyc, .pyo, and .DS_Store.
+    fake_src = tmp_path / "fake_skill"
+    (fake_src / "__pycache__").mkdir(parents=True)
+    (fake_src / "__pycache__" / "mod.cpython-315.pyc").write_bytes(b"x")
+    (fake_src / "a.pyc").write_bytes(b"x")
+    (fake_src / "b.pyo").write_bytes(b"x")
+    (fake_src / ".DS_Store").write_bytes(b"x")
+    (fake_src / "SKILL.md").write_text("# ok\n", encoding="utf-8")
+    walked = [p.name for p, _ in _walk_traversable(fake_src, tmp_path / "dest")]
+    assert walked == ["SKILL.md"]
 
 
 def test_cli_backtest_data_formats_params_duration_and_direct_script(

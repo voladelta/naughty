@@ -6,7 +6,9 @@ import hashlib
 import json
 import runpy
 import sys
+import sysconfig
 from datetime import datetime
+from decimal import Decimal
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -149,16 +151,45 @@ def verify_signals(
     return dict(report, status="matched")
 
 
-def _dynamic_import_name(node: ast.Call) -> str | None:
+def _collect_import_aliases(tree: ast.AST) -> tuple[dict[str, str], dict[str, str]]:
+    mod_aliases: dict[str, str] = {}
+    func_aliases: dict[str, str] = {}
+    watched_funcs = {
+        ("importlib", "import_module"),
+        ("runpy", "run_path"),
+        ("runpy", "run_module"),
+        ("builtins", "__import__"),
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name
+                if alias.name in {"importlib", "runpy", "builtins"}:
+                    mod_aliases[name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            for alias in node.names:
+                if (node.module, alias.name) in watched_funcs:
+                    func_aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return mod_aliases, func_aliases
+
+
+def _dynamic_import_name(
+    node: ast.Call, mod_aliases: dict[str, str], func_aliases: dict[str, str]
+) -> str | None:
     func = node.func
-    if isinstance(func, ast.Name) and func.id == "__import__":
-        return "__import__"
+    if isinstance(func, ast.Name):
+        if func.id == "__import__":
+            return "__import__"
+        if func.id in func_aliases:
+            return func_aliases[func.id]
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-        pair = (func.value.id, func.attr)
+        mod = mod_aliases.get(func.value.id, func.value.id)
+        pair = (mod, func.attr)
         if pair in {
             ("importlib", "import_module"),
             ("runpy", "run_path"),
             ("runpy", "run_module"),
+            ("builtins", "__import__"),
         }:
             return f"{pair[0]}.{pair[1]}"
     return None
@@ -170,6 +201,12 @@ def load_candidate(candidate: Path, root: Path) -> tuple[str, nt.Strategy]:
     revision = hashlib.sha256(source_bytes).hexdigest()
     tree = ast.parse(source_bytes, filename=str(candidate))
     pkg_root = Path(nt.__file__).resolve().parents[1]
+    sys_paths = sysconfig.get_paths()
+    excluded_roots = {
+        Path(sys_paths[k]).resolve()
+        for k in ("stdlib", "platstdlib", "purelib", "platlib")
+        if sys_paths.get(k)
+    }
     anchors = {candidate.resolve().parent, root.resolve(), Path.cwd().resolve()}
     local_dirs = set(anchors)
     for entry in sys.path:
@@ -180,18 +217,21 @@ def load_candidate(candidate: Path, root: Path) -> tuple[str, nt.Strategy]:
         except OSError:
             continue
         if (
-            resolved == pkg_root
+            not resolved.is_dir()
+            or resolved.suffix.lower() in {".zip", ".egg"}
+            or resolved == pkg_root
             or "site-packages" in resolved.parts
             or "dist-packages" in resolved.parts
+            or any(resolved == ex or resolved.is_relative_to(ex) for ex in excluded_roots)
         ):
             continue
-        if resolved in anchors:
-            local_dirs.add(resolved)
+        local_dirs.add(resolved)
+    mod_aliases, func_aliases = _collect_import_aliases(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.level:
             raise ValueError("Candidate strategy must be self-contained without relative imports")
         if isinstance(node, ast.Call):
-            dyn = _dynamic_import_name(node)
+            dyn = _dynamic_import_name(node, mod_aliases, func_aliases)
             if dyn is not None:
                 raise ValueError(
                     f"Candidate strategy must use static imports (disallowed {dyn}) "
@@ -295,30 +335,68 @@ def _prepare_inputs(candidate: Path, *, holdout: Path | None = None) -> _Prepare
     if holdout is not None:
         if scored_bars < 2:
             raise ValueError("Holdout requires at least 2 scored bars")
+        min_ho = config.get("min_holdout_bars")
+        if min_ho is not None:
+            if type(min_ho) is not int or min_ho < 2:
+                raise ValueError("Invalid min_holdout_bars in manifest.json")
+            if scored_bars < min_ho:
+                raise ValueError(
+                    f"Holdout requires at least {min_ho} scored bars (got {scored_bars})"
+                )
         dev_path = root / config["development"]
-        if dev_path.is_file():
-            dev_bars = pl.read_parquet(dev_path)
-            dev_avail = _extract_timestamps_ns(dev_bars)
-            if int(available.max()) <= int(dev_avail.max()):
-                raise ValueError("Holdout snapshot must extend beyond development snapshot")
-            dev_lower = {c.lower(): c for c in dev_bars.columns}
-            dev_min, dev_max = int(dev_avail.min()), int(dev_avail.max())
-            hist_avail = available[available < start_ns]
-            overlap_mask = (hist_avail >= dev_min) & (hist_avail <= dev_max)
-            if overlap_mask.any():
-                ov_hist = history.filter(pl.Series(overlap_mask))
-                ov_ts = hist_avail[overlap_mask]
-                dev_map = {int(t): i for i, t in enumerate(dev_avail)}
-                if not all(int(t) in dev_map for t in ov_ts):
+        if not dev_path.is_file():
+            raise ValueError(f"Development snapshot not found: {dev_path}")
+        with dev_path.open("rb") as dev_stream:
+            if hashlib.file_digest(dev_stream, "sha256").hexdigest() != config["sha256"]:
+                raise ValueError("Development snapshot changed")
+            dev_stream.seek(0)
+            dev_bars = pl.read_parquet(dev_stream)
+        dev_avail = _extract_timestamps_ns(dev_bars)
+        if len(np.unique(dev_avail)) != len(dev_avail):
+            raise ValueError("Development snapshot contains duplicate timestamps")
+        if int(available.max()) <= int(dev_avail.max()):
+            raise ValueError("Holdout snapshot must extend beyond development snapshot")
+        dev_lower = {c.lower(): c for c in dev_bars.columns}
+        dev_min, dev_max = int(dev_avail.min()), int(dev_avail.max())
+        hist_avail = available[available < start_ns]
+        overlap_mask = (hist_avail >= dev_min) & (hist_avail <= dev_max)
+        if overlap_mask.any():
+            ov_hist = history.filter(pl.Series(overlap_mask))
+            ov_ts = hist_avail[overlap_mask]
+            dev_span_ts = dev_avail[(dev_avail >= int(ov_ts.min())) & (dev_avail <= dev_max)]
+            if not np.array_equal(np.sort(ov_ts), np.sort(dev_span_ts)):
+                raise ValueError("Holdout warmup prefix does not match development snapshot")
+            dev_map = {int(t): i for i, t in enumerate(dev_avail)}
+            dev_idx = np.array([dev_map[int(t)] for t in ov_ts], dtype=np.int64)
+            for col in ("open", "high", "low", "close", "volume"):
+                h_vals = ov_hist[lower[col]].cast(pl.Float64).to_numpy()
+                d_vals = dev_bars[dev_lower[col]].cast(pl.Float64).to_numpy()[dev_idx]
+                if not np.array_equal(h_vals, d_vals, equal_nan=True):
                     raise ValueError("Holdout warmup prefix does not match development snapshot")
-                dev_idx = np.array([dev_map[int(t)] for t in ov_ts], dtype=np.int64)
-                for col in ("open", "high", "low", "close", "volume"):
-                    h_vals = ov_hist[lower[col]].to_numpy().astype(np.float64)
-                    d_vals = dev_bars[dev_lower[col]].to_numpy().astype(np.float64)[dev_idx]
+            aux_cols = sorted(
+                {"funding", "funding_settlement", "mark_px", "spread", *plan.required_streams}
+            )
+            for col in aux_cols:
+                in_h = col in ov_hist.columns
+                in_d = col in dev_bars.columns
+                if not in_h and not in_d:
+                    continue
+                if in_h != in_d:
+                    raise ValueError(
+                        f"Holdout warmup prefix stream {col!r} does not match development snapshot"
+                    )
+                if ov_hist[col].dtype.is_numeric() and dev_bars[col].dtype.is_numeric():
+                    h_vals = ov_hist[col].cast(pl.Float64).to_numpy()
+                    d_vals = dev_bars[col].cast(pl.Float64).to_numpy()[dev_idx]
                     if not np.array_equal(h_vals, d_vals, equal_nan=True):
                         raise ValueError(
-                            "Holdout warmup prefix does not match development snapshot"
+                            f"Holdout warmup prefix stream {col!r} does not match "
+                            "development snapshot"
                         )
+                elif not ov_hist[col].equals(dev_bars[col].gather(dev_idx)):
+                    raise ValueError(
+                        f"Holdout warmup prefix stream {col!r} does not match development snapshot"
+                    )
     required = _required_checkpoint_warmup_bars(plan, strategy, base_timeframe=timeframe)
     if history.height < required:
         label = "holdout_start" if holdout is not None else "score_start"
@@ -371,12 +449,6 @@ def preflight_holdout(candidate: Path, holdout: Path, *, policy: dict | None = N
     """Validate holdout schema, warmup, length, and bindings before committing a one-time seal."""
     prepared = _prepare_inputs(candidate, holdout=holdout)
     scored_bars = prepared.bars.height - prepared.history.height
-    min_ho = prepared.config.get("min_holdout_bars")
-    if min_ho is not None:
-        if type(min_ho) is not int or min_ho < 2:
-            raise ValueError("Invalid min_holdout_bars in manifest.json")
-        if scored_bars < min_ho:
-            raise ValueError(f"Holdout requires at least {min_ho} scored bars (got {scored_bars})")
     if policy is not None and scored_bars <= max(policy["block_bars"]):
         raise ValueError(
             f"Holdout requires more than {max(policy['block_bars'])} scored bars "
@@ -467,10 +539,15 @@ def evaluate(
         and not strategy.long_limit_levels
     )
     terminal = (
-        sum(
-            trade["qty"] * {"BUY": 1, "SELL": -1}[trade["side"]]
-            for trade in trades.iter_rows(named=True)
-            if not trade["is_closed"]
+        float(
+            sum(
+                (
+                    Decimal(str(trade["qty"])) * {"BUY": 1, "SELL": -1}[trade["side"]]
+                    for trade in trades.iter_rows(named=True)
+                    if not trade["is_closed"]
+                ),
+                Decimal(0),
+            )
         )
         if simple
         else None

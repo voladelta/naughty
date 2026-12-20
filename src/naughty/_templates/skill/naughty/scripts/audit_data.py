@@ -13,6 +13,7 @@ import naughty as nt
 from naughty.expr.validation import parse_timeframe_ns, parse_timeframe_spec
 from naughty.runner.data import (
     _MONDAY_EPOCH_OFFSET_NS,
+    _TIMESTAMP_CANDIDATES,
     _format_ns_utc_iso,
     _to_polars_frame,
     normalize_ohlcv_frame,
@@ -29,10 +30,10 @@ def audit(
     required: tuple[str, ...] = (),
 ) -> dict[str, object]:
     frame = _to_polars_frame(path)
-    if len({c.lower() for c in frame.columns}) != frame.width:
+    lower_map = {c.lower(): c for c in frame.columns}
+    if len(lower_map) != frame.width:
         raise ValueError("Duplicate case-insensitive column names.")
-    ts_names = ("ts_event", "timestamp", "time", "date", "datetime")
-    ts_col = next((c for c in frame.columns if c.lower() in ts_names), None)
+    ts_col = next((lower_map[c] for c in _TIMESTAMP_CANDIDATES if c in lower_map), None)
     ts_dtype = frame[ts_col].dtype if ts_col is not None else None
     for name in frame.columns:
         if name.lower() == "symbol":
@@ -83,7 +84,12 @@ def main() -> None:
     parser.add_argument("file", type=Path)
     parser.add_argument("--timeframe", required=True)
     parser.add_argument("--bar-timestamps", choices=("open", "close"), required=True)
-    parser.add_argument("--require", action="append", default=[], help="Raw numeric column")
+    parser.add_argument(
+        "--require",
+        action="append",
+        default=[],
+        help="Case-sensitive auxiliary numeric column (excludes OHLCV)",
+    )
     args = parser.parse_args()
     try:
         report = audit(args.file, args.timeframe, args.bar_timestamps, tuple(args.require))

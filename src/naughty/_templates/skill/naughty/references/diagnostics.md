@@ -2,13 +2,13 @@
 
 Preserve the original inputs, parameters and diagnostics. Reproduce on the smallest window containing the first discrepancy plus warmup. Compare expected and observed events in timestamp order before changing the trading rule.
 
-[diagnose_run.py](../scripts/diagnose_run.py) reads the full JSON object from `res.diagnose()` (not the nested `res.diagnose()["diagnostics"]` sub-dict), `naughty backtest --json`, or an autoresearch `evidence/Txxx/result.json`.
+[diagnose_run.py](../scripts/diagnose_run.py) reads the full JSON object from compiled `res.diagnose()` payloads (native non-compiled dicts omit several checked counters; do not pass the nested `res.diagnose()["diagnostics"]` sub-dict), `naughty backtest --json`, or an autoresearch `evidence/Txxx/result.json`.
 
 ```sh
 uv run python .agents/skills/naughty/scripts/diagnose_run.py run.json
 ```
 
-The helper flags zero trades and selected nonzero execution counters for review. An empty list only means those counters raised no questions. Review fills, terminal positions and economics independently.
+The helper flags zero trades and selected nonzero execution counters for review. An empty list only means those counters raised no questions. Review fills, terminal positions and economics independently (use [reconcile_equity.py](../scripts/reconcile_equity.py) for independent equity/fill reconciliation on single-symbol runs).
 
 | Symptom | First checks |
 | --- | --- |

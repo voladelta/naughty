@@ -12,7 +12,10 @@ side = (
     nt.when(nt.hold(z < -2.0, z > -0.2), 1.0).when(nt.hold(z > 2.0, z < 0.2), -1.0).otherwise(0.0)
 )
 pair_arb = nt.Strategy("eth_btc_statarb").weights(
-    {"ETHUSDT": 0.5 * side, "BTCUSDT": -0.5 * beta * side}, drift=0.03, drift_mode="basket_max"
+    # Beta-hedged leg; with beta clipped to [0.25, 4.0], gross leverage varies from 0.625x to 2.5x.
+    {"ETHUSDT": 0.5 * side, "BTCUSDT": -0.5 * beta * side},
+    drift=0.03,
+    drift_mode="basket_max",
 )
 
 if __name__ == "__main__":

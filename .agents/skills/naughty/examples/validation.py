@@ -1,7 +1,7 @@
 """Run beside minimal_offline.py. Synthetic validation smoke test with a fresh ledger."""
 
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory
 
 from minimal_offline import FEES, SYMBOL, TIMEFRAME, load_data, trend
 
@@ -16,11 +16,13 @@ if __name__ == "__main__":
         print(run.params, run.diagnose()["diagnostics"])
 
     ledger = nt.validation.ReturnLedger.from_runs(grid)
-    path = ledger.save(Path(mkdtemp(prefix="naughty-demo-")) / "returns.parquet")
-    restored = nt.validation.ReturnLedger.load(path)
-    assert restored.to_polars().equals(ledger.to_polars())
-    print(path)
+    with TemporaryDirectory(prefix="naughty-demo-") as tmp:
+        path = ledger.save(Path(tmp) / "returns.parquet")
+        restored = nt.validation.ReturnLedger.load(path)
+        assert restored.to_polars().equals(ledger.to_polars())
+        print(path)
 
+    # grid.dsr() uses empirical correlated Sharpes; best.validate() uses independent variance.
     print(grid.dsr(seed=42).summary())
     best = grid.best()
     print(best.validate(n_trials=len(grid.results), seed=42).summary())

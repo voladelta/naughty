@@ -19,10 +19,10 @@ lazy from naughty.runner import tearsheet as _tearsheet
 lazy from naughty.runner.data import _DAY_NS
 lazy from naughty.runner.venues import AssetClass
 lazy from naughty.validation import stats as _vstats
+lazy from naughty.validation.runner import WalkForwardResult
 
 if TYPE_CHECKING:
     from naughty.runner.tearsheet import TearsheetFormat, TearsheetTheme
-    from naughty.validation.runner import WalkForwardResult
 
 type LedgerSourceKind = Literal["sweep", "backtest", "walk_forward", "matrix"]
 type LedgerMetric = Literal["sharpe", "total_return"]
