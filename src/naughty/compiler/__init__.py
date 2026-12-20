@@ -14,6 +14,7 @@ lazy from naughty.compiler.lifecycle import (
     UnfilledTerminationOutcome,
 )
 lazy from naughty.compiler.persistence import (
+    STRATEGY_STATE_ENVELOPE_VERSION,
     STRATEGY_STATE_VERSION,
     CheckpointCompatibilityError,
     compute_plan_fingerprint,
@@ -43,6 +44,7 @@ lazy from naughty.compiler.strategy import (
 lazy from naughty.compiler.tape import BarFreshness, CompiledSubTape, CompiledTape
 
 __all__ = [
+    "STRATEGY_STATE_ENVELOPE_VERSION",
     "STRATEGY_STATE_VERSION",
     "BarFreshness",
     "BarrierContext",

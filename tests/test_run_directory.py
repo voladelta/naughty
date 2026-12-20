@@ -204,4 +204,18 @@ def test_inspect_surfaces_halt_and_risk_state(tmp_path: Path) -> None:
     assert inspection.halted is True
     assert inspection.risk_tripped is True
     assert inspection.halt_reason == "risk_limit"
-    assert run.strategy_halt_status() == (True, True, "risk_limit")
+    halt = run.strategy_halt_status()
+    assert (halt.halted, halt.risk_tripped, halt.halt_reason) == (True, True, "risk_limit")
+    assert halt.corrupt is False
+
+
+def test_corrupt_checkpoint_reports_unknown_halt_not_false(tmp_path: Path) -> None:
+    run = RunDirectory(tmp_path)
+    run.strategy_state_path.write_text("{not json", encoding="utf-8")
+
+    halt = run.strategy_halt_status()
+    assert halt.halted is None
+    assert halt.corrupt is True
+    inspection = run.inspect()
+    assert inspection.halted is None
+    assert inspection.halt_reason is None

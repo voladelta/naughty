@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Self
-lazy import base64
 lazy import contextlib
 lazy import json
 lazy from collections.abc import Callable, Generator, Mapping, Sequence
@@ -21,10 +20,8 @@ lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
 lazy from naughty.adapters._http import atomic_write_json as _atomic_write_json
-lazy from naughty.compiler._primitives import _STATE_BLOB_KEY
-lazy from naughty.compiler.persistence import STRATEGY_STATE_VERSION
 lazy from naughty.live.ledger import LEDGER_FILENAME, LiveLedgerReader
-lazy from naughty.live.state import STRATEGY_STATE_ENVELOPE_VERSION
+lazy from naughty.live.state import HaltStatus, read_strategy_halt_status
 
 LOCK_FILENAME: Final[str] = ".lock"
 CONTROL_LOCK_FILENAME: Final[str] = ".control.lock"
@@ -213,7 +210,7 @@ class ControlRequest:
             raw = json.loads(self.path.read_text())
         except FileNotFoundError:
             return None
-        except (OSError, ValueError):
+        except OSError, ValueError:
             raw = None
         if isinstance(raw, Mapping):
             return dict(raw)
@@ -332,8 +329,8 @@ class RunInspection:
     unit_path: Path | None
     unit_active: bool
     manifest: RunManifest | None
-    halted: bool = False
-    risk_tripped: bool = False
+    halted: bool | None = False
+    risk_tripped: bool | None = False
     halt_reason: str | None = None
 
 
@@ -452,8 +449,8 @@ class RunDirectory:
             return None
         return dict(json.loads(self.state_path.read_text()))
 
-    def strategy_halt_status(self) -> tuple[bool, bool, str | None]:
-        """Read ``(halted, risk_tripped, halt_reason)`` from ``strategy_state.json``."""
+    def strategy_halt_status(self) -> HaltStatus:
+        """Read typed halt state from ``strategy_state.json``."""
         return read_strategy_halt_status(self._root)
 
     # -- Inspection -------------------------------------------------------------
@@ -476,9 +473,7 @@ class RunDirectory:
             else None
         )
         unit_active = bool(
-            unit_name is not None
-            and unit_active_probe is not None
-            and unit_active_probe(unit_name)
+            unit_name is not None and unit_active_probe is not None and unit_active_probe(unit_name)
         )
 
         pid: int | None
@@ -512,7 +507,7 @@ class RunDirectory:
         else:
             status = RunStatus.UNKNOWN
 
-        halted, risk_tripped, halt_reason = run.strategy_halt_status()
+        halt = run.strategy_halt_status()
         return RunInspection(
             state_dir=run.root,
             name=name,
@@ -523,9 +518,9 @@ class RunDirectory:
             unit_path=unit_path,
             unit_active=unit_active,
             manifest=manifest,
-            halted=halted,
-            risk_tripped=risk_tripped,
-            halt_reason=halt_reason,
+            halted=halt.halted,
+            risk_tripped=halt.risk_tripped,
+            halt_reason=halt.halt_reason,
         )
 
 
@@ -541,7 +536,7 @@ def load_run_manifest(state_dir: str | Path) -> RunManifest | None:
         return None
     try:
         payload = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     return RunManifest.from_dict(payload) if isinstance(payload, Mapping) else None
 
@@ -613,38 +608,6 @@ def mark_manifest_stopped(
 def load_live_state(state_dir: str | Path) -> dict[str, Any] | None:
     """Load persisted JSON telemetry state from a run directory's ``state.json``."""
     return RunDirectory(state_dir).load_state()
-
-
-def read_strategy_halt_status(state_dir: str | Path) -> tuple[bool, bool, str | None]:
-    """Read ``(halted, risk_tripped, halt_reason)`` from a run directory's checkpoint."""
-    path = RunDirectory(state_dir).strategy_state_path
-    if not path.is_file():
-        return False, False, None
-    try:
-        envelope = json.loads(path.read_text())
-        if (
-            not isinstance(envelope, Mapping)
-            or envelope.get("version") != STRATEGY_STATE_ENVELOPE_VERSION
-        ):
-            return False, False, None
-        raw_b64 = envelope.get("strategy_state_b64")
-        if not isinstance(raw_b64, Mapping):
-            return False, False, None
-        blob = raw_b64.get(_STATE_BLOB_KEY)
-        if not isinstance(blob, str):
-            return False, False, None
-        inner = json.loads(base64.b64decode(blob.encode("ascii")).decode("utf-8"))
-        if not isinstance(inner, Mapping) or inner.get("version") != STRATEGY_STATE_VERSION:
-            return False, False, None
-        halted = bool(inner.get("halted", False))
-        raw_reason = inner.get("halt_reason")
-        halt_reason = str(raw_reason) if isinstance(raw_reason, str) and raw_reason else None
-        rg_raw = inner.get("risk_guard")
-        risk_tripped = bool(isinstance(rg_raw, Mapping) and rg_raw.get("tripped"))
-    except Exception:
-        return False, False, None
-    else:
-        return halted, risk_tripped, halt_reason
 
 
 __all__ = [
