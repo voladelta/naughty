@@ -11,8 +11,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from nautilus_trader.common import Clock, OrderFactory
+from nautilus_trader.model import ClientOrderId, InstrumentId, StrategyId, TraderId
 
+import naughty as nt
+from conftest import make_hl_instrument
+from naughty.compiler import compile_strategy
 from naughty.compiler.oms_ladder import LadderPort, _LongLimitLadder
+from naughty.compiler.oms_mode_a import _ModeAExecutor
+from naughty.compiler.oms_mode_b import _ModeBExecutor
+from naughty.compiler.recovery import CancelOrder
 
 if TYPE_CHECKING:
     from naughty.compiler._primitives import (
@@ -357,3 +365,161 @@ def test_ladder_pending_modify_is_deduplicated_until_updated() -> None:
     ladder.on_order_updated("O-1")
     ladder.evaluate(precomp=None)
     assert len(port.modified) == 2
+
+
+class _PortHost:
+    """Executor host assembled only from the narrow in-memory ports."""
+
+    def __init__(self) -> None:
+        self.gateway = _InMemoryGateway()
+        self.read_model = _InMemoryReadModel()
+        self.clock_port = _StubClock()
+        self.risk = _StubRiskGate()
+        self.order_factory = OrderFactory(
+            TraderId("PORT-001"), StrategyId("PORT-STRAT-001"), Clock.new_test()
+        )
+        self.tracked_tca: list[tuple[Any, float, bool]] = []
+        self.closed_positions: list[tuple[Any, bool]] = []
+
+    @property
+    def cache(self) -> _InMemoryReadModel:
+        return self.read_model
+
+    @property
+    def clock(self) -> _StubClock:
+        return self.clock_port
+
+    def timestamp_ns(self) -> int:
+        return self.clock_port.timestamp_ns()
+
+    def submit_order(self, order: Any) -> None:
+        self.gateway.submit_order(order)
+
+    def cancel_order(self, client_order_id: Any) -> None:
+        self.gateway.cancel_order(client_order_id)
+
+    def modify_order(self, *args: Any, **kwargs: Any) -> None:
+        self.gateway.modify_order(*args, **kwargs)
+
+    def get_order(self, client_order_id: Any) -> Any:
+        return self.gateway.get_order(client_order_id)
+
+    def is_order_open(self, client_order_id: Any) -> bool:
+        return self.gateway.is_order_open(client_order_id)
+
+    def is_order_pending_cancel_local(self, client_order_id: Any) -> bool:
+        return self.gateway.is_order_pending_cancel_local(client_order_id)
+
+    def net_position(self, instrument_id: Any) -> float:
+        return self.read_model.net_position(instrument_id)
+
+    def cancel_all_orders(self, instrument_id: Any) -> None:
+        del instrument_id
+        for cid in list(self.gateway.open_ids):
+            self.gateway.cancel_order(cid)
+
+    def close_all_positions(self, instrument_id: Any, reduce_only: bool = False) -> None:
+        self.closed_positions.append((instrument_id, reduce_only))
+
+    def naughty_can_open_positions(self) -> bool:
+        return self.risk.naughty_can_open_positions()
+
+    def naughty_risk_max_gross(self) -> float | None:
+        return self.risk.naughty_risk_max_gross()
+
+    def naughty_check_new_order(self, *args: Any, **kwargs: Any) -> bool:
+        return self.risk.naughty_check_new_order(*args, **kwargs)
+
+    def naughty_track_order_tca(
+        self, client_order_id: Any, *, decision_px: float, reduce_only: bool, order_context: str
+    ) -> None:
+        del order_context
+        self.tracked_tca.append((client_order_id, decision_px, reduce_only))
+
+
+def _compile(mode_a: bool) -> Any:
+    inst = make_hl_instrument("BTC")
+    builder = nt.Strategy("port_probe").use(nt.Hyperliquid(hip3=False))
+    if mode_a:
+        builder = (
+            builder.long(enter=nt.close > 100.0, exit=nt.close < 99.0)
+            .size(risk_pct=0.02, max_gross=1.0)
+            .stop_loss(pct=0.04)
+        )
+    else:
+        builder = builder.weights(nt.close * 0.0 + 1.0)
+    return compile_strategy(builder, instruments={"BTC": inst.id}, timeframe="1h")
+
+
+def test_mode_a_executor_cancels_through_the_in_memory_gateway() -> None:
+    compiled = _compile(mode_a=True)
+    host = _PortHost()
+    cid = ClientOrderId("O-PORT-1")
+    host.gateway.open_ids.add(cid)
+    host.gateway.orders[cid] = _FakeOrder(client_order_id=cid)
+    executor = _ModeAExecutor(
+        host=cast("Any", host),
+        spec=compiled._spec,
+        plan=compiled._plan,
+        tape=compiled._tape,
+        valuation=compiled._valuation,
+        lifecycles=(),
+        tradable_symbols=compiled._tradable_symbols,
+        tradable_inst_ids=compiled._tradable_inst_ids,
+        tradable_inst_id_strs=compiled._tradable_inst_id_strs,
+        inst_id_to_tradable_idx={},
+        order_to_tradable_idx={},
+        diagnostics={},
+    )
+
+    executor.apply_recovery(
+        [CancelOrder(inst_idx=0, client_order_id=cid)], precomp=cast("Any", None)
+    )
+
+    assert host.gateway.cancelled == [cid]
+    assert not host.gateway.is_order_open(cid)
+
+
+def test_mode_b_executor_submits_reduce_only_flatten_through_ports() -> None:
+    compiled = _compile(mode_a=False)
+    host = _PortHost()
+    iid: InstrumentId = compiled._tradable_inst_ids[0]
+    host.read_model.instruments[iid] = make_hl_instrument("BTC")
+    host.read_model.positions[iid] = 2.0
+    stale_cid = ClientOrderId("O-STALE-1")
+    host.gateway.open_ids.add(stale_cid)
+    host.gateway.orders[stale_cid] = _FakeOrder(client_order_id=stale_cid)
+    built: list[Any] = []
+    executor = _ModeBExecutor(
+        host=cast("Any", host),
+        spec=compiled._spec,
+        plan=compiled._plan,
+        tape=compiled._tape,
+        valuation=compiled._valuation,
+        rebalancer=compiled._rebalancer,
+        portfolio_model=None,
+        every_ns=None,
+        rebalance_timeout_ns=0,
+        tradable_symbols=compiled._tradable_symbols,
+        tradable_inst_ids=compiled._tradable_inst_ids,
+        diagnostics={"flattens": 0},
+        build_ctx_cb=lambda **_kwargs: None,
+        timeout_cb=lambda _event: None,
+    )
+
+    submitted = executor._submit_reduce_only_flatten(
+        0,
+        2.0,
+        detail="port test",
+        diag_key="flattens",
+        on_built=built.append,
+    )
+
+    assert submitted
+    assert host.gateway.cancelled == [stale_cid]
+    order = host.gateway.submitted[-1]
+    assert order.is_reduce_only
+    assert str(order.instrument_id) == str(iid)
+    assert built == [order.client_order_id]
+    assert host.tracked_tca[0][0] == order.client_order_id
+    assert host.tracked_tca[0][2] is True
