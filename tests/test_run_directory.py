@@ -116,6 +116,21 @@ def test_control_write_peek_consume_clear(tmp_path: Path, kind: ControlKind) -> 
     assert not request.exists()
 
 
+def test_consume_falls_back_to_peek_when_directory_is_read_only(tmp_path: Path) -> None:
+    """Shutdown must still honor a pending flatten when the state dir became read-only."""
+    request = RunDirectory(tmp_path).control(ControlKind.FLATTEN)
+    request.write(reason="shutdown")
+    peeked = request.peek()
+    assert peeked is not None and peeked["reason"] == "shutdown"
+
+    tmp_path.chmod(0o500)
+    try:
+        assert request.consume() == peeked
+        assert request.exists()
+    finally:
+        tmp_path.chmod(0o700)
+
+
 def test_clear_leaves_a_newer_request(tmp_path: Path) -> None:
     request = RunDirectory(tmp_path).control(ControlKind.HALT)
     request.write(reason="first")

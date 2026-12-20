@@ -303,76 +303,28 @@ class LiveRuntimeConfig:
         **kwargs: Unpack[_RuntimeKwargs],
     ) -> LiveRuntimeConfig:
         """Assemble and validate a runtime config from the public runner keywords."""
+        values: dict[str, Any] = dict(kwargs)
+        if "_manifest_target" in values:
+            values["manifest_target"] = values.pop("_manifest_target")
+
+        def _section(config_type: Any, /, **required: Any) -> Any:
+            """Build one section; dataclass defaults own every value not passed in."""
+            names = config_type.__dataclass_fields__
+            return config_type(
+                **required,
+                **{
+                    name: value
+                    for name, value in values.items()
+                    if name in names and name not in required
+                },
+            )
+
         return cls(
-            strategy=LiveStrategyConfig(
-                strategy=strategy,
-                mode=mode,
-                timeframe=kwargs.get("timeframe", "1m"),
-                venue=kwargs.get("venue"),
-                instruments=kwargs.get("instruments"),
-                symbol=kwargs.get("symbol"),
-                symbols=kwargs.get("symbols"),
-                ffill_limit=kwargs.get("ffill_limit"),
-                stale_position=kwargs.get("stale_position", "flatten"),
-                risk_limits=kwargs.get("risk_limits"),
-                flatten_on_stop=kwargs.get("flatten_on_stop", False),
-                allocated_capital=kwargs.get("allocated_capital"),
-                isolate_positions=kwargs.get("isolate_positions", False),
-            ),
-            warmup=LiveWarmupConfig(
-                hydrate_warmup=kwargs.get("hydrate_warmup", False),
-                warmup_minutes=kwargs.get("warmup_minutes", 90),
-                warmup_bars=kwargs.get("warmup_bars"),
-            ),
-            execution=LiveExecutionConfig(
-                capital=kwargs.get("capital", 100_000.0),
-                fees=kwargs.get("fees"),
-                fee_model=kwargs.get("fee_model"),
-                settle_funding=kwargs.get("settle_funding", True),
-                trader_id=kwargs.get("trader_id", "NAUGHTY-001"),
-                private_key=kwargs.get("private_key"),
-                account_address=kwargs.get("account_address"),
-                vault_address=kwargs.get("vault_address"),
-                api_key=kwargs.get("api_key"),
-                api_secret=kwargs.get("api_secret"),
-                api_passphrase=kwargs.get("api_passphrase"),
-                universe_refresh_secs=kwargs.get("universe_refresh_secs"),
-                timeout_connection_secs=kwargs.get("timeout_connection_secs", 12),
-                max_retries=kwargs.get("max_retries"),
-                reconciliation=kwargs.get("reconciliation"),
-                reconciliation_lookback_mins=kwargs.get("reconciliation_lookback_mins"),
-                cache_database_config=kwargs.get("cache_database_config"),
-                data_engine_config=kwargs.get("data_engine_config"),
-                exec_engine_config=kwargs.get("exec_engine_config"),
-                on_disconnect=kwargs.get("on_disconnect", "restart"),
-            ),
-            state=LiveStateConfig(
-                state_dir=kwargs.get("state_dir"),
-                run_name=kwargs.get("run_name"),
-                manifest_target=kwargs.get("_manifest_target"),
-                max_seconds=kwargs.get("max_seconds"),
-                equity_snapshot_interval_secs=kwargs.get(
-                    "equity_snapshot_interval_secs", DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS
-                ),
-                equity_raw_retention_secs=kwargs.get(
-                    "equity_raw_retention_secs", float(DEFAULT_EQUITY_RAW_RETENTION_SECS)
-                ),
-                equity_downsample_bucket_secs=kwargs.get(
-                    "equity_downsample_bucket_secs",
-                    float(DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS),
-                ),
-                events_max_bytes=kwargs.get("events_max_bytes", DEFAULT_EVENTS_MAX_BYTES),
-                events_backup_count=kwargs.get("events_backup_count", DEFAULT_EVENTS_BACKUP_COUNT),
-            ),
-            feed=LiveFeedConfig(
-                stale_stream_recovery=kwargs.get("stale_stream_recovery"),
-                stale_feed_timeout=kwargs.get("stale_feed_timeout", "auto"),
-                stop_event=kwargs.get("stop_event"),
-                on_bar_step=kwargs.get("on_bar_step"),
-                event_sink=kwargs.get("event_sink"),
-                signal_feed=kwargs.get("signal_feed"),
-                log_level=kwargs.get("log_level"),
-            ),
+            strategy=_section(LiveStrategyConfig, strategy=strategy, mode=mode),
+            warmup=_section(LiveWarmupConfig),
+            execution=_section(LiveExecutionConfig),
+            state=_section(LiveStateConfig),
+            feed=_section(LiveFeedConfig),
         )
 
 

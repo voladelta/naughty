@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 import csv
 import fcntl
 import gc
@@ -123,6 +124,7 @@ from naughty.live.bridge import (
     venue_supports_live_mark_prices,
 )
 from naughty.live.feed import _Serving
+from naughty.live.node import _open_run_state, _resolve_market_plan
 from naughty.live.runtime_config import LiveRuntimeConfig
 from naughty.live.sinks import EventSeverity, LiveEvent
 from naughty.strategy import StrategyMode
@@ -3921,3 +3923,43 @@ def test_paper_cache_must_match_ledger_before_start(tmp_path: Path) -> None:
                 quote_currency="USDC",
                 funding_ledger=None,
             )
+
+
+def test_resolve_market_plan_resolves_venue_instruments_and_subscriptions() -> None:
+    strategy = nt.Strategy("phase_market").use(nt.Hyperliquid(hip3=False)).weights(close * 0.0)
+    config = LiveRuntimeConfig.from_kwargs(
+        strategy, mode="paper", timeframe="1h", symbol="BTC"
+    )
+
+    plan = _resolve_market_plan(config)
+
+    assert plan.venue_name == "HYPERLIQUID"
+    assert plan.traded_syms == ("BTC",)
+    assert plan.inst_map["BTC"].endswith(".HYPERLIQUID")
+    assert plan.plan.base_timeframe == "1h"
+    assert plan.sub_plan is not None
+
+
+def test_open_run_state_opens_run_directory_lock_ledger_and_event_paths(
+    tmp_path: Path,
+) -> None:
+    strategy = nt.Strategy("phase_state").use(nt.Hyperliquid(hip3=False)).weights(close * 0.0)
+    root = tmp_path / "run"
+    config = LiveRuntimeConfig.from_kwargs(
+        strategy, mode="paper", timeframe="1h", symbol="BTC", state_dir=root
+    )
+    market = _resolve_market_plan(config)
+
+    with contextlib.ExitStack() as stack:
+        state = _open_run_state(config, market, stack)
+        assert state.run is not None
+        run = state.run
+        assert state.run.root == root
+        assert state.ledger is not None
+        assert state.ledger_path == root / LEDGER_FILENAME
+        assert state.events_path == root / "events.jsonl"
+        assert state.strategy_state_path == root / "strategy_state.json"
+        assert state.event_logger is not None
+        assert state.run.probe_lock()[0] is True
+
+    assert run.probe_lock()[0] is False

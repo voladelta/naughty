@@ -451,9 +451,9 @@ class BridgeRuntimeConfig:
 class LiveBridgeConfig:
     """Single validated configuration object accepted by ``_LiveAuxBridgeActor.configure``."""
 
-    compiled_strategy: Any = None
+    compiled_strategy: LiveStrategyProtocol | None
+    event_logger: _JsonlEventLogger | EventBus | None
     symbol_by_inst_id: Mapping[InstrumentId, str] = field(default_factory=dict)
-    event_logger: _JsonlEventLogger | EventBus | None = None
     market: BridgeMarketConfig = field(default_factory=BridgeMarketConfig)
     session: BridgeSessionConfig = field(default_factory=BridgeSessionConfig)
     state: BridgeStateConfig = field(default_factory=BridgeStateConfig)
@@ -782,9 +782,8 @@ class _LiveAuxBridgeActor(DataActor):
         )
         self._liveness_timer_name = None
         self.equity_snapshots_compacted = 0
-        self._universe_refresh_secs = require_finite_secs(
-            universe_refresh_secs, "universe_refresh_secs", allow_zero=False, allow_none=True
-        )
+        # BridgeRuntimeConfig already validated this; consume the validated value.
+        self._universe_refresh_secs = universe_refresh_secs
         self._universe_exclude = frozenset(universe_exclude)
         self._account_address = account_address.strip() or None if account_address else None
         self._vault_address = vault_address.strip() or None if vault_address else None

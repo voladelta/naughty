@@ -67,14 +67,17 @@ def test_runtime_config_validation_table(kwargs: dict[str, Any], message: str) -
 
 
 def test_bridge_config_defaults_and_nested_validation() -> None:
-    cfg = LiveBridgeConfig()
+    def _cfg(**kwargs: Any) -> LiveBridgeConfig:
+        return LiveBridgeConfig(compiled_strategy=None, event_logger=None, **kwargs)
+
+    cfg = _cfg()
     assert cfg.market.live_venue is None
     assert cfg.session.on_disconnect == "restart"
     assert cfg.runtime.equity_snapshot_interval_secs is not None
 
     with pytest.raises(ValueError, match="on_disconnect"):
-        LiveBridgeConfig(session=BridgeSessionConfig(on_disconnect="bogus"))
+        _cfg(session=BridgeSessionConfig(on_disconnect="bogus"))
     with pytest.raises(ValueError, match="equity_downsample_bucket_secs"):
-        LiveBridgeConfig(runtime=BridgeRuntimeConfig(equity_downsample_bucket_secs=float("inf")))
+        _cfg(runtime=BridgeRuntimeConfig(equity_downsample_bucket_secs=float("inf")))
     with pytest.raises(ValueError, match="max_seconds"):
-        LiveBridgeConfig(runtime=BridgeRuntimeConfig(max_seconds=float("nan")))
+        _cfg(runtime=BridgeRuntimeConfig(max_seconds=float("nan")))

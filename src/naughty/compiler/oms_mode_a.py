@@ -83,6 +83,7 @@ lazy from naughty.compiler.recovery import (
     ProtectionKind,
     ProtectPosition,
     RecoverExitToProtected,
+    RecoveryDecision,
     RegisterOrder,
     SettleScaleOut,
 )
@@ -1056,7 +1057,7 @@ class _ModeAExecutor:
         return idx if idx is not None else self._inst_id_to_tradable_idx.get(inst_id)
 
     def apply_recovery(
-        self, decisions: Sequence[Any], *, precomp: PrecomputedTapeState
+        self, decisions: Sequence[RecoveryDecision], *, precomp: PrecomputedTapeState
     ) -> None:
         """Apply pure recovery decisions to the lifecycle FSMs and order tracking."""
         for decision in decisions:

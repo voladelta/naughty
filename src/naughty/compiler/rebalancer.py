@@ -3,7 +3,6 @@
 import math
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
 lazy from collections.abc import Mapping, Sequence
 
 lazy from nautilus_trader.model import ClientOrderId
@@ -24,6 +23,7 @@ lazy from naughty.compiler.recovery import (
     LegStopKind,
     PrunePendingOrders,
     RebuildStopIndex,
+    RecoveryDecision,
     ResetRebalancePhase,
 )
 lazy from naughty.strategy import StopCooldown
@@ -387,7 +387,7 @@ class RebalancerFSM:
         self._resting_stop_cid_to_leg.clear()
         self.ctx = RebalancerContext(legs=[LegStopContext() for _ in range(num_legs)])
 
-    def apply_recovery(self, decisions: Sequence[Any]) -> None:
+    def apply_recovery(self, decisions: Sequence[RecoveryDecision]) -> None:
         """Apply pure Mode B recovery decisions to the rebalancer context."""
         for decision in decisions:
             match decision:

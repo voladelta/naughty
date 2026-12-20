@@ -291,7 +291,6 @@ class CheckpointContext:
     positional tuple of section-specific values.
     """
 
-    plan: StrategyPlan
     tape: CompiledTape
     barrier: BarrierFSM | None = None
     tradable_symbols: tuple[str, ...] = ()
@@ -303,7 +302,6 @@ class CheckpointContext:
     valuation: _PortfolioValuation | None = None
     order_to_tradable_idx: dict[ClientOrderId, int] | None = None
     # Remapping decisions owned by the envelope codec.
-    saved_all_symbols: tuple[str, ...] = ()
     saved_tradable_symbols: tuple[str, ...] = ()
     col_map: tuple[int | None, ...] | None = None
     saved_cols: int | None = None
@@ -693,7 +691,6 @@ def save_strategy_state(
     sync_precomp_final_state_to_tape(precomp, tape)
     plan_hash = compute_plan_fingerprint(plan, tape, portfolio_model=portfolio_model, spec=spec)
     ctx = CheckpointContext(
-        plan=plan,
         tape=tape,
         barrier=barrier,
         tradable_symbols=tradable_symbols,
@@ -1046,7 +1043,6 @@ def load_strategy_state(
         spec=spec,
     )
     ctx = CheckpointContext(
-        plan=plan,
         tape=tape,
         barrier=barrier,
         tradable_symbols=tradable_symbols,
@@ -1057,7 +1053,6 @@ def load_strategy_state(
         risk_guard=risk_guard,
         valuation=valuation,
         order_to_tradable_idx=order_to_tradable_idx,
-        saved_all_symbols=header.saved_all_symbols,
         saved_tradable_symbols=header.saved_tradable_symbols,
         col_map=header.col_map,
         saved_cols=header.saved_cols,
