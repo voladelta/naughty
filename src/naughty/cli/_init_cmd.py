@@ -46,8 +46,11 @@ def _walk_traversable(src: Traversable, dest: Path) -> list[tuple[Path, bytes]]:
 
 
 def _preflight_destinations(target_dir: Path, planned: list[tuple[Path, bytes]]) -> None:
+    project_root = target_dir.resolve()
     checked_dirs: set[Path] = set()
     for dest_path, _ in planned:
+        if not dest_path.resolve().is_relative_to(project_root):
+            raise CliError(f"Target path resolves outside the project: {dest_path}")
         cur = dest_path.parent
         while cur not in checked_dirs:
             checked_dirs.add(cur)

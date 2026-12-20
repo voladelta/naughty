@@ -551,6 +551,7 @@ def verify_parity(
     *,
     data: Mapping[str, Any],
     timeframe: str,
+    reference_only: Sequence[str] = (),
     warmup_bars: int | None = None,
     restart_bar: int | None = None,
     capital: float = 100_000.0,
@@ -572,6 +573,7 @@ def verify_parity(
           ``[W .. R)``, checkpointed via ``on_save()``, loaded into a brand-new compiled strategy
           via ``on_load()``, and fed ``[R .. N)``.
 
+    ``reference_only`` identifies data-only aliases used by the strategy.
     ``bar_timestamps`` matches :func:`naughty.run` (``"close"`` default, or ``"open"`` to shift
     open-timestamped input frames forward by one bar duration once at ingestion).
     """
@@ -596,7 +598,7 @@ def verify_parity(
         venue if venue is not None else "BINANCE_PERP",
         fees=resolved_fees,
     )
-    pre_plan = strategy.inspect(timeframe=timeframe)
+    pre_plan = strategy.inspect(timeframe=timeframe, reference_only=reference_only)
     full_dataset = _prepare_dataset(
         data,
         timeframe=timeframe,

@@ -136,6 +136,17 @@ def verify(record: dict) -> None:
             raise ValueError(f"Evidence changed for {record['trial_id']}: {name}")
 
 
+def trial_paths(trial: str) -> tuple[Path, Path]:
+    saved = Path("revisions") / f"{trial}.py"
+    out = Path("evidence") / trial
+    for path in (saved, out):
+        if path.exists() or path.is_symlink():
+            raise ValueError(f"Trial path already exists: {path}")
+        if path.parent.exists() and not path.parent.is_dir():
+            raise ValueError(f"Expected a directory: {path.parent}")
+    return saved, out
+
+
 def reserve(
     db: sqlite3.Connection, records: list[dict], args: argparse.Namespace, budget: int
 ) -> dict:
@@ -152,10 +163,7 @@ def reserve(
     ):
         raise ValueError("Unknown or failed parent")
     source = args.source.read_bytes()
-    saved = Path("revisions") / f"{trial}.py"
-    out = Path("evidence") / trial
-    if saved.exists() or out.exists():
-        raise ValueError("Trial path already exists")
+    saved, out = trial_paths(trial)
     record = {
         "trial_id": trial,
         "parent_id": parent,
@@ -454,6 +462,7 @@ def preflight_init(source: Path, policy: dict) -> None:
     log = Path("results.tsv")
     if log.exists() and log.read_text().strip() != "\t".join(COLUMNS):
         raise ValueError("Existing results.tsv requires a separate campaign directory")
+    trial_paths("T000")
     summary = evaluate(source, None, quiet=True)
     if isinstance(summary, dict):
         warnings = summary.get("warnings")

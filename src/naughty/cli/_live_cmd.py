@@ -150,37 +150,66 @@ def _dry_run_instruments(
 def _cmd_run_dry(args: argparse.Namespace) -> int:
     loaded, timeframe, symbol, symbols = _load_command_target(args, fallback_timeframe="1h")
     strat = loaded.strategy
-    probe_symbol = symbol or (symbols[0] if symbols else None)
-    plan = strat.inspect(timeframe=timeframe, symbol=probe_symbol)
-
+    plan = strat.inspect(timeframe=timeframe)
     traded = list(symbols or ())
     if symbol and symbol not in traded:
         traded.insert(0, symbol)
-    if not traded:
-        traded = list(plan.traded_symbols) or ["BTC"]
+    legs = strat.weights_spec.legs if strat.weights_spec is not None else None
+    if legs:
+        fixed = [sym for sym, _ in legs]
+        if traded and set(traded) != set(fixed):
+            raise CliError(f"Expected the fixed portfolio legs {fixed}.", exit_code=2)
+        traded = fixed
+    elif not traded:
+        traded = list(plan.traded_symbols)
 
-    inst_map = _dry_run_instruments(traded, plan.reference_symbols)
-    bound_plan = strat.inspect(
-        timeframe=timeframe,
-        instruments=inst_map,
-        symbol=probe_symbol,
-        reference_only=plan.reference_symbols,
-    )
-    strat.compile(instruments=inst_map, timeframe=timeframe, reference_only=plan.reference_symbols)
-
-    parity_payload: dict[str, Any] | None = None
+    data = None
     if args.verify_parity:
         data = _resolve_cli_data(args.data, loaded)
         if data is None:
             raise CliError(
                 "--verify-parity requires an explicit dataset.",
-                hint="Pass `--data <file_or_dir>` or define `load_data()` in your strategy module.",
+                hint="Pass a per-symbol directory or file via --data.",
                 exit_code=2,
             )
-        parity_data = data if isinstance(data, Mapping) else {traded[0]: data}
-        report = nt.verify_parity(strat, data=parity_data, timeframe=timeframe)
+        if not traded and isinstance(data, Mapping):
+            traded = [sym for sym in data if sym not in plan.reference_symbols]
+        if not traded:
+            raise CliError(
+                "Parity requires a bound universe.",
+                hint="Pass --symbol, --symbols or a directory of per-symbol datasets.",
+                exit_code=2,
+            )
+
+    if traded:
+        # Inspect and compile the same pool. Passing symbol= here narrows it to one asset.
+        refs = sorted((plan.referenced_symbols - set(traded)) | set(plan.reference_symbols))
+        inst_map = _dry_run_instruments(traded, refs)
+        plan = strat.inspect(timeframe=timeframe, instruments=inst_map, reference_only=refs)
+        strat.compile(instruments=inst_map, timeframe=timeframe, reference_only=refs)
+    warnings = list(plan.warnings)
+    if not traded:
+        warnings.append(
+            "Universe unbound. Compilation skipped. Supply --symbol or --symbols after discovery."
+        )
+
+    parity_payload: dict[str, Any] | None = None
+    if data is not None:
+        if isinstance(data, Mapping):
+            parity_data = data
+        elif len(traded) == 1:
+            parity_data = {traded[0]: data}
+        else:
+            raise CliError("Portfolio parity requires per-symbol data.", exit_code=2)
+        if set(parity_data) != set(traded) | set(plan.referenced_symbols):
+            raise CliError("Parity data must match the traded and reference symbols.", exit_code=2)
+        report = nt.verify_parity(
+            strat, data=parity_data, timeframe=timeframe, reference_only=plan.reference_symbols
+        )
         parity_payload = {
             "passed": report.passed,
+            "trade_parity_checked": report.trade_parity_checked,
+            "warmup_trades_skipped": report.warmup_trades_skipped,
             "compared_bars": report.compared_bars,
             "max_abs_diff": report.max_abs_diff,
             "mismatches": list(report.mismatches),
@@ -189,33 +218,36 @@ def _cmd_run_dry(args: argparse.Namespace) -> int:
             _print_error(f"Dry-run parity check failed: {report.mismatches}")
             return 1
 
-    ok = parity_payload is None or bool(parity_payload["passed"])
+    status = "ok" if traded else "unbound"
+    if parity_payload is not None and not parity_payload["passed"]:
+        status = "failed"
     payload: dict[str, Any] = {
         "mode": "dry",
-        "status": "ok" if ok else "failed",
-        "strategy": bound_plan.strategy_name,
-        "strategy_mode": bound_plan.mode.value,
+        "status": status,
+        "strategy": plan.strategy_name,
+        "strategy_mode": plan.mode.value,
         "timeframe": timeframe,
-        "min_resolution": bound_plan.min_resolution,
-        "warmup_by_tf": dict(bound_plan.warmup_by_tf),
-        "traded_symbols": list(bound_plan.traded_symbols),
-        "reference_symbols": list(bound_plan.reference_symbols),
-        "required_streams": sorted(bound_plan.required_streams),
+        "min_resolution": plan.min_resolution,
+        "warmup_by_tf": dict(plan.warmup_by_tf),
+        "traded_symbols": list(plan.traded_symbols),
+        "reference_symbols": list(plan.reference_symbols),
+        "required_streams": sorted(plan.required_streams),
         "adapters": [type(a).__name__ for a in strat.adapters],
-        "warnings": list(bound_plan.warnings),
-        "compile": "ok",
+        "warnings": warnings,
+        "compile": "ok" if traded else "skipped",
     }
     if parity_payload is not None:
         payload["parity"] = parity_payload
 
-    rc = 0 if ok else 1
+    rc = 1 if status == "failed" else 0
     if args.json:
         _print_json(payload)
         return rc
     if args.quiet:
         return rc
 
-    print(f"{_style('Dry run OK:', f'{_ANSI_BOLD}{_ANSI_GREEN}')} {bound_plan.strategy_name}")
+    label = _style("Dry run OK:", f"{_ANSI_BOLD}{_ANSI_GREEN}") if traded else "Unbound inspection:"
+    print(f"{label} {plan.strategy_name}")
     for label, key, always in (
         ("mode", "strategy_mode", True),
         ("timeframe", "timeframe", True),
@@ -228,12 +260,20 @@ def _cmd_run_dry(args: argparse.Namespace) -> int:
     ):
         if always or payload[key]:
             print(f"  {f'{label}:':<18} {payload[key]}")
-    if bound_plan.warnings:
+    if warnings:
         print(_style("  warnings:", _ANSI_YELLOW))
-        for warn in bound_plan.warnings:
+        for warn in warnings:
             print(f"    - {warn}")
     if parity_payload is not None:
-        passed_label = _style("PASSED", f"{_ANSI_BOLD}{_ANSI_GREEN}")
+        skipped = parity_payload["warmup_trades_skipped"]
+        passed_label = (
+            _style("PASSED", f"{_ANSI_BOLD}{_ANSI_GREEN}")
+            if parity_payload["trade_parity_checked"]
+            else _style(
+                f"Trade comparison skipped ({skipped} warmup trades)",
+                _ANSI_YELLOW,
+            )
+        )
         print(f"  parity:            {passed_label} ({parity_payload['compared_bars']} bars)")
     return 0
 

@@ -29,7 +29,7 @@ uv run naughty backtest strategies/ema_cross.py
 uv run naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21
 uv run naughty backtest strategies/ema_cross.py --data data/btc_1h.parquet --timeframe 1h --symbol BTC
 
-# Static dry-run (inspect + compile check, zero network / zero orders)
+# Dry run executes module code. Review first and supply the full pool for portfolios.
 uv run naughty run dry strategies/ema_cross.py --symbol BTC
 
 # Static checks

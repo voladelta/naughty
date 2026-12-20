@@ -400,6 +400,28 @@ def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
     assert walked == ["SKILL.md"]
 
 
+@pytest.mark.parametrize("link_directory", [True, False])
+def test_cli_refresh_respects_project_boundary(
+    tmp_path: Path, capsys: CaptureFixture[str], link_directory: bool
+) -> None:
+    project = tmp_path / "project"
+    skill = project / ".agents/skills/naughty"
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    original = shared / "SKILL.md"
+    original.write_text("shared skill")
+    if link_directory:
+        skill.parent.mkdir(parents=True)
+        skill.symlink_to(shared, target_is_directory=True)
+    else:
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").symlink_to(original)
+    assert cli.main(["init", "--skill-only", str(project)]) == 1
+    assert "outside the project" in capsys.readouterr().err
+    assert original.read_text() == "shared skill"
+    assert not (skill / "assets").exists()
+
+
 def test_cli_init_skill_only_conflicts_stale_json_and_zip_walk(
     tmp_path: Path,
     capsys: CaptureFixture[str],
@@ -636,6 +658,64 @@ def test_cli_dynamic_fee_discovery_precedence_wiring_and_validation(
         )
         assert cli.main(["run", "dry", str(bad_file), "--symbol", "BTC"]) == 2
         assert expected_err in capsys.readouterr().err
+
+
+def test_dry_run_resolves_portfolios_without_placeholder_symbols(
+    capsys: CaptureFixture[str],
+) -> None:
+    examples = _REPO_ROOT / ".agents/skills/naughty/examples"
+    pit = ["run", "dry", str(examples / "pit_momentum.py"), "-t", "4h"]
+    unbound = _run_json(capsys, [*pit, "--json"])
+    assert unbound["status"] == "unbound"
+    assert unbound["compile"] == "skipped"
+    assert unbound["traded_symbols"] == []
+    assert "quote_vol" in unbound["required_streams"]
+    bound = _run_json(capsys, [*pit, "--symbols", "BTC,ETH,SOL", "--json"])
+    assert bound["compile"] == "ok"
+    assert bound["traded_symbols"] == ["ETH", "SOL"]
+    pairs = _run_json(capsys, ["run", "dry", str(examples / "mode_b.py"), "--json"])
+    assert pairs["traded_symbols"] == ["ETHUSDT", "BTCUSDT"]
+    assert cli.main(["run", "dry", str(examples / "mode_b.py"), "--symbol", "ETHUSDT"]) == 2
+    assert "fixed portfolio legs" in capsys.readouterr().err
+    gold = ["run", "dry", str(examples / "session_oco.py"), "-t", "1m"]
+    assert _run_json(capsys, [*gold, "--json"])["traded_symbols"] == []
+    assert _run_json(capsys, [*gold, "--symbol", "XAUUSDT", "--json"])["traded_symbols"] == [
+        "XAUUSDT"
+    ]
+
+
+def test_dry_run_parity_universe_and_skipped_trades(
+    tmp_path: Path, capsys: CaptureFixture[str]
+) -> None:
+    strategy = tmp_path / "strategy.py"
+    strategy.write_text(
+        "import naughty as nt\n"
+        "strategy = nt.Strategy('multi').long(enter=nt.close['SOL'] > 0).size(qty=1)\n"
+    )
+    bars = tmp_path / "bars"
+    bars.mkdir()
+    offline = _REPO_ROOT / ".agents/skills/naughty/examples/minimal_offline.py"
+    frame = runpy.run_path(str(offline))["load_data"]()
+    for symbol in ("ETH", "SOL"):
+        frame.write_parquet(bars / f"{symbol}.parquet")
+    args = ["run", "dry", str(strategy), "--verify-parity", "--data"]
+    assert cli.main([*args, str(bars / "ETH.parquet")]) == 2
+    assert "bound universe" in capsys.readouterr().err
+    assert cli.main([*args, str(bars), "--symbol", "ADA"]) == 2
+    assert "must match" in capsys.readouterr().err
+
+    result = _run_json(capsys, [*args, str(bars), "--json"])
+    assert result["traded_symbols"] == ["ETH", "SOL"]
+    assert result["parity"]["trade_parity_checked"] is False
+    assert result["parity"]["warmup_trades_skipped"] == 2
+    assert cli.main([*args, str(bars)]) == 0
+    assert "Trade comparison skipped" in capsys.readouterr().out
+
+    # Binding only ETH makes SOL data-only in both compilation and replay.
+    single = _run_json(capsys, [*args, str(bars), "--symbol", "ETH", "--json"])
+    assert single["traded_symbols"] == ["ETH"]
+    assert single["reference_symbols"] == ["SOL"]
+    assert single["parity"]["warmup_trades_skipped"] == 1
 
 
 def test_cli_run_dry_paper_signal_feed_and_live_dispatch(

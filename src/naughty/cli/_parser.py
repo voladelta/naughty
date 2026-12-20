@@ -776,7 +776,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help_text="Run a strategy in `dry`, `paper`, `signal-feed`, or `live` mode.",
         description=(
             "Validate or run a naughty strategy:\n"
-            "  `dry`         - static inspect + compile check (zero network, zero orders)\n"
+            "  `dry`         - inspect a trusted Python target and compile when bound\n"
             "  `paper`       - live exchange feeds (`--venue`) + Nautilus Sandbox execution\n"
             "  `signal-feed` - paper session broadcasting desired positions to `trade-gw` over WS\n"
             "  `live`        - real exchange execution "
@@ -798,7 +798,12 @@ def _build_parser() -> argparse.ArgumentParser:
     dry_p = _add_subparser(
         run_sub,
         "dry",
-        help_text="Static inspect + compile validation (zero network, zero orders).",
+        help_text="Inspect a strategy and compile when symbols are bound.",
+        description=(
+            "Imports and executes the target Python module. Review unfamiliar code first. "
+            "The dry-run engine sends no live orders. An unbound universe skips compilation. "
+            "Supply --symbol or the full --symbols pool after discovery."
+        ),
         epilog=(
             "Examples:\n"
             "  `naughty run dry strategies/ema_cross.py --symbol BTC`\n"
@@ -811,7 +816,7 @@ def _build_parser() -> argparse.ArgumentParser:
     dry_p.add_argument(
         "--verify-parity",
         action="store_true",
-        help="Run 3-way batch/hydrated/checkpoint parity check.",
+        help="Check batch/hydrated/checkpoint parity. Check whether trade comparison ran.",
     )
 
     paper_p = _add_subparser(
@@ -894,6 +899,10 @@ def _build_parser() -> argparse.ArgumentParser:
         run_sub,
         "live",
         help_text="Trade live with real capital (requires venue credentials + `--confirm-live`).",
+        description=(
+            "Trade with real capital. Verify the signer and account before --confirm-live. "
+            "An attached Hyperliquid adapter key takes precedence over environment variables."
+        ),
         epilog=(
             "Examples:\n"
             "  `naughty run live strategies/ema_cross.py --symbol BTC -t 1m --confirm-live`\n"
@@ -1010,7 +1019,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help_text="Stop a running `systemd` service or PID-backed paper/live run.",
         description=(
             "Stop a managed run by name or `state_dir` path. Stops the `systemd --user` unit when "
-            "service-backed, or sends `SIGTERM` to the locked PID."
+            "service-backed, or sends `SIGTERM` to the locked PID. Shutdown can close positions "
+            "if --flatten-on-stop was set or a .flatten_request is pending."
         ),
         epilog=(
             "Examples:\n"

@@ -68,6 +68,17 @@ def test_journal_recovery(tmp_path: Path) -> None:
             return json.loads(proc.stdout)
         return {}
 
+    for name in ("evidence/T000", "revisions/T000.py"):
+        conflict = tmp_path / name
+        conflict.parent.mkdir()
+        if conflict.suffix:
+            conflict.write_text("existing revision")
+        else:
+            conflict.mkdir()
+        cli("init", "strategy.py", failure="Trial path already exists")
+        assert not (tmp_path / "campaign.sqlite3").exists()
+        conflict.rename(conflict.with_suffix(".backup"))
+
     assert cli("init", "strategy.py")["remaining"] == 5
     run = ("run", "strategy.py", "replay baseline")
     cli(*run, drift=True, failure="before reserving a trial")
