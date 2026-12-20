@@ -51,6 +51,69 @@ def _run_sample_backtest(n: int = 90, *, step: timedelta = timedelta(days=1)) ->
     return nt.run(strat, data=df, timeframe=tf, symbol="BTC", capital=10_000.0)
 
 
+def test_backtest_result_public_views_metric_and_asset_class() -> None:
+    """Pin the public contract: views alias read-only, clones are independent, metrics resolve."""
+    from naughty.runner.venues import AssetClass
+
+    eq_ts = np.array([1, 2, 3], dtype=np.int64)
+    eq_vals = np.array([100.0, 110.0, 105.0])
+    dd_vals = np.array([0.0, 0.0, -0.045])
+    res = _results.BacktestResult(
+        strategy_name="s",
+        params={},
+        timeframe="1h",
+        initial_capital=100.0,
+        final_equity=105.0,
+        metrics={"sharpe": 1.25},
+        compiler_diagnostics={},
+        _equity_raw=(eq_ts, eq_vals, dd_vals),
+        _trades_raw={
+            "position_id": ["p1"],
+            "instrument_id": ["BTC.BINANCE"],
+            "side": ["LONG"],
+            "qty": [1.0],
+            "avg_px_open": [100.0],
+            "avg_px_close": [105.0],
+            "realized_pnl": [5.0],
+            "commission": [0.1],
+            "ts_opened": [1],
+            "ts_closed": [3],
+            "duration_ns": [2],
+            "is_closed": [True],
+        },
+        _watched_raw={"ts_event": [2, 1], "symbol": ["BTC", "BTC"]},
+        _asset_class=AssetClass.CRYPTO_PERP,
+    )
+
+    ts_view, eq_view = res.equity_arrays()
+    assert np.shares_memory(ts_view, eq_ts)
+    assert np.shares_memory(eq_view, eq_vals)
+    assert np.shares_memory(res.drawdown_array(), dd_vals)
+    assert not ts_view.flags.writeable
+    assert not eq_view.flags.writeable
+    assert not res.drawdown_array().flags.writeable
+    with pytest.raises(ValueError):
+        eq_view[0] = 0.0
+
+    # Views alias the cached frames; the clone-returning methods remain independent snapshots.
+    assert res.equity_view() is res.equity_view()
+    assert res.trades_view() is res.trades_view()
+    assert res.watched_view() is res.watched_view()
+    assert res.equity_curve() is not res.equity_view()
+    assert res.trades() is not res.trades_view()
+    assert res.watched() is not res.watched_view()
+    assert res.equity_curve().equals(res.equity_view())
+    assert res.trades().equals(res.trades_view())
+    assert res.watched().equals(res.watched_view())
+
+    assert res.metric("sharpe") == pytest.approx(1.25)
+    assert res.metric("final_equity") == pytest.approx(105.0)
+    with pytest.raises(nt.InvalidExprError):
+        res.metric("not_a_metric")
+    assert res.asset_class() is AssetClass.CRYPTO_PERP
+    assert res.periods_per_year() == pytest.approx(365.25 * 24.0)
+
+
 def test_quant_metrics_math_and_drawdown_episodes() -> None:
     """Verify hand-computed quant metrics (VaR/CVaR, Ulcer, Omega, Martin, DD episodes, streaks)."""
     # Constructed equity path with two distinct drawdowns:
