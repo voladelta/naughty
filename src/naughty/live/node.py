@@ -6,7 +6,7 @@ NautilusTrader v2 ``LiveNode``.
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal, TypedDict
+from typing import Any, Final, Literal, TypedDict, cast
 lazy import contextlib
 lazy import math
 lazy import threading
@@ -1291,7 +1291,7 @@ def _build_node(
     )
     bridge.configure(
         LiveBridgeConfig(
-            compiled_strategy=compiled,
+            compiled_strategy=cast("Any", compiled),
             symbol_by_inst_id=state.symbol_by_inst_id,
             event_logger=event_logger,
             market=BridgeMarketConfig(

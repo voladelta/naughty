@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 @dataclass
 class _FakeOrder:
-    client_order_id: str
+    client_order_id: Any
     is_closed: bool = False
     filled_qty: float = 0.0
 
@@ -43,11 +43,11 @@ class _InMemoryGateway:
     """Minimal OrderGateway: records every submission/amend/cancel."""
 
     submitted: list[Any] = field(default_factory=list)
-    modified: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
-    cancelled: list[str] = field(default_factory=list)
-    open_ids: set[str] = field(default_factory=set)
-    pending_cancel: set[str] = field(default_factory=set)
-    orders: dict[str, _FakeOrder] = field(default_factory=dict)
+    modified: list[tuple[Any, dict[str, Any]]] = field(default_factory=list)
+    cancelled: list[Any] = field(default_factory=list)
+    open_ids: set[Any] = field(default_factory=set)
+    pending_cancel: set[Any] = field(default_factory=set)
+    orders: dict[Any, _FakeOrder] = field(default_factory=dict)
     strategy_id: str = "SIM-001"
     order_factory: Any = None
     _seq: int = 0
@@ -57,7 +57,7 @@ class _InMemoryGateway:
         self.open_ids.add(order.client_order_id)
         self.orders[order.client_order_id] = order
 
-    def cancel_order(self, client_order_id: str) -> None:
+    def cancel_order(self, client_order_id: Any) -> None:
         self.cancelled.append(client_order_id)
         self.open_ids.discard(client_order_id)
         if client_order_id in self.orders:
@@ -65,7 +65,7 @@ class _InMemoryGateway:
 
     def modify_order(
         self,
-        client_order_id: str,
+        client_order_id: Any,
         quantity: Any = None,
         price: Any = None,
         trigger_price: Any = None,
@@ -77,13 +77,13 @@ class _InMemoryGateway:
             )
         )
 
-    def get_order(self, client_order_id: str) -> _FakeOrder | None:
+    def get_order(self, client_order_id: Any) -> _FakeOrder | None:
         return self.orders.get(client_order_id)
 
-    def is_order_open(self, client_order_id: str) -> bool:
+    def is_order_open(self, client_order_id: Any) -> bool:
         return client_order_id in self.open_ids
 
-    def is_order_pending_cancel_local(self, client_order_id: str) -> bool:
+    def is_order_pending_cancel_local(self, client_order_id: Any) -> bool:
         return client_order_id in self.pending_cancel
 
 
@@ -91,8 +91,8 @@ class _InMemoryGateway:
 class _InMemoryReadModel:
     """Minimal PositionReadModel with a cache-like instrument/price lookup."""
 
-    positions: dict[str, float] = field(default_factory=dict)
-    instruments: dict[str, Any] = field(default_factory=dict)
+    positions: dict[Any, float] = field(default_factory=dict)
+    instruments: dict[Any, Any] = field(default_factory=dict)
     prices: dict[Any, Any] = field(default_factory=dict)
     portfolio: Any = None
 
@@ -503,7 +503,7 @@ def test_mode_b_executor_submits_reduce_only_flatten_through_ports() -> None:
         tradable_symbols=compiled._tradable_symbols,
         tradable_inst_ids=compiled._tradable_inst_ids,
         diagnostics={"flattens": 0},
-        build_ctx_cb=lambda **_kwargs: None,
+        build_ctx_cb=cast("Any", lambda **_kwargs: None),
         timeout_cb=lambda _event: None,
     )
 
