@@ -268,7 +268,7 @@ class WalkForwardResult:
             oos_ret, oos_sr, oos_dd, oos_trades = _extract_oos_metrics(
                 f.test_result,
                 oos_start_ts_ns=cutoff,
-                asset_class=f.test_result._asset_class,
+                asset_class=f.test_result.asset_class(),
             )
             rows.append(
                 {
@@ -403,7 +403,7 @@ def _oos_equity_slice(
     res: BacktestResult,
     oos_start_ts_ns: int | None,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
-    eq_ts, eq_vals = res._equity_arrays()
+    eq_ts, eq_vals = res.equity_arrays()
     if oos_start_ts_ns is not None and eq_ts.size > 0:
         idx = int(np.searchsorted(eq_ts, oos_start_ts_ns, side="left"))
         init_cap = float(eq_vals[idx - 1]) if idx > 0 else res.initial_capital
@@ -438,7 +438,7 @@ def _extract_oos_metrics(
         tf_ns=parse_timeframe_ns(res.timeframe),
         asset_class=asset_class,
     )
-    trades = res._ensure_trades_df()
+    trades = res.trades_view()
     oos_trades = (
         int(trades.filter(pl.col("ts_opened") >= oos_start_ts_ns).height)
         if trades.height > 0
@@ -455,7 +455,7 @@ def _extract_score(
     asset_class: AssetClass | None = None,
 ) -> float:
     if oos_start_ts_ns is None:
-        return res._resolve_metric(metric)
+        return res.metric(metric)
     if metric not in _OOS_SUPPORTED_METRICS:
         raise InvalidExprError(
             f"Metric {metric!r} is not supported for out-of-sample evaluation; "
@@ -484,7 +484,7 @@ def _extract_score(
             }[metric]
         )
 
-    trades = res._ensure_trades_df()
+    trades = res.trades_view()
     if metric == "trade_count":
         return (
             float(trades.filter(pl.col("ts_opened") >= oos_start_ts_ns).height)
