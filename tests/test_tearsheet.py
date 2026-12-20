@@ -374,3 +374,118 @@ def test_cli_backtest_tearsheet_formats_and_chart(
     )
     assert rc == 0
     assert 'data-theme="light"' in html_out.read_text(encoding="utf-8")
+
+
+_GOLDEN_DIR = Path(__file__).parent / "golden" / "tearsheet"
+
+
+def _golden_data() -> Any:
+    res = _run_sample_backtest(90)
+    benchmark = res.equity_curve()["equity"].to_numpy() * 0.5
+    return _tearsheet.build_tearsheet_data(res, title="Golden Wave Tearsheet", benchmark=benchmark)
+
+
+def test_tearsheet_data_is_composed_of_groups() -> None:
+    """Pin the grouped carrier contract instead of 39 loose fields."""
+    data = _golden_data()
+    assert isinstance(data.period, _tearsheet.PeriodSummary)
+    assert isinstance(data.capital, _tearsheet.CapitalSummary)
+    assert isinstance(data.performance, _tearsheet.PerformanceSummary)
+    assert isinstance(data.series, _tearsheet.SeriesBlock)
+    assert isinstance(data.trades, _tearsheet.TradeSummary)
+    assert isinstance(data.benchmark, _tearsheet.BenchmarkBlock)
+    assert isinstance(data.histogram, _tearsheet.HistogramBlock)
+    assert not hasattr(data, "metrics")
+    assert data.performance.metrics
+
+
+def test_tearsheet_groups_derive_and_format_their_own_values() -> None:
+    """Each group owns its derivation/formatting, assertable without parsing HTML."""
+    data = _golden_data()
+
+    assert data.period.terminal_label().endswith("d)")
+    assert data.period.markdown_label().startswith("`")
+    assert " → " in data.period.html_label()
+    assert data.period.asset_class in data.period.html_meta_line()
+
+    assert data.capital.capital_rows()[0][0] == "Initial Capital"
+    assert data.capital.equity_span().count(" -> ") == 1
+
+    sections = data.performance.metric_sections(data.capital)
+    assert [rows[0][0] for rows in sections] == [
+        "Total Return",
+        "Max Drawdown",
+        "Trades",
+        "Initial Capital",
+    ]
+
+    equity = data.series.equity_chart(10_000, data.benchmark.bench_vals)
+    assert len(equity["ts"]) == len(equity["equity"]) == len(equity["benchmark"])
+    assert data.series.rolling_chart(10_000)["ts"]
+
+    hist = data.histogram.chart_data()
+    assert len(hist["x"]) == len(hist["y"]) > 0
+    trade_series = data.trades.chart_series()
+    assert trade_series["x"][0] == 1
+    assert len(trade_series["x"]) == len(trade_series["cum"])
+
+
+def test_per_group_html_renderers() -> None:
+    """Each HTML section renders from its own group, including explicit empty states."""
+    data = _golden_data()
+    assert "kpi-val" in _tearsheet._html_kpis(data.performance, data.capital)
+    grid = _tearsheet._html_metric_grid(data.performance, data.capital)
+    assert "Returns &amp; Ratios" in grid
+    assert "Capital &amp; Execution" in grid
+    assert "Monthly Returns Matrix" in _tearsheet._html_monthly(data.performance)
+    assert "Top Drawdown Episodes" in _tearsheet._html_drawdowns(data.performance)
+    assert "Benchmark Comparison" in _tearsheet._html_benchmark(data.benchmark)
+    assert "Long vs Short Attribution" in _tearsheet._html_attribution(data.trades)
+
+    empty = _tearsheet.PerformanceSummary(
+        metrics=data.performance.metrics,
+        psr_value=data.performance.psr_value,
+        min_trl_years=data.performance.min_trl_years,
+        drawdowns=(),
+        monthly_matrix=(),
+    )
+    assert _tearsheet._html_monthly(empty) == ""
+    assert "No underwater drawdown episodes" in _tearsheet._html_drawdowns(empty)
+
+
+def test_cross_renderer_metric_values_agree() -> None:
+    """The same group values appear in terminal, markdown, and HTML output."""
+    data = _golden_data()
+    terminal = _tearsheet.render_terminal(data)
+    markdown = _tearsheet.render_markdown(data)
+    html_out = _tearsheet.render_html(data)
+    for section in data.performance.metric_sections(data.capital):
+        for _label, value in section:
+            assert value in terminal
+            assert value in markdown
+            assert value in html_out
+
+
+def test_golden_terminal_tearsheet() -> None:
+    data = _golden_data()
+    expected = (_GOLDEN_DIR / "terminal.txt").read_text(encoding="utf-8")
+    assert _tearsheet.render_terminal(data, width=80) == expected
+
+
+def test_golden_markdown_tearsheet() -> None:
+    data = _golden_data()
+    expected = (_GOLDEN_DIR / "markdown.md").read_text(encoding="utf-8")
+    assert _tearsheet.render_markdown(data, width=76) == expected
+
+
+def test_golden_html_tearsheet() -> None:
+    data = _golden_data()
+    expected = (_GOLDEN_DIR / "report.html").read_text(encoding="utf-8")
+    assert _tearsheet.render_html(data, theme="light") == expected
+
+
+def test_golden_stats_tearsheet() -> None:
+    data = _golden_data()
+    expected = (_GOLDEN_DIR / "stats.json").read_text(encoding="utf-8")
+    actual = json.dumps(_tearsheet.tearsheet_to_dict(data), indent=2, sort_keys=True) + "\n"
+    assert actual == expected
