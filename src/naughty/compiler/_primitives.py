@@ -39,6 +39,7 @@ from nautilus_trader.model import (
     ClientOrderId,
     InstrumentId,
     OrderSide,
+    Price,
     PriceType,
     Quantity,
 )
@@ -516,27 +517,74 @@ class _InstMeta:
     has_min_notional: bool
 
 
-class _OmsHostBase(Protocol):
+class OrderGateway(Protocol):
+    """Order submission, amendment, cancellation, and open-order reads."""
+
     @property
     def strategy_id(self) -> Any: ...
-    @property
-    def clock(self) -> Any: ...
-    @property
-    def cache(self) -> Any: ...
-    @property
-    def portfolio(self) -> Any: ...
     @property
     def order_factory(self) -> Any: ...
 
     def submit_order(self, order: Any) -> None: ...
     def cancel_order(self, client_order_id: ClientOrderId) -> None: ...
+    def modify_order(
+        self,
+        client_order_id: ClientOrderId,
+        quantity: Quantity | None = None,
+        price: Price | None = None,
+        trigger_price: Price | None = None,
+    ) -> None: ...
+    def get_order(self, client_order_id: ClientOrderId) -> Any | None: ...
+    def is_order_open(self, client_order_id: ClientOrderId) -> bool: ...
+    def is_order_pending_cancel_local(self, client_order_id: ClientOrderId) -> bool: ...
+
+
+class PositionReadModel(Protocol):
+    """Position and market reads backed by the venue cache and portfolio."""
+
+    @property
+    def cache(self) -> Any: ...
+    @property
+    def portfolio(self) -> Any: ...
+
+    def net_position(self, instrument_id: InstrumentId) -> Any: ...
+    def instrument(self, instrument_id: InstrumentId) -> Any | None: ...
+    def mark_price(self, instrument_id: InstrumentId) -> Price | None: ...
+
+
+class ClockPort(Protocol):
+    """Wall-clock access for timestamping and timer scheduling."""
+
+    @property
+    def clock(self) -> Any: ...
+
+    def timestamp_ns(self) -> int: ...
+
+
+class RiskGate(Protocol):
+    """The single declaration of the pre-trade risk surface."""
+
+    def naughty_can_open_positions(self) -> bool: ...
+    def naughty_risk_max_gross(self) -> float | None: ...
+    def naughty_check_new_order(
+        self,
+        symbol: str,
+        *,
+        order_notional: float,
+        current_gross_notional: float,
+        equity: float,
+        is_reduce_only: bool = False,
+    ) -> bool: ...
+
+
+class _OmsHostBase(OrderGateway, PositionReadModel, ClockPort, RiskGate, Protocol):
+    """Composition of the narrow ports an OMS executor depends on."""
 
 
 def _safe_cancel_order(host: _OmsHostBase, cid: ClientOrderId | None) -> None:
     if cid is None:
         return
-    cache = host.cache
-    if cache.is_order_open(cid) and not cache.is_order_pending_cancel_local(cid):
+    if host.is_order_open(cid) and not host.is_order_pending_cancel_local(cid):
         host.cancel_order(cid)
 
 
