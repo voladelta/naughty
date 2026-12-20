@@ -131,6 +131,9 @@ def _portfolio(
     settle = config["settle_funding"] and venue_spec.asset_class is AssetClass.CRYPTO_PERP
     ccy = Currency.from_str(venue_spec.base_currency)
     size_precision = 0 if venue_spec.asset_class is AssetClass.EQUITY else 6
+    clock = marks["ts_event"]
+    if clock.null_count() or not clock.is_sorted() or clock.n_unique() != len(clock):
+        raise ValueError("Equity clock mismatch: expected strictly increasing marks")
     frames = {}
     for name in names:
         frame = bars.filter(pl.col(lower["symbol"]) == name) if "symbol" in lower else bars
@@ -140,7 +143,9 @@ def _portfolio(
             .filter(pl.col("__available") >= start_ns)
             .sort("__available")
         )
-        if not frame["__available"].equals(marks["ts_event"]):
+        if frame.is_empty():
+            continue
+        if frame["__available"].n_unique() != frame.height:
             raise ValueError(f"Equity clock mismatch for {name}")
         _validate_snapshot_costs(frame, funding=settle, spread=venue_spec.fees.include_spread)
         if venue_spec.fees.include_spread:
@@ -151,10 +156,23 @@ def _portfolio(
             if not empty and not counts["funding_settlement"]:
                 raise ValueError(f"Missing funding_settlement for {name}")
         frames[name] = frame.iter_rows(named=True)
+    # Merge sorted availability clocks with one pending row per symbol.
+    pending: dict[str, dict | None] = {name: next(it) for name, it in frames.items()}
     cash = number(str(config["capital"]))
     fees = funding = Decimal(0)
     for i, (ts, equity) in enumerate(marks.select("ts_event", "equity").iter_rows()):
-        rows = {name: next(it) for name, it in frames.items()}
+        rows = {}
+        for name, qty in positions.items():
+            row = pending.get(name)
+            if row is not None and row["__available"] < ts:
+                raise ValueError(f"Equity clock mismatch for {name} at {row['__available']}")
+            if row is not None and row["__available"] == ts:
+                rows[name] = row
+                pending[name] = next(frames[name], None)
+            elif qty:
+                raise ValueError(f"Open position without a bar for {name} at {ts}")
+        if not rows:
+            raise ValueError(f"Equity clock mismatch: no traded bars at {ts}")
         prices = {
             name: number(str(Price(float(row[lower["close"]]), evidence["price_precisions"][name])))
             for name, row in rows.items()
@@ -178,6 +196,8 @@ def _portfolio(
                 funding += flow
         for fill in by_time.pop(ts, []):
             name = fill["symbol"]
+            if name not in rows:
+                raise ValueError(f"Fill without a bar for {name} at {ts}")
             row = rows[name]
             qty = number(fill["qty"])
             price = number(fill["price"])
@@ -198,6 +218,8 @@ def _portfolio(
             fees += fee
         if final:
             _check_mark(cash, positions, prices, ts, equity, tolerance)
+    if any(row is not None for row in pending.values()):
+        raise ValueError("Equity clock mismatch: bars after final mark")
     if by_time or any(
         abs(q - number(str(evidence["terminal_positions"][n]))) > Decimal("1e-9")
         for n, q in positions.items()
@@ -207,7 +229,9 @@ def _portfolio(
 
 
 def _check_mark(cash, positions, prices, ts, equity, tolerance):
-    difference = cash + sum(qty * prices[n] for n, qty in positions.items()) - number(str(equity))
+    difference = (
+        cash + sum(positions[n] * price for n, price in prices.items()) - number(str(equity))
+    )
     if abs(difference) > tolerance:
         raise ValueError(f"Equity discrepancy at {ts}: {difference}")
 

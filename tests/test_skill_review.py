@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import sys
 from argparse import Namespace
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,7 @@ import naughty as nt
 from naughty.cli import main as cli_main
 from naughty.cs import eval_cs_op
 from naughty.live.service import ServiceError, resolve_run_dir, unit_name_for_run
+from naughty.runner.venues import resolve_venue_spec
 from naughty.ta import close, volume
 
 SKILL = Path(__file__).resolve().parents[1] / ".agents/skills/naughty"
@@ -885,3 +887,63 @@ def test_single_weight_portfolio_without_fills(case):
     assert pl.read_parquet(out / "fills.parquet").is_empty()
     check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
     assert check(out, Path("development.parquet"), "0.01", strict=True) == (168, {"BTC": 0})
+
+
+def test_staggered_portfolio_reconciliation(tmp_path):
+
+    replay = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["_portfolio"]
+    venue = resolve_venue_spec("BINANCE_PERP", fees=nt.Fees(taker=0, include_spread=False))
+    times = [1_800_000_000_000_000_000 + i * 3_600_000_000_000 for i in range(4)]
+    marks = pl.DataFrame({"ts_event": times, "equity": [100, 100, 102, 102]})
+    bars = pl.DataFrame(
+        {
+            "symbol": ["OLD", "NEW", "NEW", "LIVE", "LIVE"],
+            "timestamp": [times[i] for i in (0, 1, 2, 2, 3)],
+            "close": [20, 10, 12, 40, 42],
+            "volume": [10] * 5,
+        }
+    ).reverse()
+    pl.DataFrame(
+        {
+            "symbol": ["NEW"] * 2,
+            "ts_event": times[1:3],
+            "trade_id": ["a", "b"],
+            "side": ["BUY", "SELL"],
+            "qty": ["1"] * 2,
+            "price": ["10", "12"],
+            "commission": ["0"] * 2,
+            "currency": [venue.base_currency] * 2,
+        }
+    ).write_parquet(tmp_path / "fills.parquet")
+    names = ["OLD", "NEW", "LIVE"]
+    evidence = {
+        "manifest": {"symbols": names, "capital": 100, "settle_funding": False},
+        "terminal_positions": dict.fromkeys(names, "0"),
+        "artifacts": {"fills.parquet": "fixture"},
+        "fill_count": 2,
+        "price_precisions": dict.fromkeys(names, 2),
+    }
+
+    def check(panel):
+        return replay(tmp_path, panel, marks, evidence, Decimal(0), venue, times[0])
+
+    assert check(bars) == (dict.fromkeys(names, 0), 0, 0)
+    with pytest.raises(ValueError, match=r"Open position.*NEW"):
+        check(bars.filter((pl.col("symbol") != "NEW") | (pl.col("timestamp") != times[2])))
+    with pytest.raises(ValueError, match=r"Fill without.*NEW"):
+        check(
+            pl.concat(
+                [
+                    bars.filter(pl.col("timestamp") != times[1]),
+                    bars.filter(pl.col("timestamp") == times[1]).with_columns(symbol=pl.lit("OLD")),
+                ]
+            )
+        )
+    with pytest.raises(ValueError, match="clock mismatch"):
+        check(pl.concat([bars, bars.head(1)]))
+    with pytest.raises(ValueError, match="clock mismatch"):
+        check(bars.filter(pl.col("timestamp") != times[3]))
+    with pytest.raises(ValueError, match="clock mismatch"):
+        check(pl.concat([bars, bars.head(1).with_columns(timestamp=pl.lit(times[3] + 1))]))
+    with pytest.raises(ValueError, match="clock mismatch"):
+        check(bars.with_columns(ts_init=pl.col("timestamp") + 1))
