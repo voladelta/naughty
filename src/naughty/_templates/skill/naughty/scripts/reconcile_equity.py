@@ -18,9 +18,11 @@ from pathlib import Path
 lazy from collections.abc import Iterable
 
 lazy import polars as pl
-lazy from nautilus_trader.model import Price
+lazy from nautilus_trader.model import Currency, Money, Price
 
+lazy import naughty as nt
 lazy from naughty.runner.data import infer_price_precision
+lazy from naughty.runner.venues import AssetClass, resolve_venue_spec
 
 
 def number(value: str) -> Decimal:
@@ -92,11 +94,44 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
         marks["ts_event"]
     ):
         raise ValueError("Equity marks do not match the scored snapshot")
-    if config["settle_funding"] and "funding" in bars and "funding_settlement" not in bars:
+    venue_spec = resolve_venue_spec(
+        config.get("venue", "BINANCE_PERP"), fees=nt.Fees(**config["fees"])
+    )
+    fee_spec = venue_spec.fees
+    quote_ccy = Currency.from_str(venue_spec.base_currency)
+    settle_funding = (
+        bool(config["settle_funding"]) and venue_spec.asset_class is AssetClass.CRYPTO_PERP
+    )
+    funding_col = lower.get("funding")
+    settlement_col = lower.get("funding_settlement")
+    mark_col = lower.get("mark_px")
+    spread_col = lower.get("spread")
+    if settle_funding and funding_col and not settlement_col:
         raise ValueError("Need explicit sparse funding_settlement rates")
+    spread_by_ts: dict[int, Decimal] = {}
+    if fee_spec.include_spread and spread_col and bars[spread_col].dtype.is_numeric():
+        for ts_val, raw_sp in zip(
+            marks["ts_event"].to_list(), bars[spread_col].to_list(), strict=True
+        ):
+            if raw_sp is not None and math.isfinite(float(raw_sp)) and float(raw_sp) > 0.0:
+                spread_by_ts[int(ts_val)] = number(str(raw_sp))
     trades = pl.read_parquet(trial / "trades.parquet")
     fills: dict[int, list[tuple[Decimal, Decimal]]] = {}
-    taker = number(str(config["fees"]["taker"]))
+    taker = number(str(fee_spec.taker))
+    max_spread_bps = (
+        number(str(fee_spec.max_spread_bps)) if fee_spec.max_spread_bps is not None else None
+    )
+
+    def leg_fee(signed: Decimal, price: Decimal, ts: int) -> Decimal:
+        fee = abs(signed) * price * taker
+        if fee_spec.include_spread:
+            sp = spread_by_ts.get(ts)
+            if sp is not None and sp > 0:
+                if max_spread_bps is not None:
+                    sp = min(sp, price * max_spread_bps * Decimal("1e-4"))
+                fee += Decimal("0.5") * sp * abs(signed)
+        return Money(float(fee), quote_ccy).as_decimal()
+
     tolerance = number(atol)
     fees = Decimal(0)
     for trade in trades.iter_rows(named=True):
@@ -111,9 +146,14 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
         for ts, signed, raw_price in legs:
             price = number(str(raw_price))
             fills.setdefault(ts, []).append((signed, price))
-            commission += abs(signed) * price * taker
+            commission += leg_fee(signed, price, ts)
         if abs(commission - number(str(trade["commission"]))) > tolerance:
-            raise ValueError(f"Commission mismatch at {trade['ts_opened']}")
+            hint = (
+                " (supply explicit events for stop_slip_offset fills)"
+                if fee_spec.stop_slip_offset > 0
+                else ""
+            )
+            raise ValueError(f"Commission mismatch at {trade['ts_opened']}{hint}")
         fees += commission
 
     def events() -> Iterable[dict[str, str]]:
@@ -128,9 +168,9 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
             final = i == bars.height - 1
             if not final:
                 yield sample
-            rate = bar.get("funding_settlement")
-            if config["settle_funding"] and rate is not None and math.isfinite(rate) and rate:
-                mark_px = bar.get("mark_px")
+            rate = bar.get(settlement_col) if settlement_col else None
+            if settle_funding and rate is not None and math.isfinite(rate) and rate:
+                mark_px = bar.get(mark_col) if mark_col else None
                 if mark_px is None or not math.isfinite(mark_px) or mark_px <= 0:
                     mark_px = bar[close_col]
                 yield dict(common, event="funding", price=str(mark_px), rate=str(rate))
@@ -140,7 +180,10 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
                 if execution != number(price):
                     raise ValueError(f"Fill differs from close at {ts}")
                 yield dict(
-                    common, event="fill", qty=str(signed), fee=str(abs(signed) * execution * taker)
+                    common,
+                    event="fill",
+                    qty=str(signed),
+                    fee=str(leg_fee(signed, execution, ts)),
                 )
             if final:
                 yield sample

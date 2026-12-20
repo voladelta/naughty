@@ -8,13 +8,19 @@ from datetime import datetime
 from itertools import zip_longest
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 
 import naughty as nt
 from naughty.live.parity import _required_checkpoint_warmup_bars, _slice_prepared_dataset
-from naughty.runner.data import _extract_timestamps_ns, _parse_time_bound_ns, _prepare_dataset
+from naughty.runner.data import (
+    _extract_timestamps_ns,
+    _parse_time_bound_ns,
+    _prepare_dataset,
+    _quantize_fixed_f64,
+)
 from naughty.runner.session import execute_nautilus_backtest
-from naughty.runner.venues import resolve_venue_spec
+from naughty.runner.venues import AssetClass, resolve_venue_spec
 
 SIDECARS = ("signals.parquet", "trades.parquet", "equity.parquet", "returns.parquet")
 
@@ -58,6 +64,7 @@ def fingerprint(frame: pl.DataFrame, fields: list[str]) -> str:
     for field in fields:
         values = frame[field].to_numpy().astype("<f8", copy=True)
         values[values == 0.0] = 0.0
+        values[np.isnan(values)] = np.nan
         digest.update(values.tobytes())
     return digest.hexdigest()
 
@@ -139,7 +146,9 @@ def verify_signals(
     return dict(report, status="matched")
 
 
-def evaluate(candidate: Path, output: Path | None, *, holdout: Path | None = None) -> None:
+def evaluate(
+    candidate: Path, output: Path | None, *, holdout: Path | None = None, quiet: bool = False
+) -> dict[str, object] | None:
     root = Path(__file__).parent
     config = json.loads((root / "manifest.json").read_text())
     if "score_start" not in config:
@@ -166,7 +175,8 @@ def evaluate(candidate: Path, output: Path | None, *, holdout: Path | None = Non
             raise ValueError("Development snapshot changed")
         stream.seek(0)
         bars = pl.read_parquet(stream)
-    if len({col.lower() for col in bars.columns}) != bars.width:
+    lower = {col.lower(): col for col in bars.columns}
+    if len(lower) != bars.width:
         raise ValueError("Ambiguous column names")
     for col in bars.columns:
         if col.lower() == "ts_event":
@@ -201,12 +211,13 @@ def evaluate(candidate: Path, output: Path | None, *, holdout: Path | None = Non
     # Preserve higher-timeframe rollups across the split. Hydrate only the tape,
     # then start the engine flat with fresh capital on the first scored bar.
     venue = config.get("venue", "BINANCE_PERP")
+    venue_spec = resolve_venue_spec(venue, fees=nt.Fees(**config["fees"]))
     dataset = _prepare_dataset(
         bars,
         symbol=symbol,
         timeframe=timeframe,
         required_timeframes=plan.timeframes,
-        venue_spec=resolve_venue_spec(venue, fees=nt.Fees(**config["fees"])),
+        venue_spec=venue_spec,
     )
     scored = _slice_prepared_dataset(dataset, ts_min=start_ns)
     aux = scored.bars_by_symbol_tf[symbol][timeframe].aux
@@ -223,16 +234,42 @@ def evaluate(candidate: Path, output: Path | None, *, holdout: Path | None = Non
     if warnings:
         raise ValueError(f"Review warnings before scoring: {warnings}")
     if output is None:
-        print(
-            json.dumps(
-                {
-                    "required_stream_finite_rows": coverage,
-                    "warmup_bars": history.height,
-                    "scored_bars": bars.height - history.height,
-                }
+        check_warnings: list[str] = []
+        if (
+            config["settle_funding"]
+            and venue_spec.asset_class is AssetClass.CRYPTO_PERP
+            and "funding" in lower
+            and "funding_settlement" not in lower
+        ):
+            check_warnings.append(
+                "funding column present without sparse funding_settlement; "
+                "reconcile_equity.py --bars requires funding_settlement"
+            )
+        summary: dict[str, object] = {
+            "required_stream_finite_rows": coverage,
+            "warmup_bars": history.height,
+            "scored_bars": bars.height - history.height,
+        }
+        if check_warnings:
+            summary["warnings"] = check_warnings
+        if not quiet:
+            print(json.dumps(summary))
+        return summary
+    if history.height:
+        p_prec = dataset.price_precisions[symbol]
+        s_prec = 0 if venue_spec.asset_class is AssetClass.EQUITY else 6
+        history = history.with_columns(
+            *(
+                pl.Series(
+                    lower[k],
+                    _quantize_fixed_f64(
+                        history[lower[k]].to_numpy().astype(np.float64),
+                        s_prec if k == "volume" else p_prec,
+                    ),
+                )
+                for k in ("open", "high", "low", "close", "volume")
             )
         )
-        return
     compiled = strategy.compile(instruments=dataset.instrument_id_strs, timeframe=timeframe)
     compiled.naughty_hydrate_warmup_frames({symbol: history}, base_timeframe=timeframe)
     output.mkdir(parents=True, exist_ok=False)
@@ -293,6 +330,7 @@ def evaluate(candidate: Path, output: Path | None, *, holdout: Path | None = Non
     marker = output / "result.json.tmp"
     marker.write_text(json.dumps(evidence, indent=2, allow_nan=False) + "\n")
     marker.replace(output / "result.json")
+    return None
 
 
 if __name__ == "__main__":

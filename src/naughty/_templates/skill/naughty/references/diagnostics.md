@@ -2,7 +2,7 @@
 
 Preserve the original inputs, parameters and diagnostics. Reproduce on the smallest window containing the first discrepancy plus warmup. Compare expected and observed events in timestamp order before changing the trading rule.
 
-[diagnose_run.py](../scripts/diagnose_run.py) reads a JSON object from `res.diagnose()` or `naughty backtest --json`.
+[diagnose_run.py](../scripts/diagnose_run.py) reads the full JSON object from `res.diagnose()` (not the nested `res.diagnose()["diagnostics"]` sub-dict), `naughty backtest --json`, or an autoresearch `evidence/Txxx/result.json`.
 
 ```sh
 uv run python .agents/skills/naughty/scripts/diagnose_run.py run.json

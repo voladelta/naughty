@@ -24,4 +24,8 @@ with recorded position legs. Inspect `signal_check` in result.json. A failed
 check reports the first difference or an invalid clock or signal. Manual
 checks are required for weights, explicit risk exits, reversals, custom
 universes and other execution rules beyond simple market entries and exits.
+Sizing, margin, or lot skips (`dust_skips`, `order_denials`, `order_rejections`,
+or dynamic zero-size expressions) stay on the automatic `signal_check` path
+rather than `"manual"` and surface as `status="failed"` (`inconclusive` in
+`compare.py`).
 Review quantities, execution prices, costs and missing data separately.

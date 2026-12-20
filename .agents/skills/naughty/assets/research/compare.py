@@ -86,9 +86,10 @@ def lower_bound(pair: np.ndarray, block: int, annual: float, policy: dict) -> fl
     rng = np.random.default_rng(policy["seed"])
     center = pair.mean(axis=0)
     shifted = pair - center
+    raw_ext = np.concatenate((pair, pair[:block]))
     extended = np.concatenate((shifted, shifted[:block]))
-    moments = np.column_stack((extended, extended**2))
-    prefix = np.vstack((np.zeros(4), moments.cumsum(axis=0)))
+    moments = np.column_stack((extended, extended**2, (raw_ext != 0.0).astype(np.float64)))
+    prefix = np.vstack((np.zeros(6), moments.cumsum(axis=0)))
     batch = max(1, 200_000 // len(sizes))
     gains = []
     for start in range(0, policy["draws"], batch):
@@ -97,10 +98,13 @@ def lower_bound(pair: np.ndarray, block: int, annual: float, policy: dict) -> fl
         sums = (prefix[idx + sizes] - prefix[idx]).sum(axis=1)
         dmeans = sums[:, :2] / n
         means = dmeans + center
-        var = (sums[:, 2:] - n * dmeans**2) / (n - 1)
-        if (var <= 0).any():
+        ss = sums[:, 2:4] - n * dmeans**2
+        var = np.where(ss <= 1e-12 * sums[:, 2:4], 0.0, ss / (n - 1))
+        flat = sums[:, 4:] == 0
+        safe_var = np.where(flat, 1.0, var)
+        if (safe_var <= 0).any():
             return None
-        scores = means * np.sqrt(annual / var)
+        scores = np.where(flat, 0.0, means * np.sqrt(annual / safe_var))
         gains.extend(scores[:, 1] - scores[:, 0])
     return float(np.quantile(gains, tail(policy)))
 
@@ -123,8 +127,10 @@ def compare(
     validate(policy)
     old, a = base
     new, b = trial
-    if any(old[k] != new[k] for k in ("manifest", "evaluator_sha256", "naughty")):
-        raise ValueError("Different manifest, evaluator or engine")
+    if any(old[k] != new[k] for k in ("manifest", "evaluator_sha256", "naughty")) or old.get(
+        "holdout_sha256"
+    ) != new.get("holdout_sha256"):
+        raise ValueError("Different manifest, holdout, evaluator or engine")
     if not a["ts_event"].equals(b["ts_event"]):
         raise ValueError("Different scoring clocks")
     annual = float(a["periods_per_year"][0])

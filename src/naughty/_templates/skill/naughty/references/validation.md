@@ -12,7 +12,7 @@ Before scoring, record the question, metric and direction, benchmark, sample, mi
 | Does selection generalize across splits? | `grid.pbo(n_partitions=...)` | Higher PBO means more frequent poor held-out ranks. Requires at least two variants, eight aligned observations and an even partition count of at least four. These are API minima. Check effective partitions and dependence. |
 | Is the optimum isolated? | `grid.plateau("sharpe")` | Compare meaningful neighboring cells on a parameter grid. A boundary peak may have insufficient neighbors. |
 
-Combine comparable sweeps with `nt.validation.ReturnLedger.from_runs(*runs)`. Save and reload histories as in [validation.py](../examples/validation.py). Record screens, rejected candidates, replays and missing paths separately. Never pool incompatible clocks, costs or scoring windows to manufacture a larger sample. Report selection bias that cannot be quantified.
+Combine comparable sweeps with `nt.validation.ReturnLedger.from_runs(*runs)`, or pool saved archives (such as `evidence/T*/returns.parquet` and external sweeps) with `nt.validation.ReturnLedger.load(*paths)`. Trials that share `strategy.name` all receive `candidate_id="<name>#0"` and are distinguished by `run_order` and `code_version`. Save and reload histories as in [validation.py](../examples/validation.py). Record screens, rejected candidates, replays and missing paths separately. Never pool incompatible clocks, costs or scoring windows to manufacture a larger sample. Report selection bias that cannot be quantified.
 
 ## Engine reruns (Layer 2)
 

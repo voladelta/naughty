@@ -17,6 +17,8 @@ uv run python .agents/skills/naughty/scripts/audit_data.py data/BTC.parquet \
   --timeframe 1h --bar-timestamps open --require oi > BTC.audit.json
 ```
 
-Repeat `--require` for raw numeric auxiliary columns. The helper reads the whole file, uses runner normalization and reports its SHA-256, UTC availability range, interval irregularities and finite auxiliary counts. Invalid bars, duplicate effective times and missing or wholly non-finite required columns produce a nonzero exit.
+Repeat `--require` for raw numeric auxiliary columns. The helper reads the whole file, uses runner normalization and reports its SHA-256, UTC availability range, interval irregularities (`intervals_longer_than_step`, `intervals_off_cadence`, `timestamps_off_grid`) and finite auxiliary counts. Invalid bars, duplicate effective times and missing or wholly non-finite required columns produce a nonzero exit.
+
+`audit_data.py` hashes the raw file without rewriting timestamps. For the autoresearch harness (`evaluate.py`), which enforces UTC close timestamps, convert any open-stamped file to UTC close timestamps and re-audit with `--bar-timestamps close` before copying `sha256` into `manifest.json`.
 
 Review partial coverage and gaps against expected closures and feed latency. Normalization sorts rows. The report cannot infer the timestamp convention, validate provider provenance, or measure subsequent engine fills. Resolve material issues or state which conclusions they prevent.

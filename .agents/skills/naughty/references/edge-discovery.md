@@ -21,7 +21,7 @@ Start from the expectation already embedded in price. Even a high hit rate can l
 
 ## What observation would separate the explanations?
 
-Separate the **mechanism** that could generate returns, the **proxy** you can observe and the **rule** that trades it. Match the thesis to data you actually have. If the feed lacks the stream that observes the mechanism—such as depth, funding, borrow or point-in-time constituents—acquire it or pick a mechanism observable in the available data instead of substituting a weak price-only proxy. High volume can accompany urgent liquidation or informed repricing; a profitable volume filter alone cannot identify either process.
+Separate the **mechanism** that could generate returns, the **proxy** you can observe and the **rule** that trades it. Match the thesis to data you actually have (see [streams](dsl-and-streams.md) and [adapters](data-and-adapters.md) for available fields such as `oi`, `funding`, `l1_depth_usd`, `liq_*_usd` and `spread`). If the feed lacks the stream that observes the mechanism—such as depth, funding, borrow or point-in-time constituents—acquire it or pick a mechanism observable in the available data instead of substituting a weak price-only proxy. High volume can accompany urgent liquidation or informed repricing; a profitable volume filter alone cannot identify either process.
 
 Before tuning, predict how the explanations differ in sign, horizon or conditional loss distribution. What should change when the suspected driver is weak? Match controls on relevant pre-existing conditions. A rebound after an extreme observation may reflect regression to the mean. Compare equally extreme cases without the proposed catalyst. Consider whether price moves themselves caused the proxy to change.
 

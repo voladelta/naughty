@@ -15,8 +15,11 @@ For a single symbol with complete UTC close-stamped bars, copy a trusted self-co
 candidate exposing `strategy` into this directory (sibling module imports are not hashed
 into `candidate_sha256`). Keep the holdout in a separate file outside the search workspace.
 Set the example values in `manifest.json` before scoring, including `sha256` from the
-`audit_data.py` JSON report, `venue` (default `BINANCE_PERP`), and `fees` (including any
-optional `Fees` spread or stop-slip fields). Use a bar strategy without attached adapters.
+`audit_data.py --bar-timestamps close` JSON report (convert any open-stamped feed to UTC
+close timestamps first), `venue` (default `BINANCE_PERP`), and `fees` (including any
+optional `Fees` spread or stop-slip fields). On perp snapshots with `settle_funding: true`,
+include explicit sparse `funding_settlement` if `funding` is present so
+`reconcile_equity.py --bars` can verify settlements. Use a bar strategy without attached adapters.
 It rejects tick plans and observations available at or after `holdout_start`. Pin `score_start` to the same first available bar for all
 candidates, accounting for delayed `ts_init`. Earlier rows initialize indicators
 without orders. The account starts flat at the scoring boundary. Reserve enough
@@ -59,7 +62,8 @@ effects. Use one writer. Preserve campaign.sqlite3, revisions/ and evidence/ tog
 The journal regenerates results.tsv, so never hand-edit results.tsv: record research
 notes, external screens, `nt.sweep` cells and final decisions in separate logs
 (such as `screens.tsv`, `progress.md` and `report.md`), and count external screens or
-sweep cells in `prior_trials_including_baseline` and full-family validation. The journal
+sweep cells in `prior_trials_including_baseline` and full-family validation (pool
+`evidence/T*/returns.parquet` with `nt.validation.ReturnLedger.load(*paths)`). The journal
 detects duplicates within this campaign.
 
 Keep the original scripts and Naughty version for each frozen campaign.

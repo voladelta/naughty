@@ -602,7 +602,6 @@ class _ReusableBacktestSession:
         list[dict[str, Any]],
         dict[str, int],
     ]:
-        settled_ts = {mod.last_settled_ts_ns for mod in self._funding_modules}
         equity_arrays: tuple[np.ndarray, np.ndarray] | None = None
         equity_points: list[tuple[int, float]] = []
         compiled = (
@@ -612,10 +611,8 @@ class _ReusableBacktestSession:
         raw_arrs = compiled.naughty_equity_arrays() if compiled is not None else None
         if raw_arrs is not None and raw_arrs[0].size > 0:
             ts_a = np.ascontiguousarray(raw_arrs[0], dtype=np.int64)
-            val_a = np.ascontiguousarray(raw_arrs[1], dtype=np.float64)
-            if int(ts_a[-1]) in settled_ts:
-                val_a = val_a.copy()
-                val_a[-1] = final_equity
+            val_a = np.ascontiguousarray(raw_arrs[1], dtype=np.float64).copy()
+            val_a[-1] = final_equity
             equity_arrays = (ts_a, val_a)
         elif self._base_ts_union:
             merged_ts = np.unique(np.concatenate(self._base_ts_union))

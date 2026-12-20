@@ -58,6 +58,7 @@ def audit(
         "last_available_utc": _format_ns_utc_iso(int(ts[-1])),
         "intervals_longer_than_step": int((spacing > step).sum()),
         "intervals_off_cadence": int((spacing % step != 0).sum()),
+        "timestamps_off_grid": int((ts % step != 0).sum()),
         "largest_interval_ns": int(spacing.max()) if spacing.size else None,
         "zero_volume_bars": int((bars.volume == 0).sum()),
         "finite_aux_rows": finite,

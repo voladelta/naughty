@@ -235,20 +235,10 @@ def preflight_init(source: Path, policy: dict) -> None:
     log = Path("results.tsv")
     if log.exists() and log.read_text().strip() != "\t".join(COLUMNS):
         raise ValueError("Existing results.tsv requires a separate campaign directory")
+    evaluate(source, None, quiet=True)
     manifest = json.loads(Path("manifest.json").read_text())
-    snapshot = Path(manifest["development"])
-    if digest(snapshot) != manifest["sha256"]:
-        raise ValueError("Development snapshot changed")
     score_start = boundary_ns(manifest["score_start"])
-    holdout_start = boundary_ns(manifest["holdout_start"])
-    if score_start >= holdout_start:
-        raise ValueError("score_start must precede holdout_start")
-    bars = pl.read_parquet(snapshot)
-    available = _extract_timestamps_ns(bars)
-    if available.max() >= holdout_start:
-        raise ValueError("Development snapshot overlaps holdout")
-    if score_start not in available:
-        raise ValueError("score_start must match an available bar")
+    available = _extract_timestamps_ns(pl.read_parquet(Path(manifest["development"])))
     scored_ts = np.sort(available[available >= score_start])
     fold_cuts(scored_ts, policy)
 
@@ -295,16 +285,22 @@ def main() -> None:
             source = db.execute("SELECT source FROM trials WHERE id=?", (args.trial,)).fetchone()[0]
             with saved.open("xb") as stream:
                 stream.write(source)
+            phase = "Evaluation"
             try:
                 evaluate(saved, Path(record["evidence"]))
+                phase = "Finish"
+                args.action = "finish"
+                update(db, args, policy)
             except Exception as exc:
                 args.action = "error"
-                args.reason = f"{type(exc).__name__}: {exc}"
+                args.reason = (
+                    f"{phase} failed"
+                    if (Path(record["evidence"]) / "result.json").exists()
+                    else f"{type(exc).__name__}: {exc}"
+                )
                 update(db, args, policy)
                 export(db, policy["budget"])
                 raise
-            args.action = "finish"
-            update(db, args, policy)
             status = export(db, policy["budget"])
         print(json.dumps(status, indent=2))
 

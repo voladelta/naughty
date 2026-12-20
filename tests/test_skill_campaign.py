@@ -208,6 +208,45 @@ def test_paired_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
     assert few_folds["decision"] == "inconclusive"
     assert few_folds["reason"] == "Insufficient active folds"
 
+    # Mismatched holdout_sha256 (or dev vs holdout) must be rejected.
+    with pytest.raises(ValueError, match="holdout"):
+        compare(
+            (dict(a[0], holdout_sha256="aaa"), a[1]),
+            (dict(b[0], holdout_sha256="bbb"), b[1]),
+            policy,
+        )
+    with pytest.raises(ValueError, match="holdout"):
+        compare(a, (dict(b[0], holdout_sha256="bbb"), b[1]), policy)
+
+    # Selective strategies with all-zero flat stretches score flat draws as 0.0 Sharpe.
+    sparse_old = np.zeros(n)
+    sparse_new = np.zeros(n)
+    sparse_old[5] = 0.01
+    sparse_old[20] = -0.005
+    sparse_old[40] = 0.004
+    sparse_old[55] = -0.002
+    sparse_new[5] = 0.02
+    sparse_new[20] = 0.001
+    sparse_new[40] = 0.015
+    sparse_new[55] = 0.002
+    sparse_report = compare(
+        trial(sparse_old), trial(sparse_new), dict(policy, block_bars=[12], min_fold_wins=1)
+    )
+    assert sparse_report.get("reason") != "Zero-variance bootstrap draw"
+    assert sparse_report["lower"]["12"] is not None
+
+    # A degenerate constant-nonzero series still returns Zero-variance bootstrap draw.
+    const_report = compare(trial(old), trial(np.full(n, 0.01)), policy)
+    assert const_report["decision"] == "inconclusive"
+    assert const_report["reason"] == "Undefined Sharpe"
+    near_const = np.full(n, 0.01)
+    near_const[0] = 0.011
+    deg_report = compare(
+        trial(old), trial(near_const), dict(policy, block_bars=[7], min_fold_wins=1)
+    )
+    assert deg_report["decision"] == "inconclusive"
+    assert deg_report["reason"] == "Zero-variance bootstrap draw"
+
 
 def test_init_preflight_and_inactive_baseline(tmp_path: Path) -> None:
     shutil.copytree(TEMPLATE, tmp_path, dirs_exist_ok=True)
@@ -240,6 +279,16 @@ def test_init_preflight_and_inactive_baseline(tmp_path: Path) -> None:
     config["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
     manifest.write_text(json.dumps(config))
 
+    # Attached adapter fails full evaluator preflight before creating campaign.sqlite3.
+    adapter_cand = tmp_path / "adapter_strategy.py"
+    adapter_cand.write_text(
+        "import naughty as nt\n"
+        "strategy=nt.Strategy('a').use(nt.Binance()).long(enter=nt.close>0).size(qty=1)\n"
+    )
+    bad_adapter = run_cli("init", "adapter_strategy.py")
+    assert bad_adapter.returncode != 0 and "attached adapters" in bad_adapter.stderr
+    assert not (tmp_path / "campaign.sqlite3").exists()
+
     # Bad fold_starts fails before creating campaign.sqlite3 or running T000.
     gates = tmp_path / "gates.json"
     orig_gates = json.loads(gates.read_text())
@@ -251,6 +300,13 @@ def test_init_preflight_and_inactive_baseline(tmp_path: Path) -> None:
     assert not (tmp_path / "campaign.sqlite3").exists()
     gates.write_text(json.dumps(orig_gates))
 
-    # An inactive baseline fails finish rather than freezing a broken T000.
+    # An inactive baseline fails finish and records T000 as invalid (not stuck pending).
     flat = run_cli("init", "strategy.py")
     assert flat.returncode != 0 and "Baseline Sharpe is undefined" in flat.stderr
+    status = run_cli("status")
+    assert status.returncode == 0, status.stderr
+    assert json.loads(status.stdout)["decision"] == "invalid"
+    with (tmp_path / "results.tsv").open() as stream:
+        records = list(csv.DictReader(stream, delimiter="\t"))
+    assert len(records) == 1 and records[0]["trial_id"] == "T000"
+    assert records[0]["decision"] == "invalid"

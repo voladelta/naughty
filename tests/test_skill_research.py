@@ -4,8 +4,10 @@ import hashlib
 import json
 import runpy
 import shutil
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -394,3 +396,125 @@ def test_holdout_venue_casing_and_fingerprint(tmp_path: Path) -> None:
     (ho_out / "result.json").write_text(json.dumps(ho_meta))
     with pytest.raises(ValueError, match="Invalid result metadata"):
         check(ho_out, holdout_path, "0.01")
+
+
+def test_reconcile_venues_fees_and_evaluate_determinism(tmp_path: Path) -> None:
+    shutil.copytree(SKILL / "assets/research", tmp_path, dirs_exist_ok=True)
+    eval_mod = runpy.run_path(str(tmp_path / "evaluate.py"))
+    evaluate = eval_mod["evaluate"]
+    fingerprint = eval_mod["fingerprint"]
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+
+    # Signed NaN values must hash identically to canonical +nan.
+    pos_nan = pl.DataFrame({"ts_event": [1, 2], "w": [float("nan"), 1.0]})
+    neg_nan = pl.DataFrame({"ts_event": [1, 2], "w": [-float("nan"), 1.0]})
+    assert fingerprint(pos_nan, ["w"]) == fingerprint(neg_nan, ["w"])
+
+    data = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    manifest = tmp_path / "manifest.json"
+    base_cfg = json.loads(manifest.read_text())
+
+    def setup_case(name: str, frame: pl.DataFrame, **overrides: object) -> tuple[Path, Path]:
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        snap = case_dir / "development.parquet"
+        frame.write_parquet(snap)
+        cfg = {
+            **base_cfg,
+            "development": f"{name}/development.parquet",
+            "sha256": hashlib.sha256(snap.read_bytes()).hexdigest(),
+            **overrides,
+        }
+        manifest.write_text(json.dumps(cfg))
+        return snap, case_dir
+
+    # Warmup hydration quantization matches full batch nt.run() EMA values exactly.
+    _, dir_q = setup_case("quant_warmup", data)
+    cand_q = dir_q / "s.py"
+    cand_q.write_text(
+        "import naughty as nt\n"
+        "strategy = nt.Strategy('q').long(enter=nt.close > nt.ta.ema(nt.close, 12))"
+        ".size(qty=1).watch(e=nt.ta.ema(nt.close, 12))\n"
+    )
+    res_full = nt.run(
+        runpy.run_path(str(cand_q))["strategy"],
+        data=data,
+        symbol="BTC",
+        timeframe="1h",
+        fees=nt.Fees(**base_cfg["fees"]),
+    )
+    evaluate(cand_q, dir_q / "out")
+    w_eval = pl.read_parquet(dir_q / "out/signals.parquet")["e"].to_numpy()
+    w_full = res_full.watched()["e"].to_numpy()[72:]
+    assert float(np.max(np.abs(w_eval - w_full))) == 0.0
+
+    # BINANCE_SPOT with settle_funding=True skips funding settlement in both engine and checker.
+    snap_spot, dir_spot = setup_case(
+        "spot_funding",
+        data.with_columns(funding=0.001, funding_settlement=0.001),
+        venue="BINANCE_SPOT",
+    )
+    cand_hold = dir_spot / "s.py"
+    cand_hold.write_text(
+        "import naughty as nt\nstrategy = nt.Strategy('t').long(enter=nt.close > 0).size(qty=1)\n"
+    )
+    spot_summary = evaluate(cand_hold, None, quiet=True)
+    assert spot_summary is not None and "warnings" not in spot_summary
+    evaluate(cand_hold, dir_spot / "out")
+    assert check(dir_spot / "out", snap_spot, "0.01") == (288, 1)
+
+    # Check-only warns when perp settle_funding=True has funding without funding_settlement.
+    setup_case("perp_warn", data.with_columns(funding=0.0001), venue="BINANCE_PERP")
+    warn_summary = evaluate(cand_hold, None, quiet=True)
+    assert warn_summary is not None and warn_summary.get("warnings")
+    setup_case(
+        "perp_ok", data.with_columns(funding=0.0001, funding_settlement=0.0), venue="BINANCE_PERP"
+    )
+    ok_summary = evaluate(cand_hold, None, quiet=True)
+    assert ok_summary is not None and "warnings" not in ok_summary
+
+    # EQUITY venue with 50+ trades reconciles cleanly with USD cent-rounded commissions.
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    n = 400
+    prices = 100.13 + 3.0 * np.sin(np.arange(n) * 1.1)
+    eq_data = pl.DataFrame(
+        {
+            "timestamp": [start + timedelta(hours=i) for i in range(n)],
+            "open": prices,
+            "high": prices + 0.5,
+            "low": prices - 0.5,
+            "close": prices,
+            "volume": np.full(n, 1000.0),
+        }
+    )
+    snap_eq, dir_eq = setup_case(
+        "equity_rounding",
+        eq_data,
+        venue="EQUITY",
+        settle_funding=False,
+        fees={"maker": 0.0002, "taker": 0.00033},
+    )
+    cand_eq = dir_eq / "s.py"
+    cand_eq.write_text(
+        "import naughty as nt\n"
+        "strategy = nt.Strategy('eq').long("
+        "enter=nt.close > nt.close.lag(1), exit=nt.close < nt.close.lag(1), reenter='immediate'"
+        ").size(qty=3)\n"
+    )
+    evaluate(cand_eq, dir_eq / "out")
+    eq_meta = json.loads((dir_eq / "out/result.json").read_text())
+    assert eq_meta["diagnostics"]["trade_count"] >= 50
+    check(dir_eq / "out", snap_eq, "0.01")
+
+    # fees={} and fees with include_spread=True + max_spread_bps reconcile cleanly.
+    snap_empty, dir_empty = setup_case("fees_empty", data, fees={})
+    evaluate(cand_hold, dir_empty / "out")
+    assert check(dir_empty / "out", snap_empty, "0.01") == (288, 1)
+
+    snap_sp, dir_sp = setup_case(
+        "fees_spread",
+        data.with_columns(spread=1000.0),
+        fees={"maker": 0.0002, "taker": 0.0005, "include_spread": True, "max_spread_bps": 50.0},
+    )
+    evaluate(cand_hold, dir_sp / "out")
+    assert check(dir_sp / "out", snap_sp, "0.01") == (288, 1)
