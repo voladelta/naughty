@@ -352,15 +352,19 @@ def test_holdout_venue_casing_and_fingerprint(tmp_path: Path) -> None:
     neg = pl.DataFrame({"ts_event": [1, 2], "net_return": [-0.0, 1.0]})
     assert fingerprint(pos, ["net_return"]) == fingerprint(neg, ["net_return"])
 
-    # Mixed-case OHLCV columns and custom venue work through evaluate and reconcile_equity.
+    # Mixed-case Timestamp + OHLCV columns and custom venue work through evaluate/reconcile_equity.
     data = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
     split_ts = data["timestamp"][240]
-    dev = data.slice(0, 240).rename(
-        {"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
-    )
-    holdout_data = data.rename(
-        {"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
-    )
+    casing = {
+        "timestamp": "Timestamp",
+        "open": "Open",
+        "high": "High",
+        "low": "Low",
+        "close": "Close",
+        "volume": "Volume",
+    }
+    dev = data.slice(0, 240).rename(casing)
+    holdout_data = data.rename(casing)
     dev_path = tmp_path / "development.parquet"
     holdout_path = tmp_path / "sealed_holdout.parquet"
     dev.write_parquet(dev_path)
@@ -378,6 +382,36 @@ def test_holdout_venue_casing_and_fingerprint(tmp_path: Path) -> None:
     candidate.write_text(
         "import naughty as nt\nstrategy=nt.Strategy('hold').long(enter=nt.close>0).size(qty=1)\n"
     )
+
+    # Reject relative imports, unhashed sibling modules, and uninstantiated strategy templates.
+    rel_cand = tmp_path / "rel.py"
+    rel_cand.write_text("from . import helper\n")
+    with pytest.raises(ValueError, match="without relative imports"):
+        evaluate(rel_cand, None, quiet=True)
+
+    (tmp_path / "helper.py").write_text("THRESH = 0\n")
+    sib_cand = tmp_path / "sib.py"
+    sib_cand.write_text(
+        "import naughty as nt\nfrom helper import THRESH\n"
+        "strategy = nt.Strategy('s').long(enter=nt.close > THRESH).size(qty=1)\n"
+    )
+    with pytest.raises(ValueError, match="Inline local module 'helper'"):
+        evaluate(sib_cand, None, quiet=True)
+
+    tmpl_cand = tmp_path / "tmpl.py"
+    tmpl_cand.write_text(
+        "import naughty as nt\n@nt.strategy\ndef strategy() -> nt.Strategy:\n"
+        "    return nt.Strategy('t').long(enter=nt.close > 0).size(qty=1)\n"
+    )
+    with pytest.raises(TypeError, match=r"concrete nt\.Strategy"):
+        evaluate(tmpl_cand, None, quiet=True)
+
+    # Never allow check-only inspection of a sealed holdout or passing dev as holdout.
+    with pytest.raises(ValueError, match="sealed holdout with check-only"):
+        evaluate(candidate, None, holdout=holdout_path, quiet=True)
+    with pytest.raises(ValueError, match="matches development snapshot"):
+        evaluate(candidate, tmp_path / "dup_ho", holdout=dev_path)
+
     dev_out = tmp_path / "dev_trial"
     evaluate(candidate, dev_out)
     assert check(dev_out, dev_path, "0.01") == (168, 1)

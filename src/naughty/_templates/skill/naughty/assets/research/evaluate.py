@@ -1,6 +1,7 @@
 """Single-symbol development evaluator. Run only trusted strategy modules."""
 
 import argparse
+import ast
 import hashlib
 import json
 import runpy
@@ -146,9 +147,40 @@ def verify_signals(
     return dict(report, status="matched")
 
 
+def load_candidate(candidate: Path, root: Path) -> tuple[str, nt.Strategy]:
+    """Require a self-contained module exposing an nt.Strategy so candidate_sha256 is complete."""
+    source_bytes = candidate.read_bytes()
+    revision = hashlib.sha256(source_bytes).hexdigest()
+    tree = ast.parse(source_bytes, filename=str(candidate))
+    local_dirs = {candidate.resolve().parent, root.resolve()}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level:
+            raise ValueError("Candidate strategy must be self-contained without relative imports")
+        names = (
+            [alias.name.split(".")[0] for alias in node.names]
+            if isinstance(node, ast.Import)
+            else [node.module.split(".")[0]]
+            if isinstance(node, ast.ImportFrom) and node.module
+            else []
+        )
+        for top in names:
+            if any(
+                (d / f"{top}.py").exists() or (d / top / "__init__.py").exists() for d in local_dirs
+            ):
+                raise ValueError(
+                    f"Inline local module {top!r} so candidate_sha256 hashes all logic"
+                )
+    strategy = runpy.run_path(str(candidate)).get("strategy")
+    if not isinstance(strategy, nt.Strategy):
+        raise TypeError("Candidate module must expose a concrete nt.Strategy as 'strategy'")
+    return revision, strategy
+
+
 def evaluate(
     candidate: Path, output: Path | None, *, holdout: Path | None = None, quiet: bool = False
 ) -> dict[str, object] | None:
+    if output is None and holdout is not None:
+        raise ValueError("Do not inspect a sealed holdout with check-only")
     root = Path(__file__).parent
     config = json.loads((root / "manifest.json").read_text())
     if "score_start" not in config:
@@ -157,8 +189,7 @@ def evaluate(
     holdout_start = boundary_ns(config["holdout_start"])
     if score_start >= holdout_start:
         raise ValueError("score_start must precede holdout_start")
-    revision = hashlib.sha256(candidate.read_bytes()).hexdigest()
-    strategy = runpy.run_path(str(candidate))["strategy"]
+    revision, strategy = load_candidate(candidate, root)
     if strategy.adapters:
         raise ValueError("Frozen evaluation forbids attached adapters")
     symbol, timeframe = config["symbol"], config["timeframe"]
@@ -173,17 +204,21 @@ def evaluate(
         source_sha = hashlib.file_digest(stream, "sha256").hexdigest()
         if holdout is None and source_sha != config["sha256"]:
             raise ValueError("Development snapshot changed")
+        if holdout is not None and source_sha == config["sha256"]:
+            raise ValueError("Holdout snapshot matches development snapshot")
         stream.seek(0)
         bars = pl.read_parquet(stream)
     lower = {col.lower(): col for col in bars.columns}
     if len(lower) != bars.width:
         raise ValueError("Ambiguous column names")
+    if "timestamp" not in lower:
+        raise ValueError("Missing timestamp column")
     for col in bars.columns:
         if col.lower() == "ts_event":
             raise ValueError("Use timestamp as the sole event clock")
         if col.lower() == "symbol" and (bars[col].null_count() or not (bars[col] == symbol).all()):
             raise ValueError("Unexpected symbol in development data")
-    times = bars["timestamp"]
+    times = bars[lower["timestamp"]]
     if getattr(times.dtype, "time_zone", None) != "UTC":
         raise ValueError("Expected UTC datetimes")
     if (
@@ -344,6 +379,8 @@ if __name__ == "__main__":
         help="One-time sealed holdout Parquet scored from holdout_start with prior warmup",
     )
     args = parser.parse_args()
+    if args.check_only and args.holdout is not None:
+        parser.error("--check-only cannot inspect a sealed holdout")
     if args.check_only != (args.output is None):
         parser.error("Provide an output directory or --check-only")
     evaluate(args.candidate, args.output, holdout=args.holdout)

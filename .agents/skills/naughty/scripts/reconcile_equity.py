@@ -80,17 +80,17 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
     lower = {name.lower(): name for name in bars.columns}
     if "ts_init" in lower:
         raise ValueError("Supply explicit events for delayed availability")
-    open_col, high_col, low_col, close_col, vol_col = (
-        lower[k] for k in ("open", "high", "low", "close", "volume")
+    ts_col, open_col, high_col, low_col, close_col, vol_col = (
+        lower[k] for k in ("timestamp", "open", "high", "low", "close", "volume")
     )
     precision = evidence.get("price_precision")
     if precision is None:  # Earlier evaluator output did not store the instrument precision.
         precision = infer_price_precision(
             *(bars[k].to_numpy() for k in (open_col, high_col, low_col, close_col))
         )
-    bars = bars.filter(pl.col("timestamp") >= datetime.fromisoformat(start_iso))
+    bars = bars.filter(pl.col(ts_col) >= datetime.fromisoformat(start_iso))
     marks = pl.read_parquet(trial / "equity.parquet")
-    if bars.height != evidence["scored_bars"] or not bars["timestamp"].dt.epoch("ns").equals(
+    if bars.height != evidence["scored_bars"] or not bars[ts_col].dt.epoch("ns").equals(
         marks["ts_event"]
     ):
         raise ValueError("Equity marks do not match the scored snapshot")
@@ -178,7 +178,10 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
                 if number(str(bar[vol_col])) <= 0:
                     raise ValueError(f"Zero-volume fill at {ts}")
                 if execution != number(price):
-                    raise ValueError(f"Fill differs from close at {ts}")
+                    raise ValueError(
+                        f"Fill differs from close at {ts}"
+                        " (supply explicit events for non-close or slipped fills)"
+                    )
                 yield dict(
                     common,
                     event="fill",
@@ -222,7 +225,7 @@ if __name__ == "__main__":
     parser.add_argument("events", type=Path)
     parser.add_argument("--capital")
     parser.add_argument(
-        "--bars", type=Path, help="Frozen development Parquet for a trial directory"
+        "--bars", type=Path, help="Frozen development or holdout Parquet for a trial directory"
     )
     parser.add_argument("--atol", required=True)
     args = parser.parse_args()

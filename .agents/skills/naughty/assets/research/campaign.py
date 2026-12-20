@@ -39,11 +39,28 @@ def rows(db: sqlite3.Connection) -> list[dict]:
     return [json.loads(row[0]) for row in db.execute("SELECT record FROM trials ORDER BY rowid")]
 
 
+def holdout_rows(db: sqlite3.Connection) -> list[dict]:
+    exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='holdout'"
+    ).fetchone()
+    if not exists:
+        return []
+    return [json.loads(row[0]) for row in db.execute("SELECT record FROM holdout ORDER BY rowid")]
+
+
+def ensure_holdout_table(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS holdout (
+        trial_id TEXT PRIMARY KEY, holdout_sha256 TEXT NOT NULL, record TEXT NOT NULL,
+        opened TEXT DEFAULT CURRENT_TIMESTAMP, finished TEXT
+    )""")
+
+
 def export(db: sqlite3.Connection, budget: int) -> dict:
     # The TSV is a derived view. Recreate it even after a crash between commit and rename.
     with db:
         db.execute("BEGIN IMMEDIATE")
         records = rows(db)
+        ho_records = holdout_rows(db)
         temp = Path("results.tsv.tmp")
         with temp.open("w", newline="") as stream:
             writer = csv.DictWriter(
@@ -75,6 +92,19 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
         "comparison": json.loads(last.get("gates", "{}")),
         "duplicate_of": json.loads(last.get("duplicate_of") or "{}"),
         "error": last.get("error"),
+        "holdout": [
+            {
+                "trial": h["trial_id"],
+                "decision": h["decision"],
+                "holdout_sha256": h["holdout_sha256"],
+                "evidence": h["evidence"],
+                "scores": json.loads(h.get("scores", "{}")),
+                "signal_check": h.get("signal_check"),
+                "error": h.get("error"),
+            }
+            for h in ho_records
+        ]
+        or None,
     }
 
 
@@ -88,6 +118,7 @@ def initialize(db: sqlite3.Connection, frozen: dict) -> None:
         id TEXT PRIMARY KEY, source BLOB NOT NULL, record TEXT NOT NULL,
         reserved TEXT DEFAULT CURRENT_TIMESTAMP, finished TEXT
     )""")
+    ensure_holdout_table(db)
 
 
 def verify(record: dict) -> None:
@@ -134,6 +165,57 @@ def reserve(
     return record
 
 
+def reserve_holdout(
+    db: sqlite3.Connection,
+    records: list[dict],
+    ho_records: list[dict],
+    args: argparse.Namespace,
+    manifest: dict,
+) -> dict:
+    if not records or records[-1]["decision"] == "pending" or records[0]["decision"] != "baseline":
+        raise ValueError("Resolve the pending trial or failed baseline before holdout")
+    if ho_records and ho_records[-1]["decision"] == "pending":
+        raise ValueError(f"Resolve the pending holdout for {ho_records[-1]['trial_id']}")
+    if not args.holdout.is_file():
+        raise ValueError(f"Holdout snapshot not found: {args.holdout}")
+    ho_sha = digest(args.holdout)
+    if ho_sha == manifest["sha256"]:
+        raise ValueError("Holdout snapshot matches development snapshot")
+    target = next((r for r in records if r["trial_id"] == args.trial), None)
+    if target is None:
+        raise ValueError(f"Unknown trial: {args.trial}")
+    if not ho_records:
+        if target["decision"] != "review":
+            raise ValueError("Only a 'review' candidate may open the sealed holdout")
+    else:
+        first = ho_records[0]
+        allow_baseline = (
+            args.trial == "T000"
+            and first["decision"] == "evaluated"
+            and ho_sha == first["holdout_sha256"]
+            and all(h["trial_id"] != "T000" for h in ho_records)
+        )
+        if not allow_baseline:
+            raise ValueError(f"Sealed holdout already opened for {first['trial_id']}")
+    out = Path("holdout_eval") / args.trial
+    if out.exists():
+        raise ValueError("Holdout output path already exists")
+    record = {
+        "trial_id": args.trial,
+        "revision": target["revision"],
+        "parameters": target["parameters"],
+        "holdout_sha256": ho_sha,
+        "decision": "pending",
+        "evidence": out.as_posix(),
+    }
+    ensure_holdout_table(db)
+    db.execute(
+        "INSERT INTO holdout(trial_id,holdout_sha256,record) VALUES(?,?,?)",
+        (args.trial, ho_sha, json.dumps(record)),
+    )
+    return record
+
+
 def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> None:
     verify(record)
     out = Path(record["evidence"])
@@ -176,6 +258,26 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
         record["gates"] = json.dumps(report, allow_nan=False)
 
 
+def complete_holdout(record: dict, frozen: dict) -> None:
+    verify(record)
+    out = Path(record["evidence"])
+    meta, _ = load_trial(out)
+    if (
+        meta["manifest"] != json.loads(Path("manifest.json").read_text())
+        or meta.get("holdout_sha256") != record["holdout_sha256"]
+        or meta["naughty"] != frozen["engine"]
+        or meta["candidate_sha256"] != record["revision"]
+        or meta["evaluator_sha256"] != frozen["evaluate.py"]
+    ):
+        raise ValueError("Holdout result does not match reservation")
+    record["artifacts"] = {**meta["artifacts"], "result.json": digest(out / "result.json")}
+    record["scores"] = json.dumps(
+        {k: meta["diagnostics"][k] for k in ("sharpe", "max_drawdown", "trade_count")}
+    )
+    record["signal_check"] = meta["signal_check"]
+    record["decision"] = "evaluated"
+
+
 def update(db: sqlite3.Connection, args: argparse.Namespace, policy: dict) -> dict | None:
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -192,40 +294,87 @@ def update(db: sqlite3.Connection, args: argparse.Namespace, policy: dict) -> di
                 raise ValueError("Frozen campaign files changed")
             if args.action == "run" and nt.__version__ != frozen["engine"]:
                 raise ValueError(f"Restore naughty {frozen['engine']} before reserving a trial")
+            if args.action == "holdout" and nt.__version__ != frozen["engine"]:
+                raise ValueError(f"Restore naughty {frozen['engine']} before holdout evaluation")
         manifest = json.loads(Path("manifest.json").read_text())
         if digest(Path(manifest["development"])) != manifest["sha256"]:
             raise ValueError("Development snapshot changed")
         records = rows(db)
+        ho_records = holdout_rows(db)
         for r in records:
             if r["decision"] not in ("pending", "error", "invalid"):
                 verify(r)
+        for h in ho_records:
+            if h["decision"] not in ("pending", "error", "invalid"):
+                verify(h)
         if args.action in ("init", "run"):
+            if ho_records:
+                raise ValueError("Campaign closed after opening the sealed holdout")
             return reserve(db, records, args, policy["budget"])
+        if args.action == "holdout":
+            return reserve_holdout(db, records, ho_records, args, manifest)
         if args.action == "status":
             return None
-        latest = records[-1]
-        if args.trial != latest["trial_id"] or latest["decision"] != "pending":
-            raise ValueError("Expected the pending trial ID")
-        if args.action == "error":
-            if not args.reason.strip():
-                raise ValueError("Provide the failure reason")
-            if (Path(latest["evidence"]) / "result.json").exists():
-                # Preserve valid evidence even when a caller mistakenly requests an error.
-                try:
-                    complete(latest.copy(), records, policy, frozen)
-                except (ValueError, KeyError, TypeError, OSError, pl.exceptions.PolarsError) as exc:
-                    latest.update(decision="invalid", error=f"{args.reason}: {exc}")
+        if records and records[-1]["decision"] == "pending":
+            latest = records[-1]
+            if args.trial != latest["trial_id"]:
+                raise ValueError("Expected the pending trial ID")
+            if args.action == "error":
+                if not args.reason.strip():
+                    raise ValueError("Provide the failure reason")
+                if (Path(latest["evidence"]) / "result.json").exists():
+                    # Preserve valid evidence even when a caller mistakenly requests an error.
+                    try:
+                        complete(latest.copy(), records, policy, frozen)
+                    except (
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        OSError,
+                        pl.exceptions.PolarsError,
+                    ) as exc:
+                        latest.update(decision="invalid", error=f"{args.reason}: {exc}")
+                    else:
+                        raise ValueError("Recover completed evidence with finish")
                 else:
-                    raise ValueError("Recover completed evidence with finish")
+                    latest.update(decision="error", error=args.reason)
             else:
-                latest.update(decision="error", error=args.reason)
-        else:
-            complete(latest, records, policy, frozen)
-        db.execute(
-            "UPDATE trials SET record=?,finished=CURRENT_TIMESTAMP WHERE id=?",
-            (json.dumps(latest), args.trial),
-        )
-    return None
+                complete(latest, records, policy, frozen)
+            db.execute(
+                "UPDATE trials SET record=?,finished=CURRENT_TIMESTAMP WHERE id=?",
+                (json.dumps(latest), args.trial),
+            )
+            return None
+        if ho_records and ho_records[-1]["decision"] == "pending":
+            latest_ho = ho_records[-1]
+            if args.trial != latest_ho["trial_id"]:
+                raise ValueError("Expected the pending trial ID")
+            if args.action == "error":
+                if not args.reason.strip():
+                    raise ValueError("Provide the failure reason")
+                if (Path(latest_ho["evidence"]) / "result.json").exists():
+                    try:
+                        complete_holdout(latest_ho.copy(), frozen)
+                    except (
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        OSError,
+                        pl.exceptions.PolarsError,
+                    ) as exc:
+                        latest_ho.update(decision="invalid", error=f"{args.reason}: {exc}")
+                    else:
+                        raise ValueError("Recover completed evidence with finish")
+                else:
+                    latest_ho.update(decision="error", error=args.reason)
+            else:
+                complete_holdout(latest_ho, frozen)
+            db.execute(
+                "UPDATE holdout SET record=?,finished=CURRENT_TIMESTAMP WHERE trial_id=?",
+                (json.dumps(latest_ho), args.trial),
+            )
+            return None
+        raise ValueError("Expected the pending trial ID")
 
 
 def preflight_init(source: Path, policy: dict) -> None:
@@ -255,6 +404,11 @@ def main() -> None:
     run.add_argument("source", type=Path)
     run.add_argument("hypothesis")
     run.add_argument("--parent", default="T000")
+    ho = sub.add_parser(
+        "holdout", help="Evaluate one qualified review finalist once on the sealed holdout"
+    )
+    ho.add_argument("trial")
+    ho.add_argument("holdout", type=Path)
     sub.add_parser("status", help="Recover the export and display the remaining budget")
     sub.add_parser("finish", help="Recover completed evidence without scoring").add_argument(
         "trial"
@@ -275,19 +429,30 @@ def main() -> None:
     elif not journal.is_file():
         parser.error("Initialize a new campaign or restore the missing journal")
     with closing(sqlite3.connect(journal, timeout=60)) as db:
+        action = args.action
         record = update(db, args, policy)
         status = export(db, policy["budget"])
         if record:
             args.trial = record["trial_id"]
-            print(f"Reserved {args.trial}", file=sys.stderr, flush=True)
             saved = Path(record["parameters"])
-            saved.parent.mkdir(exist_ok=True)
-            source = db.execute("SELECT source FROM trials WHERE id=?", (args.trial,)).fetchone()[0]
-            with saved.open("xb") as stream:
-                stream.write(source)
+            if action == "holdout":
+                print(f"Reserved holdout {args.trial}", file=sys.stderr, flush=True)
+                Path(record["evidence"]).parent.mkdir(exist_ok=True)
+            else:
+                print(f"Reserved {args.trial}", file=sys.stderr, flush=True)
+                saved.parent.mkdir(exist_ok=True)
+                source = db.execute(
+                    "SELECT source FROM trials WHERE id=?", (args.trial,)
+                ).fetchone()[0]
+                with saved.open("xb") as stream:
+                    stream.write(source)
             phase = "Evaluation"
             try:
-                evaluate(saved, Path(record["evidence"]))
+                out = Path(record["evidence"])
+                if action == "holdout":
+                    evaluate(saved, out, holdout=args.holdout)
+                else:
+                    evaluate(saved, out)
                 phase = "Finish"
                 args.action = "finish"
                 update(db, args, policy)

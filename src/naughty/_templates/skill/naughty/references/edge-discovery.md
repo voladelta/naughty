@@ -6,7 +6,7 @@ Start with **game selection**. Favor opportunities where you can explain why thi
 
 ## Where does small size help?
 
-Consider the best-equipped competitor for this particular trade. What limits their willingness or ability to take the other side? A small annual dollar profit pool may barely cover a firm's fixed costs. Mandates, inventory limits and fragmented liquidity can also restrict arbitrage. Check which constraints apply to this account and whether the opportunity still exists under current fees, liquidity and participation rather than fading as the market matured.
+Consider the best-equipped competitor for this particular trade. What limits their willingness or ability to take the other side? A small annual dollar profit pool may barely cover a firm's fixed costs. Mandates, inventory limits and fragmented liquidity can also restrict arbitrage. Check which constraints apply to this account, whether small-account frictions—retail taker fee tiers, minimum notional, lot or tick rounding and borrow or funding asymmetries—offset the nimble-size advantage, and whether the opportunity still exists under current fees, liquidity and participation rather than fading as the market matured.
 
 **Capacity** is the size at which scaling up erodes the required net return. Compare intended orders with executable depth and volume over the signal's lifetime. A neglected market offers little advantage if the account's own impact consumes the edge.
 
@@ -14,9 +14,9 @@ Consider the best-equipped competitor for this particular trade. What limits the
 
 Start from the expectation already embedded in price. Even a high hit rate can lose money when the payoff is asymmetric or the forecast is already priced in. Look for a reason the available price compensates this trader.
 
-- **Risk premium.** Who values transferring the risk? Identify the adverse state in which the position loses and capital is scarce. Attribute returns to systematic exposures before calling the residual alpha.
-- **Liquidity provision.** Who needs immediacy, in which direction and under what constraint? Urgent flow can move prices temporarily when it overwhelms available liquidity. Inventory risk and adverse selection are the cost of absorbing it. Informed flow can produce a lasting repricing.
-- **Forced or mechanical flow.** Identify non-economic schedules or rules that compel trading regardless of fair value, such as index or ETF rebalances, funding resets, option expiries, margin liquidations or mandate-driven sales. Check whether the flow is predictable enough to attract front-running and how much remains at execution.
+- **Risk premium.** Who values transferring the risk? Identify the adverse state in which the position loses and capital is scarce. Attribute returns to systematic exposures—including passive asset drift or market beta on a single instrument—before calling the residual alpha.
+- **Liquidity provision.** Who needs immediacy, in which direction and under what constraint? Urgent flow can move prices temporarily when it overwhelms available liquidity. Inventory risk, adverse selection and negatively skewed jump losses are the cost of absorbing it; quiet-window hit rates can overstate Sharpe before a tail event arrives. Informed flow can produce a lasting repricing.
+- **Forced or mechanical flow.** Identify non-economic schedules or rules that compel trading regardless of fair value, such as index or ETF rebalances, funding resets, option expiries, margin liquidations or mandate-driven sales. Account for contract mechanics—such as perpetual funding clamps, dynamic settlement intervals and mark-to-last divergence during cascades—and check whether predictable flow is already front-run before execution.
 - **Behavioral demand.** Trace a belief or habit to an observable decision, then to signed order flow. Ask what those participants would do differently without that belief.
 
 ## What observation would separate the explanations?
@@ -25,11 +25,11 @@ Separate the **mechanism** that could generate returns, the **proxy** you can ob
 
 Before tuning, predict how the explanations differ in sign, horizon or conditional loss distribution. What should change when the suspected driver is weak? Match controls on relevant pre-existing conditions. A rebound after an extreme observation may reflect regression to the mean. Compare equally extreme cases without the proposed catalyst. Consider whether price moves themselves caused the proxy to change.
 
-Test the raw forecast before tuning entries, exits or sizing. Two rules can both trail the benchmark while their underlying prediction holds, and exit tuning should not rescue a dead forecast. Where permitted, compare matched forward returns at the predicted horizon to separate forecast quality from sizing, exits and costs.
+Test the raw forecast before tuning entries, exits or sizing. Two rules can both trail the benchmark while their underlying prediction holds, and exit tuning should not rescue a dead forecast. Pre-commit the mechanism's natural horizon, compare matched forward returns where permitted to separate forecast quality from sizing, exits and costs, and log every tested `(proxy, horizon, conditioning)` check against the search budget rather than mining development bars uncounted.
 
 For a **cross-sectional** hypothesis, compare subsequent relative returns among peers eligible at each decision time, including assets that later disappeared. Common market moves can obscure the effect. Equal long and short dollars can still leave substantial market or sector beta. Estimate those exposures and check whether the return spread survives adjustment.
 
-For a **single asset**, compare historical states matched on relevant conditions such as volatility and liquidity. Use only information available at the decision time to select controls. If rival explanations remain observationally equivalent, describe the empirical regularity and leave the mechanism unresolved.
+For a **single asset**, compare historical states matched on relevant conditions such as volatility and liquidity. Use only information available at the decision time to select controls, and check whether directional bias merely captures unconditional drift. If rival explanations remain observationally equivalent, describe the empirical regularity and leave the mechanism unresolved.
 
 ## How much edge survives execution?
 
@@ -47,8 +47,8 @@ At comparable ex ante risk, does the gain survive matching market exposure or ac
 
 Weigh **expected information gain** against the remaining budget. Which plausible result would change the decision? Favor inexpensive tests that separate competing explanations. A decisive rejection can save more trials than a small Sharpe gain.
 
-Start simple. When a constraint blocks promotion, check whether the proposed change addresses its cause. If drawdown is binding, did the trades a revised exit would affect materially contribute to the peak-to-trough loss? Compare the case for refining with the strongest alternative in scope.
+Start simple and protect **structural parsimony**. Prefer scale-free normalizations (recent volatility or volume) over conjunctive stacks of raw thresholds or narrow clock filters: a single nominal trial with many conditions can manufacture high Sharpe by isolating a handful of lucky trades. Require enough independent trades and episodes to support the claim. When a constraint blocks promotion, check whether the proposed change addresses its cause. If drawdown is binding, did the trades a revised exit would affect materially contribute to the peak-to-trough loss? Compare the case for refining with the strongest alternative in scope.
 
-Discount the best observed gain for selection bias, especially after many noisy comparisons. If improvements hinge on one episode, fragile thresholds or repeated variations of the same exposure, consider a different mechanism with a distinct prediction when scope permits.
+Distinguish **structural obsolescence** (fee or rebate changes, funding-schedule shifts, crowding, or losing the most recent chronological fold while earlier folds carry the mean) from **cyclical dormancy** (a crisis or catalyst rule sitting flat during quiet regimes without bleeding when active). Discount the best observed gain for selection bias, especially after many noisy comparisons. If improvements hinge on one episode, fragile thresholds or repeated variations of the same exposure, consider a different mechanism with a distinct prediction when scope permits.
 
-Count every scored alternative against the search budget and record it, including rejected screens. Keep selection on development data and any final holdout sealed during exploration. Stop when no credible test remains within scope. Finding no verified edge is a valid result.
+Count every scored alternative against the search budget and record it, including raw-forecast checks and rejected screens. Keep selection on development data and any final holdout sealed during exploration. Stop when no credible test remains within scope. Finding no verified edge is a valid result.

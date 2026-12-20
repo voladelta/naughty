@@ -247,6 +247,29 @@ def test_paired_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
     assert deg_report["decision"] == "inconclusive"
     assert deg_report["reason"] == "Zero-variance bootstrap draw"
 
+    # Default min_sharpe=0.0 rejects negative-Sharpe improvements unless min_sharpe is None/lower.
+    old_neg = old - 0.015
+    new_neg = old_neg * 0.6 + 0.004
+    neg_report = compare(trial(old_neg), trial(new_neg), policy)
+    assert neg_report["sharpe"][1] < 0 and neg_report["sharpe"][1] > neg_report["sharpe"][0] + 0.1
+    assert not neg_report["gates"]["floor"] and neg_report["decision"] == "reject"
+    assert compare(trial(old_neg), trial(new_neg), dict(policy, min_sharpe=None))["decision"] == (
+        "review"
+    )
+    with pytest.raises(ValueError, match="minimum Sharpe"):
+        compare(a, b, dict(policy, min_sharpe=True))
+    with pytest.raises(ValueError, match="minimum Sharpe"):
+        compare(a, b, dict(policy, min_sharpe=float("nan")))
+
+    # min_trades blocks low-sample candidates without editing frozen compare.py.
+    b_trades = (dict(b[0], diagnostics={"max_drawdown": 0.2, "trade_count": 5}), b[1])
+    assert compare(a, b_trades, dict(policy, min_trades=10))["decision"] == "reject"
+    assert compare(a, b_trades, dict(policy, min_trades=5))["decision"] == "review"
+    with pytest.raises(ValueError, match="Undefined trade_count"):
+        compare(a, b, dict(policy, min_trades=5))
+    with pytest.raises(ValueError, match="minimum trade count"):
+        compare(a, b, dict(policy, min_trades=-1))
+
 
 def test_init_preflight_and_inactive_baseline(tmp_path: Path) -> None:
     shutil.copytree(TEMPLATE, tmp_path, dirs_exist_ok=True)
@@ -310,3 +333,115 @@ def test_init_preflight_and_inactive_baseline(tmp_path: Path) -> None:
         records = list(csv.DictReader(stream, delimiter="\t"))
     assert len(records) == 1 and records[0]["trial_id"] == "T000"
     assert records[0]["decision"] == "invalid"
+
+
+def test_journal_sealed_holdout(tmp_path: Path) -> None:
+    camp = tmp_path / "camp"
+    shutil.copytree(TEMPLATE, camp)
+    raw = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    trend_px = 50000.0 + 30.0 * np.arange(raw.height) + 40.0 * np.sin(np.arange(raw.height) * 0.5)
+    full = raw.with_columns(
+        open=trend_px,
+        high=trend_px + 10.0,
+        low=trend_px - 10.0,
+        close=trend_px,
+    )
+    split_ts = full["timestamp"][240]
+    dev_path = camp / "development.parquet"
+    ho_path = tmp_path / "sealed_holdout.parquet"
+    ho_other = tmp_path / "other_holdout.parquet"
+    full.slice(0, 240).write_parquet(dev_path)
+    full.write_parquet(ho_path)
+    full.with_columns(volume=pl.col("volume") + 1.0).write_parquet(ho_other)
+
+    manifest = camp / "manifest.json"
+    config = json.loads(manifest.read_text())
+    config["sha256"] = hashlib.sha256(dev_path.read_bytes()).hexdigest()
+    config["holdout_start"] = split_ts.isoformat().replace("+00:00", "Z")
+    manifest.write_text(json.dumps(config))
+
+    policy = camp / "gates.json"
+    policy.write_text(
+        json.dumps(
+            dict(
+                json.loads(policy.read_text()),
+                budget=5,
+                min_sharpe_gain=0.0,
+                max_drawdown_increase=1.0,
+                min_fold_wins=1,
+                block_bars=[6],
+            )
+        )
+    )
+
+    base = camp / "base.py"
+    base.write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('b').short(enter=nt.close>0).size(qty=1)\n"
+    )
+    win1 = camp / "win1.py"
+    win1.write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('w1').long(enter=nt.close>0).size(qty=1)\n"
+    )
+    win2 = camp / "win2.py"
+    win2.write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('w2').long(enter=nt.close>0).size(qty=2)\n"
+    )
+
+    def cli(*args: str, failure: str = "", crash_after: bool = False) -> dict:
+        cmd = [sys.executable, "campaign.py"]
+        if crash_after:
+            hook = (
+                "import os,campaign; ev=campaign.evaluate; "
+                "campaign.evaluate=lambda *a,**kw:(ev(*a,**kw),os._exit(42)); "
+                "campaign.main()"
+            )
+            cmd = [sys.executable, "-c", hook]
+        proc = subprocess.run(
+            [*cmd, *args], cwd=camp, capture_output=True, text=True, timeout=60, check=False
+        )
+        if crash_after:
+            assert proc.returncode == 42, proc.stderr
+            return {}
+        if failure:
+            assert proc.returncode != 0 and failure in proc.stderr, proc.stderr
+            return {}
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    assert cli("init", "base.py")["holdout"] is None
+    assert cli("run", "base.py", "replay")["decision"] == "reject"
+    assert cli("run", "win1.py", "flip long")["decision"] == "review"
+    assert cli("run", "win2.py", "bigger long")["decision"] == "review"
+
+    # Baseline and rejected trials cannot open the sealed holdout; dev file is rejected too.
+    cli("holdout", "T000", str(ho_path), failure="Only a 'review' candidate")
+    cli("holdout", "T001", str(ho_path), failure="Only a 'review' candidate")
+    cli("holdout", "T002", str(dev_path), failure="matches development snapshot")
+    assert cli("status")["holdout"] is None
+
+    # Crash after writing holdout evidence preserves evidence and recovers via finish.
+    cli("holdout", "T002", str(ho_path), crash_after=True)
+    cli("error", "T002", "abort", failure="Recover completed")
+    recovered = cli("finish", "T002")
+    assert recovered["holdout"] is not None and len(recovered["holdout"]) == 1
+    assert recovered["holdout"][0]["trial"] == "T002"
+    assert recovered["holdout"][0]["decision"] == "evaluated"
+
+    # Post-holdout tuning and second-candidate holdout retries are blocked.
+    cli("run", "win1.py", "post-holdout", failure="Campaign closed after opening")
+    cli("holdout", "T003", str(ho_path), failure="already opened for T002")
+    cli("holdout", "T000", str(ho_other), failure="already opened for T002")
+
+    # Baseline T000 may be evaluated once on the exact same holdout file for final reporting.
+    with_base = cli("holdout", "T000", str(ho_path))
+    assert [h["trial"] for h in with_base["holdout"]] == ["T002", "T000"]
+    cli("holdout", "T000", str(ho_path), failure="already opened for T002")
+
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    assert check(camp / "holdout_eval/T002", ho_path, "0.01") == (120, 1)
+    assert check(camp / "holdout_eval/T000", ho_path, "0.01") == (120, -1)
+
+    # Tampering with recorded holdout evidence is detected by status.
+    ho_marker = camp / "holdout_eval/T002/result.json"
+    ho_marker.write_text("{}")
+    cli("status", failure="Evidence changed")

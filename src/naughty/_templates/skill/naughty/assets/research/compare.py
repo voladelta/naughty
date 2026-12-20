@@ -23,6 +23,14 @@ def validate(policy: dict) -> None:
         raise ValueError("Invalid alpha or fold requirement")
     if not math.isfinite(policy["min_sharpe_gain"]) or policy["min_sharpe_gain"] < 0:
         raise ValueError("Invalid Sharpe margin")
+    min_sr = policy.get("min_sharpe", 0.0)
+    if min_sr is not None and (
+        isinstance(min_sr, bool) or not isinstance(min_sr, int | float) or not math.isfinite(min_sr)
+    ):
+        raise ValueError("Invalid minimum Sharpe")
+    min_trades = policy.get("min_trades", 0)
+    if type(min_trades) is not int or min_trades < 0:
+        raise ValueError("Invalid minimum trade count")
     dd_slack = policy.get("max_drawdown_increase", 0.0)
     if (
         isinstance(dd_slack, bool)
@@ -158,20 +166,35 @@ def compare(
     }
     if "failed" in checks:
         return dict(result, decision="inconclusive", reason="Signal replay mismatch")
-    if any(x is None for x in scores):
+    base_sharpe, cand_sharpe = scores
+    if base_sharpe is None or cand_sharpe is None:
         return dict(result, decision="inconclusive", reason="Undefined Sharpe")
     defined_folds = sum(left is not None and right is not None for left, right in splits)
     wins = sum(right is not None and left is not None and right > left for left, right in splits)
     bounds = {str(b): lower_bound(pair, b, annual, policy) for b in policy["block_bars"]}
     dd_slack = float(policy.get("max_drawdown_increase", 0.0))
+    min_sr = policy.get("min_sharpe", 0.0)
+    min_trades = policy.get("min_trades", 0)
+    trades_ok = True
+    if min_trades > 0:
+        raw_trades = new["diagnostics"].get("trade_count")
+        if (
+            isinstance(raw_trades, bool)
+            or not isinstance(raw_trades, int | float)
+            or not math.isfinite(raw_trades)
+        ):
+            raise ValueError("Undefined trade_count")
+        trades_ok = int(raw_trades) >= min_trades
     gates = {
-        "margin": scores[1] > scores[0] + policy["min_sharpe_gain"],
+        "floor": True if min_sr is None else cand_sharpe > float(min_sr),
+        "margin": cand_sharpe > base_sharpe + policy["min_sharpe_gain"],
         "drawdown": drawdowns[1] <= drawdowns[0] + dd_slack,
+        "trades": trades_ok,
         "folds": wins >= policy["min_fold_wins"],
     }
     gates["paired"] = all(v is not None and v > 0 for v in bounds.values())
     reason: str | None = None
-    if not (gates["margin"] and gates["drawdown"]):
+    if not (gates["floor"] and gates["margin"] and gates["drawdown"] and gates["trades"]):
         decision = "reject"
     elif not gates["folds"]:
         if defined_folds < policy["min_fold_wins"]:
