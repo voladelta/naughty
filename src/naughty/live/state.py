@@ -1,8 +1,8 @@
 """State directory locking, atomic JSON persistence, and structured JSONL event logging."""
 
+import fcntl
 import logging
 import os
-import sys
 from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
@@ -24,15 +24,6 @@ lazy from naughty.compiler import NaughtyStrategy
 lazy from naughty.compiler._primitives import _STATE_BLOB_KEY
 lazy from naughty.compiler.persistence import STRATEGY_STATE_VERSION, CheckpointCompatibilityError
 lazy from naughty.funding import FundingLedgerFSM
-
-if sys.platform == "win32":  # pragma: no cover - Windows fallback
-    import msvcrt as _msvcrt
-
-    _fcntl = None
-else:
-    import fcntl as _fcntl
-
-    _msvcrt = None
 
 EVENTS_FILENAME: Final[str] = "events.jsonl"
 FLATTEN_REQUEST_FILENAME: Final[str] = ".flatten_request"
@@ -60,29 +51,17 @@ class StateDirLock:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            if sys.platform == "win32":  # pragma: no cover - Windows fallback
-                assert _msvcrt is not None
-                os.lseek(fd, 0, os.SEEK_SET)
-                _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
-            elif _fcntl is not None:
-                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-            else:  # pragma: no cover - unsupported platform fallback
-                logger.warning(
-                    "Platform lacks fcntl/msvcrt advisory locking; %s is not process-locked.",
-                    self.lock_path,
-                )
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             os.ftruncate(fd, 0)
             os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, f"{os.getpid()}\n".encode("ascii"))
             os.fsync(fd)
-        except (BlockingIOError, OSError) as exc:
+        except BlockingIOError as exc:
             os.close(fd)
-            if isinstance(exc, BlockingIOError) or sys.platform == "win32":
-                raise StateDirLockError(
-                    f"State directory {self.state_dir} is locked by another process "
-                    f"({self.lock_path}); stop the other instance or pass a different state_dir."
-                ) from exc
-            raise
+            raise StateDirLockError(
+                f"State directory {self.state_dir} is locked by another process "
+                f"({self.lock_path}). Stop the other instance or pass a different state_dir."
+            ) from exc
         except BaseException:
             os.close(fd)
             raise
@@ -95,13 +74,7 @@ class StateDirLock:
         fd = self._fd
         self._fd = None
         try:
-            if sys.platform == "win32":  # pragma: no cover - Windows fallback
-                assert _msvcrt is not None
-                with contextlib.suppress(OSError):
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
-            elif _fcntl is not None:
-                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
@@ -125,12 +98,7 @@ def _control_lock(root: Path) -> Generator[None]:
     """Serialize request replacement and acknowledgement across CLI and node processes."""
     # The node holds .lock for its entire lifetime. Controls need a separate short lock.
     with (root / ".control.lock").open("a+b") as lock:
-        if sys.platform == "win32":  # pragma: no cover - Windows fallback
-            assert _msvcrt is not None
-            lock.seek(0)
-            _msvcrt.locking(lock.fileno(), _msvcrt.LK_LOCK, 1)
-        elif _fcntl is not None:
-            _fcntl.flock(lock.fileno(), _fcntl.LOCK_EX)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         yield  # Closing the handle releases the lock, including on failure.
 
 

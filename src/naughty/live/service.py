@@ -1,5 +1,6 @@
 """Systemd ``--user`` service installation, run manifests, fleet inspection, logs, and stop."""
 
+import fcntl
 import os
 import re
 import sys
@@ -34,15 +35,6 @@ lazy from naughty.live.state import (
     write_halt_request,
     write_resume_request,
 )
-
-if sys.platform == "win32":  # pragma: no cover - Windows fallback
-    import msvcrt as _msvcrt
-
-    _fcntl = None
-else:
-    import fcntl as _fcntl
-
-    _msvcrt = None
 
 RUN_MANIFEST_FILENAME: Final[str] = "run.json"
 _SLUG_INVALID_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9_-]+")
@@ -469,27 +461,12 @@ def probe_state_lock(state_dir: Path) -> tuple[bool, int | None]:
             return False, None
     try:
         pid = _read_pid_from_fd(fd)
-        if sys.platform == "win32":  # pragma: no cover - Windows fallback
-            assert _msvcrt is not None
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
-                os.lseek(fd, 0, os.SEEK_SET)
-                _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
-            except OSError:
-                return True, pid
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True, pid
+        except OSError:
             return False, pid
-        if _fcntl is not None:
-            try:
-                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True, pid
-            except OSError:
-                return False, pid
-            else:
-                with contextlib.suppress(OSError):
-                    _fcntl.flock(fd, _fcntl.LOCK_UN)
-                return False, pid
         return False, pid
     finally:
         os.close(fd)

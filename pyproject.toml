@@ -18,6 +18,7 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Financial and Insurance Industry",
     "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.15",
     "Topic :: Office/Business :: Financial :: Investment",
@@ -28,7 +29,6 @@ dependencies = [
     "nautilus-trader>=2.0.0rc11",
     "numpy>=2.5.5",
     "polars>=2.2.0",
-    "tzdata>=2025.2; sys_platform == 'win32'",
     "websockets>=15.0",
 ]
 

@@ -151,7 +151,6 @@ dependencies = [
     { name = "nautilus-trader" },
     { name = "numpy" },
     { name = "polars" },
-    { name = "tzdata", marker = "sys_platform == 'win32'" },
     { name = "websockets" },
 ]
 
@@ -171,7 +170,6 @@ requires-dist = [
     { name = "nautilus-trader", specifier = ">=2.0.0rc11" },
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "polars", specifier = ">=2.2.0" },
-    { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2025.2" },
     { name = "websockets", specifier = ">=15.0" },
 ]
 
