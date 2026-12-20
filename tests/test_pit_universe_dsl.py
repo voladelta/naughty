@@ -237,7 +237,6 @@ def test_universe_min_age_anchor_every_resolution_cse_key_and_pickle() -> None:
     )
 
     assert u_bars_int.min_age_spec is not None
-    assert u_bars_int.min_age_spec is u_bars_int.min_age_spec
     assert u_bars_int.min_age_spec.kind is DurationKind.BARS
     assert u_bars_int.min_age_spec.bars == 60
     assert u_bars_int.schedule_origin is ScheduleOrigin.EXPLICIT
@@ -314,7 +313,6 @@ def test_universe_min_age_anchor_every_resolution_cse_key_and_pickle() -> None:
 
     unpickled_age = pickle.loads(pickle.dumps(u_wall))
     assert unpickled_age.min_age_spec == u_wall.min_age_spec
-    assert unpickled_age.min_age_spec is unpickled_age.min_age_spec
 
 
 # --- 3. Strategy.universe Overloads, Two-Stage CSE DAG & HTF .cs Guard ---

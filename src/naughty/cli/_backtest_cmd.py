@@ -29,7 +29,8 @@ lazy from naughty.cli._common import (
     _validate_positive_int,
 )
 lazy from naughty.cli._loader import (
-    _discover_fee_model,
+    _build_strategy_target,
+    _build_template_target,
     _discover_strategy_in_module,
     _discover_template_in_module,
     _extract_module_defaults,
@@ -41,7 +42,6 @@ lazy from naughty.cli._loader import (
     _parse_params,
     _resolve_cli_data,
     _resolve_target_scope,
-    _sample_template_strategy,
 )
 lazy from naughty.expr import InvalidExprError
 lazy from naughty.live.report import CellAlign, render_table, supports_unicode
@@ -412,9 +412,7 @@ def _load_validation_target(
 
     path_or_mod, attr_name = _split_target_spec(args.target)
     module = _import_target_module(path_or_mod)
-    default_tf, default_sym, default_syms, default_data, load_data_fn = _extract_module_defaults(
-        module
-    )
+    defaults = _extract_module_defaults(module)
 
     explicit_template = (
         not params
@@ -422,34 +420,11 @@ def _load_validation_target(
         and isinstance(getattr(module, attr_name, None), StrategyTemplate)
     )
     prefer_template = bool(args.template or explicit_template or args.where is not None)
+    selected_template = None
     if prefer_template:
-        resolved_attr, tmpl = _discover_template_in_module(module, attr_name)
-        sample_strat = _sample_template_strategy(tmpl)
-        fee_model = (
-            _discover_fee_model(module, sample_strat, {}) if sample_strat is not None else None
-        )
-        loaded_tmpl = _LoadedTemplate(
-            template=tmpl,
-            module_name=module.__name__,
-            attr_name=resolved_attr,
-            default_timeframe=default_tf,
-            default_symbol=default_sym,
-            default_symbols=default_syms,
-            default_data=default_data,
-            load_data_fn=load_data_fn,
-            fee_model=fee_model,
-            has_adapters=bool(sample_strat.adapters) if sample_strat is not None else False,
-        )
-        return (
-            loaded_tmpl,
-            tmpl,
-            lambda: _instantiate_strategy_obj(tmpl, resolved_attr, {}),
-        )
-
-    # Without --param or --template, if the module exposes only a StrategyTemplate (and no
-    # concrete Strategy), keep the template for Layer-2 grid optimization while instantiating
-    # defaults lazily for Layer-1 / --stress.
-    if not params and attr_name is None:
+        selected_template = _discover_template_in_module(module, attr_name)
+    elif not params and attr_name is None:
+        # Keep a lone template for grid optimization when no concrete strategy exists.
         pub = {k: v for k, v in vars(module).items() if not k.startswith("_")}
         has_concrete = any(
             isinstance(getattr(module, name, None), Strategy)
@@ -457,41 +432,15 @@ def _load_validation_target(
         ) or any(isinstance(v, Strategy) for v in pub.values())
         templates = [(k, v) for k, v in pub.items() if isinstance(v, StrategyTemplate)]
         if not has_concrete and len(templates) == 1:
-            resolved_attr, tmpl = templates[0]
-            sample_strat = _sample_template_strategy(tmpl)
-            fee_model = (
-                _discover_fee_model(module, sample_strat, {}) if sample_strat is not None else None
-            )
-            loaded_tmpl = _LoadedTemplate(
-                template=tmpl,
-                module_name=module.__name__,
-                attr_name=resolved_attr,
-                default_timeframe=default_tf,
-                default_symbol=default_sym,
-                default_symbols=default_syms,
-                default_data=default_data,
-                load_data_fn=load_data_fn,
-                fee_model=fee_model,
-                has_adapters=bool(sample_strat.adapters) if sample_strat is not None else False,
-            )
-            return (
-                loaded_tmpl,
-                tmpl,
-                lambda: _instantiate_strategy_obj(tmpl, resolved_attr, {}),
-            )
+            selected_template = templates[0]
+
+    if selected_template is not None:
+        resolved_attr, tmpl = selected_template
+        loaded_tmpl = _build_template_target(module, resolved_attr, tmpl, defaults)
+        return loaded_tmpl, tmpl, lambda: _instantiate_strategy_obj(tmpl, resolved_attr, {})
 
     resolved_attr, strat = _discover_strategy_in_module(module, attr_name, params)
-    loaded_strat = LoadedTarget(
-        strategy=strat,
-        module_name=module.__name__,
-        attr_name=resolved_attr,
-        default_timeframe=default_tf,
-        default_symbol=default_sym,
-        default_symbols=default_syms,
-        default_data=default_data,
-        load_data_fn=load_data_fn,
-        fee_model=_discover_fee_model(module, strat, params),
-    )
+    loaded_strat = _build_strategy_target(module, resolved_attr, strat, defaults, params)
     return loaded_strat, strat, lambda: strat
 
 

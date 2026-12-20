@@ -5,9 +5,9 @@ from enum import StrEnum
 from typing import Any, ClassVar, Literal, NamedTuple, Protocol, cast, overload, runtime_checkable
 lazy import importlib
 lazy import inspect
-lazy import sys
 lazy from collections.abc import Callable, Mapping
 
+from naughty._pickle import find_decorated_ref
 from naughty.expr import (
     BarField,
     Expr,
@@ -692,28 +692,8 @@ def _resolve_module_attr(module_name: str, qualname: str) -> Any:
     return obj
 
 
-def _find_decorated_ref(fn: Callable[..., Any], wrapper_cls: type[Any]) -> tuple[str, str] | None:
-    mod_name = getattr(fn, "__module__", None)
-    qualname = getattr(fn, "__qualname__", None)
-    if (
-        not isinstance(mod_name, str)
-        or not mod_name
-        or not isinstance(qualname, str)
-        or not qualname
-        or "<locals>" in qualname
-    ):
-        return None
-    obj: Any = sys.modules.get(mod_name)
-    if obj is None:
-        return None
-    for part in qualname.split("."):
-        try:
-            obj = getattr(obj, part)
-        except AttributeError:
-            return None
-    if isinstance(obj, wrapper_cls) and obj.fn is fn:
-        return (mod_name, qualname)
-    return None
+def _find_udf_ref(fn: Callable[..., Any]) -> tuple[str, str] | None:
+    return find_decorated_ref(fn, lambda obj: isinstance(obj, UdfIndicator) and obj.fn is fn)
 
 
 def _unpickle_udf_fn(module_name: str, qualname: str) -> Callable[..., float]:
@@ -829,7 +809,7 @@ class UdfExpr(_FloatTaExpr):
         return self.warmup
 
     def __reduce__(self) -> tuple[Any, ...]:
-        ref = _find_decorated_ref(self.fn, UdfIndicator)
+        ref = _find_udf_ref(self.fn)
         fn_payload: Any = ref if ref is not None else self.fn
         return (
             _unpickle_udf_expr,
@@ -973,7 +953,7 @@ class UdfIndicator:
         return self.fn
 
     def __reduce__(self) -> tuple[Any, ...]:
-        ref = _find_decorated_ref(self.fn, UdfIndicator)
+        ref = _find_udf_ref(self.fn)
         if ref is not None:
             return (_resolve_module_attr, ref)
         return (

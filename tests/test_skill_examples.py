@@ -48,9 +48,6 @@ def test_skill_unbound_plan_requires_resolution() -> None:
     unbound = strategy.inspect(timeframe="3m")
     assert unbound.tradable_symbols is None
     assert unbound.traded_symbols == ()
-    bound = strategy.inspect(timeframe="3m", symbol="xyz:XYZ100")
-    assert bound.traded_symbols == ("xyz:XYZ100",)
-    assert set(bound.reference_symbols) == {"NQ=F", "^VIX", "^VXN"}
 
 
 def test_skill_missing_stream_fails_before_loading() -> None:

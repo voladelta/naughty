@@ -791,26 +791,15 @@ def _quantize_fixed_f64(arr: np.ndarray, precision: int) -> np.ndarray:
     )
 
 
-def _build_bars_from_series(
-    series: BarArraySeries,
-    *,
-    instrument: NautilusInstrument,
-    timeframe: str,
-) -> tuple[list[Bar], np.ndarray, np.ndarray, bool, int, int]:
-    """Shared Nautilus ``Bar`` list builder for direct and quantized conversion paths."""
-    bar_type = make_bar_type(instrument.id, timeframe)
+def _bar_extremes(series: BarArraySeries) -> tuple[np.ndarray, np.ndarray]:
     hi_arr = np.maximum(series.high, series.open)
     np.maximum(hi_arr, series.close, out=hi_arr)
     lo_arr = np.minimum(series.low, series.open)
     np.minimum(lo_arr, series.close, out=lo_arr)
+    return hi_arr, lo_arr
 
-    ts_list = series.ts_event.tolist()
-    o_list = series.open.tolist()
-    h_list = hi_arr.tolist()
-    l_list = lo_arr.tolist()
-    c_list = series.close.tolist()
-    v_list = series.volume.tolist()
 
+def _bar_precision(instrument: NautilusInstrument) -> tuple[bool, int, int]:
     p_prec = int(instrument.price_precision)
     s_prec = int(instrument.size_precision)
     fixed_prec = int(FIXED_PRECISION)
@@ -820,6 +809,41 @@ def _build_bars_from_series(
         and instrument.price_increment.raw == 10 ** (fixed_prec - p_prec)
         and instrument.size_increment.raw == 10 ** (fixed_prec - s_prec)
     )
+    return use_direct_ctor, p_prec, s_prec
+
+
+def _quantize_ohlcv(
+    series: BarArraySeries, hi_arr: np.ndarray, lo_arr: np.ndarray, p_prec: int, s_prec: int
+) -> QuantizedOhlcv:
+    return QuantizedOhlcv(
+        series.ts_event,
+        _quantize_fixed_f64(series.open, p_prec),
+        _quantize_fixed_f64(hi_arr, p_prec),
+        _quantize_fixed_f64(lo_arr, p_prec),
+        _quantize_fixed_f64(series.close, p_prec),
+        _quantize_fixed_f64(series.volume, s_prec),
+        series.aux,
+    )
+
+
+def _build_bars_from_series(
+    series: BarArraySeries,
+    *,
+    instrument: NautilusInstrument,
+    timeframe: str,
+) -> tuple[list[Bar], np.ndarray, np.ndarray, bool, int, int]:
+    """Shared Nautilus ``Bar`` list builder for direct and quantized conversion paths."""
+    bar_type = make_bar_type(instrument.id, timeframe)
+    hi_arr, lo_arr = _bar_extremes(series)
+
+    ts_list = series.ts_event.tolist()
+    o_list = series.open.tolist()
+    h_list = hi_arr.tolist()
+    l_list = lo_arr.tolist()
+    c_list = series.close.tolist()
+    v_list = series.volume.tolist()
+
+    use_direct_ctor, p_prec, s_prec = _bar_precision(instrument)
 
     _Bar = Bar
     if use_direct_ctor:
@@ -883,16 +907,7 @@ def _series_to_bars_and_quantized(
         series, instrument=instrument, timeframe=timeframe
     )
     if use_direct_ctor:
-        q_ohlcv = QuantizedOhlcv(
-            series.ts_event,
-            _quantize_fixed_f64(series.open, p_prec),
-            _quantize_fixed_f64(hi_arr, p_prec),
-            _quantize_fixed_f64(lo_arr, p_prec),
-            _quantize_fixed_f64(series.close, p_prec),
-            _quantize_fixed_f64(series.volume, s_prec),
-            series.aux,
-        )
-        return bars, q_ohlcv
+        return bars, _quantize_ohlcv(series, hi_arr, lo_arr, p_prec, s_prec)
 
     n_b = len(bars)
     q_ohlcv = QuantizedOhlcv(
@@ -916,29 +931,10 @@ def _series_to_quantized_only(
     """Fast vectorized 0-ULP OHLCV quantizer for Stage-1 universe precomputation."""
     if len(series) == 0:
         return None
-    p_prec = int(instrument.price_precision)
-    s_prec = int(instrument.size_precision)
-    fixed_prec = int(FIXED_PRECISION)
-    use_direct_ctor = (
-        0 <= p_prec <= fixed_prec
-        and 0 <= s_prec <= fixed_prec
-        and instrument.price_increment.raw == 10 ** (fixed_prec - p_prec)
-        and instrument.size_increment.raw == 10 ** (fixed_prec - s_prec)
-    )
+    use_direct_ctor, p_prec, s_prec = _bar_precision(instrument)
     if use_direct_ctor:
-        hi_arr = np.maximum(series.high, series.open)
-        np.maximum(hi_arr, series.close, out=hi_arr)
-        lo_arr = np.minimum(series.low, series.open)
-        np.minimum(lo_arr, series.close, out=lo_arr)
-        return QuantizedOhlcv(
-            series.ts_event,
-            _quantize_fixed_f64(series.open, p_prec),
-            _quantize_fixed_f64(hi_arr, p_prec),
-            _quantize_fixed_f64(lo_arr, p_prec),
-            _quantize_fixed_f64(series.close, p_prec),
-            _quantize_fixed_f64(series.volume, s_prec),
-            series.aux,
-        )
+        hi_arr, lo_arr = _bar_extremes(series)
+        return _quantize_ohlcv(series, hi_arr, lo_arr, p_prec, s_prec)
     bars_chunk, q_ohlcv = _series_to_bars_and_quantized(
         series, instrument=instrument, timeframe=timeframe
     )

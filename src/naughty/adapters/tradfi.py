@@ -49,6 +49,8 @@ _YAHOO_DEFAULT_HEADERS: Final[frozendict[str, str]] = frozendict(
     }
 )
 
+_OHLCV: Final = ("open", "high", "low", "close", "volume")
+
 # Canonical filename stems for common TradFi parquet conventions (e.g. tradfi_2026/).
 _SYMBOL_STEM_ALIASES: Final[frozendict[str, tuple[str, ...]]] = frozendict(
     {
@@ -115,16 +117,7 @@ def _standardize_tradfi_frame(
 ) -> pl.DataFrame:
     """Convert raw TradFi parquet/Yahoo DataFrame into causal ``ts_event`` (Int64 ns UTC) OHLCV."""
     if raw_df.is_empty():
-        return pl.DataFrame(
-            schema={
-                "ts_event": pl.Int64,
-                "open": pl.Float64,
-                "high": pl.Float64,
-                "low": pl.Float64,
-                "close": pl.Float64,
-                "volume": pl.Float64,
-            }
-        )
+        return pl.DataFrame(schema={"ts_event": pl.Int64, **dict.fromkeys(_OHLCV, pl.Float64)})
 
     df = raw_df
     step_ns = timeframe_to_ns(tf)
@@ -310,7 +303,7 @@ class ParquetTradFi(_TradFiBaseAdapter):
         if symbols is not None:
             self._symbols: frozenset[str] | None = frozenset(symbols)
         elif self._explicit_map:
-            self._symbols = frozenset(self._explicit_map.keys())
+            self._symbols = frozenset(self._explicit_map)
         else:
             # Directory mode: dynamically match known aliases or any matching stem on disk.
             self._symbols = None
@@ -357,7 +350,7 @@ class ParquetTradFi(_TradFiBaseAdapter):
             )
         )
         if not target_syms and self._explicit_map:
-            target_syms = list(self._explicit_map.keys())
+            target_syms = list(self._explicit_map)
 
         requested_tfs: set[str] = {timeframe.strip().lower()}
         plan_tfs = getattr(plan, "timeframes", None)
@@ -426,7 +419,7 @@ def _parse_yahoo_chart_polars(payload: Mapping[str, Any], *, interval: str) -> p
     raw = pl.DataFrame(
         {
             time_col[0]: time_col[1],
-            **{k: quote.get(k) for k in ("open", "high", "low", "close", "volume")},
+            **{k: quote.get(k) for k in _OHLCV},
         }
     )
     return _standardize_tradfi_frame(raw, tf=iv)
@@ -541,10 +534,7 @@ class YahooTradFi(PooledHttpClientMixin, _TradFiBaseAdapter):
                 df = self.fetch_symbol(sym, start_d, today)
                 if not df.is_empty():
                     last = df.row(-1, named=True)
-                    out[sym] = {
-                        k: float(last[k])
-                        for k in ("open", "high", "low", "close", "volume", "ts_event")
-                    }
+                    out[sym] = {k: float(last[k]) for k in (*_OHLCV, "ts_event")}
             except Exception as exc:
                 logger.warning("YahooTradFi.fetch_latest failed for %s: %s", sym, exc)
                 continue

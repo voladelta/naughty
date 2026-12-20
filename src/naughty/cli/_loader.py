@@ -354,9 +354,12 @@ class _LoadedTemplate:
     has_adapters: bool = False
 
 
-def _extract_module_defaults(
-    module: ModuleType,
-) -> tuple[str | None, str | None, tuple[str, ...] | None, Any, Callable[[], Any] | None]:
+type _ModuleDefaults = tuple[
+    str | None, str | None, tuple[str, ...] | None, Any, Callable[[], Any] | None
+]
+
+
+def _extract_module_defaults(module: ModuleType) -> _ModuleDefaults:
     raw_syms = getattr(module, "SYMBOLS", None)
     default_syms = (
         tuple(raw_syms)
@@ -434,9 +437,19 @@ def _load_strategy_target(target: str, params: Mapping[str, Any]) -> LoadedTarge
     path_or_mod, attr_name = _split_target_spec(target)
     module = _import_target_module(path_or_mod)
     resolved_attr, strat = _discover_strategy_in_module(module, attr_name, params)
-    default_tf, default_sym, default_syms, default_data, load_data_fn = _extract_module_defaults(
-        module
+    return _build_strategy_target(
+        module, resolved_attr, strat, _extract_module_defaults(module), params
     )
+
+
+def _build_strategy_target(
+    module: ModuleType,
+    resolved_attr: str,
+    strat: Strategy,
+    defaults: _ModuleDefaults,
+    params: Mapping[str, Any],
+) -> LoadedTarget:
+    default_tf, default_sym, default_syms, default_data, load_data_fn = defaults
     return LoadedTarget(
         strategy=strat,
         module_name=module.__name__,
@@ -454,9 +467,16 @@ def _load_template_target(target: str) -> _LoadedTemplate:
     path_or_mod, attr_name = _split_target_spec(target)
     module = _import_target_module(path_or_mod)
     resolved_attr, template = _discover_template_in_module(module, attr_name)
-    default_tf, default_sym, default_syms, default_data, load_data_fn = _extract_module_defaults(
-        module
-    )
+    return _build_template_target(module, resolved_attr, template, _extract_module_defaults(module))
+
+
+def _build_template_target(
+    module: ModuleType,
+    resolved_attr: str,
+    template: _StrategyTemplate,
+    defaults: _ModuleDefaults,
+) -> _LoadedTemplate:
+    default_tf, default_sym, default_syms, default_data, load_data_fn = defaults
     sample_strat = _sample_template_strategy(template)
     fee_model = _discover_fee_model(module, sample_strat, {}) if sample_strat is not None else None
     return _LoadedTemplate(

@@ -13,11 +13,11 @@ from typing import (
 lazy import importlib
 lazy import inspect
 lazy import itertools
-lazy import sys
 lazy from collections.abc import Callable
 lazy from decimal import Decimal
 lazy from types import SimpleNamespace
 
+from naughty._pickle import find_decorated_ref
 from naughty.expr import InvalidExprError
 from naughty.expr.validation import require_finite_number
 from naughty.strategy.builder import Strategy
@@ -114,33 +114,6 @@ def _resolve_template_attr(module_name: str, qualname: str) -> Any:
     return obj
 
 
-def _find_decorated_template_ref(
-    fn: Callable[..., Any],
-    wrapper: object,
-) -> tuple[str, str] | None:
-    mod_name = getattr(fn, "__module__", None)
-    qualname = getattr(fn, "__qualname__", None)
-    if (
-        not isinstance(mod_name, str)
-        or not mod_name
-        or not isinstance(qualname, str)
-        or not qualname
-        or "<locals>" in qualname
-    ):
-        return None
-    obj: Any = sys.modules.get(mod_name)
-    if obj is None:
-        return None
-    for part in qualname.split("."):
-        try:
-            obj = getattr(obj, part)
-        except AttributeError:
-            return None
-    if obj is wrapper:
-        return (mod_name, qualname)
-    return None
-
-
 @dataclass(frozen=True, slots=True)
 class StrategyTemplate[**P]:
     """Immutable parameterized strategy template produced by ``@strategy``."""
@@ -182,7 +155,7 @@ class StrategyTemplate[**P]:
         return expanded
 
     def __reduce__(self) -> tuple[Any, ...]:
-        ref = _find_decorated_template_ref(self.fn, self)
+        ref = find_decorated_ref(self.fn, lambda obj: obj is self)
         if ref is not None:
             return (_resolve_template_attr, ref)
         return (StrategyTemplate, (self.name, self.fn, self.params))

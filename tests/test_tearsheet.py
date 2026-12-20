@@ -121,7 +121,6 @@ def test_tearsheet_works_without_pandas_or_plotly(
 
     # 1. Terminal string (default when path=None)
     term_text = res.tearsheet()
-    assert isinstance(term_text, str)
     assert "wave_trend" in term_text
     assert "Equity Curve" in term_text
     assert "Underwater Drawdown" in term_text
