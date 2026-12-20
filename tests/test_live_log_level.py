@@ -1,5 +1,5 @@
 import gc
-import importlib
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 lazy from pathlib import Path
@@ -8,6 +8,7 @@ import pytest
 from nautilus_trader.common import LoggerConfig, LogLevel
 
 import naughty as nt
+lazy from naughty.live.runtime_config import LiveRuntimeConfig
 
 
 def _patch_live_node(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[Any, ...]]]:
@@ -31,11 +32,24 @@ def _patch_live_node(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[A
         def build(self) -> Any:
             return node
 
-    monkeypatch.setattr(
-        importlib.import_module("naughty.live"),
-        "LiveNode",
-        SimpleNamespace(builder=lambda *_a, **_kw: _FakeBuilder()),
-    )
+    def _builder_factory(*_args: Any, **_kwargs: Any) -> _FakeBuilder:
+        return _FakeBuilder()
+
+    original_from_kwargs = LiveRuntimeConfig.from_kwargs.__func__
+
+    def _from_kwargs(
+        cls: type[LiveRuntimeConfig],
+        strategy: Any,
+        *,
+        mode: Any,
+        **kwargs: Any,
+    ) -> LiveRuntimeConfig:
+        return replace(
+            original_from_kwargs(cls, strategy, mode=mode, **kwargs),
+            builder_factory=_builder_factory,
+        )
+
+    monkeypatch.setattr(LiveRuntimeConfig, "from_kwargs", classmethod(_from_kwargs))
     return calls
 
 
