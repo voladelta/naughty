@@ -354,6 +354,13 @@ def _build_equity_df(
     )
 
 
+def _readonly_view(values: np.ndarray) -> np.ndarray:
+    """Return a read-only view sharing ``values``' memory (never a copy)."""
+    view = values.view()
+    view.flags.writeable = False
+    return view
+
+
 @dataclass(frozen=True, slots=True)
 class BacktestResult:
     """Structured single-backtest performance metrics, diagnostics, trades, and telemetry."""
@@ -416,21 +423,38 @@ class BacktestResult:
         if self._equity_raw is None and other._equity_raw is None:
             return True
         if self._equity_raw is None or other._equity_raw is None:
-            return _vstats._deep_equal(self._equity_arrays(), other._equity_arrays())
+            return _vstats._deep_equal(self.equity_arrays(), other.equity_arrays())
         return _vstats._deep_equal(self._equity_raw, other._equity_raw)
 
-    def _equity_arrays(self) -> tuple[np.ndarray, np.ndarray]:
+    def equity_arrays(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return read-only ``(ts_event, equity)`` views sharing the result's memory.
+
+        Views never copy and must not be mutated; use :meth:`equity_curve` for an
+        independent frame snapshot.
+        """
         if self._equity_raw is not None:
             eq_ts, eq_vals, _ = self._equity_raw
-            return eq_ts, eq_vals
-        eq_df = self._ensure_equity_df()
-        return (
-            eq_df.get_column("ts_event").to_numpy(),
-            eq_df.get_column("equity").to_numpy(),
-        )
+        else:
+            eq_df = self._ensure_equity_df()
+            eq_ts = eq_df.get_column("ts_event").to_numpy()
+            eq_vals = eq_df.get_column("equity").to_numpy()
+        return _readonly_view(eq_ts), _readonly_view(eq_vals)
+
+    def drawdown_array(self) -> np.ndarray:
+        """Return the read-only drawdown series aligned with :meth:`equity_arrays`."""
+        if self._equity_raw is not None:
+            dd_vals = self._equity_raw[2]
+        else:
+            dd_vals = (
+                self._ensure_equity_df()
+                .get_column("drawdown")
+                .to_numpy()
+                .astype(np.float64, copy=False)
+            )
+        return _readonly_view(dd_vals)
 
     def _step_return_series(self) -> tuple[np.ndarray, np.ndarray]:
-        eq_ts, eq_vals = self._equity_arrays()
+        eq_ts, eq_vals = self.equity_arrays()
         if eq_vals.size == 0:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
         return (
@@ -443,7 +467,7 @@ class BacktestResult:
         return step_rets
 
     def _closed_trade_arrays(self) -> tuple[np.ndarray, list[str]]:
-        closed = self._ensure_trades_df().filter(pl.col("is_closed"))
+        closed = self.trades_view().filter(pl.col("is_closed"))
         if closed.height > 0:
             return (
                 closed.get_column("realized_pnl").to_numpy().astype(np.float64, copy=False),
@@ -451,8 +475,13 @@ class BacktestResult:
             )
         return np.empty(0, dtype=np.float64), []
 
-    def _periods_per_year(self) -> float:
+    def periods_per_year(self) -> float:
+        """Return annualization periods per year for this result's timeframe and asset class."""
         return _annualization_periods(parse_timeframe_ns(self.timeframe), self._asset_class)
+
+    def asset_class(self) -> AssetClass | None:
+        """Return the instrument asset class used for annualization and benchmark selection."""
+        return self._asset_class
 
     def _ensure_equity_df(self) -> pl.DataFrame:
         if self._equity_df is not None:
@@ -491,17 +520,29 @@ class BacktestResult:
         object.__setattr__(self, "_watched_df", df)
         return df
 
+    def equity_view(self) -> pl.DataFrame:
+        """Return the cached equity frame without copying (Polars frames are immutable)."""
+        return self._ensure_equity_df()
+
+    def trades_view(self) -> pl.DataFrame:
+        """Return the cached trades frame without copying (Polars frames are immutable)."""
+        return self._ensure_trades_df()
+
+    def watched_view(self) -> pl.DataFrame:
+        """Return the cached watched frame without copying (Polars frames are immutable)."""
+        return self._ensure_watched_df()
+
     def equity_curve(self) -> pl.DataFrame:
-        """Return aligned ``(ts_event, timestamp, equity, drawdown)`` Polars DataFrame."""
-        return self._ensure_equity_df().clone()
+        """Return aligned ``(ts_event, timestamp, equity, drawdown)`` as an independent snapshot."""
+        return self.equity_view().clone()
 
     def trades(self) -> pl.DataFrame:
-        """Return round-trip position history as a Polars DataFrame."""
-        return self._ensure_trades_df().clone()
+        """Return round-trip position history as an independent snapshot."""
+        return self.trades_view().clone()
 
     def watched(self) -> pl.DataFrame:
-        """Return ``.watch(...)`` telemetry frame aligned by ``(ts_event, symbol)``."""
-        return self._ensure_watched_df().clone()
+        """Return ``.watch(...)`` telemetry aligned by ``(ts_event, symbol)`` as a snapshot."""
+        return self.watched_view().clone()
 
     def stats(self) -> dict[str, Any]:
         """Return native Nautilus ``PortfolioAnalyzer`` stats alongside ``naughty`` metrics."""
@@ -514,7 +555,7 @@ class BacktestResult:
 
     def monthly(self) -> pl.DataFrame:
         """Return monthly breakdown ``(month, return_pct, net_pnl, trade_count, win_rate)``."""
-        eq = self._ensure_equity_df()
+        eq = self.equity_view()
         if eq.height == 0:
             return pl.DataFrame(schema=_MONTHLY_SCHEMA)
 
@@ -525,7 +566,7 @@ class BacktestResult:
         )
 
         trade_stats: dict[str, tuple[float, int, int]] = {}
-        closed_trades = self._ensure_trades_df().filter(
+        closed_trades = self.trades_view().filter(
             pl.col("is_closed") & pl.col("ts_closed").is_not_null()
         )
         if closed_trades.height > 0:
@@ -570,11 +611,8 @@ class BacktestResult:
         """Return the top ``top`` underwater drawdown episodes sorted by depth descending."""
         if top < 1:
             raise InvalidExprError(f"top must be >= 1, got {top!r}.")
-        eq_ts, _ = self._equity_arrays()
-        if self._equity_raw is not None:
-            dd_vals = self._equity_raw[2]
-        else:
-            dd_vals = self._ensure_equity_df().get_column("drawdown").to_numpy().astype(np.float64)
+        eq_ts, _ = self.equity_arrays()
+        dd_vals = self.drawdown_array()
         episodes = _tearsheet.detect_drawdown_episodes(
             eq_ts, dd_vals, parse_timeframe_ns(self.timeframe)
         )[:top]
@@ -683,17 +721,21 @@ class BacktestResult:
             return self.final_equity - self.initial_capital
         raise KeyError(key)
 
-    def _resolve_metric(self, metric: str, *, context: str = "") -> float:
+    def metric(self, name: str, *, context: str = "") -> float:
+        """Resolve ``name`` to a float metric, diagnostic, or derived total.
+
+        Raises :class:`InvalidExprError` when the name is unknown.
+        """
         try:
-            return float(self.metric_value(metric))
+            return float(self.metric_value(name))
         except KeyError:
             diag = self.diagnose()
-            if metric not in diag:
+            if name not in diag:
                 prefix = f"Unknown {context} metric" if context else "Unknown metric"
                 raise InvalidExprError(
-                    f"{prefix} {metric!r}; available keys: {sorted(diag)}."
+                    f"{prefix} {name!r}; available keys: {sorted(diag)}."
                 ) from None
-            return float(diag[metric])
+            return float(diag[name])
 
     def summary(self) -> str:
         """Format a crisp human-readable performance summary table."""
@@ -727,7 +769,7 @@ class BacktestResult:
         """Compute Probabilistic Sharpe Ratio (PSR) and Minimum Track Record Length."""
         return _vstats.probabilistic_sharpe_ratio(
             self._step_return_array(),
-            periods_per_year=self._periods_per_year(),
+            periods_per_year=self.periods_per_year(),
             benchmark_sharpe=benchmark_sharpe,
             confidence=confidence,
         )
@@ -747,7 +789,7 @@ class BacktestResult:
         """
         return _vstats.deflated_sharpe_ratio(
             self._step_return_array(),
-            periods_per_year=self._periods_per_year(),
+            periods_per_year=self.periods_per_year(),
             n_trials=n_trials,
             n_effective_trials=n_effective_trials,
             sr_variance=sr_variance,
@@ -768,7 +810,7 @@ class BacktestResult:
         """Run stationary or circular block bootstrap CIs and Carver left-tail checks."""
         return _vstats.block_bootstrap(
             self._step_return_array(),
-            periods_per_year=self._periods_per_year(),
+            periods_per_year=self.periods_per_year(),
             n_boot=n_boot,
             block_len=block_len,
             method=method,
@@ -804,7 +846,7 @@ class BacktestResult:
         pnls, sides = self._closed_trade_arrays()
         return _vstats.stability_report(
             self._step_return_array(),
-            periods_per_year=self._periods_per_year(),
+            periods_per_year=self.periods_per_year(),
             trade_pnls=pnls,
             trade_sides=sides,
             n_blocks=n_blocks,
@@ -824,7 +866,7 @@ class BacktestResult:
     ) -> _vstats.ValidationReport:
         """Run the full Layer-1 validation bundle (PSR, DSR, Bootstrap, Trade MC, Stability)."""
         step_rets = self._step_return_array()
-        ppy = self._periods_per_year()
+        ppy = self.periods_per_year()
         pnls, sides = self._closed_trade_arrays()
         return _vstats.ValidationReport(
             psr=_vstats.probabilistic_sharpe_ratio(
@@ -900,7 +942,7 @@ class SweepResult:
         """Return the ``BacktestResult`` optimizing ``metric`` across the grid."""
         if not self.results:
             raise InvalidExprError(f"Sweep {self.template_name!r} produced zero results.")
-        scores = [res._resolve_metric(metric, context="sweep") for res in self.results]
+        scores = [res.metric(metric, context="sweep") for res in self.results]
         should_max = _vstats._should_maximize(metric, maximize)
         return self.results[_vstats._best_score_index(scores, should_maximize=should_max)]
 
@@ -908,7 +950,7 @@ class SweepResult:
         if not self.results:
             raise InvalidExprError(f"Sweep {self.template_name!r} produced zero results.")
         _, mat = _align_ts_return_pairs([res._step_return_series() for res in self.results])
-        return mat, self.results[0]._periods_per_year()
+        return mat, self.results[0].periods_per_year()
 
     def effective_trials(
         self,
@@ -946,7 +988,7 @@ class SweepResult:
                 ret_mat = mat
         return _vstats.deflated_sharpe_ratio(
             winner._step_return_array(),
-            periods_per_year=winner._periods_per_year(),
+            periods_per_year=winner.periods_per_year(),
             n_trials=len(self.results),
             trial_sharpes=trial_sharpes,
             return_matrix=ret_mat,
@@ -1008,7 +1050,7 @@ class SweepResult:
         """Check whether the best grid cell sits on a parameter plateau or an isolated spike."""
         if not self.results:
             raise InvalidExprError(f"Sweep {self.template_name!r} produced zero results.")
-        scores = [res._resolve_metric(metric, context="sweep") for res in self.results]
+        scores = [res.metric(metric, context="sweep") for res in self.results]
         return _vstats.parameter_plateau(
             [r.params for r in self.results],
             scores,
@@ -1126,7 +1168,7 @@ def _record_from_backtest_result(
         params=p_dict,
         params_json=p_json,
         timeframe=res.timeframe,
-        periods_per_year=res._periods_per_year(),
+        periods_per_year=res.periods_per_year(),
         initial_capital=res.initial_capital,
         sharpe=float(m.get("sharpe", 0.0)),
         total_return=float(m.get("total_return", 0.0)),
@@ -1263,7 +1305,7 @@ class ReturnLedger:
                 )
                 ts, rets = _sort_ts_returns(eq_ts, step_r)
                 _check_ledger_samples(ts, rets)
-                asset_cls = wf.folds[0].test_result._asset_class if wf.folds else None
+                asset_cls = wf.folds[0].test_result.asset_class() if wf.folds else None
                 ppy = _annualization_periods(parse_timeframe_ns(wf.timeframe), asset_cls)
                 wf_params: dict[str, Any] = {
                     "anchored": bool(wf.anchored),
