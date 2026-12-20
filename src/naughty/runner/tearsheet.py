@@ -611,12 +611,8 @@ def build_tearsheet_data(
     benchmark: pl.DataFrame | Sequence[float] | np.ndarray | None = None,
 ) -> TearsheetData:
     """Compute all tearsheet tables, attribution, PSR, and chart series from ``BacktestResult``."""
-    eq_ts, eq_vals = result._equity_arrays()
-    if result._equity_raw is not None:
-        dd_vals = result._equity_raw[2]
-    else:
-        eq_df = result._ensure_equity_df()
-        dd_vals = eq_df.get_column("drawdown").to_numpy().astype(np.float64, copy=False)
+    eq_ts, eq_vals = result.equity_arrays()
+    dd_vals = result.drawdown_array()
 
     hwm_vals = (
         np.maximum.accumulate(np.maximum(eq_vals, result.initial_capital))
@@ -624,7 +620,7 @@ def build_tearsheet_data(
         else np.empty(0, dtype=np.float64)
     )
     tf_ns = parse_timeframe_ns(result.timeframe)
-    ppy = result._periods_per_year()
+    ppy = result.periods_per_year()
     episodes = detect_drawdown_episodes(eq_ts, dd_vals, tf_ns)
 
     bench_vals: np.ndarray | None = None
@@ -642,7 +638,7 @@ def build_tearsheet_data(
 
     psr_res = result.psr()
     monthly_matrix = _build_monthly_matrix(result.monthly())
-    trades_df = result._ensure_trades_df()
+    trades_df = result.trades_view()
     side_attr = _compute_side_attribution(trades_df)
 
     exit_breakdown = tuple(
@@ -659,7 +655,7 @@ def build_tearsheet_data(
             timeframe=result.timeframe,
             tf_ns=tf_ns,
             ppy=ppy,
-            asset_class=result._asset_class,
+            asset_class=result.asset_class(),
         )
     )
 
@@ -695,7 +691,8 @@ def build_tearsheet_data(
     start_ts = int(eq_ts[0]) if eq_ts.size > 0 else 0
     end_ts = int(eq_ts[-1]) if eq_ts.size > 0 else 0
     cal_days = max(0.0, float(end_ts - start_ts + tf_ns) / _DAY_NS_F) if eq_ts.size > 0 else 0.0
-    asset_label = result._asset_class.value if result._asset_class is not None else "crypto"
+    asset_cls = result.asset_class()
+    asset_label = asset_cls.value if asset_cls is not None else "crypto"
 
     return TearsheetData(
         title=title or f"{result.strategy_name} ({result.timeframe})",
