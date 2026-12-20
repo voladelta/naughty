@@ -1263,17 +1263,10 @@ def _build_node(
         and not strat.symbols
         and _strategy_uses_dynamic_universe(strategy, plan_probe=market.plan, timeframe=timeframe)
     )
-    eff_universe_refresh_secs: float | None
+    # LiveRuntimeConfig already validated universe_refresh_secs; only resolve the default.
     universe_refresh_secs = config.execution.universe_refresh_secs
     if universe_refresh_secs is None:
-        eff_universe_refresh_secs = 300.0 if used_dynamic_discovery else None
-    elif isinstance(universe_refresh_secs, bool) or not math.isfinite(float(universe_refresh_secs)):
-        raise ValueError(
-            f"universe_refresh_secs must be a non-negative finite float or None, "
-            f"got {universe_refresh_secs!r}"
-        )
-    elif float(universe_refresh_secs) < 0.0:
-        raise ValueError(f"universe_refresh_secs must be >= 0, got {universe_refresh_secs!r}")
+        eff_universe_refresh_secs: float | None = 300.0 if used_dynamic_discovery else None
     elif float(universe_refresh_secs) == 0.0:
         eff_universe_refresh_secs = None
     else:
