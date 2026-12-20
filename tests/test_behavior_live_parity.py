@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from collections.abc import Collection, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -112,8 +113,17 @@ from naughty.live import (
     supports_unicode,
     use_color,
 )
-from naughty.live.bridge import _BridgeState, venue_supports_live_mark_prices
+from naughty.live.bridge import (
+    BridgeMarketConfig,
+    BridgeRuntimeConfig,
+    BridgeSessionConfig,
+    BridgeStateConfig,
+    LiveBridgeConfig,
+    _BridgeState,
+    venue_supports_live_mark_prices,
+)
 from naughty.live.feed import _Serving
+from naughty.live.runtime_config import LiveRuntimeConfig
 from naughty.live.sinks import EventSeverity, LiveEvent
 from naughty.strategy import StrategyMode
 from naughty.streams import (
@@ -423,7 +433,7 @@ def _patch_live_node(
     on_run: Callable[[list[Any], list[Any], threading.Event], None] | None = None,
     builder_log: list[tuple[str, Any]] | None = None,
 ) -> tuple[list[Any], list[Any]]:
-    """Replace ``naughty.live.LiveNode`` at the external Nautilus runtime boundary."""
+    """Inject a fake node builder through the runtime config factory."""
     actors: list[Any] = []
     strategies: list[Any] = []
     stop_flag = threading.Event()
@@ -447,21 +457,93 @@ def _patch_live_node(
         def build(self) -> Any:
             return node
 
-    monkeypatch.setattr(
-        sys.modules["naughty.live"],
-        "LiveNode",
-        SimpleNamespace(builder=lambda *_a, **_kw: _FakeBuilder()),
-    )
+    def _builder_factory(*_args: Any, **_kwargs: Any) -> _FakeBuilder:
+        return _FakeBuilder()
+
+    original_from_kwargs = LiveRuntimeConfig.from_kwargs.__func__
+
+    def _from_kwargs(
+        cls: type[LiveRuntimeConfig],
+        strategy: Any,
+        *,
+        mode: Any,
+        **kwargs: Any,
+    ) -> LiveRuntimeConfig:
+        return replace(
+            original_from_kwargs(cls, strategy, mode=mode, **kwargs),
+            builder_factory=_builder_factory,
+        )
+
+    monkeypatch.setattr(LiveRuntimeConfig, "from_kwargs", classmethod(_from_kwargs))
     return actors, strategies
 
 
-class _BridgeTestHarness(_LiveAuxBridgeActor):
-    """Lightweight Nautilus DataActor boundary harness for testing ``_LiveAuxBridgeActor``."""
+_MARKET_CONFIG_KEYS = (
+    "live_venue",
+    "tradfi_adapters",
+    "ox_adapter",
+    "custom_aux_pollers",
+    "required_streams",
+    "subscription_plan",
+    "sub_minute_bar_types",
+    "trade_bar_stream_factory",
+)
+_SESSION_CONFIG_KEYS = (
+    "mode",
+    "strategy_name",
+    "trader_id",
+    "timeframe",
+    "traded_symbols",
+    "reference_symbols",
+    "on_disconnect",
+)
+_STATE_CONFIG_KEYS = (
+    "funding_ledger",
+    "ledger",
+    "expected_paper_cash",
+    "strategy_state_path",
+    "state_root",
+    "bars_timestamp_on_close",
+)
+_RUNTIME_CONFIG_KEYS = (
+    "on_bar_step",
+    "max_seconds",
+    "stop_callback",
+    "equity_snapshot_interval_secs",
+    "equity_raw_retention_secs",
+    "equity_downsample_bucket_secs",
+    "equity_compaction_interval_secs",
+    "stale_feed_timeout_secs",
+    "systemd_notifier",
+    "universe_refresh_secs",
+    "universe_exclude",
+    "account_address",
+    "vault_address",
+)
+_RUNTIME_BOUNDARY_ATTRS = frozenset(
+    {
+        "cache",
+        "clock",
+        "is_running",
+        "publish_data",
+        "subscribe_quotes",
+        "subscribe_trades",
+        "subscribe_mark_prices",
+        "subscribe_index_prices",
+        "subscribe_funding_rates",
+        "subscribe_data",
+        "subscribe_bars",
+    }
+)
 
-    def __init__(self, config: Any = None) -> None:
-        super().__init__(config)
+
+class _FakeBridgeRuntime:
+    """Nautilus actor boundary double: cache, clock and subscriptions without a message bus."""
+
+    def __init__(self) -> None:
         self._instruments: dict[InstrumentId, Any] = {}
         self._open_positions_fn: Callable[[], list[Any]] = list
+        self._cache_override: Any = None
         self.clock_ts_ns: int = T0_NS
         self.running: bool = True
         self.subscriptions: list[tuple[str, Any]] = []
@@ -470,50 +552,10 @@ class _BridgeTestHarness(_LiveAuxBridgeActor):
         self.timers: list[tuple[str, int, Any]] = []
         self.canceled_timers: list[str] = []
 
-    def configure_for_test(
-        self,
-        *,
-        strategy_name: str = "test_bridge",
-        compiled_strategy: Any = None,
-        symbol_by_inst_id: Mapping[InstrumentId, str] | None = None,
-        traded_symbols: tuple[str, ...] | None = None,
-        timeframe: str = "1h",
-        live_venue: Any = None,
-        event_logger: Any = None,
-        instruments: Mapping[InstrumentId, Any] | None = None,
-        open_positions_fn: Callable[[], list[Any]] | None = None,
-        clock_ts_ns: int | None = None,
-        **extra: Any,
-    ) -> _BridgeTestHarness:
-        if instruments is not None:
-            self._instruments = dict(instruments)
-        if open_positions_fn is not None:
-            self._open_positions_fn = open_positions_fn
-        if clock_ts_ns is not None:
-            self.clock_ts_ns = clock_ts_ns
-        sym_map = dict(symbol_by_inst_id) if symbol_by_inst_id is not None else {_BTC_IID: "BTC"}
-        default_ts_close = True if live_venue is None else None
-        self.configure(
-            compiled_strategy=compiled_strategy,
-            symbol_by_inst_id=sym_map,
-            live_venue=live_venue if live_venue is not None else nt.Hyperliquid(hip3=False),
-            tradfi_adapters=extra.pop("tradfi_adapters", ()),
-            event_logger=event_logger if event_logger is not None else _JsonlEventLogger(None),
-            mode=extra.pop("mode", "paper"),
-            strategy_name=strategy_name,
-            trader_id=extra.pop("trader_id", "NAUGHTY-TEST"),
-            timeframe=timeframe,
-            traded_symbols=traded_symbols
-            if traded_symbols is not None
-            else tuple(sym_map.values()),
-            reference_symbols=extra.pop("reference_symbols", ()),
-            bars_timestamp_on_close=extra.pop("bars_timestamp_on_close", default_ts_close),
-            **extra,
-        )
-        return self
-
     @property
     def cache(self) -> Any:
+        if self._cache_override is not None:
+            return self._cache_override
         instruments = self._instruments
         return SimpleNamespace(
             instrument=lambda iid: instruments.get(iid, True) if instruments else True,
@@ -563,6 +605,94 @@ class _BridgeTestHarness(_LiveAuxBridgeActor):
 
     def publish_data(self, data_type: Any, data: Any) -> None:
         self.published.append((data_type, data))
+
+
+class _BridgeTestHarness:
+    """Thin proxy around a real bridge actor driven by a fake Nautilus runtime boundary."""
+
+    def __init__(self) -> None:
+        object.__setattr__(self, "_fake", _FakeBridgeRuntime())
+        object.__setattr__(self, "_actor", _LiveAuxBridgeActor.with_runtime(self._fake))
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _RUNTIME_BOUNDARY_ATTRS:
+            return getattr(self._fake, name)
+        try:
+            return getattr(self._actor, name)
+        except AttributeError:
+            return getattr(self._fake, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("_fake", "_actor"):
+            object.__setattr__(self, name, value)
+        elif hasattr(self._fake, name):
+            setattr(self._fake, name, value)
+        else:
+            setattr(self._actor, name, value)
+
+    def configure_for_test(
+        self,
+        *,
+        strategy_name: str = "test_bridge",
+        compiled_strategy: Any = None,
+        symbol_by_inst_id: Mapping[InstrumentId, str] | None = None,
+        traded_symbols: tuple[str, ...] | None = None,
+        timeframe: str = "1h",
+        live_venue: Any = None,
+        event_logger: Any = None,
+        instruments: Mapping[InstrumentId, Any] | None = None,
+        open_positions_fn: Callable[[], list[Any]] | None = None,
+        clock_ts_ns: int | None = None,
+        **extra: Any,
+    ) -> _BridgeTestHarness:
+        fake = self._fake
+        if instruments is not None:
+            fake._instruments = dict(instruments)
+        if open_positions_fn is not None:
+            fake._open_positions_fn = open_positions_fn
+        if clock_ts_ns is not None:
+            fake.clock_ts_ns = clock_ts_ns
+        sym_map = dict(symbol_by_inst_id) if symbol_by_inst_id is not None else {_BTC_IID: "BTC"}
+        default_ts_close = True if live_venue is None else None
+
+        market_kwargs: dict[str, Any] = {
+            "live_venue": live_venue if live_venue is not None else nt.Hyperliquid(hip3=False),
+        }
+        session_kwargs: dict[str, Any] = {
+            "strategy_name": strategy_name,
+            "timeframe": timeframe,
+            "traded_symbols": (
+                traded_symbols if traded_symbols is not None else tuple(sym_map.values())
+            ),
+        }
+        state_kwargs: dict[str, Any] = {
+            "bars_timestamp_on_close": default_ts_close,
+        }
+        runtime_kwargs: dict[str, Any] = {}
+        for keys, target in (
+            (_MARKET_CONFIG_KEYS, market_kwargs),
+            (_SESSION_CONFIG_KEYS, session_kwargs),
+            (_STATE_CONFIG_KEYS, state_kwargs),
+            (_RUNTIME_CONFIG_KEYS, runtime_kwargs),
+        ):
+            for key in keys:
+                if key in extra:
+                    target[key] = extra.pop(key)
+        if extra:
+            raise TypeError(f"Unexpected bridge configure arguments: {sorted(extra)}")
+
+        self._actor.configure(
+            LiveBridgeConfig(
+                compiled_strategy=compiled_strategy,
+                symbol_by_inst_id=sym_map,
+                event_logger=event_logger if event_logger is not None else _JsonlEventLogger(None),
+                market=BridgeMarketConfig(**market_kwargs),
+                session=BridgeSessionConfig(**session_kwargs),
+                state=BridgeStateConfig(**state_kwargs),
+                runtime=BridgeRuntimeConfig(**runtime_kwargs),
+            )
+        )
+        return self
 
 
 def _decode_import_token(token: str) -> dict[str, Any]:
@@ -1353,18 +1483,15 @@ def test_live_node_guards_builder_knobs_and_universe_exclusion(
 def test_strategy_position_query_never_retries_without_ownership_filter() -> None:
     calls = []
 
-    class FilterFailure(_BridgeTestHarness):
-        @property
-        def cache(self) -> Any:
-            def positions_open(**kwargs: Any) -> list[Any]:
-                calls.append(kwargs)
-                if kwargs:
-                    raise TypeError("unsupported strategy filter")
-                return []
+    def positions_open(**kwargs: Any) -> list[Any]:
+        calls.append(kwargs)
+        if kwargs:
+            raise TypeError("unsupported strategy filter")
+        return []
 
-            return SimpleNamespace(positions_open=positions_open)
-
-    bridge = FilterFailure().configure_for_test(compiled_strategy=SimpleNamespace(strategy_id="A"))
+    bridge = _BridgeTestHarness()
+    bridge._fake._cache_override = SimpleNamespace(positions_open=positions_open)
+    bridge.configure_for_test(compiled_strategy=SimpleNamespace(strategy_id="A"))
     assert bridge._current_open_quantities() is None
     assert calls == [{"strategy_id": "A"}]
 
@@ -2202,7 +2329,7 @@ def test_bridge_quote_vol_inverse_futures_uses_cached_contract_multiplier(
         return inv_inst
 
     monkeypatch.setattr(
-        type(bridge),
+        type(bridge._fake),
         "cache",
         property(lambda self: SimpleNamespace(instrument=_lookup_instrument)),
         raising=False,
@@ -2986,11 +3113,13 @@ def test_live_warmup_request_bars_historical_hydration_and_strategy_on_data(
 
 
 def test_bridge_shutdown_during_start_cannot_resume_running() -> None:
-    class StopOnSubscribe(_BridgeTestHarness):
-        def subscribe_quotes(self, instrument_id: Any, *_a: Any, **_kw: Any) -> None:
-            self.shutdown()
+    bridge = _BridgeTestHarness()
 
-    bridge = StopOnSubscribe().configure_for_test(
+    def _stop_on_subscribe(instrument_id: Any, *_a: Any, **_kw: Any) -> None:
+        bridge.shutdown()
+
+    bridge._fake.subscribe_quotes = _stop_on_subscribe
+    bridge.configure_for_test(
         subscription_plan=LiveSubscriptionPlan(quotes=True, funding_rates=False),
         max_seconds=1,
         stop_callback=lambda: None,
