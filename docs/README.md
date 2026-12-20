@@ -1,21 +1,11 @@
-# `naughty` Documentation
+# naughty documentation
 
-**A post-AGI quant library built for agents, from raw idea to live execution.**
-
-`naughty` compiles one immutable, strictly causal Python 3.15 `nt.Strategy` AST into native NautilusTrader v2 (`Rust/PyO3`) `Strategy` instances. No notebook-to-production rewrite: the exact same object runs historical backtests, parallel parameter sweeps, statistical overfitting gates, paper trading, and live execution, catching look-ahead at AST construction and feed gaps at `strat.inspect()` before a single bar loads.
-
-## Architecture at a Glance
-
-- [`src/naughty/__init__.py`](../src/naughty/__init__.py) — flat `import naughty as nt` public surface via PEP 810 lazy exports (`_NaughtyModule`)
-- [`src/naughty/expr/`](../src/naughty/expr/) — immutable strictly causal `Expr[float]` / `Expr[bool]` DAGs, DST-aware session clocks, validation, and errors
-- [`src/naughty/ta/`](../src/naughty/ta/) & [`src/naughty/cs.py`](../src/naughty/cs.py) — streaming technical indicators and cross-sectional operators (`.cs.*`)
-- [`src/naughty/strategy/`](../src/naughty/strategy/) — fluent `Strategy` builder, specs, two-stage Point-in-Time `Universe`, static `StrategyPlan`, and `@nt.strategy` templates
-- [`src/naughty/compiler/`](../src/naughty/compiler/) — `NaughtyStrategy` runtime, tapes, hydration, checkpointing, Mode A / Mode B OMS executors, risk guards, and runtime invariants
-- [`src/naughty/adapters/`](../src/naughty/adapters/) — pluggable Hyperliquid, Binance Vision, OxArchive microstructure, and TradFi reference adapters
-- [`src/naughty/runner/`](../src/naughty/runner/) — backtest data preparation, sessions, metrics, tearsheets, and parallel parameter sweeps
-- [`src/naughty/validation/`](../src/naughty/validation/) — Layer-1 statistical tests (PSR, DSR, block bootstrap, CSCV/PBO) and Layer-2 engine validators (MCPT, WFA, stress, LOBO)
-- [`src/naughty/live/`](../src/naughty/live/) — live/paper node orchestration, auxiliary feed bridge, SQLite WAL ledger, funding attribution, systemd supervision, ops server, signal feed, and backtest-live parity
-- [`src/naughty/cli/`](../src/naughty/cli/) — `naughty` CLI package (`__init__`, `_parser`, `_common`, `_init_cmd`, `_loader`, `_backtest_cmd`, `_live_cmd`)
+Start with the [offline backtest](../README.md#run-an-offline-backtest)
+or [create a project](./1.1-getting-started-and-cli.md).
+For an existing strategy, inspect the [plan](./3.3-strategy-plan-and-static-inspection.md),
+check [input data](../.agents/skills/naughty/references/data-integrity.md)
+and review [execution diagnostics](../.agents/skills/naughty/references/diagnostics.md).
+Contributors can find the implementation in the [package map](./1.2-package-layout-and-public-api.md).
 
 ## Contents
 
