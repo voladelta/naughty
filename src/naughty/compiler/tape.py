@@ -1,19 +1,36 @@
 """Pre-compiled flat-slot execution tape (zero per-bar AST recursion)."""
 
-import math
 import operator
 from dataclasses import dataclass, field
 from enum import StrEnum
-from math import fmax as _fmax
-from math import fmin as _fmin
 from math import isfinite as _isfinite
 from math import isnan as _isnan
 from math import nan as _NAN
 from typing import Any, Final, Protocol
-lazy from collections.abc import Callable, Mapping, Sequence
+lazy from collections.abc import Callable, Mapping
 
 lazy import numpy as np
 
+from naughty.compiler._kernels import (
+    CooldownState,
+    HoldState,
+    SessionRangeState,
+    UniverseCohortPhase,  # noqa: F401 - re-exported for compiler consumers
+    UniverseCohortState,
+    UniverseSelectConfig,
+    UniverseSelectInputs,
+    UniverseSelectState,
+    ValueWhenState,
+    _safe_scalar_log,
+    _Stage1OverrideSchedule,
+    cooldown_step,
+    hold_step,
+    session_range_step,
+    streaming_step,
+    unary_arr,
+    universe_select_step,
+    value_when_step,
+)
 from naughty.compiler._primitives import (
     _COOLDOWN_NEVER_FIRED,
     _NAUTILUS_SCALAR_EXPRS,
@@ -22,7 +39,6 @@ from naughty.compiler._primitives import (
     _decode_opt_float,
     _encode_opt_float,
     _eval_binary_arr,
-    _eval_unary_arr,
     _extract_multi_output_values,
     _make_multi_output_spec,
     _make_nautilus_scalar_indicator,
@@ -60,7 +76,6 @@ lazy from naughty.cs import CsExpr, CsOp, eval_cs_op
 lazy from naughty.expr.ast import ValueWhenExpr
 lazy from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRangeNode
 lazy from naughty.strategy import (
-    DurationKind,
     DurationSpec,
     SlotSpec,
     StrategyPlan,
@@ -94,224 +109,6 @@ def _unpack_cs_child_slots(
     if expr.where is not None:
         where_sid = child_slots[idx]
     return src_sid, fac_sid, wb_sid, where_sid
-
-
-def _select_ranked_cohort(
-    eligible: list[int],
-    by_vals: Any,
-    tradable_symbols: tuple[str, ...],
-    *,
-    is_top: bool,
-    k: int,
-    buffer: int,
-    prev_latched: frozenset[int],
-) -> frozenset[int]:
-    """Select ``k`` ranked indices from ``eligible`` with deterministic tie-break and hysteresis."""
-    if is_top:
-        ranked = sorted(eligible, key=lambda i: (-float(by_vals[i]), tradable_symbols[i]))
-    else:
-        ranked = sorted(eligible, key=lambda i: (float(by_vals[i]), tradable_symbols[i]))
-    if len(ranked) <= k:
-        return frozenset(ranked)
-    if buffer <= 0 or not prev_latched:
-        return frozenset(ranked[:k])
-    window = ranked[: k + buffer]
-    kept = [i for i in window if i in prev_latched]
-    if len(kept) >= k:
-        return frozenset(kept[:k])
-    kept_set = set(kept)
-    need = k - len(kept)
-    fill = [i for i in ranked if i not in kept_set][:need]
-    return frozenset((*kept, *fill))
-
-
-class UniverseCohortPhase(StrEnum):
-    """Explicit lifecycle phase of a ``UniverseSelectExpr`` cohort state machine."""
-
-    UNINITIALIZED = "uninitialized"
-    UNDERFILLED = "underfilled"
-    LATCHED = "latched"
-
-
-@dataclass(slots=True)
-class UniverseCohortState:
-    """Explicit cohort reconstitution state shared by streaming and batch evaluators."""
-
-    phase: UniverseCohortPhase = UniverseCohortPhase.UNINITIALIZED
-    bucket_id: int | None = None
-    cohort: frozenset[int] = frozenset()
-
-    @property
-    def is_active(self) -> bool:
-        return self.phase is UniverseCohortPhase.LATCHED
-
-    def copy(self) -> UniverseCohortState:
-        return UniverseCohortState(
-            phase=self.phase,
-            bucket_id=self.bucket_id,
-            cohort=self.cohort,
-        )
-
-    def reset(self) -> None:
-        self.phase = UniverseCohortPhase.UNINITIALIZED
-        self.bucket_id = None
-        self.cohort = frozenset()
-
-    def should_reconstitute(self, every_ns: int | None, bucket_id: int | None) -> bool:
-        return (
-            every_ns is None
-            or self.phase is not UniverseCohortPhase.LATCHED
-            or bucket_id != self.bucket_id
-        )
-
-    def apply_reconstitution(
-        self,
-        eligible: list[int],
-        *,
-        eff_min_size: int,
-        is_ranked: bool,
-        by_vals: Any,
-        tradable_symbols: tuple[str, ...],
-        is_top: bool,
-        k: int,
-        buffer: int,
-        every_ns: int | None,
-        bucket_id: int | None,
-    ) -> bool:
-        """Apply a reconstitution step; return ``True`` when the cohort is latched active."""
-        if len(eligible) < eff_min_size:
-            self.phase = UniverseCohortPhase.UNDERFILLED
-            return False
-        if is_ranked:
-            assert by_vals is not None
-            new_cohort = _select_ranked_cohort(
-                eligible,
-                by_vals,
-                tradable_symbols,
-                is_top=is_top,
-                k=k,
-                buffer=buffer,
-                prev_latched=self.cohort,
-            )
-        else:
-            new_cohort = frozenset(eligible)
-        self.phase = UniverseCohortPhase.LATCHED
-        if every_ns is not None:
-            self.bucket_id = bucket_id
-        self.cohort = new_cohort
-        return True
-
-    def to_payload(
-        self,
-        tradable_symbols: tuple[str, ...],
-        outputs: list[bool],
-    ) -> dict[str, Any]:
-        return {
-            "phase": self.phase.value,
-            "latched_bucket_id": self.bucket_id,
-            "latched_symbols": [tradable_symbols[i] for i in sorted(self.cohort)],
-            "outputs": outputs,
-        }
-
-    @classmethod
-    def from_payload(
-        cls,
-        entry: Mapping[str, object],
-        *,
-        tradable_sym_to_idx: Mapping[str, int],
-        excluded_mask: np.ndarray,
-    ) -> UniverseCohortState:
-        phase = UniverseCohortPhase(entry.get("phase"))
-        bucket_id = entry["latched_bucket_id"]
-        if bucket_id is not None and (
-            isinstance(bucket_id, bool) or not isinstance(bucket_id, int)
-        ):
-            raise ValueError("Invalid latched_bucket_id in cohort checkpoint.")
-        raw_syms = entry["latched_symbols"]
-        if not isinstance(raw_syms, list) or not all(isinstance(sym, str) for sym in raw_syms):
-            raise ValueError("Invalid latched_symbols in cohort checkpoint.")
-        cohort = frozenset(
-            idx
-            for sym in raw_syms
-            if (idx := tradable_sym_to_idx.get(sym)) is not None and not bool(excluded_mask[idx])
-        )
-        return cls(phase=phase, bucket_id=bucket_id, cohort=cohort)
-
-
-def _compute_universe_live_mask(
-    active_base: np.ndarray,
-    stale_base: np.ndarray,
-    streak_base: np.ndarray,
-    max_stale_bars: int | None,
-) -> np.ndarray:
-    """Compute per-step live tradability mask (1D ``(u,)`` or 2D ``(t, u)``)."""
-    live = active_base & (~stale_base)
-    if max_stale_bars is not None:
-        live = live & (streak_base <= max_stale_bars)
-    return live
-
-
-def _compute_universe_candidate_mask(
-    *,
-    active_base: np.ndarray,
-    ffilled_base: np.ndarray,
-    stale_base: np.ndarray,
-    live_base: np.ndarray,
-    excluded_mask: np.ndarray,
-    htf_fresh_masks: Sequence[np.ndarray],
-    min_age_spec: DurationSpec | None,
-    valid_bars_base: np.ndarray,
-    first_valid_ts_base: np.ndarray,
-    ts_ns: int | np.ndarray,
-    where_vals: np.ndarray | None,
-    by_vals: np.ndarray | None,
-) -> np.ndarray:
-    """Compute reconstitution candidate eligibility mask (1D ``(u,)`` or 2D ``(t, u)``)."""
-    if htf_fresh_masks:
-        cand = live_base.copy()
-        for htf_ok in htf_fresh_masks:
-            cand &= htf_ok
-    else:
-        cand = active_base & (~stale_base) & (~ffilled_base)
-
-    cand &= ~excluded_mask
-
-    if min_age_spec is not None:
-        if min_age_spec.kind is DurationKind.BARS:
-            assert min_age_spec.bars is not None
-            cand &= valid_bars_base >= min_age_spec.bars
-        else:
-            assert min_age_spec.nanoseconds is not None
-            if isinstance(ts_ns, int):
-                cand &= (first_valid_ts_base >= 0) & (
-                    (ts_ns - first_valid_ts_base) >= min_age_spec.nanoseconds
-                )
-            else:
-                cand &= (valid_bars_base > 0) & (
-                    (ts_ns[:, None] - first_valid_ts_base[None, :]) >= min_age_spec.nanoseconds
-                )
-
-    if where_vals is not None:
-        cand &= where_vals
-    if by_vals is not None:
-        cand &= np.isfinite(by_vals)
-    return cand
-
-
-@dataclass(frozen=True, slots=True)
-class _Stage1OverrideSchedule:
-    """Pre-indexed causal Stage-1 universe cohort override schedule."""
-
-    sorted_ts: np.ndarray
-    masks_2d: np.ndarray
-
-    def mask_at(self, ts_event: int, num_tradable: int) -> np.ndarray | None:
-        if self.sorted_ts.size == 0:
-            return np.zeros(num_tradable, dtype=np.bool_)
-        row = int(np.searchsorted(self.sorted_ts, ts_event, side="right")) - 1
-        if row < 0:
-            return np.zeros(num_tradable, dtype=np.bool_)
-        return self.masks_2d[row, :num_tradable]
 
 
 class _SlotExecutor(Protocol):
@@ -354,6 +151,37 @@ def _write_scalar(buf: np.ndarray, slot_id: int, val: float | bool, width: int) 
         buf[slot_id, 0] = val
     else:
         buf[slot_id, :] = val
+
+
+def _active_lanes(
+    step_active_tf: np.ndarray,
+    lanes: int,
+    sym_idx: int | None,
+    ref_indices: tuple[int, ...],
+    is_vec: bool,
+) -> np.ndarray:
+    return np.fromiter(
+        (_lane_active(step_active_tf, idx, sym_idx, ref_indices, is_vec) for idx in range(lanes)),
+        dtype=np.bool_,
+        count=lanes,
+    )
+
+
+def _write_lanes(buf: np.ndarray, slot_id: int, vals: np.ndarray, is_vec: bool, lanes: int) -> None:
+    if is_vec:
+        buf[slot_id, :lanes] = vals
+    else:
+        buf[slot_id, :] = vals[0]
+
+
+def _write_active_lanes(
+    buf: np.ndarray, slot_id: int, vals: np.ndarray, active: np.ndarray, is_vec: bool
+) -> None:
+    if is_vec:
+        idx = np.flatnonzero(active)
+        buf[slot_id, idx] = vals[idx]
+    elif active[0]:
+        buf[slot_id, :] = vals[0]
 
 
 @dataclass(slots=True)
@@ -511,16 +339,9 @@ class _TimeframeBridgeExec:
             fbuf[self.slot_id, :] = _NAN
 
 
-def _safe_scalar_log(x: float) -> float:
-    return math.log(x) if (_isfinite(x) and x > 0.0) else _NAN
-
-
 def _tape_unary_arr(op: UnaryOp, src: np.ndarray) -> np.ndarray:
-    if op is UnaryOp.LOG:
-        # Use the scalar tape kernel regardless of batch shape or SIMD dispatch.
-        values = (_safe_scalar_log(float(x)) for x in src.flat)
-        return np.fromiter(values, dtype=np.float64, count=src.size).reshape(src.shape)
-    return _eval_unary_arr(op, src)
+    """Dispatch through the shared unary kernel (vectorized only where proven equal)."""
+    return unary_arr(op, src)
 
 
 def _scalar_as_float(b: bool) -> float:
@@ -859,23 +680,17 @@ class _HoldExec:
         step_active_tf: np.ndarray,
     ) -> None:
         del fbuf, ohlcv_tf
-        for idx in range(self.latches.shape[0]):
-            if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
-                _write_slot(bbuf, self.slot_id, idx, bool(self.latches[idx]), self.is_vec)
-                continue
-
-            en = bool(bbuf[self.enter_slot_id, idx])
-            ex = bool(bbuf[self.exit_slot_id, idx])
-            if en and ex:
-                nxt = self.conflict_enter
-            elif en:
-                nxt = True
-            elif ex:
-                nxt = False
-            else:
-                nxt = bool(self.latches[idx])
-            self.latches[idx] = nxt
-            _write_slot(bbuf, self.slot_id, idx, nxt, self.is_vec)
+        lanes = self.latches.shape[0]
+        active = _active_lanes(step_active_tf, lanes, self.sym_idx, self.ref_indices, self.is_vec)
+        state, out = hold_step(
+            HoldState(self.latches),
+            enter=bbuf[self.enter_slot_id, :lanes],
+            exit_=bbuf[self.exit_slot_id, :lanes],
+            active=active,
+            conflict_enter=self.conflict_enter,
+        )
+        self.latches = state.latches
+        _write_lanes(bbuf, self.slot_id, out, self.is_vec, lanes)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del fbuf
@@ -902,21 +717,17 @@ class _CooldownExec:
         step_active_tf: np.ndarray,
     ) -> None:
         del fbuf, ohlcv_tf
-        for idx in range(self.last_fired.shape[0]):
-            if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
-                _write_slot(bbuf, self.slot_id, idx, False, self.is_vec)
-                continue
-
-            t = int(self.step_counts[idx])
-            self.step_counts[idx] = t + 1
-            src_val = bool(bbuf[self.src_slot_id, idx])
-            lf = int(self.last_fired[idx])
-            if src_val and (lf < 0 or (t - lf) >= self.bars):
-                self.last_fired[idx] = t
-                emitted = True
-            else:
-                emitted = False
-            _write_slot(bbuf, self.slot_id, idx, emitted, self.is_vec)
+        lanes = self.last_fired.shape[0]
+        active = _active_lanes(step_active_tf, lanes, self.sym_idx, self.ref_indices, self.is_vec)
+        state, out = cooldown_step(
+            CooldownState(self.step_counts, self.last_fired),
+            src=bbuf[self.src_slot_id, :lanes],
+            active=active,
+            bars=self.bars,
+        )
+        self.step_counts = state.step_counts
+        self.last_fired = state.last_fired
+        _write_lanes(bbuf, self.slot_id, out, self.is_vec, lanes)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del fbuf
@@ -944,23 +755,18 @@ class _ValueWhenExec:
         step_active_tf: np.ndarray,
     ) -> None:
         del ohlcv_tf
-        rst_sid = self.reset_slot_id
-        for idx in range(self.latches.shape[0]):
-            if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
-                continue
-
-            do_rst = rst_sid is not None and bool(bbuf[rst_sid, idx])
-            do_when = bool(bbuf[self.when_slot_id, idx])
-            if not do_rst and not do_when:
-                continue
-
-            val = _NAN if do_rst else float(self.latches[idx])
-            if do_when:
-                sv = float(fbuf[self.src_slot_id, idx])
-                if _isfinite(sv):
-                    val = sv
-            self.latches[idx] = val
-            _write_slot(fbuf, self.slot_id, idx, val, self.is_vec)
+        lanes = self.latches.shape[0]
+        active = _active_lanes(step_active_tf, lanes, self.sym_idx, self.ref_indices, self.is_vec)
+        reset = bbuf[self.reset_slot_id, :lanes] if self.reset_slot_id is not None else None
+        state, out = value_when_step(
+            ValueWhenState(self.latches),
+            src=fbuf[self.src_slot_id, :lanes],
+            when=bbuf[self.when_slot_id, :lanes],
+            reset=reset,
+            active=active,
+        )
+        self.latches = state.latches
+        _write_active_lanes(fbuf, self.slot_id, out, active, self.is_vec)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del bbuf
@@ -1013,31 +819,23 @@ class _SessionRangeExec:
         sess_id = self.expr.evaluate_session_id_ns(ts_ns)
         if sess_id == _NO_SESSION:
             return
-        for idx in range(self.last_session_ids.shape[0]):
-            if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
-                continue
-            changed = False
-            if int(self.last_session_ids[idx]) != sess_id:
-                self.last_session_ids[idx] = sess_id
-                self.running_high[idx] = _NAN
-                self.running_low[idx] = _NAN
-                changed = True
-            hv = float(fbuf[self.high_slot_id, idx])
-            lv = float(fbuf[self.low_slot_id, idx])
-            if _isfinite(hv):
-                rh = float(self.running_high[idx])
-                new_rh = _fmax(rh, hv)
-                if new_rh != rh:
-                    self.running_high[idx] = new_rh
-                    changed = True
-            if _isfinite(lv):
-                rl = float(self.running_low[idx])
-                new_rl = _fmin(rl, lv)
-                if new_rl != rl:
-                    self.running_low[idx] = new_rl
-                    changed = True
-            if changed:
-                self._write_lane(fbuf, idx)
+        lanes = self.last_session_ids.shape[0]
+        active = _active_lanes(step_active_tf, lanes, self.sym_idx, self.ref_indices, self.is_vec)
+        state, out = session_range_step(
+            SessionRangeState(self.last_session_ids, self.running_high, self.running_low),
+            session_id=sess_id,
+            high=fbuf[self.high_slot_id, :lanes],
+            low=fbuf[self.low_slot_id, :lanes],
+            active=active,
+        )
+        self.last_session_ids = state.last_session_ids
+        self.running_high = state.running_high
+        self.running_low = state.running_low
+        if out is None:
+            return
+        for f_i, vals in enumerate(out):
+            _write_active_lanes(self.multi_buf, f_i, vals, active, True)
+        _write_active_lanes(fbuf, self.slot_id, out[0], active, self.is_vec)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del bbuf
@@ -1140,62 +938,39 @@ class _UniverseSelectExec:
 
         ts_ev = int(self.ts_box[0])
         b_idx = self.base_tf_idx
-        active_base = step_active_tf[:u]
-        stale_base = self.stale_expired[b_idx, :u]
-        streak_base = self.missing_streak[b_idx, :u]
-        live = _compute_universe_live_mask(
-            active_base, stale_base, streak_base, self.max_stale_bars
+        config = UniverseSelectConfig(
+            num_tradable=u,
+            is_ranked=self.is_ranked,
+            is_top=self.is_top,
+            k=self.k,
+            buffer=self.buffer,
+            eff_min_size=self.eff_min_size,
+            every_ns=self.every_ns,
+            anchor_ns=self.anchor_ns,
+            min_age_spec=self.min_age_spec,
+            max_stale_bars=self.max_stale_bars,
+            tradable_symbols=self.tradable_symbols,
+            excluded_mask=self.excluded_mask,
         )
-
-        override = self.stage1_override_box[0]
-        if override is not None:
-            ov_mask = override.mask_at(ts_ev, u)
-            assert ov_mask is not None
-            bbuf[sid, :u] = ov_mask & live & (~self.excluded_mask)
-            return
-
-        every_ns = self.every_ns
-        bucket_id = (ts_ev - self.anchor_ns) // every_ns if every_ns is not None else None
-        if self.state.should_reconstitute(every_ns, bucket_id):
-            where_vals = bbuf[self.where_slot_id, :u] if self.where_slot_id is not None else None
-            by_vals = fbuf[self.by_slot_id, :u] if self.by_slot_id is not None else None
-            htf_fresh = tuple(
+        inputs = UniverseSelectInputs(
+            ts_ev=ts_ev,
+            active_base=step_active_tf[:u],
+            stale_base=self.stale_expired[b_idx, :u],
+            streak_base=self.missing_streak[b_idx, :u],
+            ffilled_base=self.bar_is_ffilled[b_idx, :u],
+            valid_bars_base=self.valid_bars_seen[b_idx, :u],
+            first_valid_ts_base=self.first_valid_ts_ns[b_idx, :u],
+            htf_fresh_masks=tuple(
                 self.step_active[tf_i, :u] & (~self.bar_is_ffilled[tf_i, :u])
                 for tf_i in self.by_htf_indices
-            )
-            cand_mask = _compute_universe_candidate_mask(
-                active_base=active_base,
-                ffilled_base=self.bar_is_ffilled[b_idx, :u],
-                stale_base=stale_base,
-                live_base=live,
-                excluded_mask=self.excluded_mask,
-                htf_fresh_masks=htf_fresh,
-                min_age_spec=self.min_age_spec,
-                valid_bars_base=self.valid_bars_seen[b_idx, :u],
-                first_valid_ts_base=self.first_valid_ts_ns[b_idx, :u],
-                ts_ns=ts_ev,
-                where_vals=where_vals,
-                by_vals=by_vals,
-            )
-            eligible = np.flatnonzero(cand_mask).tolist()
-            self.state.apply_reconstitution(
-                eligible,
-                eff_min_size=self.eff_min_size,
-                is_ranked=self.is_ranked,
-                by_vals=by_vals,
-                tradable_symbols=self.tradable_symbols,
-                is_top=self.is_top,
-                k=self.k,
-                buffer=self.buffer,
-                every_ns=every_ns,
-                bucket_id=bucket_id,
-            )
-
-        bbuf[sid, :] = False
-        if self.state.is_active:
-            for i in self.state.cohort:
-                if bool(live[i]):
-                    bbuf[sid, i] = True
+            ),
+            where_vals=bbuf[self.where_slot_id, :u] if self.where_slot_id is not None else None,
+            by_vals=fbuf[self.by_slot_id, :u] if self.by_slot_id is not None else None,
+            override=self.stage1_override_box[0],
+        )
+        kstate, out = universe_select_step(UniverseSelectState(self.state), inputs, config)
+        self.state = kstate.cohort
+        bbuf[sid, :u] = out
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del fbuf
@@ -1359,16 +1134,11 @@ class _StreamingExec:
         step_active_tf: np.ndarray,
     ) -> None:
         del bbuf, ohlcv_tf
-        in_slots = self.input_slot_ids
-        n_in = len(in_slots)
-        for idx, ev in enumerate(self.evaluators):
-            if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
-                out = _NAN
-            elif n_in == 1:
-                out = ev.update(float(fbuf[in_slots[0], idx]))
-            else:
-                out = ev.update(*(float(fbuf[s, idx]) for s in in_slots))
-            _write_slot(fbuf, self.slot_id, idx, out, self.is_vec)
+        lanes = len(self.evaluators)
+        active = _active_lanes(step_active_tf, lanes, self.sym_idx, self.ref_indices, self.is_vec)
+        inputs = [fbuf[s, :lanes] for s in self.input_slot_ids]
+        out = streaming_step(self.evaluators, inputs, active)
+        _write_lanes(fbuf, self.slot_id, out, self.is_vec, lanes)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del bbuf
