@@ -293,12 +293,26 @@ def _format_adapter_bound(value: TimeBound | None) -> str | None:
     return parsed.isoformat()
 
 
+SliceBounds = Literal["inclusive", "exclusive"]
+TickPolicy = Literal["event_time", "max_event_init", "drop"]
+
+_SLICE_BOUNDS: Final[tuple[SliceBounds, ...]] = ("inclusive", "exclusive")
+_TICK_POLICIES: Final[tuple[TickPolicy, ...]] = ("event_time", "max_event_init", "drop")
+
+
 def _window_slice_bounds(
-    ts: np.ndarray, start_ns: int | None, end_ns: int | None
+    ts: np.ndarray,
+    start_ns: int | None,
+    end_ns: int | None,
+    *,
+    bounds: SliceBounds = "inclusive",
 ) -> tuple[int, int]:
     n = int(ts.shape[0])
     lo = int(np.searchsorted(ts, start_ns, side="left")) if start_ns is not None else 0
-    hi = int(np.searchsorted(ts, end_ns, side="right")) if end_ns is not None else n
+    if end_ns is None:
+        hi = n
+    else:
+        hi = int(np.searchsorted(ts, end_ns, side="right" if bounds == "inclusive" else "left"))
     return lo, hi
 
 
@@ -307,12 +321,18 @@ def _slice_bar_series(
     *,
     start_ns: int | None,
     end_ns: int | None,
+    bounds: SliceBounds = "inclusive",
 ) -> BarArraySeries:
-    """Causally slice a sorted ``BarArraySeries`` to inclusive UTC ``[start_ns, end_ns]``."""
+    """Causally slice a sorted ``BarArraySeries`` to UTC ``[start_ns, end_ns]``.
+
+    ``bounds="inclusive"`` keeps rows with ``start_ns <= ts <= end_ns``;
+    ``bounds="exclusive"`` keeps ``start_ns <= ts < end_ns``. A full-range slice
+    returns the original (immutable) series; auxiliary columns are always preserved.
+    """
     if (start_ns is None and end_ns is None) or len(series) == 0:
         return series
     ts = series.ts_event
-    lo, hi = _window_slice_bounds(ts, start_ns, end_ns)
+    lo, hi = _window_slice_bounds(ts, start_ns, end_ns, bounds=bounds)
     if lo == 0 and hi == int(ts.shape[0]):
         return series
     if lo >= hi:
@@ -325,22 +345,41 @@ def _slice_bar_series(
     )
 
 
-def _slice_ticks_window(
+def _filter_ticks(
     ticks: Sequence[Any],
     *,
     start_ns: int | None,
     end_ns: int | None,
+    bounds: SliceBounds = "inclusive",
+    policy: TickPolicy = "max_event_init",
 ) -> list[Any]:
-    """Causally slice tick objects by ``max(ts_event, ts_init)`` to ``[start_ns, end_ns]``."""
+    """Filter ticks to a UTC window under an explicit timestamp policy.
+
+    ``policy``:
+    - ``"max_event_init"``: timestamp is ``max(ts_event, ts_init)`` (no future leak).
+    - ``"event_time"``: timestamp is ``ts_event`` only.
+    - ``"drop"``: discard every tick.
+    """
+    if policy == "drop":
+        return []
     if not ticks or (start_ns is None and end_ns is None):
         return list(ticks)
     out: list[Any] = []
     for tick in ticks:
         ts_ev = int(tick.ts_event)
-        ts_in = getattr(tick, "ts_init", None)
-        ts_ns = max(ts_ev, int(ts_in)) if ts_in is not None else ts_ev
-        if (start_ns is None or ts_ns >= start_ns) and (end_ns is None or ts_ns <= end_ns):
-            out.append(tick)
+        if policy == "max_event_init":
+            ts_in = getattr(tick, "ts_init", None)
+            ts_ns = max(ts_ev, int(ts_in)) if ts_in is not None else ts_ev
+        else:
+            ts_ns = ts_ev
+        if start_ns is not None and ts_ns < start_ns:
+            continue
+        if end_ns is not None:
+            if bounds == "inclusive" and ts_ns > end_ns:
+                continue
+            if bounds == "exclusive" and ts_ns >= end_ns:
+                continue
+        out.append(tick)
     return out
 
 
@@ -371,6 +410,89 @@ class _PreparedDataset:
     stage1_universe_overrides: dict[tuple[Any, ...], dict[int, frozenset[str]]] = field(
         default_factory=dict
     )
+
+    def slice(
+        self,
+        start: int | None = None,
+        stop: int | None = None,
+        *,
+        bounds: SliceBounds = "inclusive",
+        tick_policy: TickPolicy = "max_event_init",
+    ) -> _PreparedDataset:
+        """Return a causally windowed copy of this dataset.
+
+        Bounds are UTC nanoseconds: ``start`` is always inclusive; ``stop`` is
+        inclusive for ``bounds="inclusive"`` and exclusive for ``"exclusive"``.
+        Every bar series (base, lower and higher timeframes alike) is sliced from
+        its prepared arrays rather than re-derived, so auxiliary columns survive
+        and an HTF bar is exactly the prepared bar inside the window. Ticks are
+        filtered by ``tick_policy`` (see ``_filter_ticks``); ``"drop"`` removes
+        them entirely. Stage-1 universe membership is carried forward: the cohort
+        active at ``start`` is re-injected there and later changes up to ``stop``
+        are retained.
+        """
+        if bounds not in _SLICE_BOUNDS:
+            raise ValueError(f"bounds must be one of {_SLICE_BOUNDS}, got {bounds!r}.")
+        if tick_policy not in _TICK_POLICIES:
+            raise ValueError(
+                f"tick_policy must be one of {_TICK_POLICIES}, got {tick_policy!r}."
+            )
+        sliced_bars = {
+            sym: {
+                tf: _slice_bar_series(series, start_ns=start, end_ns=stop, bounds=bounds)
+                for tf, series in tf_map.items()
+            }
+            for sym, tf_map in self.bars_by_symbol_tf.items()
+        }
+        sliced_ticks = (
+            {}
+            if tick_policy == "drop"
+            else {
+                sym: _filter_ticks(
+                    ticks,
+                    start_ns=start,
+                    end_ns=stop,
+                    bounds=bounds,
+                    policy=tick_policy,
+                )
+                for sym, ticks in self.ticks_by_symbol.items()
+            }
+        )
+        sliced_overrides = {
+            key: _slice_stage1_schedule(schedule, start, stop, bounds=bounds)
+            for key, schedule in self.stage1_universe_overrides.items()
+        }
+        return replace(
+            self,
+            bars_by_symbol_tf=sliced_bars,
+            ticks_by_symbol=sliced_ticks,
+            stage1_universe_overrides=sliced_overrides,
+        )
+
+
+def _slice_stage1_schedule(
+    schedule: Mapping[int, frozenset[str]],
+    start_ns: int | None,
+    stop_ns: int | None,
+    *,
+    bounds: SliceBounds,
+) -> dict[int, frozenset[str]]:
+    """Window a Stage-1 membership schedule, carrying the cohort active at ``start_ns``."""
+    inclusive = bounds == "inclusive"
+
+    def _inside(ts: int) -> bool:
+        if start_ns is not None and ts <= start_ns:
+            return False
+        if stop_ns is None:
+            return True
+        return ts <= stop_ns if inclusive else ts < stop_ns
+
+    changes = {ts: cohort for ts, cohort in schedule.items() if _inside(ts)}
+    if start_ns is not None:
+        active = max((ts for ts in schedule if ts <= start_ns), default=None)
+        if active is not None:
+            changes[start_ns] = schedule[active]
+    return changes
 
 
 def _epoch_ns_scale(max_abs: float) -> int:
@@ -2061,7 +2183,7 @@ def _prepare_dataset(
                 or (data is not None and (not _ticks_from_adapters or sym_valid in user_syms))
             )
             final_ticks[sym_valid] = (
-                _slice_ticks_window(tick_list, start_ns=start_ns, end_ns=end_ns)
+                _filter_ticks(tick_list, start_ns=start_ns, end_ns=end_ns)
                 if should_slice
                 else list(tick_list)
             )
@@ -2245,6 +2367,8 @@ __all__ = [
     "NautilusDataItem",
     "QuantizedOhlcv",
     "SingleDataSource",
+    "SliceBounds",
+    "TickPolicy",
     "TimeBound",
     "_PreparedDataset",
     "_align_reference_series_asof",

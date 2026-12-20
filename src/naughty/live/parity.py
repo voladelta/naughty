@@ -23,10 +23,10 @@ lazy from naughty.expr import (
 )
 lazy from naughty.portfolio import model_history_window
 lazy from naughty.runner.data import (
-    BarArraySeries,
     BarTimestampAlignment,
     _prepare_dataset,
     _PreparedDataset,
+    _slice_bar_series,
     _validate_bar_timestamps,
 )
 lazy from naughty.runner.session import execute_nautilus_backtest
@@ -117,50 +117,6 @@ def _clone_strategy_fresh(strategy: Strategy) -> Strategy:
         ) from exc
     model_copy.reset()
     return replace(strategy, weights_spec=replace(w_spec, model=model_copy))
-
-
-def _slice_bar_series(
-    series: BarArraySeries,
-    *,
-    ts_min: int | None = None,
-    ts_max_exclusive: int | None = None,
-) -> BarArraySeries:
-    ts = series.ts_event
-    lo = int(np.searchsorted(ts, int(ts_min), side="left")) if ts_min is not None else 0
-    hi = (
-        max(lo, int(np.searchsorted(ts, int(ts_max_exclusive), side="left")))
-        if ts_max_exclusive is not None
-        else int(ts.shape[0])
-    )
-    sl = slice(lo, hi)
-    return BarArraySeries(
-        ts_event=np.ascontiguousarray(ts[sl], dtype=np.int64),
-        open=np.ascontiguousarray(series.open[sl], dtype=np.float64),
-        high=np.ascontiguousarray(series.high[sl], dtype=np.float64),
-        low=np.ascontiguousarray(series.low[sl], dtype=np.float64),
-        close=np.ascontiguousarray(series.close[sl], dtype=np.float64),
-        volume=np.ascontiguousarray(series.volume[sl], dtype=np.float64),
-        aux={k: np.ascontiguousarray(arr[sl], dtype=np.float64) for k, arr in series.aux.items()},
-    )
-
-
-def _slice_prepared_dataset(
-    dataset: _PreparedDataset,
-    *,
-    ts_min: int | None = None,
-    ts_max_exclusive: int | None = None,
-) -> _PreparedDataset:
-    return replace(
-        dataset,
-        bars_by_symbol_tf={
-            sym: {
-                tf: _slice_bar_series(series, ts_min=ts_min, ts_max_exclusive=ts_max_exclusive)
-                for tf, series in tf_map.items()
-            }
-            for sym, tf_map in dataset.bars_by_symbol_tf.items()
-        },
-        ticks_by_symbol={},
-    )
 
 
 def _index_dataset_bars_by_ts(
@@ -638,8 +594,9 @@ def verify_parity(
         for sym in full_dataset.instrument_id_strs:
             s = _slice_bar_series(
                 full_dataset.bars_by_symbol_tf[sym][timeframe],
-                ts_min=ts_min,
-                ts_max_exclusive=ts_excl,
+                start_ns=ts_min,
+                end_ns=ts_excl,
+                bounds="exclusive",
             )
             out[sym] = pl.DataFrame(
                 {
@@ -662,7 +619,7 @@ def verify_parity(
         if trunc_start_idx > 0:
             c2_start_ts = ts_list[trunc_start_idx]
     frames_c2_warmup = _frames_window(c2_start_ts, ts_r)
-    post_warmup_dataset = _slice_prepared_dataset(full_dataset, ts_min=ts_w)
+    post_warmup_dataset = full_dataset.slice(ts_w)
     inst_ids = full_dataset.instrument_id_strs
 
     resolved_ffill_limit = resolve_ffill_limit(ffill_limit, timeframe)
@@ -765,9 +722,7 @@ def verify_parity(
         )
 
     if pre_plan.mode is StrategyMode.MODE_A:
-        pre_restart_post_w_dataset = _slice_prepared_dataset(
-            full_dataset, ts_min=ts_w, ts_max_exclusive=ts_r
-        )
+        pre_restart_post_w_dataset = full_dataset.slice(ts_w, ts_r, bounds="exclusive")
         comp_c1_bt, _, _ = _run_bt(pre_restart_post_w_dataset, warmup_frames=frames_0_w)
         comp_c2_bt = _compile_fresh()
         comp_c2_bt.on_load(comp_c1_bt.on_save())
