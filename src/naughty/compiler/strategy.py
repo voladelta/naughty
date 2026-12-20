@@ -96,6 +96,7 @@ lazy from naughty.compiler.recovery import (
     LifecycleView,
     ModeAContext,
     ModeBContext,
+    RecoveryDecision,
     VenueInstrument,
     VenueOrder,
     VenueSnapshot,
@@ -225,7 +226,7 @@ class _ModeARecoverySink:
         self._executor = executor
         self._precomp = precomp
 
-    def apply_recovery(self, decisions: Sequence[Any]) -> None:
+    def apply_recovery(self, decisions: Sequence[RecoveryDecision]) -> None:
         self._executor.apply_recovery(decisions, precomp=self._precomp)
 
 
