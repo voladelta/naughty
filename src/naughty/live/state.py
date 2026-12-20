@@ -2,12 +2,10 @@
 
 import logging
 from enum import StrEnum
-from typing import Any, Final, Self, TextIO
-lazy import base64
+from typing import Any, Self, TextIO
 lazy import contextlib
 lazy import json
 lazy import threading
-lazy from collections.abc import Mapping
 lazy from datetime import UTC, datetime
 lazy from pathlib import Path
 
@@ -17,11 +15,14 @@ from naughty.live._defaults import (
 )
 lazy from naughty.adapters._http import atomic_write_json as _atomic_write_json
 lazy from naughty.compiler import NaughtyStrategy
-lazy from naughty.compiler._primitives import _STATE_BLOB_KEY
-lazy from naughty.compiler.persistence import CheckpointCompatibilityError
+lazy from naughty.compiler.persistence import (
+    STRATEGY_STATE_ENVELOPE_VERSION,
+    CheckpointCompatibilityError,
+    HaltStatus,
+    StrategyStateEnvelope,
+)
 lazy from naughty.funding import FundingLedgerFSM
 
-STRATEGY_STATE_ENVELOPE_VERSION: Final[int] = 2
 logger = logging.getLogger(__name__)
 
 
@@ -31,20 +32,12 @@ def save_strategy_state(
     funding_ledger: FundingLedgerFSM | None = None,
 ) -> None:
     """Atomically persist ``compiled_strategy.on_save()`` and ``FundingLedgerFSM`` state."""
-    saved = compiled_strategy.on_save()
-    plan = compiled_strategy.naughty_plan
-    payload: dict[str, Any] = {
-        "version": STRATEGY_STATE_ENVELOPE_VERSION,
-        "saved_at_utc": datetime.now(tz=UTC).isoformat(),
-        "strategy_state_b64": {
-            key: base64.b64encode(value).decode("ascii") for key, value in saved.items()
-        },
-        "strategy_name": plan.strategy_name,
-        "timeframe": plan.base_timeframe,
-        "plan_hash": compiled_strategy.naughty_plan_fingerprint(),
-    }
-    if funding_ledger is not None:
-        payload["funding_ledger"] = funding_ledger.to_dict()
+    payload = StrategyStateEnvelope.encode(
+        compiled_strategy.on_save(),
+        compiled_strategy.naughty_plan,
+        funding_ledger,
+        plan_hash=compiled_strategy.naughty_plan_fingerprint(),
+    )
     _atomic_write_json(path, payload)
 
 
@@ -56,57 +49,33 @@ def load_strategy_state(
     expected_plan_hash: str | None = None,
 ) -> tuple[dict[str, bytes] | None, FundingLedgerFSM | None]:
     """Load and validate ``(strategy_state_bytes, FundingLedgerFSM)`` from checkpoint JSON."""
-    if not path.is_file():
+    envelope = StrategyStateEnvelope.decode(
+        path,
+        expected_strategy_name=expected_strategy_name,
+        expected_timeframe=expected_timeframe,
+        expected_plan_hash=expected_plan_hash,
+    )
+    if envelope is None:
         return None, None
     try:
-        payload = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-        raise CheckpointCompatibilityError(f"Corrupt strategy_state.json at {path}: {exc}") from exc
-    if not isinstance(payload, Mapping):
-        raise CheckpointCompatibilityError(
-            f"Invalid strategy_state.json root at {path}: expected JSON object."
+        ledger = (
+            FundingLedgerFSM.from_dict(envelope.funding_ledger)
+            if envelope.funding_ledger is not None
+            else None
         )
-
-    raw_ver = payload.get("version")
-    if (
-        isinstance(raw_ver, bool)
-        or not isinstance(raw_ver, int)
-        or raw_ver != STRATEGY_STATE_ENVELOPE_VERSION
-    ):
-        raise CheckpointCompatibilityError(
-            f"Unsupported strategy_state.json version {raw_ver!r} at {path}; "
-            f"expected {STRATEGY_STATE_ENVELOPE_VERSION}."
-        )
-    for field, expected in (
-        ("strategy_name", expected_strategy_name),
-        ("timeframe", expected_timeframe),
-        ("plan_hash", expected_plan_hash),
-    ):
-        actual = payload.get(field)
-        if (
-            not isinstance(actual, str)
-            or not actual
-            or (expected is not None and actual != expected)
-        ):
-            raise CheckpointCompatibilityError(
-                f"strategy_state.json {field} mismatch at {path}: "
-                f"checkpoint={actual!r}, current={expected!r}."
-            )
-
-    raw_b64 = payload.get("strategy_state_b64")
-    if not isinstance(raw_b64, Mapping) or not raw_b64.get(_STATE_BLOB_KEY):
-        raise CheckpointCompatibilityError(
-            f"Missing {_STATE_BLOB_KEY} in strategy_state.json at {path}."
-        )
-    raw_ledger = payload.get("funding_ledger")
-    if "funding_ledger" in payload and not isinstance(raw_ledger, Mapping):
-        raise CheckpointCompatibilityError(f"Invalid funding_ledger at {path}.")
-    try:
-        strategy_state = {k: base64.b64decode(v, validate=True) for k, v in raw_b64.items()}
-        ledger = FundingLedgerFSM.from_dict(raw_ledger) if isinstance(raw_ledger, Mapping) else None
     except (ValueError, TypeError, KeyError) as exc:
         raise CheckpointCompatibilityError(f"Invalid checkpoint at {path}: {exc}") from exc
-    return strategy_state, ledger
+    return dict(envelope.strategy_state), ledger
+
+
+def read_strategy_halt_status(state_dir: str | Path) -> HaltStatus:
+    """Read typed halt state from a run directory's checkpoint.
+
+    A corrupt checkpoint yields ``HaltStatus(corrupt=True)`` with ``halted=None`` (unknown),
+    never a false "not halted".
+    """
+    status = StrategyStateEnvelope.peek_halt(Path(state_dir) / "strategy_state.json")
+    return status if status is not None else HaltStatus(False, False, None)
 
 
 class _LogState(StrEnum):
@@ -270,8 +239,10 @@ __all__ = [
     "DEFAULT_EVENTS_BACKUP_COUNT",
     "DEFAULT_EVENTS_MAX_BYTES",
     "STRATEGY_STATE_ENVELOPE_VERSION",
+    "HaltStatus",
     "_JsonlEventLogger",
     "_atomic_write_json",
     "load_strategy_state",
+    "read_strategy_halt_status",
     "save_strategy_state",
 ]

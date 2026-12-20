@@ -562,8 +562,11 @@ class OpsServer:
             lines.append(
                 f"naughty_run_running{{{lbl}}} {int(run['status'] == RunStatus.RUNNING.value)}"
             )
-            lines.append(f"naughty_run_halted{{{lbl}}} {int(bool(run.get('halted')))}")
-            lines.append(f"naughty_run_risk_tripped{{{lbl}}} {int(bool(run.get('risk_tripped')))}")
+            # Unknown (None, e.g. a corrupt checkpoint) counts as halted for alerting.
+            lines.append(f"naughty_run_halted{{{lbl}}} {int(run.get('halted') is not False)}")
+            lines.append(
+                f"naughty_run_risk_tripped{{{lbl}}} {int(run.get('risk_tripped') is not False)}"
+            )
             lines.append(
                 f"naughty_run_open_positions{{{lbl}}} {int(run.get('open_positions') or 0)}"
             )

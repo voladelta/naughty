@@ -89,7 +89,7 @@ lazy from naughty.compiler.precompute import (
 )
 lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
 lazy from naughty.compiler.risk import RiskGuard, RiskLimits, RiskOnTrip, RiskTripRecord
-lazy from naughty.compiler.tape import _compile_tape
+lazy from naughty.compiler.tape import CompiledTape, _compile_tape
 lazy from naughty.compiler.valuation import _PortfolioValuation
 lazy from naughty.expr import (
     CompilationError,
@@ -1335,22 +1335,14 @@ class NaughtyStrategy(NautilusStrategy):
             base_timeframe=new_plan.base_timeframe,
         )
 
-        self.on_load(saved_state)
+        # Explicit remap/transfer mode: restore by symbol and carry shared market data.
+        self.on_load(saved_state, transfer_from=old_tape)
         if self._plan.mode is StrategyMode.MODE_B:
             old_mode_b.transfer_inflight_tasks_to(
                 self._mode_b,
                 old_tradable_symbols=old_tradable_symbols,
                 new_tradable_sym_to_idx={s: i for i, s in enumerate(self._tradable_symbols)},
             )
-        for tf_i, old_ohlcv in enumerate(old_tape.ohlcv):
-            if tf_i >= len(self._tape.ohlcv):
-                break
-            new_ohlcv = self._tape.ohlcv[tf_i]
-            n_cols = min(old_ohlcv.shape[1], new_ohlcv.shape[1])
-            for old_sym_i, sym in enumerate(old_tape.all_symbols):
-                new_sym_i = self._tape.sym_to_idx.get(sym)
-                if new_sym_i is not None:
-                    new_ohlcv[new_sym_i, :n_cols] = old_ohlcv[old_sym_i, :n_cols]
 
         if self._runtime_phase.started and subscribe:
             for bt in added_bar_types:
@@ -1715,7 +1707,6 @@ class NaughtyStrategy(NautilusStrategy):
             lifecycles=self._lifecycles,
             order_to_tradable_idx=self._order_to_tradable_idx,
             rebalancer=self._rebalancer,
-            loaded_from_state=self._warmup_source is _WarmupSource.CHECKPOINT,
             cache=self.cache,
             portfolio=self.portfolio,
             clock=self.clock,
@@ -1880,7 +1871,9 @@ class NaughtyStrategy(NautilusStrategy):
             halt_reason=self._halt_reason,
         )
 
-    def on_load(self, state: dict[str, bytes]) -> None:
+    def on_load(
+        self, state: dict[str, bytes], *, transfer_from: CompiledTape | None = None
+    ) -> None:
         loaded_ok, last_ts, mb_flat_ns, halted, halt_reason = load_strategy_state(
             state,
             plan=self._plan,
@@ -1895,6 +1888,7 @@ class NaughtyStrategy(NautilusStrategy):
             risk_guard=self._risk_guard,
             valuation=self._valuation,
             spec=self._spec,
+            transfer_from=transfer_from,
         )
         if not loaded_ok:
             return

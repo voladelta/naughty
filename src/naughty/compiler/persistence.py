@@ -4,9 +4,12 @@ import dataclasses
 import hashlib
 import math
 from enum import Enum
-from typing import Any, Final
+from pathlib import Path
+from typing import Any, Final, Protocol
+lazy import base64
 lazy import json
 lazy from collections.abc import Callable, Mapping
+lazy from datetime import UTC, datetime
 
 lazy import numpy as np
 lazy from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
@@ -42,7 +45,10 @@ lazy from naughty.portfolio import PortfolioModel
 lazy from naughty.strategy import StrategyMode, StrategyPlan
 lazy from naughty.strategy.plan import _ROOT_SLOT_SPECS
 
+# Both constants describe one checkpoint format: the outer envelope and the inner strategy
+# state blob. They live together so a format bump is a single change.
 STRATEGY_STATE_VERSION: Final[int] = 2
+STRATEGY_STATE_ENVELOPE_VERSION: Final[int] = 2
 
 
 class CheckpointCompatibilityError(NaughtyError, ValueError):
@@ -272,6 +278,400 @@ def _load_2d_array(
             target[r_i, c_i] = cast_fn(v)
 
 
+# ---------------------------------------------------------------------------
+# Checkpoint sections
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(slots=True)
+class CheckpointContext:
+    """Everything a checkpoint section may need, for either save or restore.
+
+    Sections read the components they own from this context. Restore results are written
+    back onto it (``last_flushed_ts``, ``halted``, ...) so the caller never unpacks a long
+    positional tuple of section-specific values.
+    """
+
+    plan: StrategyPlan
+    tape: CompiledTape
+    barrier: BarrierFSM | None = None
+    tradable_symbols: tuple[str, ...] = ()
+    lifecycles: tuple[LifecycleFSM, ...] = ()
+    rebalancer: RebalancerFSM | None = None
+    diagnostics: dict[str, int] | None = None
+    portfolio_model: PortfolioModel | None = None
+    risk_guard: RiskGuard | None = None
+    valuation: _PortfolioValuation | None = None
+    order_to_tradable_idx: dict[ClientOrderId, int] | None = None
+    # Remapping decisions owned by the envelope codec.
+    saved_all_symbols: tuple[str, ...] = ()
+    saved_tradable_symbols: tuple[str, ...] = ()
+    col_map: tuple[int | None, ...] | None = None
+    saved_cols: int | None = None
+    tradable_lane_map: tuple[int | None, ...] | None = None
+    # Restore results.
+    last_flushed_ts: int = -1
+    mode_b_next_flatten_ns: int | None = None
+    halted: bool = False
+    halt_reason: str | None = None
+    lifecycle_contexts: Mapping[str, LifecycleContext] = dataclasses.field(default_factory=dict)
+
+
+class CheckpointSection(Protocol):
+    """One stateful component's slice of the strategy checkpoint."""
+
+    name: str
+
+    def save_checkpoint(self, ctx: CheckpointContext) -> Mapping[str, Any]: ...
+
+    def validate_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None: ...
+
+    def load_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None: ...
+
+
+def _required_section(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    value = raw.get(key)
+    if not isinstance(value, Mapping):
+        raise CheckpointCompatibilityError(f"Missing or invalid checkpoint section {key!r}.")
+    return value
+
+
+def _optional_section(raw: Mapping[str, Any], key: str) -> Mapping[str, Any] | None:
+    value = raw.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise CheckpointCompatibilityError(f"Invalid checkpoint section {key!r}.")
+    return value
+
+
+class BarrierSection:
+    """Barrier bookkeeping (last flushed event timestamp)."""
+
+    name = "barrier"
+
+    def save_checkpoint(self, ctx: CheckpointContext) -> Mapping[str, Any]:
+        assert ctx.barrier is not None
+        return {"last_flushed_ts_event": ctx.barrier.ctx.last_flushed_ts_event}
+
+    def validate_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        last_ts = raw.get("last_flushed_ts_event")
+        if isinstance(last_ts, bool) or not isinstance(last_ts, int):
+            raise CheckpointCompatibilityError("Invalid last_flushed_ts_event in checkpoint.")
+        ctx.last_flushed_ts = last_ts
+
+    def load_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        assert ctx.barrier is not None
+        ctx.barrier.ctx.last_flushed_ts_event = ctx.last_flushed_ts
+        if ctx.last_flushed_ts >= 0:
+            ctx.barrier.ctx.phase = BarrierPhase.FLUSHED
+
+
+def _tape_array_specs(
+    tape: CompiledTape,
+) -> tuple[tuple[str, np.ndarray, Callable[[Any], Any]], ...]:
+    return (
+        ("prev_close", tape.prev_close, _decode_opt_float),
+        ("has_init_bar", tape.has_init_bar, bool),
+        ("step_active", tape.step_active, bool),
+        ("missing_streak", tape.missing_streak, int),
+        ("bar_is_ffilled", tape.bar_is_ffilled, bool),
+        ("stale_expired", tape.stale_expired, bool),
+        ("active_age", tape.active_age, int),
+        ("first_valid_ts_ns", tape.first_valid_ts_ns, int),
+        ("valid_bars_seen", tape.valid_bars_seen, int),
+    )
+
+
+class TapeArraysSection:
+    """The compiled tape's rolling per-symbol arrays."""
+
+    name = "tape_arrays"
+
+    def save_checkpoint(self, ctx: CheckpointContext) -> Mapping[str, Any]:
+        out: dict[str, Any] = {}
+        for field_name, target, _ in _tape_array_specs(ctx.tape):
+            if field_name == "prev_close":
+                out[field_name] = [
+                    [_encode_opt_float(float(v)) for v in row] for row in target.tolist()
+                ]
+            else:
+                out[field_name] = target.tolist()
+        return out
+
+    def validate_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        exp_rows = int(ctx.tape.prev_close.shape[0])
+        exp_cols = (
+            int(ctx.saved_cols) if ctx.saved_cols is not None else int(ctx.tape.prev_close.shape[1])
+        )
+        for field_name, _, _ in _tape_array_specs(ctx.tape):
+            _validate_2d_array(
+                raw.get(field_name),
+                field_name=field_name,
+                expected_rows=exp_rows,
+                expected_cols=exp_cols,
+            )
+
+    def load_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        for field_name, target_arr, cast_fn in _tape_array_specs(ctx.tape):
+            _load_2d_array(
+                raw.get(field_name),
+                target_arr,
+                cast_fn,
+                field_name=field_name,
+                col_map=ctx.col_map,
+                saved_cols=ctx.saved_cols,
+            )
+
+
+class StatefulSlotsSection:
+    """Stateful expression slots (latches, cooldowns, session ranges, UDFs, universes)."""
+
+    name = "stateful_slots"
+
+    def save_checkpoint(self, ctx: CheckpointContext) -> Mapping[str, Any]:
+        return ctx.tape.dump_stateful_slots()
+
+    def validate_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        tape = ctx.tape
+        for key, exec_map in (
+            ("hold_latches", tape.hold_execs),
+            ("cooldown_states", tape.cooldown_execs),
+            ("value_when_latches", tape.value_when_execs),
+            ("session_range_states", tape.session_range_execs),
+            ("udf_states", tape.udf_execs),
+            ("universe_select_states", tape.universe_select_execs),
+        ):
+            section = raw.get(key)
+            if not isinstance(section, Mapping) or section.keys() != {str(sid) for sid in exec_map}:
+                raise CheckpointCompatibilityError(
+                    f"Checkpoint section {key!r} must contain exactly slot_ids {sorted(exec_map)}."
+                )
+
+    def load_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        try:
+            ctx.tape.load_stateful_slots(raw, strict=True, tradable_lane_map=ctx.tradable_lane_map)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise CheckpointCompatibilityError(str(exc)) from exc
+        sync_timeframe_bridges(ctx.tape)
+
+
+class LifecyclesSection:
+    """Mode A per-symbol order/position lifecycles."""
+
+    name = "lifecycles"
+
+    def save_checkpoint(self, ctx: CheckpointContext) -> Mapping[str, Any]:
+        return {
+            "lifecycles": {
+                sym: lfsm.ctx.to_dict()
+                for sym, lfsm in zip(ctx.tradable_symbols, ctx.lifecycles, strict=True)
+            }
+        }
+
+    def validate_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        lc_map = raw.get("lifecycles")
+        if not isinstance(lc_map, Mapping) or lc_map.keys() != set(ctx.saved_tradable_symbols):
+            raise CheckpointCompatibilityError("Invalid checkpoint lifecycles.")
+        try:
+            ctx.lifecycle_contexts = {
+                sym: LifecycleContext.from_dict(lc_map[sym]) for sym in ctx.saved_tradable_symbols
+            }
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CheckpointCompatibilityError(f"Invalid checkpoint lifecycle: {exc}") from exc
+
+    def load_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        assert ctx.order_to_tradable_idx is not None
+        ctx.order_to_tradable_idx.clear()
+        for idx, (sym, lfsm) in enumerate(zip(ctx.tradable_symbols, ctx.lifecycles, strict=True)):
+            saved = ctx.lifecycle_contexts.get(sym)
+            if saved is None:
+                continue
+            lfsm.ctx = saved
+            for cid in lfsm.ctx.tracked_order_ids():
+                ctx.order_to_tradable_idx[cid] = idx
+
+
+class RebalancerSection:
+    """Mode B rebalancer state."""
+
+    name = "rebalancer"
+
+    def save_checkpoint(self, ctx: CheckpointContext) -> Mapping[str, Any]:
+        assert ctx.rebalancer is not None
+        return {"rebalancer": ctx.rebalancer.ctx.to_dict()}
+
+    def validate_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        _required_section(raw, "rebalancer")
+
+    def load_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        assert ctx.rebalancer is not None
+        ctx.rebalancer.ctx.load_from_dict(
+            _required_section(raw, "rebalancer"), lane_map=ctx.tradable_lane_map
+        )
+        ctx.rebalancer.rebuild_stop_index()
+
+
+class ModeBFlattenSection:
+    """Pending Mode B flatten deadline."""
+
+    name = "mode_b_flatten"
+
+    def save_checkpoint(self, ctx: CheckpointContext) -> Mapping[str, Any]:
+        return {"mode_b_next_flatten_ns": ctx.mode_b_next_flatten_ns}
+
+    def validate_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        if "mode_b_next_flatten_ns" not in raw:
+            raise CheckpointCompatibilityError("Missing mode_b_next_flatten_ns in checkpoint.")
+        try:
+            ctx.mode_b_next_flatten_ns = _parse_opt_int(raw["mode_b_next_flatten_ns"])
+        except (TypeError, ValueError) as exc:
+            raise CheckpointCompatibilityError(
+                f"Invalid mode_b_next_flatten_ns in checkpoint: {exc}"
+            ) from exc
+
+    def load_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        return None
+
+
+class DiagnosticsSection:
+    """Runtime diagnostic counters."""
+
+    name = "diagnostics"
+
+    def save_checkpoint(self, ctx: CheckpointContext) -> Mapping[str, Any]:
+        return {"diagnostics": dict(ctx.diagnostics or {})}
+
+    def validate_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        _required_section(raw, "diagnostics")
+
+    def load_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        diag_raw = _required_section(raw, "diagnostics")
+        diagnostics = ctx.diagnostics
+        if diagnostics is None:
+            return
+        for k in (*_DIAGNOSTIC_KEYS, "universe_drop_exits"):
+            if k in diag_raw:
+                diagnostics[k] = int(diag_raw[k])
+        if ctx.barrier is not None:
+            ctx.barrier.late_bars = diagnostics["late_bars"]
+
+
+class _OptionalOwnerSection:
+    """Base for sections whose payload is required only when the owner is present."""
+
+    name: str = ""
+    key: str = ""
+
+    def _owner(self, ctx: CheckpointContext) -> Any:
+        raise NotImplementedError
+
+    def _save(self, owner: Any) -> Mapping[str, Any]:
+        raise NotImplementedError
+
+    def _load(self, owner: Any, raw: Mapping[str, Any]) -> None:
+        raise NotImplementedError
+
+    def save_checkpoint(self, ctx: CheckpointContext) -> Mapping[str, Any]:
+        owner = self._owner(ctx)
+        return {} if owner is None else {self.key: self._save(owner)}
+
+    def validate_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        if self._owner(ctx) is None:
+            _optional_section(raw, self.key)
+        else:
+            _required_section(raw, self.key)
+
+    def load_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        owner = self._owner(ctx)
+        if owner is not None:
+            self._load(owner, _required_section(raw, self.key))
+
+
+class PortfolioModelSection(_OptionalOwnerSection):
+    name = "portfolio_model"
+    key = "portfolio_model"
+
+    def _owner(self, ctx: CheckpointContext) -> Any:
+        return ctx.portfolio_model
+
+    def _save(self, owner: Any) -> Mapping[str, Any]:
+        return owner.save_state()
+
+    def _load(self, owner: Any, raw: Mapping[str, Any]) -> None:
+        owner.load_state(raw)
+
+
+class RiskGuardSection(_OptionalOwnerSection):
+    name = "risk_guard"
+    key = "risk_guard"
+
+    def _owner(self, ctx: CheckpointContext) -> Any:
+        return ctx.risk_guard
+
+    def _save(self, owner: Any) -> Mapping[str, Any]:
+        return owner.to_dict()
+
+    def _load(self, owner: Any, raw: Mapping[str, Any]) -> None:
+        owner.load_from_dict(raw)
+
+
+class ValuationSection(_OptionalOwnerSection):
+    name = "valuation"
+    key = "valuation"
+
+    def _owner(self, ctx: CheckpointContext) -> Any:
+        return ctx.valuation
+
+    def _save(self, owner: Any) -> Mapping[str, Any]:
+        return owner.save_state()
+
+    def _load(self, owner: Any, raw: Mapping[str, Any]) -> None:
+        owner.load_state(raw)
+
+
+class HaltSection:
+    """Durable manual/disconnect halt flag and reason."""
+
+    name = "halt"
+
+    def save_checkpoint(self, ctx: CheckpointContext) -> Mapping[str, Any]:
+        if not ctx.halted:
+            return {}
+        out: dict[str, Any] = {"halted": True}
+        if ctx.halt_reason:
+            out["halt_reason"] = str(ctx.halt_reason)
+        return out
+
+    def validate_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        halted = raw.get("halted", False)
+        if not isinstance(halted, bool):
+            raise CheckpointCompatibilityError("Invalid halted flag in checkpoint.")
+        raw_reason = raw.get("halt_reason")
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            raise CheckpointCompatibilityError("Invalid halt_reason in checkpoint.")
+        ctx.halted = halted
+        ctx.halt_reason = raw_reason if halted and raw_reason else None
+
+    def load_checkpoint(self, raw: Mapping[str, Any], ctx: CheckpointContext) -> None:
+        return None
+
+
+_CHECKPOINT_SECTIONS: Final[tuple[CheckpointSection, ...]] = (
+    BarrierSection(),
+    TapeArraysSection(),
+    StatefulSlotsSection(),
+    LifecyclesSection(),
+    RebalancerSection(),
+    ModeBFlattenSection(),
+    DiagnosticsSection(),
+    PortfolioModelSection(),
+    RiskGuardSection(),
+    ValuationSection(),
+    HaltSection(),
+)
+
+
 def save_strategy_state(
     *,
     strategy_name: str,
@@ -293,6 +693,21 @@ def save_strategy_state(
 ) -> dict[str, bytes]:
     sync_precomp_final_state_to_tape(precomp, tape)
     plan_hash = compute_plan_fingerprint(plan, tape, portfolio_model=portfolio_model, spec=spec)
+    ctx = CheckpointContext(
+        plan=plan,
+        tape=tape,
+        barrier=barrier,
+        tradable_symbols=tradable_symbols,
+        lifecycles=lifecycles,
+        rebalancer=rebalancer,
+        diagnostics=diagnostics,
+        portfolio_model=portfolio_model,
+        risk_guard=risk_guard,
+        valuation=valuation,
+        mode_b_next_flatten_ns=mode_b_next_flatten_ns,
+        halted=halted,
+        halt_reason=halt_reason,
+    )
     payload: dict[str, Any] = {
         "version": STRATEGY_STATE_VERSION,
         "strategy_name": strategy_name,
@@ -301,36 +716,9 @@ def save_strategy_state(
         "all_symbols": list(tape.all_symbols),
         "tradable_symbols": list(tradable_symbols),
         "plan_hash": plan_hash,
-        "last_flushed_ts_event": barrier.ctx.last_flushed_ts_event,
-        "prev_close": [
-            [_encode_opt_float(float(v)) for v in row] for row in tape.prev_close.tolist()
-        ],
-        "has_init_bar": tape.has_init_bar.tolist(),
-        "step_active": tape.step_active.tolist(),
-        "missing_streak": tape.missing_streak.tolist(),
-        "bar_is_ffilled": tape.bar_is_ffilled.tolist(),
-        "stale_expired": tape.stale_expired.tolist(),
-        "active_age": tape.active_age.tolist(),
-        "first_valid_ts_ns": tape.first_valid_ts_ns.tolist(),
-        "valid_bars_seen": tape.valid_bars_seen.tolist(),
-        **tape.dump_stateful_slots(),
-        "lifecycles": {
-            sym: lfsm.ctx.to_dict() for sym, lfsm in zip(tradable_symbols, lifecycles, strict=True)
-        },
-        "rebalancer": rebalancer.ctx.to_dict(),
-        "mode_b_next_flatten_ns": mode_b_next_flatten_ns,
-        "diagnostics": diagnostics,
     }
-    if portfolio_model is not None:
-        payload["portfolio_model"] = portfolio_model.save_state()
-    if risk_guard is not None:
-        payload["risk_guard"] = risk_guard.to_dict()
-    if valuation is not None:
-        payload["valuation"] = valuation.save_state()
-    if halted:
-        payload["halted"] = True
-        if halt_reason:
-            payload["halt_reason"] = str(halt_reason)
+    for section in _CHECKPOINT_SECTIONS:
+        payload.update(section.save_checkpoint(ctx))
     return {_STATE_BLOB_KEY: json.dumps(payload, allow_nan=False).encode()}
 
 
@@ -340,6 +728,283 @@ def _build_symbol_remap(
 ) -> tuple[int | None, ...]:
     saved_idx = {sym: i for i, sym in enumerate(saved_symbols)}
     return tuple(saved_idx.get(sym) for sym in current_symbols)
+
+
+def transfer_tape_market_data(source: CompiledTape, target: CompiledTape) -> None:
+    """Carry shared-symbol rolling OHLCV columns onto a remapped tape.
+
+    Part of the explicit remap/transfer mode: after a plan rebuild the checkpoint restores
+    strategy state by symbol, and this carries the market-data columns the checkpoint does
+    not own.
+    """
+    for tf_i, old_ohlcv in enumerate(source.ohlcv):
+        if tf_i >= len(target.ohlcv):
+            break
+        new_ohlcv = target.ohlcv[tf_i]
+        n_cols = min(old_ohlcv.shape[1], new_ohlcv.shape[1])
+        for old_sym_i, sym in enumerate(source.all_symbols):
+            new_sym_i = target.sym_to_idx.get(sym)
+            if new_sym_i is not None:
+                new_ohlcv[new_sym_i, :n_cols] = old_ohlcv[old_sym_i, :n_cols]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PlanCheckpointHeader:
+    """Plan identity and symbol remapping decided by the checkpoint envelope."""
+
+    saved_all_symbols: tuple[str, ...]
+    saved_tradable_symbols: tuple[str, ...]
+    col_map: tuple[int | None, ...] | None
+    saved_cols: int | None
+    tradable_lane_map: tuple[int | None, ...] | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class CheckpointEnvelope:
+    """One decoded ``strategy_state.json`` envelope."""
+
+    path: Path
+    version: int
+    strategy_name: str
+    timeframe: str
+    plan_hash: str
+    saved_at_utc: str | None
+    strategy_state: Mapping[str, bytes]
+    funding_ledger: Mapping[str, Any] | None
+
+    @property
+    def naughty_state(self) -> bytes:
+        return self.strategy_state[_STATE_BLOB_KEY]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class HaltStatus:
+    """Typed halt peek; ``halted`` is ``None`` when the checkpoint is corrupt/unknown."""
+
+    halted: bool | None
+    risk_tripped: bool | None
+    halt_reason: str | None
+    corrupt: bool = False
+
+
+class StrategyStateEnvelope:
+    """The one codec for the strategy checkpoint envelope and its inner state blob."""
+
+    @staticmethod
+    def encode(
+        saved_bytes: Mapping[str, bytes],
+        plan: StrategyPlan,
+        funding_ledger: Any = None,
+        *,
+        plan_hash: str,
+        saved_at_utc: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "version": STRATEGY_STATE_ENVELOPE_VERSION,
+            "saved_at_utc": saved_at_utc or datetime.now(tz=UTC).isoformat(),
+            "strategy_state_b64": {
+                key: base64.b64encode(value).decode("ascii") for key, value in saved_bytes.items()
+            },
+            "strategy_name": plan.strategy_name,
+            "timeframe": plan.base_timeframe,
+            "plan_hash": plan_hash,
+        }
+        if funding_ledger is not None:
+            payload["funding_ledger"] = funding_ledger.to_dict()
+        return payload
+
+    @classmethod
+    def decode(
+        cls,
+        path: str | Path,
+        *,
+        expected_strategy_name: str | None = None,
+        expected_timeframe: str | None = None,
+        expected_plan_hash: str | None = None,
+    ) -> CheckpointEnvelope | None:
+        """Decode the outer envelope; ``None`` when no checkpoint file exists."""
+        p = Path(path)
+        if not p.is_file():
+            return None
+        try:
+            payload = json.loads(p.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CheckpointCompatibilityError(
+                f"Corrupt strategy_state.json at {p}: {exc}"
+            ) from exc
+        if not isinstance(payload, Mapping):
+            raise CheckpointCompatibilityError(
+                f"Invalid strategy_state.json root at {p}: expected JSON object."
+            )
+        raw_ver = payload.get("version")
+        if (
+            isinstance(raw_ver, bool)
+            or not isinstance(raw_ver, int)
+            or raw_ver != STRATEGY_STATE_ENVELOPE_VERSION
+        ):
+            raise CheckpointCompatibilityError(
+                f"Unsupported strategy_state.json version {raw_ver!r} at {p}; "
+                f"expected {STRATEGY_STATE_ENVELOPE_VERSION}."
+            )
+        for field_name, expected in (
+            ("strategy_name", expected_strategy_name),
+            ("timeframe", expected_timeframe),
+            ("plan_hash", expected_plan_hash),
+        ):
+            actual = payload.get(field_name)
+            if (
+                not isinstance(actual, str)
+                or not actual
+                or (expected is not None and actual != expected)
+            ):
+                raise CheckpointCompatibilityError(
+                    f"strategy_state.json {field_name} mismatch at {p}: "
+                    f"checkpoint={actual!r}, current={expected!r}."
+                )
+        raw_b64 = payload.get("strategy_state_b64")
+        if not isinstance(raw_b64, Mapping) or not raw_b64.get(_STATE_BLOB_KEY):
+            raise CheckpointCompatibilityError(
+                f"Missing {_STATE_BLOB_KEY} in strategy_state.json at {p}."
+            )
+        raw_ledger = payload.get("funding_ledger")
+        if "funding_ledger" in payload and not isinstance(raw_ledger, Mapping):
+            raise CheckpointCompatibilityError(f"Invalid funding_ledger at {p}.")
+        try:
+            strategy_state = {
+                str(key): base64.b64decode(value, validate=True) for key, value in raw_b64.items()
+            }
+        except (ValueError, TypeError) as exc:
+            raise CheckpointCompatibilityError(f"Invalid checkpoint at {p}: {exc}") from exc
+        saved_at = payload.get("saved_at_utc")
+        return CheckpointEnvelope(
+            path=p,
+            version=raw_ver,
+            strategy_name=str(payload["strategy_name"]),
+            timeframe=str(payload["timeframe"]),
+            plan_hash=str(payload["plan_hash"]),
+            saved_at_utc=saved_at if isinstance(saved_at, str) else None,
+            strategy_state=strategy_state,
+            funding_ledger=raw_ledger if isinstance(raw_ledger, Mapping) else None,
+        )
+
+    @staticmethod
+    def decode_naughty_state(raw_bytes: bytes) -> Mapping[str, Any]:
+        """Decode the inner state blob and enforce its format version."""
+        try:
+            payload = json.loads(raw_bytes.decode())
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CheckpointCompatibilityError(f"Corrupt strategy checkpoint JSON: {exc}") from exc
+        if not isinstance(payload, Mapping):
+            raise CheckpointCompatibilityError(
+                f"Invalid strategy checkpoint root type: expected object, "
+                f"got {type(payload).__name__}."
+            )
+        raw_ver = payload.get("version")
+        if (
+            isinstance(raw_ver, bool)
+            or not isinstance(raw_ver, int)
+            or raw_ver != STRATEGY_STATE_VERSION
+        ):
+            raise CheckpointCompatibilityError(
+                f"Unsupported strategy checkpoint version {raw_ver!r}; "
+                f"expected {STRATEGY_STATE_VERSION}."
+            )
+        return payload
+
+    @classmethod
+    def decode_plan_header(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        plan: StrategyPlan,
+        tape: CompiledTape,
+        tradable_symbols: tuple[str, ...],
+        portfolio_model: PortfolioModel | None = None,
+        spec: Any = None,
+    ) -> PlanCheckpointHeader:
+        """Validate plan identity and derive the symbol remapping for this restore."""
+        saved_name = payload.get("strategy_name")
+        if not isinstance(saved_name, str) or saved_name != plan.strategy_name:
+            raise CheckpointCompatibilityError(
+                f"Checkpoint strategy_name mismatch: checkpoint has {saved_name!r}, "
+                f"current strategy is {plan.strategy_name!r}."
+            )
+        saved_tf = payload.get("timeframe")
+        if saved_tf != plan.base_timeframe:
+            raise CheckpointCompatibilityError(
+                f"Checkpoint timeframe mismatch: checkpoint has {saved_tf!r}, "
+                f"current strategy uses {plan.base_timeframe!r}."
+            )
+        expected_tfs = [sub.timeframe for sub in tape.sub_tapes]
+        saved_tfs = payload.get("timeframes")
+        if saved_tfs != expected_tfs:
+            raise CheckpointCompatibilityError(
+                f"Checkpoint timeframes mismatch: checkpoint has {saved_tfs!r}, "
+                f"current strategy uses {expected_tfs!r}."
+            )
+        expected_hash = compute_plan_fingerprint(
+            plan, tape, portfolio_model=portfolio_model, spec=spec
+        )
+        saved_hash = payload.get("plan_hash")
+        if saved_hash != expected_hash:
+            raise CheckpointCompatibilityError(
+                f"Checkpoint AST/slot plan_hash mismatch for strategy "
+                f"{plan.strategy_name!r}: checkpoint={saved_hash!r}, current={expected_hash!r}. "
+                "The strategy definition changed since this state_dir was written; "
+                "use a fresh state_dir or explicitly reset incompatible state."
+            )
+
+        def saved_symbols(key: str) -> list[str]:
+            symbols = payload.get(key)
+            if (
+                not isinstance(symbols, list)
+                or not all(isinstance(sym, str) for sym in symbols)
+                or len(set(symbols)) != len(symbols)
+            ):
+                raise CheckpointCompatibilityError(f"Invalid checkpoint symbols for {key}.")
+            return symbols
+
+        saved_all_syms = saved_symbols("all_symbols")
+        saved_trad_syms = saved_symbols("tradable_symbols")
+        if not set(saved_trad_syms).issubset(saved_all_syms):
+            raise CheckpointCompatibilityError("Unknown tradable_symbols in checkpoint.")
+
+        col_map: tuple[int | None, ...] | None = None
+        saved_cols: int | None = None
+        if tuple(saved_all_syms) != tape.all_symbols:
+            col_map = _build_symbol_remap(saved_all_syms, tape.all_symbols)
+            saved_cols = len(saved_all_syms)
+
+        tradable_lane_map: tuple[int | None, ...] | None = None
+        if tuple(saved_trad_syms) != tradable_symbols:
+            tradable_lane_map = _build_symbol_remap(saved_trad_syms, tradable_symbols)
+        return PlanCheckpointHeader(
+            saved_all_symbols=tuple(saved_all_syms),
+            saved_tradable_symbols=tuple(saved_trad_syms),
+            col_map=col_map,
+            saved_cols=saved_cols,
+            tradable_lane_map=tradable_lane_map,
+        )
+
+    @classmethod
+    def peek_halt(cls, path: str | Path) -> HaltStatus | None:
+        """Read halt state through the codec; corrupt checkpoints read as unknown."""
+        try:
+            envelope = cls.decode(path)
+            if envelope is None:
+                return None
+            payload = cls.decode_naughty_state(envelope.naughty_state)
+            halted = payload.get("halted", False)
+            if not isinstance(halted, bool):
+                return HaltStatus(None, None, None, corrupt=True)
+            raw_reason = payload.get("halt_reason")
+            if raw_reason is not None and not isinstance(raw_reason, str):
+                return HaltStatus(None, None, None, corrupt=True)
+            risk_guard = payload.get("risk_guard")
+            risk_tripped = bool(isinstance(risk_guard, Mapping) and risk_guard.get("tripped"))
+        except CheckpointCompatibilityError, ValueError, TypeError, KeyError:
+            return HaltStatus(None, None, None, corrupt=True)
+        return HaltStatus(halted, risk_tripped, raw_reason or None)
 
 
 def load_strategy_state(
@@ -357,6 +1022,7 @@ def load_strategy_state(
     risk_guard: RiskGuard | None = None,
     valuation: _PortfolioValuation | None = None,
     spec: Any = None,
+    transfer_from: CompiledTape | None = None,
 ) -> tuple[bool, int, int | None, bool, str | None]:
     """Validate and restore persisted strategy state.
 
@@ -371,193 +1037,40 @@ def load_strategy_state(
         if state:
             raise CheckpointCompatibilityError(f"Missing checkpoint blob {_STATE_BLOB_KEY!r}.")
         return False, -1, None, False, None
-    try:
-        payload = json.loads(raw_bytes.decode())
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise CheckpointCompatibilityError(f"Corrupt strategy checkpoint JSON: {exc}") from exc
-    if not isinstance(payload, Mapping):
-        raise CheckpointCompatibilityError(
-            f"Invalid strategy checkpoint root type: expected object, got {type(payload).__name__}."
-        )
-
-    # --- 1. Strict header & plan compatibility validation (before ANY mutation) ---
-    raw_ver = payload.get("version")
-    if (
-        isinstance(raw_ver, bool)
-        or not isinstance(raw_ver, int)
-        or raw_ver != STRATEGY_STATE_VERSION
-    ):
-        raise CheckpointCompatibilityError(
-            f"Unsupported strategy checkpoint version {raw_ver!r}; "
-            f"expected {STRATEGY_STATE_VERSION}."
-        )
-
-    saved_name = payload.get("strategy_name")
-    if not isinstance(saved_name, str) or saved_name != plan.strategy_name:
-        raise CheckpointCompatibilityError(
-            f"Checkpoint strategy_name mismatch: checkpoint has {saved_name!r}, "
-            f"current strategy is {plan.strategy_name!r}."
-        )
-
-    saved_tf = payload.get("timeframe")
-    if saved_tf != plan.base_timeframe:
-        raise CheckpointCompatibilityError(
-            f"Checkpoint timeframe mismatch: checkpoint has {saved_tf!r}, "
-            f"current strategy uses {plan.base_timeframe!r}."
-        )
-
-    expected_tfs = [sub.timeframe for sub in tape.sub_tapes]
-    saved_tfs = payload.get("timeframes")
-    if saved_tfs != expected_tfs:
-        raise CheckpointCompatibilityError(
-            f"Checkpoint timeframes mismatch: checkpoint has {saved_tfs!r}, "
-            f"current strategy uses {expected_tfs!r}."
-        )
-
-    expected_hash = compute_plan_fingerprint(plan, tape, portfolio_model=portfolio_model, spec=spec)
-    saved_hash = payload.get("plan_hash")
-    if saved_hash != expected_hash:
-        raise CheckpointCompatibilityError(
-            f"Checkpoint AST/slot plan_hash mismatch for strategy {plan.strategy_name!r}: "
-            f"checkpoint={saved_hash!r}, current={expected_hash!r}. "
-            "The strategy definition changed since this state_dir was written; "
-            "use a fresh state_dir or explicitly reset incompatible state."
-        )
-
-    def saved_symbols(key: str) -> list[str]:
-        symbols = payload.get(key)
-        if (
-            not isinstance(symbols, list)
-            or not all(isinstance(sym, str) for sym in symbols)
-            or len(set(symbols)) != len(symbols)
-        ):
-            raise CheckpointCompatibilityError(f"Invalid checkpoint symbols for {key}.")
-        return symbols
-
-    saved_all_syms = saved_symbols("all_symbols")
-    saved_trad_syms = saved_symbols("tradable_symbols")
-    if not set(saved_trad_syms).issubset(saved_all_syms):
-        raise CheckpointCompatibilityError("Unknown tradable_symbols in checkpoint.")
-
-    col_map: tuple[int | None, ...] | None = None
-    saved_cols: int | None = None
-    if tuple(saved_all_syms) != tape.all_symbols:
-        col_map = _build_symbol_remap(saved_all_syms, tape.all_symbols)
-        saved_cols = len(saved_all_syms)
-
-    tradable_lane_map: tuple[int | None, ...] | None = None
-    if tuple(saved_trad_syms) != tradable_symbols:
-        tradable_lane_map = _build_symbol_remap(saved_trad_syms, tradable_symbols)
-
-    array_specs: tuple[tuple[str, np.ndarray, Callable[[Any], Any]], ...] = (
-        ("prev_close", tape.prev_close, _decode_opt_float),
-        ("has_init_bar", tape.has_init_bar, bool),
-        ("step_active", tape.step_active, bool),
-        ("missing_streak", tape.missing_streak, int),
-        ("bar_is_ffilled", tape.bar_is_ffilled, bool),
-        ("stale_expired", tape.stale_expired, bool),
-        ("active_age", tape.active_age, int),
-        ("first_valid_ts_ns", tape.first_valid_ts_ns, int),
-        ("valid_bars_seen", tape.valid_bars_seen, int),
+    payload = StrategyStateEnvelope.decode_naughty_state(raw_bytes)
+    header = StrategyStateEnvelope.decode_plan_header(
+        payload,
+        plan=plan,
+        tape=tape,
+        tradable_symbols=tradable_symbols,
+        portfolio_model=portfolio_model,
+        spec=spec,
     )
-    exp_rows = int(tape.prev_close.shape[0])
-    exp_cols = int(saved_cols) if saved_cols is not None else int(tape.prev_close.shape[1])
-    for field_name, _, _ in array_specs:
-        _validate_2d_array(
-            payload.get(field_name),
-            field_name=field_name,
-            expected_rows=exp_rows,
-            expected_cols=exp_cols,
-        )
-
-    # Validate stateful slot IDs before mutating any state
-    for key, exec_map in (
-        ("hold_latches", tape.hold_execs),
-        ("cooldown_states", tape.cooldown_execs),
-        ("value_when_latches", tape.value_when_execs),
-        ("session_range_states", tape.session_range_execs),
-        ("udf_states", tape.udf_execs),
-        ("universe_select_states", tape.universe_select_execs),
-    ):
-        section = payload.get(key)
-        if not isinstance(section, Mapping) or section.keys() != {str(sid) for sid in exec_map}:
-            raise CheckpointCompatibilityError(
-                f"Checkpoint section {key!r} must contain exactly slot_ids {sorted(exec_map)}."
-            )
-
-    if "mode_b_next_flatten_ns" not in payload:
-        raise CheckpointCompatibilityError("Missing mode_b_next_flatten_ns in checkpoint.")
-    last_ts = payload.get("last_flushed_ts_event")
-    if isinstance(last_ts, bool) or not isinstance(last_ts, int):
-        raise CheckpointCompatibilityError("Invalid last_flushed_ts_event in checkpoint.")
-    for key, required in (
-        ("rebalancer", True),
-        ("diagnostics", True),
-        ("portfolio_model", portfolio_model is not None),
-        ("valuation", valuation is not None),
-        ("risk_guard", risk_guard is not None),
-    ):
-        if required and not isinstance(payload.get(key), Mapping):
-            raise CheckpointCompatibilityError(f"Missing or invalid checkpoint section {key!r}.")
-    lc_map = payload.get("lifecycles")
-    if not isinstance(lc_map, Mapping) or lc_map.keys() != set(saved_trad_syms):
-        raise CheckpointCompatibilityError("Invalid checkpoint lifecycles.")
-    try:
-        contexts = {sym: LifecycleContext.from_dict(lc_map[sym]) for sym in saved_trad_syms}
-    except (KeyError, TypeError, ValueError) as exc:
-        raise CheckpointCompatibilityError(f"Invalid checkpoint lifecycle: {exc}") from exc
-
-    # --- 2. All validations passed -> apply state restore ---
-    barrier.ctx.last_flushed_ts_event = last_ts
-    if last_ts >= 0:
-        barrier.ctx.phase = BarrierPhase.FLUSHED
-
-    for field_name, target_arr, cast_fn in array_specs:
-        _load_2d_array(
-            payload.get(field_name),
-            target_arr,
-            cast_fn,
-            field_name=field_name,
-            col_map=col_map,
-            saved_cols=saved_cols,
-        )
-
-    try:
-        tape.load_stateful_slots(payload, strict=True, tradable_lane_map=tradable_lane_map)
-    except (ValueError, KeyError, TypeError) as exc:
-        raise CheckpointCompatibilityError(str(exc)) from exc
-    sync_timeframe_bridges(tape)
-
-    order_to_tradable_idx.clear()
-    for idx, (sym, lfsm) in enumerate(zip(tradable_symbols, lifecycles, strict=True)):
-        if sym in contexts:
-            lfsm.ctx = contexts[sym]
-            for cid in lfsm.ctx.tracked_order_ids():
-                order_to_tradable_idx[cid] = idx
-
-    rebalancer.ctx.load_from_dict(payload["rebalancer"], lane_map=tradable_lane_map)
-    rebalancer.rebuild_stop_index()
-    mode_b_next_flatten_ns = _parse_opt_int(payload["mode_b_next_flatten_ns"])
-
-    diag_raw = payload["diagnostics"]
-    for k in (*_DIAGNOSTIC_KEYS, "universe_drop_exits"):
-        if k in diag_raw:
-            diagnostics[k] = int(diag_raw[k])
-    barrier.late_bars = diagnostics["late_bars"]
-
-    if portfolio_model is not None:
-        portfolio_model.load_state(payload["portfolio_model"])
-    if risk_guard is not None:
-        risk_guard.load_from_dict(payload["risk_guard"])
-    if valuation is not None:
-        valuation.load_state(payload["valuation"])
-
-    halted = bool(payload.get("halted", False))
-    raw_halt_reason = payload.get("halt_reason")
-    halt_reason = (
-        str(raw_halt_reason) if isinstance(raw_halt_reason, str) and raw_halt_reason else None
+    ctx = CheckpointContext(
+        plan=plan,
+        tape=tape,
+        barrier=barrier,
+        tradable_symbols=tradable_symbols,
+        lifecycles=lifecycles,
+        rebalancer=rebalancer,
+        diagnostics=diagnostics,
+        portfolio_model=portfolio_model,
+        risk_guard=risk_guard,
+        valuation=valuation,
+        order_to_tradable_idx=order_to_tradable_idx,
+        saved_all_symbols=header.saved_all_symbols,
+        saved_tradable_symbols=header.saved_tradable_symbols,
+        col_map=header.col_map,
+        saved_cols=header.saved_cols,
+        tradable_lane_map=header.tradable_lane_map,
     )
-    return True, last_ts, mode_b_next_flatten_ns, halted, halt_reason
+    for section in _CHECKPOINT_SECTIONS:
+        section.validate_checkpoint(payload, ctx)
+    for section in _CHECKPOINT_SECTIONS:
+        section.load_checkpoint(payload, ctx)
+    if transfer_from is not None:
+        transfer_tape_market_data(transfer_from, tape)
+    return True, ctx.last_flushed_ts, ctx.mode_b_next_flatten_ns, ctx.halted, ctx.halt_reason
 
 
 def reconcile_open_state(
@@ -567,7 +1080,6 @@ def reconcile_open_state(
     lifecycles: tuple[LifecycleFSM, ...],
     order_to_tradable_idx: dict[ClientOrderId, int],
     rebalancer: RebalancerFSM,
-    loaded_from_state: bool,
     cache: Any,
     portfolio: Any,
     clock: Any,
@@ -577,7 +1089,6 @@ def reconcile_open_state(
     track_canceling_oco_cb: Callable[[ClientOrderId, int], None] | None = None,
 ) -> None:
     """Reconcile persisted/fresh OMS FSM state against live venue open positions and orders."""
-    del loaded_from_state
     if mode is StrategyMode.MODE_B:
         ctx = rebalancer.ctx
         if ctx.phase is not RebalancePhase.IDLE:

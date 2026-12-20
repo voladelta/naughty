@@ -2,6 +2,7 @@
 live funding attribution, and shared-account isolation.
 """
 
+import base64
 import json
 import sys
 from types import SimpleNamespace
@@ -17,8 +18,13 @@ from conftest import start_ledger_session, upsert_open_position
 from naughty.cli import main as cli_main
 from naughty.compiler.lifecycle import LifecycleState
 from naughty.compiler.persistence import (
+    STRATEGY_STATE_ENVELOPE_VERSION,
     STRATEGY_STATE_VERSION,
     CheckpointCompatibilityError,
+    CheckpointContext,
+    HaltSection,
+    StrategyStateEnvelope,
+    TapeArraysSection,
 )
 from naughty.compiler.rebalancer import RebalancerFSM
 from naughty.compiler.risk import RiskGuard, RiskLimits, RiskOnTrip
@@ -604,6 +610,64 @@ class TestCheckpointIntegrity:
         bad_shape_state = {key: json.dumps(bad_shape_payload).encode("utf-8")}
         with pytest.raises(CheckpointCompatibilityError, match="prev_close"):
             c1.on_load(bad_shape_state)
+
+    def test_checkpoint_sections_roundtrip_in_isolation(self) -> None:
+        compiled = _simple_long_strategy("alpha", ema_period=3).compile(
+            instruments={"BTC": _BTC_IID}, timeframe="1h"
+        )
+        ctx = CheckpointContext(plan=compiled._plan, tape=compiled._tape)
+        tape_section = TapeArraysSection()
+
+        compiled._tape.prev_close[0, 0] = 123.0
+        saved = tape_section.save_checkpoint(ctx)
+        compiled._tape.prev_close[0, 0] = 0.0
+
+        tape_section.validate_checkpoint(saved, ctx)
+        tape_section.load_checkpoint(saved, ctx)
+        assert compiled._tape.prev_close[0, 0] == pytest.approx(123.0)
+
+        halt_section = HaltSection()
+        halt_ctx = CheckpointContext(
+            plan=compiled._plan,
+            tape=compiled._tape,
+            halted=True,
+            halt_reason="operator_halt",
+        )
+        halt_saved = halt_section.save_checkpoint(halt_ctx)
+        restored = CheckpointContext(plan=compiled._plan, tape=compiled._tape)
+        halt_section.validate_checkpoint(halt_saved, restored)
+        assert restored.halted is True
+        assert restored.halt_reason == "operator_halt"
+
+    def test_envelope_reports_inner_version_and_halt_corruption(self, tmp_path: Path) -> None:
+        state_path = tmp_path / "strategy_state.json"
+        compiled = _simple_long_strategy("strat_a").compile(
+            instruments={"BTC": _BTC_IID}, timeframe="1h"
+        )
+        save_envelope_state(state_path, compiled)
+        assert StrategyStateEnvelope.peek_halt(state_path).halted is False
+
+        original = json.loads(state_path.read_text())
+        inner_b64 = original["strategy_state_b64"]["naughty_state"]
+        inner = json.loads(base64.b64decode(inner_b64))
+        assert inner["version"] == STRATEGY_STATE_VERSION
+        assert original["version"] == STRATEGY_STATE_ENVELOPE_VERSION
+
+        compiled._run_phase = type(compiled._run_phase).HALTED
+        compiled._halt_reason = "risk_limit"
+        save_envelope_state(state_path, compiled)
+        halt = StrategyStateEnvelope.peek_halt(state_path)
+        assert halt is not None and halt.halted is True
+        assert halt.halt_reason == "risk_limit"
+
+        corrupt_inner = dict(original)
+        corrupt_inner["strategy_state_b64"] = dict(original["strategy_state_b64"])
+        corrupt_inner["strategy_state_b64"]["naughty_state"] = base64.b64encode(
+            json.dumps(inner | {"version": STRATEGY_STATE_VERSION + 1}).encode()
+        ).decode()
+        state_path.write_text(json.dumps(corrupt_inner))
+        peeked = StrategyStateEnvelope.peek_halt(state_path)
+        assert peeked is not None and peeked.halted is None and peeked.corrupt is True
 
     def test_live_state_envelope_validates_metadata(self, tmp_path: Path) -> None:
         state_path = tmp_path / "strategy_state.json"
