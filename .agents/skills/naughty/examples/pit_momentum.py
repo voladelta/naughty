@@ -21,9 +21,7 @@ pit_universe = nt.Universe.top_k(
 
 ret_7d = close.ret(42)
 vol_7d = close.ret_vol(42).clip(lower=1e-4)
-weights = ret_7d.cs.zscore().cs.long_short(
-    top=5, bottom=5, gross=1.0, max_abs=0.12, weight_by=1.0 / vol_7d
-)
+weights = ret_7d.cs.long_short(top=5, bottom=5, gross=1.0, max_abs=0.12, weight_by=1.0 / vol_7d)
 
 pit_strat = (
     nt.Strategy("pit_cs_momentum")

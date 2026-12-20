@@ -13,8 +13,8 @@
 
 For a single symbol with complete UTC close-stamped bars, copy a trusted self-contained
 candidate exposing a concrete `nt.Strategy` as `strategy` into this directory (`evaluate.py`
-rejects relative and local sibling module imports so `candidate_sha256` hashes all candidate
-logic). Keep the holdout in a separate file outside the search workspace and never pass it
+performs best-effort static checks—not a security sandbox—against relative, local sibling, and
+dynamic imports so `candidate_sha256` covers candidate logic). Keep the holdout in a separate file outside the search workspace and never pass it
 to `--check-only`.
 Set the example values in `manifest.json` before scoring (the 28-day window is a schema
 placeholder—use multi-regime spans on historical data), including `sha256` from the
@@ -110,7 +110,7 @@ frozen campaign files, run
 locks the campaign against further development `run`s or second-candidate retries,
 writes `holdout_eval/Txxx`, and permits at most `T000` on that exact holdout file for
 baseline comparison; use
-`uv run python evaluate.py revisions/Txxx.py holdout_eval/Txxx --holdout /path/to/sealed_holdout.parquet`
+`uv run python evaluate.py <frozen_candidate.py> <eval_dir> --holdout /path/to/sealed_holdout.parquet`
 only for unjournaled runs; the holdout file must include warmup bars before `holdout_start`).
 
 For a single development window without journaling, run

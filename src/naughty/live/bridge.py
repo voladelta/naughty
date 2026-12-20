@@ -222,8 +222,8 @@ def build_live_subscription_plan(
         and is_sub_minute_timeframe(timeframe)
     )
     needs_trade_flow = bool(required_streams & _TRADE_STREAMS)
-    # Sub-minute trade-bar synthesis already computes exact USD buy_vol/sell_vol/quote_vol
-    # for the base timeframe, so avoid opening a duplicate native trades WS unless tick
+    # Sub-minute trade-bar synthesis already computes coin-unit buy_vol/sell_vol and exact USD
+    # quote_vol for the base timeframe, so avoid opening a duplicate native trades WS unless tick
     # resolution or HTF bars require native trade-flow aggregation.
     subscribe_trades = is_tick or (needs_trade_flow and (not synth_sub_min or has_htf_bars))
     return LiveSubscriptionPlan(

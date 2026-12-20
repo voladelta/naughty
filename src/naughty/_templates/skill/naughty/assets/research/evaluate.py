@@ -5,6 +5,7 @@ import ast
 import hashlib
 import json
 import runpy
+import sys
 from datetime import datetime
 from itertools import zip_longest
 from pathlib import Path
@@ -148,15 +149,54 @@ def verify_signals(
     return dict(report, status="matched")
 
 
+def _dynamic_import_name(node: ast.Call) -> str | None:
+    func = node.func
+    if isinstance(func, ast.Name) and func.id == "__import__":
+        return "__import__"
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        pair = (func.value.id, func.attr)
+        if pair in {
+            ("importlib", "import_module"),
+            ("runpy", "run_path"),
+            ("runpy", "run_module"),
+        }:
+            return f"{pair[0]}.{pair[1]}"
+    return None
+
+
 def load_candidate(candidate: Path, root: Path) -> tuple[str, nt.Strategy]:
     """Require a self-contained module exposing an nt.Strategy so candidate_sha256 is complete."""
     source_bytes = candidate.read_bytes()
     revision = hashlib.sha256(source_bytes).hexdigest()
     tree = ast.parse(source_bytes, filename=str(candidate))
-    local_dirs = {candidate.resolve().parent, root.resolve()}
+    pkg_root = Path(nt.__file__).resolve().parents[1]
+    anchors = {candidate.resolve().parent, root.resolve(), Path.cwd().resolve()}
+    local_dirs = set(anchors)
+    for entry in sys.path:
+        if not entry:
+            continue
+        try:
+            resolved = Path(entry).resolve()
+        except OSError:
+            continue
+        if (
+            resolved == pkg_root
+            or "site-packages" in resolved.parts
+            or "dist-packages" in resolved.parts
+        ):
+            continue
+        if resolved in anchors:
+            local_dirs.add(resolved)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.level:
             raise ValueError("Candidate strategy must be self-contained without relative imports")
+        if isinstance(node, ast.Call):
+            dyn = _dynamic_import_name(node)
+            if dyn is not None:
+                raise ValueError(
+                    f"Candidate strategy must use static imports (disallowed {dyn}) "
+                    "so candidate_sha256 hashes all logic"
+                )
         names = (
             [alias.name.split(".")[0] for alias in node.names]
             if isinstance(node, ast.Import)
@@ -165,9 +205,7 @@ def load_candidate(candidate: Path, root: Path) -> tuple[str, nt.Strategy]:
             else []
         )
         for top in names:
-            if any(
-                (d / f"{top}.py").exists() or (d / top / "__init__.py").exists() for d in local_dirs
-            ):
+            if any((d / f"{top}.py").exists() or (d / top).is_dir() for d in local_dirs):
                 raise ValueError(
                     f"Inline local module {top!r} so candidate_sha256 hashes all logic"
                 )
@@ -253,6 +291,34 @@ def _prepare_inputs(candidate: Path, *, holdout: Path | None = None) -> _Prepare
             raise ValueError("holdout_start must match an available holdout bar")
         raise ValueError("score_start must match an available development bar")
     history = bars.filter(available < start_ns)
+    scored_bars = bars.height - history.height
+    if holdout is not None:
+        if scored_bars < 2:
+            raise ValueError("Holdout requires at least 2 scored bars")
+        dev_path = root / config["development"]
+        if dev_path.is_file():
+            dev_bars = pl.read_parquet(dev_path)
+            dev_avail = _extract_timestamps_ns(dev_bars)
+            if int(available.max()) <= int(dev_avail.max()):
+                raise ValueError("Holdout snapshot must extend beyond development snapshot")
+            dev_lower = {c.lower(): c for c in dev_bars.columns}
+            dev_min, dev_max = int(dev_avail.min()), int(dev_avail.max())
+            hist_avail = available[available < start_ns]
+            overlap_mask = (hist_avail >= dev_min) & (hist_avail <= dev_max)
+            if overlap_mask.any():
+                ov_hist = history.filter(pl.Series(overlap_mask))
+                ov_ts = hist_avail[overlap_mask]
+                dev_map = {int(t): i for i, t in enumerate(dev_avail)}
+                if not all(int(t) in dev_map for t in ov_ts):
+                    raise ValueError("Holdout warmup prefix does not match development snapshot")
+                dev_idx = np.array([dev_map[int(t)] for t in ov_ts], dtype=np.int64)
+                for col in ("open", "high", "low", "close", "volume"):
+                    h_vals = ov_hist[lower[col]].to_numpy().astype(np.float64)
+                    d_vals = dev_bars[dev_lower[col]].to_numpy().astype(np.float64)[dev_idx]
+                    if not np.array_equal(h_vals, d_vals, equal_nan=True):
+                        raise ValueError(
+                            "Holdout warmup prefix does not match development snapshot"
+                        )
     required = _required_checkpoint_warmup_bars(plan, strategy, base_timeframe=timeframe)
     if history.height < required:
         label = "holdout_start" if holdout is not None else "score_start"
@@ -301,9 +367,21 @@ def _prepare_inputs(candidate: Path, *, holdout: Path | None = None) -> _Prepare
     )
 
 
-def preflight_holdout(candidate: Path, holdout: Path) -> None:
-    """Validate holdout schema, warmup, and bindings before committing a one-time seal."""
-    _prepare_inputs(candidate, holdout=holdout)
+def preflight_holdout(candidate: Path, holdout: Path, *, policy: dict | None = None) -> None:
+    """Validate holdout schema, warmup, length, and bindings before committing a one-time seal."""
+    prepared = _prepare_inputs(candidate, holdout=holdout)
+    scored_bars = prepared.bars.height - prepared.history.height
+    min_ho = prepared.config.get("min_holdout_bars")
+    if min_ho is not None:
+        if type(min_ho) is not int or min_ho < 2:
+            raise ValueError("Invalid min_holdout_bars in manifest.json")
+        if scored_bars < min_ho:
+            raise ValueError(f"Holdout requires at least {min_ho} scored bars (got {scored_bars})")
+    if policy is not None and scored_bars <= max(policy["block_bars"]):
+        raise ValueError(
+            f"Holdout requires more than {max(policy['block_bars'])} scored bars "
+            f"(got {scored_bars})"
+        )
 
 
 def evaluate(
@@ -332,8 +410,8 @@ def evaluate(
         if (
             config["settle_funding"]
             and venue_spec.asset_class is AssetClass.CRYPTO_PERP
-            and "funding" in lower
-            and "funding_settlement" not in lower
+            and "funding" in bars.columns
+            and "funding_settlement" not in bars.columns
         ):
             check_warnings.append(
                 "funding column present without sparse funding_settlement; "
@@ -352,17 +430,17 @@ def evaluate(
     if history.height:
         p_prec = dataset.price_precisions[symbol]
         s_prec = 0 if venue_spec.asset_class is AssetClass.EQUITY else 6
+        op = history[lower["open"]].to_numpy().astype(np.float64)
+        cl = history[lower["close"]].to_numpy().astype(np.float64)
+        hi = np.maximum(history[lower["high"]].to_numpy().astype(np.float64), np.maximum(op, cl))
+        lo = np.minimum(history[lower["low"]].to_numpy().astype(np.float64), np.minimum(op, cl))
+        vol = history[lower["volume"]].to_numpy().astype(np.float64)
         history = history.with_columns(
-            *(
-                pl.Series(
-                    lower[k],
-                    _quantize_fixed_f64(
-                        history[lower[k]].to_numpy().astype(np.float64),
-                        s_prec if k == "volume" else p_prec,
-                    ),
-                )
-                for k in ("open", "high", "low", "close", "volume")
-            )
+            pl.Series(lower["open"], _quantize_fixed_f64(op, p_prec)),
+            pl.Series(lower["high"], _quantize_fixed_f64(hi, p_prec)),
+            pl.Series(lower["low"], _quantize_fixed_f64(lo, p_prec)),
+            pl.Series(lower["close"], _quantize_fixed_f64(cl, p_prec)),
+            pl.Series(lower["volume"], _quantize_fixed_f64(vol, s_prec)),
         )
     compiled = strategy.compile(instruments=dataset.instrument_id_strs, timeframe=timeframe)
     compiled.naughty_hydrate_warmup_frames({symbol: history}, base_timeframe=timeframe)
@@ -381,7 +459,7 @@ def evaluate(
     equity.write_parquet(output / "equity.parquet")
     signals.write_parquet(output / "signals.parquet")
     returns = ledger.to_polars()
-    aligned = fields and signals["ts_event"].equals(returns["ts_event"])
+    aligned = bool(fields) and signals["ts_event"].equals(returns["ts_event"])
     simple = (
         strategy.weights_spec is None
         and strategy.scale_out_spec is None

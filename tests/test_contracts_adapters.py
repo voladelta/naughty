@@ -950,10 +950,10 @@ def test_hl_trade_bar_aggregator_buckets_late_dup_and_flush() -> None:
         coin="BTC", price=101.0, size=1.0, side="B", ts_ns=close_t1_ns, tid=4
     )
     assert closed == [
-        hl.SynthesizedBar("BTC", close_t1_ns, 100.0, 105.0, 98.0, 98.0, 6.0, 599.0, 494.0, 105.0, 3)
+        hl.SynthesizedBar("BTC", close_t1_ns, 100.0, 105.0, 98.0, 98.0, 6.0, 599.0, 5.0, 1.0, 3)
     ]
     assert closed[0].aux_dict() == pytest.approx(
-        {"quote_vol": 599.0, "buy_vol": 494.0, "sell_vol": 105.0}
+        {"quote_vol": 599.0, "buy_vol": 5.0, "sell_vol": 1.0}
     )
 
     late_ns = (T0_MS + 2_000) * NS_PER_MS
@@ -1002,12 +1002,15 @@ def test_hl_trade_bar_ohlcv_property(trades: list[tuple[str, int, float, float, 
         assert bar.low <= bar.open <= bar.high
         assert bar.low <= bar.close <= bar.high
         assert bar.volume > 0.0
-        assert bar.quote_vol == pytest.approx(bar.buy_vol + bar.sell_vol, rel=1e-9)
+        assert bar.volume == pytest.approx(bar.buy_vol + bar.sell_vol, rel=1e-9)
         assert bar.ts_event % (5_000 * NS_PER_MS) == 0
         assert bar.coin not in last_ts_by_coin or bar.ts_event > last_ts_by_coin[bar.coin]
         last_ts_by_coin[bar.coin] = bar.ts_event
     assert sum(bar.volume for bar in emitted) == pytest.approx(
         sum(row[3] for row in ordered), rel=1e-9
+    )
+    assert sum(bar.quote_vol for bar in emitted) == pytest.approx(
+        sum(row[2] * row[3] for row in ordered), rel=1e-9
     )
     assert sum(bar.trade_count for bar in emitted) == len(ordered)
 

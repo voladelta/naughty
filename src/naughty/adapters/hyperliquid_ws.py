@@ -3,8 +3,9 @@
 Hyperliquid's native ``candle`` WebSocket only supports intervals ``>= 1m``. This module
 provides:
 
-- :class:`SynthesizedBar`: immutable closed OHLCV + USD flow bar (``quote_vol``, ``buy_vol``,
-  ``sell_vol``) stamped with exact UTC ``ts_event = bucket_end_ns``.
+- :class:`SynthesizedBar`: immutable closed OHLCV + taker-flow bar (``quote_vol`` in USD
+  notional; ``buy_vol`` and ``sell_vol`` in native coin units) stamped with exact UTC
+  ``ts_event = bucket_end_ns``.
 - :class:`HyperliquidTradeBarAggregator`: pure, deterministic, strictly causal trade-to-bar
   aggregator over exact UTC ``[bucket_start_ns, bucket_end_ns)`` windows for any sub-minute
   timeframe (e.g. ``'5s'``, ``'10s'``, ``'15s'``, ``'30s'``), gracefully dropping late or
@@ -107,8 +108,8 @@ class _OpenTradeBucket:
             close=price,
             volume=size,
             quote_vol=notional,
-            buy_vol=notional if is_buy else 0.0,
-            sell_vol=0.0 if is_buy else notional,
+            buy_vol=size if is_buy else 0.0,
+            sell_vol=0.0 if is_buy else size,
             trade_count=1,
             seen_tids=tids,
         )
@@ -129,9 +130,9 @@ class _OpenTradeBucket:
         notional = price * size
         self.quote_vol += notional
         if is_buy:
-            self.buy_vol += notional
+            self.buy_vol += size
         else:
-            self.sell_vol += notional
+            self.sell_vol += size
         self.trade_count += 1
         return True
 

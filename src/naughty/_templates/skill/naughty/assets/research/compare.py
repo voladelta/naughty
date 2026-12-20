@@ -13,6 +13,8 @@ from evaluate import SIDECARS, boundary_ns, digest, fingerprint, metadata_digest
 def validate(policy: dict) -> None:
     blocks = policy["block_bars"]
     starts = policy["fold_starts"]
+    if not isinstance(starts, list) or not all(isinstance(s, str) for s in starts):
+        raise ValueError("Invalid fold_starts")
     folds = len(starts) + 1 if starts else 4
     for key in ("budget", "prior_trials_including_baseline", "min_fold_wins", "draws", "seed"):
         if type(policy[key]) is not int or policy[key] < (0 if key == "seed" else 1):
@@ -21,7 +23,13 @@ def validate(policy: dict) -> None:
         raise ValueError("Choose positive block lengths")
     if not 0 < policy["alpha"] < 1 or policy["min_fold_wins"] > folds:
         raise ValueError("Invalid alpha or fold requirement")
-    if not math.isfinite(policy["min_sharpe_gain"]) or policy["min_sharpe_gain"] < 0:
+    gain = policy["min_sharpe_gain"]
+    if (
+        isinstance(gain, bool)
+        or not isinstance(gain, int | float)
+        or not math.isfinite(gain)
+        or gain < 0
+    ):
         raise ValueError("Invalid Sharpe margin")
     min_sr = policy.get("min_sharpe", 0.0)
     if min_sr is not None and (
@@ -101,10 +109,14 @@ def bootstrap_bounds(
     moments = np.column_stack((extended, extended**2, (raw_ext != 0.0).astype(np.float64)))
     prefix = np.vstack((np.zeros(6), moments.cumsum(axis=0)))
     batch = max(1, 200_000 // len(sizes))
-    gains = []
-    cand_scores = []
-    for start in range(0, policy["draws"], batch):
-        count = min(batch, policy["draws"] - start)
+    draws = policy["draws"]
+    gains = np.empty(draws, dtype=np.float64)
+    cand_scores = np.empty(draws, dtype=np.float64)
+    bad_base = False
+    bad_cand = False
+    sqrt_annual = math.sqrt(annual)
+    for start in range(0, draws, batch):
+        count = min(batch, draws - start)
         idx = rng.integers(n, size=(count, len(sizes)))
         sums = (prefix[idx + sizes] - prefix[idx]).sum(axis=1)
         dmeans = sums[:, :2] / n
@@ -113,13 +125,27 @@ def bootstrap_bounds(
         var = np.where(ss <= 1e-12 * sums[:, 2:4], 0.0, ss / (n - 1))
         flat = sums[:, 4:] == 0
         safe_var = np.where(flat, 1.0, var)
-        if (safe_var <= 0).any():
+        bad = safe_var <= 0
+        if bad[:, 0].any():
+            bad_base = True
+        if bad[:, 1].any():
+            bad_cand = True
+        if bad_base and bad_cand:
             return None, None
-        scores = np.where(flat, 0.0, means * np.sqrt(annual / safe_var))
-        gains.extend(scores[:, 1] - scores[:, 0])
-        cand_scores.extend(scores[:, 1])
+        safe_den = np.where(bad, 1.0, safe_var)
+        scores = np.where(flat, 0.0, means * sqrt_annual / np.sqrt(safe_den))
+        if not np.isfinite(scores[:, 0]).all():
+            bad_base = True
+        if not np.isfinite(scores[:, 1]).all():
+            bad_cand = True
+        if bad_base and bad_cand:
+            return None, None
+        gains[start : start + count] = scores[:, 1] - scores[:, 0]
+        cand_scores[start : start + count] = scores[:, 1]
     q = tail(policy)
-    return float(np.quantile(gains, q)), float(np.quantile(cand_scores, q))
+    paired_q = None if (bad_base or bad_cand) else float(np.quantile(gains, q))
+    cand_q = None if bad_cand else float(np.quantile(cand_scores, q))
+    return paired_q, cand_q
 
 
 def lower_bound(pair: np.ndarray, block: int, annual: float, policy: dict) -> float | None:
@@ -212,6 +238,7 @@ def compare(
             isinstance(raw_trades, bool)
             or not isinstance(raw_trades, int | float)
             or not math.isfinite(raw_trades)
+            or raw_trades < 0
         ):
             raise ValueError("Undefined trade_count")
         trades_ok = int(raw_trades) >= min_trades

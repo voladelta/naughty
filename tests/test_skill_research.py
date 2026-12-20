@@ -569,3 +569,160 @@ def test_reconcile_venues_fees_and_evaluate_determinism(tmp_path: Path) -> None:
     )
     evaluate(cand_hold, dir_fund / "out")
     assert check(dir_fund / "out", snap_fund, "0.00000001") == (288, 1)
+
+
+def test_reconcile_case_ns_and_evaluator_hardening(tmp_path: Path) -> None:
+    shutil.copytree(SKILL / "assets/research", tmp_path, dirs_exist_ok=True)
+    eval_mod = runpy.run_path(str(tmp_path / "evaluate.py"))
+    evaluate = eval_mod["evaluate"]
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    data = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    manifest = tmp_path / "manifest.json"
+    base_cfg = json.loads(manifest.read_text())
+
+    # Exact lowercase aux lookup: uppercase Funding_Settlement/Spread/Funding are ignored by both.
+    case_dir = tmp_path / "upper_aux"
+    case_dir.mkdir()
+    snap = case_dir / "development.parquet"
+    data.with_columns(
+        Funding_Settlement=0.01,
+        Funding=0.001,
+        Spread=1000.0,
+    ).write_parquet(snap)
+    cfg = {
+        **base_cfg,
+        "development": "upper_aux/development.parquet",
+        "sha256": hashlib.sha256(snap.read_bytes()).hexdigest(),
+        "fees": {"maker": 0.0002, "taker": 0.0005, "include_spread": True},
+    }
+    manifest.write_text(json.dumps(cfg))
+    cand = case_dir / "s.py"
+    cand.write_text(
+        "import naughty as nt\nstrategy = nt.Strategy('u').long(enter=nt.close > 0).size(qty=1)\n"
+    )
+    summary = evaluate(cand, None, quiet=True)
+    assert summary is not None and "warnings" not in summary
+    evaluate(cand, case_dir / "out")
+    assert check(case_dir / "out", snap, "0.01") == (288, 1)
+
+    # Non-numeric string funding_settlement/mark_px are safely ignored without TypeError.
+    str_dir = tmp_path / "str_aux"
+    str_dir.mkdir()
+    str_snap = str_dir / "development.parquet"
+    data.with_columns(
+        funding_settlement=pl.lit("0.0"),
+        mark_px=pl.lit("50000.0"),
+    ).write_parquet(str_snap)
+    manifest.write_text(
+        json.dumps(
+            {
+                **base_cfg,
+                "development": "str_aux/development.parquet",
+                "sha256": hashlib.sha256(str_snap.read_bytes()).hexdigest(),
+            }
+        )
+    )
+    evaluate(cand, str_dir / "out")
+    assert check(str_dir / "out", str_snap, "0.01") == (288, 1)
+
+    # Sub-microsecond score_start filtering must not truncate to microseconds.
+    ns_dir = tmp_path / "ns_bound"
+    ns_dir.mkdir()
+    ns_snap = ns_dir / "development.parquet"
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    ns_ts = [t0 + timedelta(hours=i) for i in range(80)]
+    ns_df = pl.DataFrame(
+        {
+            "timestamp": pl.Series(ns_ts, dtype=pl.Datetime("ns", "UTC")),
+            "open": [100.0] * 80,
+            "high": [101.0] * 80,
+            "low": [99.0] * 80,
+            "close": [100.0] * 80,
+            "volume": [10.0] * 80,
+        }
+    )
+    ts_col = ns_df["timestamp"].dt.epoch("ns").to_list()
+    ts_col[72] += 999
+    ns_df = ns_df.with_columns(
+        timestamp=pl.Series(ts_col, dtype=pl.Int64).cast(pl.Datetime("ns", "UTC"))
+    )
+    ns_df.write_parquet(ns_snap)
+    ns_cfg = {
+        **base_cfg,
+        "development": "ns_bound/development.parquet",
+        "sha256": hashlib.sha256(ns_snap.read_bytes()).hexdigest(),
+        "score_start": "2026-01-04T00:00:00.000000999Z",
+    }
+    manifest.write_text(json.dumps(ns_cfg))
+    evaluate(cand, ns_dir / "out")
+    assert check(ns_dir / "out", ns_snap, "0.01") == (8, 1)
+
+    # PEP 420 namespace package and dynamic importlib imports are rejected.
+    ns_pkg = tmp_path / "ncpkg"
+    ns_pkg.mkdir()
+    (ns_pkg / "secret.py").write_text("X = 1\n")
+    ns_cand = tmp_path / "ns_cand.py"
+    ns_cand.write_text(
+        "import naughty as nt\nfrom ncpkg import secret\n"
+        "strategy = nt.Strategy('n').long(enter=nt.close > secret.X).size(qty=1)\n"
+    )
+    with pytest.raises(ValueError, match="Inline local module 'ncpkg'"):
+        evaluate(ns_cand, None, quiet=True)
+    dyn_cand = tmp_path / "dyn_cand.py"
+    dyn_cand.write_text(
+        "import importlib, naughty as nt\nimportlib.import_module('math')\n"
+        "strategy = nt.Strategy('d').long(enter=nt.close > 0).size(qty=1)\n"
+    )
+    with pytest.raises(ValueError, match=r"importlib\.import_module"):
+        evaluate(dyn_cand, None, quiet=True)
+
+    # Holdout rejects 1-bar snapshot and mutated warmup prefix.
+    ho_dir = tmp_path / "ho_checks"
+    ho_dir.mkdir()
+    ho_dev = ho_dir / "development.parquet"
+    data.slice(0, 240).write_parquet(ho_dev)
+    split_iso = data["timestamp"][240].isoformat().replace("+00:00", "Z")
+    manifest.write_text(
+        json.dumps(
+            {
+                **base_cfg,
+                "development": "ho_checks/development.parquet",
+                "sha256": hashlib.sha256(ho_dev.read_bytes()).hexdigest(),
+                "holdout_start": split_iso,
+            }
+        )
+    )
+    ho_short = ho_dir / "one_bar.parquet"
+    data.slice(0, 241).write_parquet(ho_short)
+    with pytest.raises(ValueError, match="at least 2 scored bars"):
+        evaluate(cand, ho_dir / "out1", holdout=ho_short)
+    ho_mut = ho_dir / "mut_prefix.parquet"
+    data.with_columns(
+        close=pl.when(pl.int_range(pl.len()) == 10).then(1.0).otherwise(pl.col("close"))
+    ).write_parquet(ho_mut)
+    with pytest.raises(ValueError, match="warmup prefix does not match"):
+        evaluate(cand, ho_dir / "out2", holdout=ho_mut)
+
+    # total_funding_pnl mismatch is caught by check_trial.
+    full_dir = tmp_path / "fund_chk"
+    full_dir.mkdir()
+    f_snap = full_dir / "development.parquet"
+    data.with_columns(
+        funding=0.001,
+        funding_settlement=pl.when(pl.int_range(pl.len()) == 80).then(0.001).otherwise(0.0),
+    ).write_parquet(f_snap)
+    manifest.write_text(
+        json.dumps(
+            {
+                **base_cfg,
+                "development": "fund_chk/development.parquet",
+                "sha256": hashlib.sha256(f_snap.read_bytes()).hexdigest(),
+            }
+        )
+    )
+    evaluate(cand, full_dir / "out")
+    meta = json.loads((full_dir / "out/result.json").read_text())
+    meta["diagnostics"]["total_funding_pnl"] = 999.0
+    (full_dir / "out/result.json").write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="Total funding PnL mismatch"):
+        check(full_dir / "out", f_snap, "0.01")

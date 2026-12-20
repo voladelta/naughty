@@ -4,6 +4,7 @@ import hashlib
 import json
 import runpy
 import shutil
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -62,6 +63,32 @@ def test_audit_rejects_malformed_bars(tmp_path: Path) -> None:
     _bars().with_columns(high=pl.lit(1)).write_csv(path)
     with pytest.raises(ValueError, match="OHLC"):
         audit(path, "1h", "close")
+    _bars().with_columns(close=-10.0, open=-10.0, high=-9.0, low=-11.0).write_csv(path)
+    with pytest.raises(ValueError, match="Non-positive OHLC"):
+        audit(path, "1h", "close")
+    _bars().with_columns(Close=pl.col("close") + 0.5).write_parquet(tmp_path / "dup.parquet")
+    with pytest.raises(ValueError, match="Duplicate case-insensitive"):
+        audit(tmp_path / "dup.parquet", "1h", "close")
+
+    # Canonical Monday-aligned 1w bars must report timestamps_off_grid == 0.
+    mon = datetime(2026, 1, 5)  # noqa: DTZ001
+    weekly = pl.DataFrame(
+        {
+            "timestamp": [mon + timedelta(weeks=i) for i in range(5)],
+            "open": [10.0] * 5,
+            "high": [11.0] * 5,
+            "low": [9.0] * 5,
+            "close": [10.5] * 5,
+            "volume": [1.0] * 5,
+        }
+    )
+    weekly_path = tmp_path / "weekly.parquet"
+    weekly.write_parquet(weekly_path)
+    weekly_report = audit(weekly_path, "1w", "close")
+    assert weekly_report["intervals_off_cadence"] == 0
+    assert weekly_report["timestamps_off_grid"] == 0
+    assert weekly_report["timestamp_tz"] is None
+    assert "Datetime" in str(weekly_report["timestamp_dtype"])
 
 
 def test_diagnose_supports_engine_and_cli_payloads(tmp_path: Path) -> None:

@@ -18,6 +18,6 @@ The helper flags zero trades and selected nonzero execution counters for review.
 | Excess turnover or timeouts | Compare target changes, drift, cadence, fill delays, synchronized bars and outstanding legs. |
 | Loss exceeds planned stop | Trace anchor, trigger, activation time, gaps, actual fill, slippage, fees and any denied orders. |
 | Implausible performance | Recheck [data integrity](data-integrity.md), causality, stale prices, costs, settlement timing, exposure, terminal valuation and selection history. |
-| Paper or replay mismatch | Compare identical timeframes, warmup, state restoration, stream availability and first divergent decision before fills. If warmup trades skipped trade parity, choose a representative window with adequate history and no warmup entries and rerun. |
+| Paper or replay mismatch | Compare identical timeframes, warmup, state restoration, stream availability and first divergent decision before fills. If `parity.warmup_trades_skipped > 0` caused trade parity to be skipped (`not parity.trade_parity_checked`), choose a representative window with adequate history and no warmup entries and rerun. |
 
 Report the first divergence, supporting counters or events, impact and remaining uncertainty. Verify corrections with the original reproduction and a regression check. Keep valid strategy losses separate from execution failures.

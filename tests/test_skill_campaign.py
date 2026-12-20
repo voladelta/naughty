@@ -501,3 +501,118 @@ def test_journal_sealed_holdout(tmp_path: Path) -> None:
     ho_marker = camp / "holdout_eval/T002/result.json"
     ho_marker.write_text("{}")
     cli("status", failure="Evidence changed")
+
+
+def test_campaign_and_compare_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # compare.py validation and bootstrap numeric stability.
+    monkeypatch.syspath_prepend(str(TEMPLATE))
+    cmp_mod = runpy.run_path(str(TEMPLATE / "compare.py"))
+    base_policy: dict = dict(json.loads((TEMPLATE / "gates.json").read_text()), block_bars=[7])
+    with pytest.raises(ValueError, match="Sharpe margin"):
+        cmp_mod["validate"](dict(base_policy, min_sharpe_gain=True))
+    with pytest.raises(ValueError, match="fold_starts"):
+        cmp_mod["validate"](dict(base_policy, fold_starts="2026-01-01T00:00:00Z"))
+
+    rng = np.random.default_rng(7)
+    tiny = rng.normal(1e-156, 1e-155, 65)
+    pair_tiny = np.column_stack([tiny, tiny * 0.8 + 5e-156])
+    g_lo, c_lo = cmp_mod["bootstrap_bounds"](pair_tiny, 7, 8766.0, base_policy)
+    assert g_lo is not None and c_lo is not None
+    assert np.isfinite(g_lo) and np.isfinite(c_lo)
+
+    near_const_base = np.full(65, 0.01)
+    near_const_base[0] = 0.011
+    normal_cand = rng.normal(0.01, 0.005, 65)
+    g_deg, c_deg = cmp_mod["bootstrap_bounds"](
+        np.column_stack([near_const_base, normal_cand]), 7, 8766.0, base_policy
+    )
+    assert g_deg is None and c_deg is not None and np.isfinite(c_deg)
+
+    # campaign.py baseline signal_check failure, symlinked cwd, short holdout, pending rev recovery.
+    camp = tmp_path / "camp"
+    shutil.copytree(TEMPLATE, camp)
+    link = tmp_path / "camp_link"
+    link.symlink_to(camp)
+    raw = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    trend_px = 50000.0 + 30.0 * np.arange(raw.height) + 40.0 * np.sin(np.arange(raw.height) * 0.5)
+    full = raw.with_columns(
+        open=trend_px, high=trend_px + 10.0, low=trend_px - 10.0, close=trend_px
+    )
+    dev_path = camp / "development.parquet"
+    full.slice(0, 240).write_parquet(dev_path)
+    split_iso = full["timestamp"][240].isoformat().replace("+00:00", "Z")
+    manifest = camp / "manifest.json"
+    cfg = json.loads(manifest.read_text())
+    cfg["sha256"] = hashlib.sha256(dev_path.read_bytes()).hexdigest()
+    cfg["holdout_start"] = split_iso
+    manifest.write_text(json.dumps(cfg))
+    gates = camp / "gates.json"
+    gates.write_text(
+        json.dumps(
+            dict(
+                json.loads(gates.read_text()),
+                budget=3,
+                min_sharpe_gain=0.0,
+                max_drawdown_increase=1.0,
+                min_fold_wins=1,
+                block_bars=[6],
+            )
+        )
+    )
+
+    def run_cmd(cwd: Path, *args: str, hook: str = "") -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, "campaign.py"]
+        if hook:
+            cmd = [sys.executable, "-c", hook]
+        return subprocess.run(
+            [*cmd, *args], cwd=cwd, capture_output=True, text=True, timeout=60, check=False
+        )
+
+    # Baseline with failed signal_check is rejected as invalid.
+    bad_base = camp / "bad_base.py"
+    bad_base.write_text(
+        "import naughty as nt\n"
+        "strategy = nt.Strategy('bad').long(enter=nt.close > 0)"
+        ".size(qty=nt.when(nt.close < 54000, 0.0).otherwise(1.0))\n"
+    )
+    failed_init = run_cmd(camp, "init", "bad_base.py")
+    assert failed_init.returncode != 0 and "Baseline signal replay failed" in failed_init.stderr
+    assert json.loads(run_cmd(camp, "status").stdout)["decision"] == "invalid"
+
+    # Fresh camp via symlinked cwd.
+    camp2 = tmp_path / "camp2"
+    shutil.copytree(TEMPLATE, camp2)
+    link2 = tmp_path / "camp2_link"
+    link2.symlink_to(camp2)
+    dev2 = camp2 / "development.parquet"
+    full.slice(0, 240).write_parquet(dev2)
+    (camp2 / "manifest.json").write_text(
+        json.dumps({**cfg, "sha256": hashlib.sha256(dev2.read_bytes()).hexdigest()})
+    )
+    (camp2 / "gates.json").write_text(gates.read_text())
+    (camp2 / "base.py").write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('b').short(enter=nt.close>0).size(qty=1)\n"
+    )
+    (camp2 / "win.py").write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('w').long(enter=nt.close>0).size(qty=1)\n"
+    )
+    init_ok = run_cmd(link2, "init", "base.py")
+    assert init_ok.returncode == 0, init_ok.stderr
+    # Simulate crash after DB commit with missing revisions/T001.py.
+    crash_hook = "import os,campaign; campaign.evaluate=lambda *a,**k:os._exit(42); campaign.main()"
+    crashed = run_cmd(link2, "run", "win.py", "flip long", hook=crash_hook)
+    assert crashed.returncode == 42, crashed.stderr
+    rev = camp2 / "revisions/T001.py"
+    rev.unlink()
+    status_rec = json.loads(run_cmd(link2, "status").stdout)
+    assert status_rec["decision"] == "pending" and rev.is_file()
+    assert run_cmd(link2, "error", "T001", "interrupted").returncode == 0
+    win_ok = run_cmd(link2, "run", "win.py", "flip long retry")
+    assert win_ok.returncode == 0 and json.loads(win_ok.stdout)["decision"] == "review"
+
+    # Holdout with <= max(block_bars) scored bars fails preflight without sealing.
+    ho_short = tmp_path / "ho_short.parquet"
+    full.slice(0, 246).write_parquet(ho_short)
+    short_res = run_cmd(link2, "holdout", "T002", str(ho_short))
+    assert short_res.returncode != 0 and "more than 6 scored bars" in short_res.stderr
+    assert json.loads(run_cmd(link2, "status").stdout)["holdout"] is None

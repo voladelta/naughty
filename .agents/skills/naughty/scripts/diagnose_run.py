@@ -1,4 +1,7 @@
-"""Summarize a res.diagnose() or naughty backtest --json file for investigation."""
+"""Summarize a compiled res.diagnose(), naughty backtest --json, or result.json payload.
+
+Native non-compiled BacktestResult dicts omit 7 of the 10 execution counters checked below.
+"""
 
 import argparse
 import json

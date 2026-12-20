@@ -6,7 +6,7 @@ Direct execution inspects offline.
 import naughty as nt
 from naughty.ta import close
 
-beta = close["ETHUSDT"].ret(1).rolling_beta(close["BTCUSDT"].ret(1), 60)
+beta = close["ETHUSDT"].ret(1).rolling_beta(close["BTCUSDT"].ret(1), 60).clip(0.25, 4.0)
 z = (close["ETHUSDT"].log() - beta * close["BTCUSDT"].log()).zscore(60)
 side = (
     nt.when(nt.hold(z < -2.0, z > -0.2), 1.0).when(nt.hold(z > 2.0, z < 0.2), -1.0).otherwise(0.0)

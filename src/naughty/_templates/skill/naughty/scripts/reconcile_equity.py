@@ -12,7 +12,6 @@ import csv
 import hashlib
 import json
 import math
-from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 lazy from collections.abc import Callable, Iterable
@@ -21,7 +20,7 @@ lazy import polars as pl
 lazy from nautilus_trader.model import Currency, Money, Price
 
 lazy import naughty as nt
-lazy from naughty.runner.data import infer_price_precision
+lazy from naughty.runner.data import _parse_time_bound_ns, infer_price_precision
 lazy from naughty.runner.venues import AssetClass, resolve_venue_spec
 
 
@@ -95,7 +94,8 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
         precision = infer_price_precision(
             *(bars[k].to_numpy() for k in (open_col, high_col, low_col, close_col))
         )
-    bars = bars.filter(pl.col(ts_col) >= datetime.fromisoformat(start_iso))
+    start_ns = _parse_time_bound_ns(start_iso, bound="start")
+    bars = bars.filter(pl.col(ts_col).dt.epoch("ns") >= start_ns)
     marks = pl.read_parquet(trial / "equity.parquet")
     if bars.height != evidence["scored_bars"] or not bars[ts_col].dt.epoch("ns").equals(
         marks["ts_event"]
@@ -109,11 +109,22 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
     settle_funding = (
         bool(config["settle_funding"]) and venue_spec.asset_class is AssetClass.CRYPTO_PERP
     )
-    funding_col = lower.get("funding")
-    settlement_col = lower.get("funding_settlement")
-    mark_col = lower.get("mark_px")
-    spread_col = lower.get("spread")
-    if settle_funding and funding_col and not settlement_col:
+    funding_col = "funding" if "funding" in bars.columns else None
+    settlement_col = (
+        "funding_settlement"
+        if "funding_settlement" in bars.columns and bars["funding_settlement"].dtype.is_numeric()
+        else None
+    )
+    mark_col = (
+        "mark_px" if "mark_px" in bars.columns and bars["mark_px"].dtype.is_numeric() else None
+    )
+    spread_col = "spread" if "spread" in bars.columns else None
+    if (
+        settle_funding
+        and funding_col
+        and bars[funding_col].dtype.is_numeric()
+        and not settlement_col
+    ):
         raise ValueError("Need explicit sparse funding_settlement rates")
     spread_by_ts: dict[int, Decimal] = {}
     if fee_spec.include_spread and spread_col and bars[spread_col].dtype.is_numeric():
@@ -155,11 +166,10 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
             fills.setdefault(ts, []).append((signed, price))
             commission += leg_fee(signed, price, ts)
         if abs(commission - number(str(trade["commission"]))) > tolerance:
-            hint = (
-                " (supply explicit events for stop_slip_offset fills)"
-                if fee_spec.stop_slip_offset > 0
-                else ""
-            )
+            reasons = ["maker/limit or non-close fills"]
+            if fee_spec.stop_slip_offset > 0:
+                reasons.insert(0, "stop_slip_offset fills")
+            hint = f" (supply explicit events for {', '.join(reasons)})"
             raise ValueError(f"Commission mismatch at {trade['ts_opened']}{hint}")
         fees += commission
 
@@ -201,11 +211,19 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
             if final:
                 yield sample
 
+    funding_total = Decimal(0)
+
+    def quantize_funding(raw: Decimal) -> Decimal:
+        nonlocal funding_total
+        q = Money(float(raw), quote_ccy).as_decimal()
+        funding_total += q
+        return q
+
     count, terminal = reconcile(
         events(),
         str(config["capital"]),
         atol,
-        quantize_funding=lambda raw: Money(float(raw), quote_ccy).as_decimal(),
+        quantize_funding=quantize_funding,
     )
     ledger = pl.read_parquet(trial / "returns.parquet", columns=["ts_event", "net_return"])
     if not ledger["ts_event"].equals(marks["ts_event"]):
@@ -219,6 +237,13 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
     diagnostics = evidence["diagnostics"]
     if abs(fees - number(str(diagnostics["total_commissions"]))) > tolerance:
         raise ValueError("Total commissions mismatch")
+    if (
+        "total_funding_pnl" in diagnostics
+        and diagnostics["total_funding_pnl"] is not None
+        and math.isfinite(float(diagnostics["total_funding_pnl"]))
+        and abs(funding_total - number(str(diagnostics["total_funding_pnl"]))) > tolerance
+    ):
+        raise ValueError("Total funding PnL mismatch")
     if abs(number(str(marks["equity"][-1])) - number(str(diagnostics["final_equity"]))) > tolerance:
         raise ValueError("Final equity mismatch")
     if "metadata_sha256" in evidence:
@@ -244,11 +269,14 @@ if __name__ == "__main__":
     )
     parser.add_argument("--atol", required=True)
     args = parser.parse_args()
-    if args.bars and args.capital is None:
-        marks, terminal = check_trial(args.events, args.bars, args.atol)
-    elif args.capital and args.bars is None:
-        with args.events.open(newline="") as stream:
-            marks, terminal = reconcile(csv.DictReader(stream), args.capital, args.atol)
-    else:
-        parser.error("Use --bars with a trial directory or --capital with an events CSV")
+    try:
+        if args.bars is not None and args.capital is None:
+            marks, terminal = check_trial(args.events, args.bars, args.atol)
+        elif args.capital is not None and args.bars is None:
+            with args.events.open(newline="") as stream:
+                marks, terminal = reconcile(csv.DictReader(stream), args.capital, args.atol)
+        else:
+            parser.error("Use --bars with a trial directory or --capital with an events CSV")
+    except (ValueError, KeyError, TypeError, OSError, pl.exceptions.PolarsError) as e:
+        parser.error(str(e))
     print(f"Matched {marks} marks, terminal quantity {terminal}")

@@ -6,13 +6,13 @@ See `docs/3.1-strategy-builder-and-specs.md` and `docs/3.3-strategy-plan-and-sta
 
 By default, closing a position locks its side until entry is false on a later flat bar. See [re-entry and signal replay](execution-semantics.md#replaying-market-entries).
 
-- **`Order.limit(post_only=True)`** auto-sets `plan.min_resolution == "tick"` when `resolution="auto"` (fails `inspect()` if attached adapters lack tick support).
+- **Mode A `Order.limit(post_only=True)`** auto-sets `plan.min_resolution == "tick"` when `resolution="auto"` (fails `inspect()` if attached adapters lack tick support); Mode B `Order.post_only()` / `Order.limit_chase(post_only=True)` do not.
 - **`Order.limit(at=..., dynamic=True)`** requires `at=` and `sl_anchor="fill_price"`. Pass `modify_deadband_bps=` / `modify_qty_deadband_pct=` to skip tiny live equity-tick amends and preserve queue priority.
 - **`.entry_conflict("oco")`** submits paired resting OCO straddles when both sides fire on a flat bar; requires non-market orders on both sides and `sl_anchor="fill_price"`.
 - **`.long_limit_ladder(*levels)`** supports 2–5 absolute bid levels with one shared reduce-only dynamic `take_profit`; single-symbol backtest only.
-- **`.size(risk_pct=...)`** requires a shared or per-active-side `.stop_loss`. Pairing `max_slots` with a ranked `Universe` requires `rank_by=`.
-- **Dynamic stops vs take-profit:** `.stop_loss(..., dynamic=True)` is Mode A + `sl_anchor="fill_price"` only, incompatible with `.scale_out`, and uniquely supports `arm_on_close=True` (defers initial bracket placement until the fill bar closes). `.take_profit(..., dynamic=True)` works with `.scale_out` and `sl_anchor="limit_price"`.
-- **`nt.hold(...)` as Mode A entry root:** with default `reenter="on_reset"`, `nt.hold` does not auto-reset on SL/TP exits.
+- **`.size(risk_pct=...)`** requires a shared or per-active-side `.stop_loss`. Pairing `max_slots` with multi-symbol, cross-sectional, or ranked `Universe` strategies requires `rank_by=`.
+- **Dynamic stops vs take-profit:** `.stop_loss(..., dynamic=True)` is Mode A + `sl_anchor="fill_price"` only, incompatible with `.scale_out`, and uniquely supports `arm_on_close=True` (defers both SL and TP bracket placement until fill-bar close; if the dynamic stop evaluates non-finite at close, TP also stays unplaced). `.take_profit(..., dynamic=True)` works with `.scale_out` and `sl_anchor="limit_price"`.
+- **`nt.hold(...)` as Mode A entry root:** with default `reenter="on_reset"`, `nt.hold` does not auto-reset on SL/TP exits. In Mode B, `session_flatten` initializes via `ts_event - 1` and blocks fresh entries/rebalances on the bell bar even when all legs are already flat.
 
 ## Templates
 

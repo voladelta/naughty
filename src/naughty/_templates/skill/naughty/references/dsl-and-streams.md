@@ -7,10 +7,10 @@ Read canonical docs for full AST specs, error types, and complete function signa
 
 - **Decimal ratios:** `premium`, `funding` (`+5 bps` = `0.0005`). On sub-hourly bars, forward-filled `funding` stays continuous for DSL guards while `PerpFundingModule` settles `1x/hour` on `:00` UTC (or uses `funding_settlement` if present).
 - **Native coin units:** `oi`, `buy_vol`, `sell_vol`, `bid_sz`, `ask_sz`.
-- **USD notional:** `l1_depth_usd` (`(bid_sz + ask_sz) * close`), `liq_buy_usd` (short liq -> forced buy), `liq_sell_usd` (long liq -> forced sell), `nt.stream("quote_vol")`.
+- **USD notional:** `l1_depth_usd` (`(bid_sz + ask_sz) * close` on OxArchive historical paths vs. `(bid_sz + ask_sz) * mid` in live quotes), `liq_buy_usd` (short liq -> forced buy), `liq_sell_usd` (long liq -> forced sell), `nt.stream("quote_vol")` (falls back to `volume * close` on OxArchive trade-synth paths).
 - **Quote price points:** `oracle_px`, `mark_px`, `spread` (`ask - bid`, or impact spread on `OxArchive` fast paths).
 - **Counts (`float64`):** `force_cancels` (sum-aggregated on resample).
-- **Adapter stream validation:** strategies with `.use(adapter)` cannot reference ad-hoc `nt.stream("col")` columns not provided by an attached adapter (`inspect()` raises `CompilationError`).
+- **Adapter stream validation:** strategies with `.use(adapter)` cannot reference ad-hoc `nt.stream("col")` columns not provided by an attached adapter (`inspect()` raises `CompilationError`; without attached adapters it only warns).
 
 ## Cross-Sectional (`.cs.*`) Scoping
 
