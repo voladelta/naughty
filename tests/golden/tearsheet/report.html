@@ -1,0 +1,850 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Golden Wave Tearsheet — naughty Tearsheet</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.min.css">
+<style>
+/* Quant Research Paper (Light) & Blueprint Slate (Dark) */
+:root {
+  --bg: #f8f7f2;
+  --grid-line: rgba(30, 58, 138, 0.045);
+  --surface: #ffffff;
+  --surface-alt: #f3f1e9;
+  --border: #e3dfd2;
+  --border-strong: #cbc4b0;
+  --text: #141821;
+  --muted: #5c6577;
+  --accent: #1d4ed8;
+  --accent-soft: rgba(29, 78, 216, 0.11);
+  --pos: #047857;
+  --neg: #be123c;
+  --warn: #b45309;
+  --hm-pos-rgb: 4, 120, 87;
+  --hm-neg-rgb: 190, 18, 60;
+  --shadow: 0 1px 2px rgba(20, 24, 33, 0.04);
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #080c12;
+    --grid-line: rgba(56, 189, 248, 0.042);
+    --surface: #0e141f;
+    --surface-alt: #131b29;
+    --border: #1c2738;
+    --border-strong: #2c3d55;
+    --text: #e6edf5;
+    --muted: #8294ad;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --pos: #10b981;
+    --neg: #f43f5e;
+    --warn: #f59e0b;
+    --hm-pos-rgb: 16, 185, 129;
+    --hm-neg-rgb: 244, 63, 94;
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #080c12;
+  --grid-line: rgba(56, 189, 248, 0.042);
+  --surface: #0e141f;
+  --surface-alt: #131b29;
+  --border: #1c2738;
+  --border-strong: #2c3d55;
+  --text: #e6edf5;
+  --muted: #8294ad;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --pos: #10b981;
+  --neg: #f43f5e;
+  --warn: #f59e0b;
+  --hm-pos-rgb: 16, 185, 129;
+  --hm-neg-rgb: 244, 63, 94;
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 28px 22px 36px;
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 24px 24px;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+.wrap { max-width: 1360px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.header {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end;
+  gap: 12px; padding-bottom: 14px; border-bottom: 2px solid var(--border-strong);
+}
+.title-block { display: flex; flex-direction: column; gap: 4px; }
+.eyebrow {
+  font-family: var(--mono); font-size: 10.5px; font-weight: 600; letter-spacing: 0.12em;
+  text-transform: uppercase; color: var(--accent);
+}
+.header h1 {
+  margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.2;
+}
+.header-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.meta {
+  color: var(--muted); font-size: 11.5px; font-family: var(--mono);
+  font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
+  background: var(--surface); border: 1px solid var(--border);
+  padding: 4px 10px; border-radius: 4px;
+}
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(154px, 1fr)); gap: 10px; }
+.kpi {
+  background: var(--surface); border: 1px solid var(--border);
+  border-top: 2px solid var(--border-strong); border-radius: 4px;
+  padding: 11px 13px; box-shadow: var(--shadow);
+}
+.kpi-label {
+  color: var(--muted); font-family: var(--mono); font-size: 10px; font-weight: 500;
+  text-transform: uppercase; letter-spacing: 0.08em;
+}
+.kpi-val {
+  font-size: 19px; font-weight: 600; margin: 4px 0 3px;
+  font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
+  font-family: var(--mono); letter-spacing: -0.02em;
+}
+.kpi-sub {
+  color: var(--muted); font-size: 10.5px; font-family: var(--mono);
+  font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
+}
+.pos { color: var(--pos); } .neg { color: var(--neg); } .neu { color: var(--text); }
+.muted { color: var(--muted); font-weight: 400; font-size: 11.5px; }
+.mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
+}
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 4px;
+  padding: 15px 16px; box-shadow: var(--shadow);
+}
+.sec-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 10px; }
+.sec-idx {
+  font-family: var(--mono); font-size: 10.5px; font-weight: 600; color: var(--accent);
+  font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
+  background: var(--accent-soft); padding: 1px 6px; border-radius: 3px; letter-spacing: 0.04em;
+}
+.card h3 {
+  margin: 0; font-size: 12.5px; font-weight: 600; letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.chart-head {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+  gap: 8px; margin-bottom: 10px;
+}
+.chart-head .sec-head { margin-bottom: 0; }
+.controls { display: flex; gap: 5px; }
+.btn {
+  background: var(--surface-alt); color: var(--text); border: 1px solid var(--border);
+  border-radius: 3px; padding: 4px 10px; font-size: 11px; font-family: var(--mono);
+  cursor: pointer; transition: border-color 0.12s ease, color 0.12s ease;
+}
+.btn:hover, .btn.active {
+  border-color: var(--accent); color: var(--accent); background: var(--accent-soft);
+}
+.chart-box { width: 100%; min-height: 170px; }
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+.grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(275px, 1fr)); gap: 16px; }
+.table-wrap { overflow-x: auto; }
+table {
+  width: 100%; border-collapse: collapse;
+  font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
+}
+table.kv td, table.data th, table.data td {
+  padding: 5.5px 6px; border-bottom: 1px solid var(--border); font-size: 12px;
+}
+table.kv tr:last-child td, table.data tr:last-child td { border-bottom: none; }
+table.kv td:first-child { color: var(--muted); }
+table.data th {
+  color: var(--muted); font-family: var(--mono); font-weight: 500; text-align: left;
+  font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em;
+  background: var(--surface-alt);
+}
+.num {
+  text-align: right; font-family: var(--mono); font-size: 11.5px;
+  font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
+}
+table.heatmap th, table.heatmap td {
+  padding: 6px 5px; text-align: right; font-size: 11px; border: 1px solid var(--border);
+  font-family: var(--mono); font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
+}
+table.heatmap th {
+  color: var(--muted); font-weight: 500; background: var(--surface-alt);
+  text-transform: uppercase; font-size: 10px; letter-spacing: 0.04em;
+}
+table.heatmap td.yr { text-align: left; font-weight: 600; background: var(--surface-alt); }
+table.heatmap td.empty { color: var(--muted); text-align: center; }
+table.heatmap td.ytd { font-weight: 600; border-left: 2px solid var(--border-strong); }
+table.heatmap td.hm-pos { background: rgba(var(--hm-pos-rgb), var(--hm-a)); }
+table.heatmap td.hm-neg { background: rgba(var(--hm-neg-rgb), var(--hm-a)); }
+.uplot, .uplot .u-legend {
+  color: var(--text); font-size: 11px; font-family: var(--mono);
+  font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
+}
+.u-legend { text-align: left; padding-top: 6px; }
+.footer {
+  display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  color: var(--muted); font-family: var(--mono); font-size: 10.5px;
+  font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1;
+  padding-top: 8px; border-top: 1px solid var(--border);
+}
+@media print {
+  body { padding: 8px; background-image: none; }
+  .btn { display: none; }
+  .card, .kpi { box-shadow: none; break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div class="title-block">
+      <div class="eyebrow">NAUGHTY // QUANT PERFORMANCE TEARSHEET</div>
+      <h1>Golden Wave Tearsheet</h1>
+    </div>
+    <div class="header-right">
+      <div class="meta">2025-01-01 → 2025-03-31 · 90 bars · 90.0d · crypto_perp</div>
+      <button id="btn-theme" class="btn" type="button" title="Toggle theme">Theme</button>
+    </div>
+  </div>
+  <div class="kpis"><div class="kpi"><div class="kpi-label">Total Return</div><div class="kpi-val pos">+12.57%</div><div class="kpi-sub">CAGR +61.71%</div></div><div class="kpi"><div class="kpi-label">Sharpe Ratio</div><div class="kpi-val pos">3.255</div><div class="kpi-sub">Sortino 5.289</div></div><div class="kpi"><div class="kpi-label">Max Drawdown</div><div class="kpi-val neg">-4.18%</div><div class="kpi-sub">Calmar 14.75 · 8.0d</div></div><div class="kpi"><div class="kpi-label">Profit Factor</div><div class="kpi-val pos">4.17</div><div class="kpi-sub">WR 80.0% · Payoff 1.04</div></div><div class="kpi"><div class="kpi-label">Ann. Volatility</div><div class="kpi-val neu">15.12%</div><div class="kpi-sub">Ulcer 1.22% · Omega 1.57</div></div><div class="kpi"><div class="kpi-label">VaR / CVaR 95%</div><div class="kpi-val neu">-1.20%</div><div class="kpi-sub">CVaR -1.45% · Tail 1.16</div></div><div class="kpi"><div class="kpi-label">PSR (SR &gt; 0)</div><div class="kpi-val neu">94.3%</div><div class="kpi-sub">t-stat +1.51 · Skew -0.14</div></div><div class="kpi"><div class="kpi-label">Trades &amp; Costs</div><div class="kpi-val neu">10</div><div class="kpi-sub">Fee 0.42% · Fund $0.00</div></div></div>
+  <div class="card">
+    <div class="chart-head">
+      <div class="sec-head">
+        <span class="sec-idx">01</span>
+        <h3>Cumulative Equity Curve <span class="muted">(drag to zoom · dbl-click reset)</span></h3>
+      </div>
+      <div class="controls">
+        <button id="btn-lin" class="btn active" type="button">Linear</button>
+        <button id="btn-log" class="btn" type="button">Log</button>
+        <button id="btn-reset" class="btn" type="button">Reset</button>
+      </div>
+    </div>
+    <div id="chart-equity" class="chart-box"></div>
+  </div>
+  <div class="card">
+    <div class="chart-head">
+      <div class="sec-head"><span class="sec-idx">02</span><h3>Underwater Drawdown (%)</h3></div>
+    </div>
+    <div id="chart-dd" class="chart-box"></div>
+  </div>
+  <div class="card"><div class="chart-head"><div class="sec-head"><span class="sec-idx">03</span><h3>Rolling Sharpe &amp; Volatility <span class="muted">(18-period 1d Returns)</span></h3></div></div><div id="chart-rolling" class="chart-box"></div></div>
+  <div class="grid-2">
+    <div class="card">
+      <div class="chart-head">
+        <div class="sec-head">
+          <span class="sec-idx">04A</span>
+          <h3>Return Distribution
+            <span class="muted">(1d Returns %)</span>
+          </h3>
+        </div>
+      </div>
+      <div id="chart-hist" class="chart-box"></div>
+    </div>
+    <div class="card">
+      <div class="chart-head">
+        <div class="sec-head">
+          <span class="sec-idx">04B</span>
+          <h3>Closed Trade PnL <span class="muted">(per trade &amp; cumulative)</span></h3>
+        </div>
+      </div>
+      <div id="chart-trades" class="chart-box"></div>
+    </div>
+  </div>
+  <div class="card"><div class="sec-head"><span class="sec-idx">05</span><h3>Monthly Returns Matrix</h3></div><div class="table-wrap"><table class="heatmap"><thead><tr><th>Year</th><th>Jan</th><th>Feb</th><th>Mar</th><th>Apr</th><th>May</th><th>Jun</th><th>Jul</th><th>Aug</th><th>Sep</th><th>Oct</th><th>Nov</th><th>Dec</th><th>YTD</th></tr></thead><tbody><tr><td class='yr'>2025</td><td class='hm hm-pos' style='--hm-a:0.24'>+4.5%</td><td class='hm hm-pos' style='--hm-a:0.25'>+5.0%</td><td class='hm hm-pos' style='--hm-a:0.18'>+2.5%</td><td class='hm empty'>·</td><td class='hm empty'>·</td><td class='hm empty'>·</td><td class='hm empty'>·</td><td class='hm empty'>·</td><td class='hm empty'>·</td><td class='hm empty'>·</td><td class='hm empty'>·</td><td class='hm empty'>·</td><td class='hm ytd hm-pos' style='--hm-a:0.32'>+12.6%</td></tr></tbody></table></div></div>
+  <div class="grid-4"><div class="card"><div class="sec-head"><span class="sec-idx">A1</span><h3>Returns &amp; Ratios</h3></div><table class="kv"><tbody><tr><td>Total Return</td><td class='num'>+12.57%</td></tr><tr><td>CAGR</td><td class='num'>+61.71%</td></tr><tr><td>Ann. Volatility</td><td class='num'>15.12%</td></tr><tr><td>Sharpe Ratio</td><td class='num'>3.255</td></tr><tr><td>Sortino Ratio</td><td class='num'>5.289</td></tr><tr><td>Calmar Ratio</td><td class='num'>14.749</td></tr><tr><td>Omega Ratio</td><td class='num'>1.568</td></tr><tr><td>Martin Ratio</td><td class='num'>50.599</td></tr><tr><td>Recovery Factor</td><td class='num'>3.005</td></tr><tr><td>Gain-to-Pain</td><td class='num'>0.568</td></tr></tbody></table></div><div class="card"><div class="sec-head"><span class="sec-idx">A2</span><h3>Risk &amp; Tail</h3></div><table class="kv"><tbody><tr><td>Max Drawdown</td><td class='num'>-4.18%</td></tr><tr><td>Avg Drawdown</td><td class='num'>-2.12%</td></tr><tr><td>Ulcer Index</td><td class='num'>1.22%</td></tr><tr><td>Max DD Duration</td><td class='num'>8.0d (8b)</td></tr><tr><td>Time Underwater</td><td class='num'>60.0%</td></tr><tr><td>VaR (95% / 99%)</td><td class='num'>-1.20% / -1.46%</td></tr><tr><td>CVaR (95% / 99%)</td><td class='num'>-1.45% / -2.15%</td></tr><tr><td>Tail Ratio (95/5)</td><td class='num'>1.16</td></tr><tr><td>Skew / Excess Kurt</td><td class='num'>-0.14 / -0.31</td></tr><tr><td>PSR (SR &gt; 0)</td><td class='num'>94.3%</td></tr></tbody></table></div><div class="card"><div class="sec-head"><span class="sec-idx">A3</span><h3>Trades</h3></div><table class="kv"><tbody><tr><td>Trades</td><td class='num'>10</td></tr><tr><td>Win Rate</td><td class='num'>80.0%</td></tr><tr><td>Profit Factor</td><td class='num'>4.166</td></tr><tr><td>Payoff Ratio</td><td class='num'>1.04</td></tr><tr><td>Expectancy</td><td class='num'>+$125.73</td></tr><tr><td>Trade t-stat</td><td class='num'>+1.51</td></tr><tr><td>Avg Win / Loss</td><td class='num'>$206.80 / -$198.57</td></tr><tr><td>Best / Worst</td><td class='num'>$540.31 / -$301.20</td></tr><tr><td>Max Win/Loss Streak</td><td class='num'>8 / 2</td></tr><tr><td>Avg Hold Time</td><td class='num'>168.0h</td></tr></tbody></table></div><div class="card"><div class="sec-head"><span class="sec-idx">A4</span><h3>Capital &amp; Execution</h3></div><table class="kv"><tbody><tr><td>Initial Capital</td><td class='num'>$10,000.00</td></tr><tr><td>Final Equity</td><td class='num'>$11,257.28</td></tr><tr><td>Net PnL</td><td class='num'>+$1,257.28</td></tr><tr><td>Trading PnL (Gross)</td><td class='num'>+$1,299.55</td></tr><tr><td>Funding PnL</td><td class='num'>$0.00</td></tr><tr><td>Commissions</td><td class='num'>-$42.27</td></tr><tr><td>Fee Drag</td><td class='num'>0.423%</td></tr><tr><td>Turnover</td><td class='num'>9.96x</td></tr><tr><td>Exposure</td><td class='num'>87.8%</td></tr><tr><td>Kelly / Stop Rate</td><td class='num'>60.8% / 10.0%</td></tr></tbody></table></div></div>
+  <div class="grid-2"><div class="card"><div class="sec-head"><span class="sec-idx">B1</span><h3>Top Drawdown Episodes</h3></div><div class="table-wrap"><table class="data"><thead><tr><th>#</th><th>Peak</th><th>Trough</th><th>Recovery</th><th class='num'>Depth</th><th class='num'>Duration</th></tr></thead><tbody><tr><td class='num muted'>1</td><td class='mono'>2025-01-14</td><td class='mono'>2025-01-18</td><td class='mono'>2025-01-21</td><td class='num neg'>-4.18%</td><td class='num'>7.0d (7b)</td></tr><tr><td class='num muted'>2</td><td class='mono'>2025-02-01</td><td class='mono'>2025-02-06</td><td class='mono'>2025-02-09</td><td class='num neg'>-3.19%</td><td class='num'>8.0d (8b)</td></tr><tr><td class='num muted'>3</td><td class='mono'>2025-02-19</td><td class='mono'>2025-02-24</td><td class='mono'>2025-02-27</td><td class='num neg'>-3.03%</td><td class='num'>8.0d (8b)</td></tr><tr><td class='num muted'>4</td><td class='mono'>2025-03-09</td><td class='mono'>2025-03-14</td><td class='mono'>2025-03-17</td><td class='num neg'>-2.88%</td><td class='num'>8.0d (8b)</td></tr><tr><td class='num muted'>5</td><td class='mono'>2025-03-27</td><td class='mono'>2025-03-31</td><td class='mono'>Ongoing</td><td class='num neg'>-2.74%</td><td class='num'>5.0d (4b)</td></tr></tbody></table></div></div><div class="card"><div class="sec-head"><span class="sec-idx">B2</span><h3>Long vs Short Attribution</h3></div><div class="table-wrap"><table class="data"><thead><tr><th>Side</th><th class='num'>Trades</th><th class='num'>Win Rate</th><th class='num'>PF</th><th class='num'>Net PnL</th><th class='num'>Avg Hold</th></tr></thead><tbody><tr><td>Long</td><td class='num'>5</td><td class='num'>80.0%</td><td class='num'>16.90</td><td class='num pos'>+$1,525.46</td><td class='num'>153.6h</td></tr><tr><td>Short</td><td class='num'>5</td><td class='num'>80.0%</td><td class='num'>0.11</td><td class='num neg'>-$268.17</td><td class='num'>182.4h</td></tr></tbody></table></div></div><div class="card"><div class="sec-head"><span class="sec-idx">B3</span><h3>Execution &amp; Exit Diagnostics</h3></div><table class="kv"><tbody><tr><td>Stop Loss</td><td class='num'>1</td></tr><tr><td>Signal Exit</td><td class='num'>9</td></tr></tbody></table></div><div class="card"><div class="sec-head"><span class="sec-idx">B4</span><h3>Benchmark Comparison</h3></div><table class="kv"><tbody><tr><td>Benchmark Return</td><td class='num'>+12.57%</td></tr><tr><td>Benchmark CAGR</td><td class='num'>+61.71%</td></tr><tr><td>Benchmark Sharpe</td><td class='num'>3.255</td></tr><tr><td>Benchmark Max DD</td><td class='num'>-4.18%</td></tr><tr><td>Excess Return</td><td class='num'>+0.00%</td></tr><tr><td>Alpha (Ann.)</td><td class='num'>+0.00%</td></tr><tr><td>Beta / Corr</td><td class='num'>1.000 / 1.000</td></tr><tr><td>Information Ratio</td><td class='num'>-0.010</td></tr><tr><td>Up / Down Capture</td><td class='num'>100% / 100%</td></tr></tbody></table></div></div>
+  <div class="footer">
+    <span>naughty quant tearsheet · IBM Plex Mono · uPlot v1.6.32</span>
+    <span>wave_trend · 1d</span>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js"></script>
+<script>
+(function() {
+  const D = {"theme":"light","initialCapital":10000.0,"ts":[1735689600.0,1735776000.0,1735862400.0,1735948800.0,1736035200.0,1736121600.0,1736208000.0,1736294400.0,1736380800.0,1736467200.0,1736553600.0,1736640000.0,1736726400.0,1736812800.0,1736899200.0,1736985600.0,1737072000.0,1737158400.0,1737244800.0,1737331200.0,1737417600.0,1737504000.0,1737590400.0,1737676800.0,1737763200.0,1737849600.0,1737936000.0,1738022400.0,1738108800.0,1738195200.0,1738281600.0,1738368000.0,1738454400.0,1738540800.0,1738627200.0,1738713600.0,1738800000.0,1738886400.0,1738972800.0,1739059200.0,1739145600.0,1739232000.0,1739318400.0,1739404800.0,1739491200.0,1739577600.0,1739664000.0,1739750400.0,1739836800.0,1739923200.0,1740009600.0,1740096000.0,1740182400.0,1740268800.0,1740355200.0,1740441600.0,1740528000.0,1740614400.0,1740700800.0,1740787200.0,1740873600.0,1740960000.0,1741046400.0,1741132800.0,1741219200.0,1741305600.0,1741392000.0,1741478400.0,1741564800.0,1741651200.0,1741737600.0,1741824000.0,1741910400.0,1741996800.0,1742083200.0,1742169600.0,1742256000.0,1742342400.0,1742428800.0,1742515200.0,1742601600.0,1742688000.0,1742774400.0,1742860800.0,1742947200.0,1743033600.0,1743120000.0,1743206400.0,1743292800.0,1743379200.0],"equity":[10000.0,10000.0,10000.0,10000.0,10000.0,10013.8711,9981.2655,9906.0301,9904.0668,9904.0668,9904.0668,9904.0668,9985.8685,10022.1783,10004.5041,9932.8461,9813.7154,9602.8644,9760.9505,9920.9572,10063.6351,10173.7454,10239.9776,10256.3135,10222.753,10145.3144,10143.1761,10143.1761,10267.5633,10376.7754,10453.655,10486.9733,10470.7553,10405.0011,10295.6856,10154.0376,10152.0141,10304.5261,10442.3314,10548.6814,10612.6518,10628.4298,10596.0154,10521.2214,10519.0425,10519.0425,10640.9035,10747.9982,10823.3872,10856.0595,10840.1559,10775.6766,10668.4806,10529.5789,10527.4801,10677.1413,10812.4715,10916.9114,10979.7328,10995.2274,10963.3952,10889.9446,10887.6932,10887.6932,11007.2019,11112.328,11186.3313,11218.403,11202.7918,11139.4977,11034.272,10897.9235,10895.751,11042.7436,11175.7599,11278.4141,11340.1614,11355.3911,11324.1032,11251.9084,11249.5859,11249.5859,11366.8954,11470.1842,11542.8941,11574.4053,11559.0669,11496.8791,11393.4924,11257.2819],"hwm":[10000.0,10000.0,10000.0,10000.0,10000.0,10013.8711,10013.8711,10013.8711,10013.8711,10013.8711,10013.8711,10013.8711,10013.8711,10022.1783,10022.1783,10022.1783,10022.1783,10022.1783,10022.1783,10022.1783,10063.6351,10173.7454,10239.9776,10256.3135,10256.3135,10256.3135,10256.3135,10256.3135,10267.5633,10376.7754,10453.655,10486.9733,10486.9733,10486.9733,10486.9733,10486.9733,10486.9733,10486.9733,10486.9733,10548.6814,10612.6518,10628.4298,10628.4298,10628.4298,10628.4298,10628.4298,10640.9035,10747.9982,10823.3872,10856.0595,10856.0595,10856.0595,10856.0595,10856.0595,10856.0595,10856.0595,10856.0595,10916.9114,10979.7328,10995.2274,10995.2274,10995.2274,10995.2274,10995.2274,11007.2019,11112.328,11186.3313,11218.403,11218.403,11218.403,11218.403,11218.403,11218.403,11218.403,11218.403,11278.4141,11340.1614,11355.3911,11355.3911,11355.3911,11355.3911,11355.3911,11366.8954,11470.1842,11542.8941,11574.4053,11574.4053,11574.4053,11574.4053,11574.4053],"drawdown":[-0.0,-0.0,-0.0,-0.0,-0.0,-0.0,-0.3256,-1.0769,-1.0965,-1.0965,-1.0965,-1.0965,-0.2796,-0.0,-0.1764,-0.8913,-2.08,-4.1839,-2.6065,-1.01,-0.0,-0.0,-0.0,-0.0,-0.3272,-1.0823,-1.1031,-1.1031,-0.0,-0.0,-0.0,-0.0,-0.1546,-0.7817,-1.8241,-3.1748,-3.194,-1.7398,-0.4257,-0.0,-0.0,-0.0,-0.305,-1.0087,-1.0292,-1.0292,-0.0,-0.0,-0.0,-0.0,-0.1465,-0.7404,-1.7279,-3.0074,-3.0267,-1.6481,-0.4015,-0.0,-0.0,-0.0,-0.2895,-0.9575,-0.978,-0.978,-0.0,-0.0,-0.0,-0.0,-0.1392,-0.7034,-1.6413,-2.8567,-2.8761,-1.5658,-0.3801,-0.0,-0.0,-0.0,-0.2755,-0.9113,-0.9318,-0.9318,-0.0,-0.0,-0.0,-0.0,-0.1325,-0.6698,-1.563,-2.7399],"benchmark":[10000.0,10000.0,10000.0,10000.0,10000.0,10013.8711,9981.2655,9906.0301,9904.0668,9904.0668,9904.0668,9904.0668,9985.8685,10022.1783,10004.5041,9932.8461,9813.7154,9602.8644,9760.9505,9920.9572,10063.6351,10173.7454,10239.9776,10256.3135,10222.753,10145.3144,10143.1761,10143.1761,10267.5633,10376.7754,10453.655,10486.9733,10470.7553,10405.0011,10295.6856,10154.0376,10152.0141,10304.5261,10442.3314,10548.6814,10612.6518,10628.4298,10596.0154,10521.2214,10519.0425,10519.0425,10640.9035,10747.9982,10823.3872,10856.0595,10840.1559,10775.6766,10668.4806,10529.5789,10527.4801,10677.1413,10812.4715,10916.9114,10979.7328,10995.2274,10963.3952,10889.9446,10887.6932,10887.6932,11007.2019,11112.328,11186.3313,11218.403,11202.7918,11139.4977,11034.272,10897.9235,10895.751,11042.7436,11175.7599,11278.4141,11340.1614,11355.3911,11324.1032,11251.9084,11249.5859,11249.5859,11366.8954,11470.1842,11542.8941,11574.4053,11559.0669,11496.8791,11393.4924,11257.2819],"rollingTs":[1737158400.0,1737244800.0,1737331200.0,1737417600.0,1737504000.0,1737590400.0,1737676800.0,1737763200.0,1737849600.0,1737936000.0,1738022400.0,1738108800.0,1738195200.0,1738281600.0,1738368000.0,1738454400.0,1738540800.0,1738627200.0,1738713600.0,1738800000.0,1738886400.0,1738972800.0,1739059200.0,1739145600.0,1739232000.0,1739318400.0,1739404800.0,1739491200.0,1739577600.0,1739664000.0,1739750400.0,1739836800.0,1739923200.0,1740009600.0,1740096000.0,1740182400.0,1740268800.0,1740355200.0,1740441600.0,1740528000.0,1740614400.0,1740700800.0,1740787200.0,1740873600.0,1740960000.0,1741046400.0,1741132800.0,1741219200.0,1741305600.0,1741392000.0,1741478400.0,1741564800.0,1741651200.0,1741737600.0,1741824000.0,1741910400.0,1741996800.0,1742083200.0,1742169600.0,1742256000.0,1742342400.0,1742428800.0,1742515200.0,1742601600.0,1742688000.0,1742774400.0,1742860800.0,1742947200.0,1743033600.0,1743120000.0,1743206400.0,1743292800.0,1743379200.0],"rollingSharpe":[-6.5386,-3.1944,-0.8657,0.7908,1.9415,2.6201,2.6422,2.6404,2.6359,2.6345,2.6345,3.8208,4.8356,4.7606,4.7158,4.7403,4.8519,5.0617,6.4634,4.8723,4.7744,4.6943,4.6241,4.5752,4.5614,4.5937,4.6774,4.6779,4.6779,4.6181,4.5638,4.5214,4.5006,4.5121,4.5649,4.6638,4.8066,4.8066,4.7444,4.6853,4.6336,4.5976,4.5874,4.6112,4.6727,4.6727,4.6727,4.616,4.5646,4.5243,4.5046,4.5155,4.5657,4.6595,4.7947,4.7947,4.7356,4.6794,4.6303,4.5961,4.5864,4.609,4.6675,4.6676,4.6676,4.6137,4.5647,4.5265,4.5077,4.5181,4.5659,4.6551,4.7411],"rollingVol":[12.4488,15.0244,17.0151,18.275,18.8787,19.0315,19.0318,19.0327,19.0364,19.0367,19.0367,19.6386,19.981,19.9333,19.9293,19.9194,19.8304,19.6046,17.7791,16.646,16.4051,16.2491,16.1638,16.1386,16.1393,16.1239,16.0594,16.0593,16.0593,15.9693,15.9049,15.877,15.8744,15.8706,15.8342,15.7414,15.5853,15.5853,15.4447,15.337,15.2783,15.2609,15.2614,15.2508,15.2061,15.2061,15.2061,15.1255,15.0677,15.0425,15.0402,15.0368,15.004,14.9206,14.7804,14.7804,14.654,14.5571,14.504,14.4883,14.4888,14.4792,14.4388,14.4388,14.4388,14.3662,14.3139,14.2912,14.2891,14.286,14.2564,14.1809,14.0956],"rollingWindow":18,"retFreqLabel":"1d Returns","histX":[-1.9588,-1.5793,-1.1998,-0.8204,-0.4409,-0.0614,0.3181,0.6975,1.077,1.4565],"histY":[1,0,6,9,9,25,10,9,13,8],"histMean":0.1348,"histVar95":-1.1976,"tradeX":[1,2,3,4,5,6,7,8,9,10],"tradePos":[null,null,540.3118,8.838,367.0284,8.4376,360.2131,8.0577,353.8349,7.696],"tradeNeg":[-95.9332,-301.2025,null,null,null,null,null,null,null,null],"tradeCum":[-95.9332,-397.1356,143.1761,152.0141,519.0425,527.4801,887.6932,895.751,1249.5859,1257.2819]};
+  const root = document.documentElement;
+  const mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  let useLog = false;
+  let charts = [];
+
+  function isDark() {
+    const forced = root.getAttribute("data-theme");
+    if (forced === "dark") return true;
+    if (forced === "light") return false;
+    return mq ? mq.matches : false;
+  }
+  function palette() {
+    return isDark() ? {
+      grid: "rgba(130, 148, 173, 0.13)", tick: "#8294ad",
+      eq: "#38bdf8", eqFill: "rgba(56, 189, 248, 0.08)",
+      hwm: "rgba(130, 148, 173, 0.45)", bench: "#f59e0b",
+      dd: "#f43f5e", ddFill: "rgba(244, 63, 94, 0.20)",
+      pos: "#10b981", histFill: "rgba(56, 189, 248, 0.42)",
+    } : {
+      grid: "rgba(30, 58, 138, 0.09)", tick: "#5c6577",
+      eq: "#1d4ed8", eqFill: "rgba(29, 78, 216, 0.07)",
+      hwm: "rgba(92, 101, 119, 0.42)", bench: "#b45309",
+      dd: "#be123c", ddFill: "rgba(190, 18, 60, 0.14)",
+      pos: "#047857", histFill: "rgba(29, 78, 216, 0.36)",
+    };
+  }
+  function syncThemeLabel() {
+    const btn = document.getElementById("btn-theme");
+    if (btn) btn.textContent = isDark() ? "Paper Light" : "Blueprint Dark";
+  }
+  function boxW(id) {
+    const el = document.getElementById(id);
+    return el ? Math.max(260, Math.floor(el.clientWidth)) : 600;
+  }
+  function emptyMsg(id, msg) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const style = "padding:30px 8px;text-align:center;";
+    el.innerHTML = '<div class="muted mono" style="' + style + '">' + msg + "</div>";
+  }
+  function fmtUsd(v) {
+    if (v == null) return "—";
+    const av = Math.abs(v), s = v < 0 ? "-" : "";
+    if (av >= 1e6) return s + "$" + (av / 1e6).toFixed(2) + "M";
+    if (av >= 1e4) return s + "$" + (av / 1e3).toFixed(1) + "k";
+    return s + "$" + av.toFixed(0);
+  }
+  function fmtExactUsd(u, v) {
+    return v == null ? "—" : "$" + v.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  }
+  function fmtPct2(u, v) { return v == null ? "—" : v.toFixed(2) + "%"; }
+  function fmtNum3(u, v) { return v == null ? "—" : v.toFixed(3); }
+  function fmtBarUsd(u, v) { return v == null ? "—" : fmtUsd(v); }
+  function axisBase(P, fmt) {
+    return {
+      stroke: P.tick,
+      font: '11px "IBM Plex Mono", monospace',
+      grid: { stroke: P.grid, width: 1 },
+      ticks: { stroke: P.grid },
+      values: fmt,
+    };
+  }
+
+  function fmtIsoDate(sec) {
+    const d = new Date(sec * 1000);
+    return isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
+  }
+  function renderFallback(P) {
+    function makeCanvas(id, h) {
+      const el = document.getElementById(id);
+      if (!el) return null;
+      const w = boxW(id);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      el.innerHTML = "";
+      const wrap = document.createElement("div");
+      const leg = document.createElement("div");
+      leg.className = "u-legend mono";
+      leg.style.cssText = "display:flex;flex-wrap:wrap;gap:14px;padding:0 0 6px;font-size:11px;";
+      const stage = document.createElement("div");
+      stage.style.cssText = "position:relative;width:" + w + "px;height:" + h + "px;";
+      const cv = document.createElement("canvas");
+      cv.width = Math.floor(w * dpr); cv.height = Math.floor(h * dpr);
+      cv.style.cssText = "width:" + w + "px;height:" + h + "px;display:block;";
+      const ov = document.createElement("canvas");
+      ov.width = Math.floor(w * dpr); ov.height = Math.floor(h * dpr);
+      ov.style.cssText =
+        "position:absolute;inset:0;width:" + w + "px;height:" + h + "px;pointer-events:none;";
+      stage.appendChild(cv); stage.appendChild(ov);
+      wrap.appendChild(leg); wrap.appendChild(stage); el.appendChild(wrap);
+      const ctx = cv.getContext("2d"), octx = ov.getContext("2d");
+      ctx.scale(dpr, dpr); octx.scale(dpr, dpr);
+      return { el, leg, cv, ctx, octx, w, h };
+    }
+    function drawGrid(ctx, pad, w, h, yMin, yMax, yFmt, xLabels, rightAxis) {
+      const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+      ctx.font = '11px "IBM Plex Mono", monospace';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 4; i++) {
+        const frac = i / 4;
+        const py = pad.t + frac * ph;
+        ctx.strokeStyle = P.grid;
+        ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(w - pad.r, py); ctx.stroke();
+        const yv = yMax - frac * (yMax - yMin);
+        ctx.fillStyle = P.tick; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+        ctx.fillText(yFmt(yv), pad.l - 7, py);
+        if (rightAxis) {
+          const rv = rightAxis.max - frac * (rightAxis.max - rightAxis.min);
+          ctx.textAlign = "left";
+          ctx.fillText(rightAxis.fmt(rv), w - pad.r + 7, py);
+        }
+      }
+      ctx.fillStyle = P.tick; ctx.textBaseline = "top";
+      xLabels.forEach(([frac, txt], idx) => {
+        ctx.textAlign = idx === 0 ? "left" : (idx === xLabels.length - 1 ? "right" : "center");
+        ctx.fillText(txt, pad.l + frac * pw, h - pad.b + 6);
+      });
+      return { pw, ph };
+    }
+    function setLegend(leg, items) {
+      leg.innerHTML = items.map(([col, lbl, val]) =>
+        '<span><span style="display:inline-block;width:10px;height:2px;vertical-align:middle;' +
+        "margin-right:5px;background:" + col + '"></span>' + lbl +
+        (val != null ? ': <strong>' + val + "</strong>" : "") + "</span>"
+      ).join("");
+    }
+    function drawSeriesLine(ctx, xs, ys, xMin, xMax, yMin, yMax, pad, pw, ph, opt) {
+      const toX = v => pad.l + ((v - xMin) / Math.max(xMax - xMin, 1e-12)) * pw;
+      const toY = v => {
+        const tv = opt.log ? Math.log(Math.max(v, 1e-9)) : v;
+        return pad.t + (1 - (tv - yMin) / Math.max(yMax - yMin, 1e-12)) * ph;
+      };
+      ctx.save();
+      ctx.strokeStyle = opt.stroke; ctx.lineWidth = opt.width || 1.7;
+      if (opt.dash) ctx.setLineDash(opt.dash);
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < xs.length; i++) {
+        if (ys[i] == null) continue;
+        const px = toX(xs[i]), py = toY(ys[i]);
+        if (!started) { ctx.moveTo(px, py); started = true; } else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      if (opt.fill && started) {
+        const baseVal = opt.fillZero ? Math.min(yMax, Math.max(yMin, 0)) : yMin;
+        const baseY = pad.t + (1 - (baseVal - yMin) / Math.max(yMax - yMin, 1e-12)) * ph;
+        ctx.lineTo(toX(xs[xs.length - 1]), baseY);
+        ctx.lineTo(toX(xs[0]), baseY);
+        ctx.closePath(); ctx.fillStyle = opt.fill; ctx.fill();
+      }
+      ctx.restore();
+    }
+    function attachHover(box, pad, pw, ph, n, onIdx, barMode) {
+      if (n < 1) return;
+      const drawRule = idx => {
+        box.octx.clearRect(0, 0, box.w, box.h);
+        if (idx == null) return;
+        const frac = barMode ? (idx + 0.5) / n : (n > 1 ? idx / (n - 1) : 0);
+        const px = pad.l + frac * pw;
+        box.octx.save();
+        box.octx.strokeStyle = P.tick; box.octx.globalAlpha = 0.45;
+        box.octx.lineWidth = 1; box.octx.setLineDash([3, 3]);
+        box.octx.beginPath(); box.octx.moveTo(px, pad.t);
+        box.octx.lineTo(px, pad.t + ph); box.octx.stroke();
+        box.octx.restore();
+      };
+      box.cv.onmousemove = ev => {
+        const rect = box.cv.getBoundingClientRect();
+        const frac = (ev.clientX - rect.left - pad.l) / Math.max(pw, 1);
+        const raw = barMode ? Math.floor(frac * n) : Math.round(frac * (n - 1));
+        const idx = Math.max(0, Math.min(n - 1, raw));
+        drawRule(idx);
+        onIdx(idx);
+      };
+      box.cv.onmouseleave = () => { drawRule(null); onIdx(n - 1); };
+      onIdx(n - 1);
+    }
+
+    // 01 Equity
+    if (D.ts.length) {
+      const box = makeCanvas("chart-equity", 250);
+      if (box) {
+        const pad = { l: 66, r: 16, t: 10, b: 24 };
+        const allY = D.equity.concat(D.hwm, D.benchmark || []).filter(v => v != null);
+        const rawMin = Math.min(...allY), rawMax = Math.max(...allY);
+        const yMin = useLog ? Math.log(Math.max(rawMin, 1e-9)) : rawMin;
+        const yMax = useLog ? Math.log(Math.max(rawMax, 1e-9)) : rawMax;
+        const yPad = Math.max((yMax - yMin) * 0.05, useLog ? 0.02 : 1);
+        const yFmt = v => fmtUsd(useLog ? Math.exp(v) : v);
+        const xLbl = [
+          [0, fmtIsoDate(D.ts[0])],
+          [0.5, fmtIsoDate(D.ts[Math.floor(D.ts.length / 2)])],
+          [1, fmtIsoDate(D.ts[D.ts.length - 1])],
+        ];
+        const { pw, ph } = drawGrid(
+          box.ctx, pad, box.w, box.h, yMin - yPad, yMax + yPad, yFmt, xLbl, null,
+        );
+        const x0 = D.ts[0], x1 = D.ts[D.ts.length - 1];
+        if (D.benchmark) {
+          drawSeriesLine(box.ctx, D.ts, D.benchmark, x0, x1, yMin - yPad, yMax + yPad, pad, pw, ph,
+            { stroke: P.bench, width: 1.4, dash: [6, 3], log: useLog });
+        }
+        drawSeriesLine(box.ctx, D.ts, D.hwm, x0, x1, yMin - yPad, yMax + yPad, pad, pw, ph,
+          { stroke: P.hwm, width: 1, dash: [4, 4], log: useLog });
+        drawSeriesLine(box.ctx, D.ts, D.equity, x0, x1, yMin - yPad, yMax + yPad, pad, pw, ph,
+          { stroke: P.eq, fill: P.eqFill, width: 2, log: useLog });
+        attachHover(box, pad, pw, ph, D.ts.length, i => {
+          const items = [
+            [P.tick, "Date", fmtIsoDate(D.ts[i])],
+            [P.eq, "Equity", fmtExactUsd(null, D.equity[i])],
+            [P.hwm, "HWM", fmtExactUsd(null, D.hwm[i])],
+          ];
+          if (D.benchmark) items.push([P.bench, "Benchmark", fmtExactUsd(null, D.benchmark[i])]);
+          setLegend(box.leg, items);
+        }, false);
+      }
+    } else {
+      emptyMsg("chart-equity", "No equity points available.");
+    }
+
+    // 02 Drawdown
+    if (D.ts.length) {
+      const box = makeCanvas("chart-dd", 145);
+      if (box) {
+        const pad = { l: 66, r: 16, t: 8, b: 24 };
+        const dMin = Math.min(-0.5, ...D.drawdown.filter(v => v != null));
+        const xLbl = [
+          [0, fmtIsoDate(D.ts[0])],
+          [0.5, fmtIsoDate(D.ts[Math.floor(D.ts.length / 2)])],
+          [1, fmtIsoDate(D.ts[D.ts.length - 1])],
+        ];
+        const { pw, ph } = drawGrid(
+          box.ctx, pad, box.w, box.h, dMin * 1.08, 0, v => v.toFixed(1) + "%", xLbl, null,
+        );
+        drawSeriesLine(box.ctx, D.ts, D.drawdown, D.ts[0], D.ts[D.ts.length - 1],
+          dMin * 1.08, 0, pad, pw, ph,
+          { stroke: P.dd, fill: P.ddFill, fillZero: true, width: 1.5 });
+        attachHover(box, pad, pw, ph, D.ts.length, i => setLegend(box.leg, [
+          [P.tick, "Date", fmtIsoDate(D.ts[i])],
+          [P.dd, "Drawdown", fmtPct2(null, D.drawdown[i])],
+        ]), false);
+      }
+    } else {
+      emptyMsg("chart-dd", "No drawdown series available.");
+    }
+
+    // 03 Rolling Sharpe & Vol
+    if (D.rollingTs.length && document.getElementById("chart-rolling")) {
+      const box = makeCanvas("chart-rolling", 175);
+      if (box) {
+        const pad = { l: 54, r: 54, t: 8, b: 24 };
+        const shVals = D.rollingSharpe.filter(v => v != null);
+        const voVals = D.rollingVol.filter(v => v != null);
+        const sMin = Math.min(0, ...shVals), sMax = Math.max(0.5, ...shVals);
+        const vMax = Math.max(5, ...voVals) * 1.08;
+        const xLbl = [
+          [0, fmtIsoDate(D.rollingTs[0])],
+          [0.5, fmtIsoDate(D.rollingTs[Math.floor(D.rollingTs.length / 2)])],
+          [1, fmtIsoDate(D.rollingTs[D.rollingTs.length - 1])],
+        ];
+        const rAx = { min: 0, max: vMax, fmt: v => v.toFixed(0) + "%" };
+        const { pw, ph } = drawGrid(
+          box.ctx, pad, box.w, box.h, sMin, sMax, v => v.toFixed(2), xLbl, rAx,
+        );
+        const x0 = D.rollingTs[0], x1 = D.rollingTs[D.rollingTs.length - 1];
+        drawSeriesLine(box.ctx, D.rollingTs, D.rollingVol, x0, x1, 0, vMax, pad, pw, ph,
+          { stroke: P.bench, width: 1.3, dash: [4, 3] });
+        drawSeriesLine(box.ctx, D.rollingTs, D.rollingSharpe, x0, x1, sMin, sMax, pad, pw, ph,
+          { stroke: P.eq, width: 1.7 });
+        attachHover(box, pad, pw, ph, D.rollingTs.length, i => setLegend(box.leg, [
+          [P.tick, "Date", fmtIsoDate(D.rollingTs[i])],
+          [P.eq, "Rolling Sharpe", fmtNum3(null, D.rollingSharpe[i])],
+          [P.bench, "Rolling Vol", fmtPct2(null, D.rollingVol[i])],
+        ]), false);
+      }
+    }
+
+    // 04A Histogram
+    if (D.histX.length) {
+      const box = makeCanvas("chart-hist", 195);
+      if (box) {
+        const pad = { l: 44, r: 14, t: 10, b: 24 };
+        const cMax = Math.max(1, ...D.histY) * 1.1;
+        const xMin = D.histX[0], xMax = D.histX[D.histX.length - 1];
+        const xLbl = [
+          [0, xMin.toFixed(2) + "%"],
+          [0.5, ((xMin + xMax) * 0.5).toFixed(2) + "%"],
+          [1, xMax.toFixed(2) + "%"],
+        ];
+        const { pw, ph } = drawGrid(
+          box.ctx, pad, box.w, box.h, 0, cMax, v => Math.round(v).toString(), xLbl, null,
+        );
+        const bw = Math.max(2, (pw / D.histX.length) * 0.8);
+        D.histX.forEach((xv, i) => {
+          const px = pad.l + ((xv - xMin) / Math.max(xMax - xMin, 1e-12)) * pw;
+          const bh = (D.histY[i] / cMax) * ph;
+          box.ctx.fillStyle = P.histFill; box.ctx.strokeStyle = P.eq;
+          box.ctx.fillRect(px - bw / 2, pad.t + ph - bh, bw, bh);
+          box.ctx.strokeRect(px - bw / 2, pad.t + ph - bh, bw, bh);
+        });
+        [[D.histMean, P.eq, "Mean"], [D.histVar95, P.dd, "VaR95"]].forEach(([xv, col, lbl]) => {
+          const px = pad.l + ((xv - xMin) / Math.max(xMax - xMin, 1e-12)) * pw;
+          if (px >= pad.l && px <= pad.l + pw) {
+            box.ctx.save(); box.ctx.strokeStyle = col; box.ctx.setLineDash([4, 3]);
+            box.ctx.beginPath(); box.ctx.moveTo(px, pad.t);
+            box.ctx.lineTo(px, pad.t + ph); box.ctx.stroke();
+            box.ctx.fillStyle = col; box.ctx.textAlign = "left";
+            box.ctx.fillText(lbl, px + 4, pad.t + 12);
+            box.ctx.restore();
+          }
+        });
+        setLegend(box.leg, [
+          [P.eq, "Mean", D.histMean.toFixed(3) + "%"],
+          [P.dd, "VaR 95%", D.histVar95.toFixed(3) + "%"],
+        ]);
+      }
+    } else {
+      emptyMsg("chart-hist", "Insufficient non-constant returns for histogram.");
+    }
+
+    // 04B Closed Trade PnL
+    if (D.tradeX.length) {
+      const box = makeCanvas("chart-trades", 195);
+      if (box) {
+        const pad = { l: 62, r: 62, t: 10, b: 24 };
+        const rawPnls = D.tradeX.map((_, i) => D.tradePos[i] ?? D.tradeNeg[i] ?? 0);
+        const pMax = Math.max(1, ...rawPnls.map(Math.abs)) * 1.1;
+        const cMin = Math.min(0, ...D.tradeCum), cMax = Math.max(1, ...D.tradeCum) * 1.08;
+        const xLbl = [[0, "#1"], [1, "#" + D.tradeX.length]];
+        const rAx = { min: cMin, max: cMax, fmt: fmtUsd };
+        const { pw, ph } = drawGrid(box.ctx, pad, box.w, box.h, -pMax, pMax, fmtUsd, xLbl, rAx);
+        const zeroY = pad.t + ph * 0.5;
+        const bw = Math.max(2, Math.min(18, (pw / D.tradeX.length) * 0.7));
+        rawPnls.forEach((v, i) => {
+          const px = pad.l + ((i + 0.5) / D.tradeX.length) * pw;
+          const bh = (Math.abs(v) / pMax) * (ph * 0.5);
+          box.ctx.fillStyle = v >= 0 ? P.pos : P.dd;
+          box.ctx.fillRect(px - bw / 2, v >= 0 ? zeroY - bh : zeroY, bw, bh);
+        });
+        drawSeriesLine(box.ctx, D.tradeX, D.tradeCum, 0.5, D.tradeX.length + 0.5,
+          cMin, cMax, pad, pw, ph, { stroke: P.eq, width: 1.8 });
+        attachHover(box, pad, pw, ph, D.tradeX.length, i => setLegend(box.leg, [
+          [P.tick, "Trade", "#" + D.tradeX[i]],
+          [rawPnls[i] >= 0 ? P.pos : P.dd, "PnL", fmtUsd(rawPnls[i])],
+          [P.eq, "Cum. PnL", fmtUsd(D.tradeCum[i])],
+        ]), true);
+      }
+    } else {
+      emptyMsg("chart-trades", "No closed trades in this backtest.");
+    }
+  }
+
+  function renderAll() {
+    syncThemeLabel();
+    charts.forEach(c => { if (c && c.plot) c.plot.destroy(); });
+    charts = [];
+    const P = palette();
+    if (typeof uPlot === "undefined") {
+      renderFallback(P);
+      return;
+    }
+    const sync = uPlot.sync("naughty-ts");
+
+    const eqEl = document.getElementById("chart-equity");
+    if (eqEl) {
+      if (D.ts.length) {
+        eqEl.innerHTML = "";
+        const series = [
+          {},
+          { label: "Equity", stroke: P.eq, fill: P.eqFill, width: 2, value: fmtExactUsd },
+          { label: "High-Water", stroke: P.hwm, width: 1, dash: [4, 4], value: fmtExactUsd },
+        ];
+        const eqData = [D.ts, D.equity, D.hwm];
+        if (D.benchmark) {
+          series.push({
+            label: "Benchmark", stroke: P.bench, width: 1.5, dash: [6, 3], value: fmtExactUsd,
+          });
+          eqData.push(D.benchmark);
+        }
+        const eqPlot = new uPlot({
+          width: boxW("chart-equity"), height: 270,
+          cursor: { sync: { key: sync.key } },
+          scales: { x: { time: true }, y: { distr: useLog ? 3 : 1 } },
+          axes: [
+            axisBase(P),
+            Object.assign(axisBase(P, (u, vs) => vs.map(fmtUsd)), { size: 68 }),
+          ],
+          series,
+        }, eqData, eqEl);
+        charts.push({ id: "chart-equity", plot: eqPlot, h: 270 });
+      } else {
+        emptyMsg("chart-equity", "No equity points available.");
+      }
+    }
+
+    const ddEl = document.getElementById("chart-dd");
+    if (ddEl) {
+      if (D.ts.length) {
+        ddEl.innerHTML = "";
+        const ddAxis = Object.assign(
+          axisBase(P, (u, vs) => vs.map(v => v.toFixed(1) + "%")),
+          { size: 68 },
+        );
+        const ddPlot = new uPlot({
+          width: boxW("chart-dd"), height: 155,
+          cursor: { sync: { key: sync.key } },
+          scales: { x: { time: true } },
+          axes: [axisBase(P), ddAxis],
+          series: [
+            {},
+            { label: "Drawdown", stroke: P.dd, fill: P.ddFill, width: 1.5, value: fmtPct2 },
+          ],
+        }, [D.ts, D.drawdown], ddEl);
+        charts.push({ id: "chart-dd", plot: ddPlot, h: 155 });
+      } else {
+        emptyMsg("chart-dd", "No drawdown series available.");
+      }
+    }
+
+    const rollEl = document.getElementById("chart-rolling");
+    if (rollEl && D.rollingTs.length) {
+      rollEl.innerHTML = "";
+      const shAxis = Object.assign(
+        axisBase(P, (u, vs) => vs.map(v => v.toFixed(2))),
+        { scale: "sharpe", size: 54 },
+      );
+      const voAxis = Object.assign(
+        axisBase(P, (u, vs) => vs.map(v => v.toFixed(0) + "%")),
+        { side: 1, scale: "vol", grid: { show: false }, size: 54 },
+      );
+      const rollPlot = new uPlot({
+        width: boxW("chart-rolling"), height: 185,
+        cursor: { sync: { key: sync.key } },
+        scales: { x: { time: true }, sharpe: {}, vol: {} },
+        axes: [axisBase(P), shAxis, voAxis],
+        series: [
+          {},
+          { label: "Rolling Sharpe", scale: "sharpe", stroke: P.eq, width: 1.7, value: fmtNum3 },
+          {
+            label: "Rolling Vol (%)", scale: "vol", stroke: P.bench,
+            width: 1.3, dash: [4, 3], value: fmtPct2,
+          },
+        ],
+      }, [D.rollingTs, D.rollingSharpe, D.rollingVol], rollEl);
+      charts.push({ id: "chart-rolling", plot: rollPlot, h: 185 });
+    }
+
+    const histEl = document.getElementById("chart-hist");
+    if (histEl) {
+      if (D.histX.length) {
+        histEl.innerHTML = "";
+        const bars = uPlot.paths.bars({ size: [0.82, 40] });
+        const histPlugin = {
+          hooks: {
+            draw: [u => {
+              const ctx = u.ctx, top = u.bbox.top, bot = top + u.bbox.height;
+              const marks = [[D.histMean, P.eq, "Mean"], [D.histVar95, P.dd, "VaR95"]];
+              marks.forEach(([xv, col, lbl]) => {
+                const px = u.valToPos(xv, "x", true);
+                if (px >= u.bbox.left && px <= u.bbox.left + u.bbox.width) {
+                  ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]);
+                  ctx.beginPath(); ctx.moveTo(px, top); ctx.lineTo(px, bot); ctx.stroke();
+                  ctx.fillStyle = col; ctx.font = '11px "IBM Plex Mono", monospace';
+                  ctx.fillText(lbl, px + 4, top + 12);
+                  ctx.restore();
+                }
+              });
+            }],
+          },
+        };
+        const histPlot = new uPlot({
+          width: boxW("chart-hist"), height: 210,
+          scales: { x: { time: false } },
+          plugins: [histPlugin],
+          axes: [
+            axisBase(P, (u, vs) => vs.map(v => v.toFixed(2) + "%")),
+            Object.assign(axisBase(P), { size: 46 }),
+          ],
+          series: [
+            { label: "Return (%)", value: (u, v) => v == null ? "—" : v.toFixed(3) + "%" },
+            {
+              label: "Count", stroke: P.eq, fill: P.histFill,
+              paths: bars, points: { show: false },
+            },
+          ],
+        }, [D.histX, D.histY], histEl);
+        charts.push({ id: "chart-hist", plot: histPlot, h: 210 });
+      } else {
+        emptyMsg("chart-hist", "Insufficient non-constant returns for histogram.");
+      }
+    }
+
+    const tEl = document.getElementById("chart-trades");
+    if (tEl) {
+      if (D.tradeX.length) {
+        tEl.innerHTML = "";
+        const bars = uPlot.paths.bars({ size: [0.75, 24] });
+        const pnlAxis = Object.assign(
+          axisBase(P, (u, vs) => vs.map(fmtUsd)), { scale: "pnl", size: 62 },
+        );
+        const cumAxis = Object.assign(
+          axisBase(P, (u, vs) => vs.map(fmtUsd)),
+          { side: 1, scale: "cum", grid: { show: false }, size: 62 },
+        );
+        const tPlot = new uPlot({
+          width: boxW("chart-trades"), height: 210,
+          scales: { x: { time: false }, pnl: {}, cum: {} },
+          axes: [axisBase(P, (u, vs) => vs.map(v => "#" + Math.round(v))), pnlAxis, cumAxis],
+          series: [
+            { label: "Trade #" },
+            {
+              label: "Win PnL", scale: "pnl", stroke: P.pos, fill: P.pos,
+              paths: bars, points: { show: false }, value: fmtBarUsd,
+            },
+            {
+              label: "Loss PnL", scale: "pnl", stroke: P.dd, fill: P.dd,
+              paths: bars, points: { show: false }, value: fmtBarUsd,
+            },
+            { label: "Cum. PnL", scale: "cum", stroke: P.eq, width: 1.8, value: fmtBarUsd },
+          ],
+        }, [D.tradeX, D.tradePos, D.tradeNeg, D.tradeCum], tEl);
+        charts.push({ id: "chart-trades", plot: tPlot, h: 210 });
+      } else {
+        emptyMsg("chart-trades", "No closed trades in this backtest.");
+      }
+    }
+  }
+
+  renderAll();
+
+  const btnLin = document.getElementById("btn-lin");
+  const btnLog = document.getElementById("btn-log");
+  const btnReset = document.getElementById("btn-reset");
+  const btnTheme = document.getElementById("btn-theme");
+  if (btnLin && btnLog) {
+    btnLin.onclick = () => {
+      useLog = false; btnLin.classList.add("active");
+      btnLog.classList.remove("active"); renderAll();
+    };
+    btnLog.onclick = () => {
+      useLog = true; btnLog.classList.add("active");
+      btnLin.classList.remove("active"); renderAll();
+    };
+  }
+  if (btnReset && D.ts.length) {
+    btnReset.onclick = () => {
+      const minX = D.ts[0], maxX = D.ts[D.ts.length - 1];
+      charts.forEach(c => {
+        if (c && c.plot && c.plot.scales.x.time) c.plot.setScale("x", { min: minX, max: maxX });
+      });
+    };
+  }
+  if (btnTheme) {
+    btnTheme.onclick = () => {
+      root.setAttribute("data-theme", isDark() ? "light" : "dark");
+      renderAll();
+    };
+  }
+  if (mq && mq.addEventListener) {
+    mq.addEventListener("change", () => { if (!root.getAttribute("data-theme")) renderAll(); });
+  }
+  window.addEventListener("resize", () => {
+    if (typeof uPlot === "undefined") { renderAll(); return; }
+    charts.forEach(c => {
+      if (c && c.plot) c.plot.setSize({ width: boxW(c.id), height: c.h });
+    });
+  });
+})();
+</script>
+</body>
+</html>
