@@ -19,7 +19,6 @@ lazy from naughty.compiler._primitives import (
     _WEEK_NS,
     _clip_arr,
     _eval_binary_arr,
-    _eval_unary_arr,
     _extract_multi_output_values,
     _make_multi_output_spec,
     _make_nautilus_scalar_indicator,
@@ -34,6 +33,7 @@ lazy from naughty.compiler.tape import (
     _compile_tape,
     _compute_universe_candidate_mask,
     _compute_universe_live_mask,
+    _tape_unary_arr,
     _unpack_cs_child_slots,
     _write_slot,
 )
@@ -72,7 +72,6 @@ lazy from naughty.ta import (
     MultiOutputRoot,
     OutputFieldExpr,
     RetExpr,
-    RetVolExpr,
     RollingOp,
     RollingStatExpr,
     UdfExpr,
@@ -989,22 +988,6 @@ def _lane_active_2d(
     return mask
 
 
-def _shifted_rolling_std(
-    sw: np.ndarray, *, window: int, ddof: int
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Shared numerically stable shifted-variance kernel over ``sliding_window_view``."""
-    a0 = sw[:, :, :1]
-    shifted = sw - a0
-    mean_sh = shifted.mean(axis=2)
-    diff = shifted - mean_sh[:, :, None]
-    m2 = np.einsum("ijk,ijk->ij", diff, diff)
-    all_eq = np.all(shifted == 0.0, axis=2)
-    m2 = np.where(all_eq, 0.0, m2)
-    denom = window - ddof
-    var = np.where(m2 > 0.0, m2 / denom, 0.0) if denom > 0 else np.zeros_like(m2)
-    return np.sqrt(var), mean_sh, a0[:, :, 0]
-
-
 def _lane_time_iter(
     in_arrs: list[np.ndarray], idx: int, l_act: np.ndarray, all_act: bool
 ) -> tuple[Any, list[list[float]]]:
@@ -1086,6 +1069,17 @@ def _eval_multi_output_batch(
     return m_arr
 
 
+def _median_midpoints(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    # Match streaming: halve first only on overflow, preserving subnormals.
+    with np.errstate(over="ignore"):
+        total = a + b
+    overflow = ~np.isfinite(total)
+    result = total * 0.5
+    if np.any(overflow):
+        result[overflow] = a[overflow] * 0.5 + b[overflow] * 0.5
+    return result
+
+
 def _partition_median_1d(arr_1d: np.ndarray, win: int) -> np.ndarray:
     """Compute exact rolling median over a compacted 1D finite array via ``np.partition``."""
     mid = win >> 1
@@ -1093,7 +1087,7 @@ def _partition_median_1d(arr_1d: np.ndarray, win: int) -> np.ndarray:
     if win & 1:
         return np.partition(sw, mid, axis=1)[:, mid]
     part = np.partition(sw, (mid - 1, mid), axis=1)
-    return 0.5 * (part[:, mid - 1] + part[:, mid])
+    return _median_midpoints(part[:, mid - 1], part[:, mid])
 
 
 def _eval_rolling_median_vectorized(
@@ -1107,7 +1101,7 @@ def _eval_rolling_median_vectorized(
     t_tf, lanes = v2d.shape
     if t_tf < win or lanes == 0:
         return
-    if all_act and _isfinite(float(v2d.sum())):
+    if all_act and np.all(np.isfinite(v2d)):
         mid = win >> 1
         odd_win = bool(win & 1)
         n_win = t_tf - win + 1
@@ -1117,7 +1111,7 @@ def _eval_rolling_median_vectorized(
                 res_arr[win - 1 :] = np.partition(sw, mid, axis=2)[:, :, mid]
             else:
                 part = np.partition(sw, (mid - 1, mid), axis=2)
-                res_arr[win - 1 :] = 0.5 * (part[:, :, mid - 1] + part[:, :, mid])
+                res_arr[win - 1 :] = _median_midpoints(part[:, :, mid - 1], part[:, :, mid])
             return
         for lane_i in range(lanes):
             res_arr[win - 1 :, lane_i] = _partition_median_1d(v2d[:, lane_i], win)
@@ -1138,7 +1132,14 @@ def _try_eval_rolling_vectorized(
     t_tf: int,
     res_arr: np.ndarray,
 ) -> bool:
-    if not _isfinite(float(v2d.sum())):
+    # A future gap can force streaming evaluation for the entire history.
+    # Keep sums and variance-based statistics on the tape's arithmetic even
+    # for dense inputs so rounding cannot flip earlier threshold comparisons.
+    if not isinstance(expr, RetExpr) and not (
+        isinstance(expr, RollingStatExpr) and expr.op in (RollingOp.MIN, RollingOp.MAX)
+    ):
+        return False
+    if not bool(np.all(np.isfinite(v2d))):
         return False
     if isinstance(expr, RetExpr):
         n_step = expr.n
@@ -1146,60 +1147,19 @@ def _try_eval_rolling_vectorized(
             prev = v2d[:-n_step]
             curr = v2d[n_step:]
             if expr.is_log:
-                ok = (curr > 0.0) & (prev > 0.0)
-                raw = np.where(ok, np.log(curr / prev), _NAN)
-            else:
-                raw = np.where(prev != 0.0, curr / prev - 1.0, _NAN)
+                # Streaming returns use math.log, which can round differently from np.log.
+                return False
+            raw = np.where(prev != 0.0, curr / prev - 1.0, _NAN)
             res_arr[n_step:] = np.where(np.isfinite(raw), raw, _NAN)
         return True
-    if isinstance(expr, RetVolExpr):
-        w_rv = expr.n
-        if (
-            w_rv <= _MAX_VEC_WINDOW
-            and t_tf > w_rv
-            and (bool(np.all(v2d > 0.0)) if expr.is_log else bool(np.all(v2d != 0.0)))
-        ):
-            r2d = np.log(v2d[1:] / v2d[:-1]) if expr.is_log else (v2d[1:] / v2d[:-1] - 1.0)
-            if _isfinite(float(r2d.sum())):
-                sw = sliding_window_view(r2d, w_rv, axis=0)
-                std_rv, _, _ = _shifted_rolling_std(sw, window=w_rv, ddof=1)
-                res_arr[w_rv:] = std_rv
-                return True
+    window = expr.window
+    if window > _MAX_VEC_WINDOW:
         return False
-    if isinstance(expr, RollingStatExpr):
-        w_rs = expr.window
-        if w_rs > _MAX_VEC_WINDOW:
-            return False
-        if t_tf < w_rs:
-            return True
-        if expr.op is RollingOp.MEDIAN:
-            _eval_rolling_median_vectorized(
-                v2d, np.empty((0, 0), dtype=np.bool_), True, w_rs, res_arr
-            )
-            return True
-        sw = sliding_window_view(v2d, w_rs, axis=0)
-        match expr.op:
-            case RollingOp.SUM:
-                res_arr[w_rs - 1 :] = sw.sum(axis=2)
-                return True
-            case RollingOp.MIN:
-                res_arr[w_rs - 1 :] = sw.min(axis=2)
-                return True
-            case RollingOp.MAX:
-                res_arr[w_rs - 1 :] = sw.max(axis=2)
-                return True
-            case RollingOp.STD | RollingOp.ZSCORE:
-                std_rs, mean_sh, a0_2d = _shifted_rolling_std(sw, window=w_rs, ddof=expr.ddof)
-                if expr.op is RollingOp.STD:
-                    res_arr[w_rs - 1 :] = std_rs
-                else:
-                    res_arr[w_rs - 1 :] = np.where(
-                        std_rs == 0.0,
-                        _NAN,
-                        ((v2d[w_rs - 1 :] - a0_2d) - mean_sh) / std_rs,
-                    )
-                return True
-    return False
+    if t_tf >= window:
+        windows = sliding_window_view(v2d, window, axis=0)
+        reduce = np.min if expr.op is RollingOp.MIN else np.max
+        res_arr[window - 1 :] = reduce(windows, axis=2)
+    return True
 
 
 def _eval_streaming_batch(
@@ -1791,7 +1751,7 @@ def _eval_single_slot(
         return res_arr
 
     if isinstance(expr, UnaryExpr):
-        return _eval_unary_arr(expr.op, slot_vals[slot.child_slots[0]])
+        return _tape_unary_arr(expr.op, slot_vals[slot.child_slots[0]])
 
     if isinstance(expr, BinaryExpr):
         return _eval_binary_arr(

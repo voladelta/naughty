@@ -532,6 +532,14 @@ def _safe_scalar_log(x: float) -> float:
     return math.log(x) if (_isfinite(x) and x > 0.0) else _NAN
 
 
+def _tape_unary_arr(op: UnaryOp, src: np.ndarray) -> np.ndarray:
+    if op is UnaryOp.LOG:
+        # Use the scalar tape kernel regardless of batch shape or SIMD dispatch.
+        values = (_safe_scalar_log(float(x)) for x in src.flat)
+        return np.fromiter(values, dtype=np.float64, count=src.size).reshape(src.shape)
+    return _eval_unary_arr(op, src)
+
+
 def _scalar_as_float(b: bool) -> float:
     return 1.0 if b else 0.0
 
@@ -613,7 +621,7 @@ class _UnaryExec:
         dst_buf = bbuf if self._is_bool_out else fbuf
         if self._use_vec:
             src_buf = bbuf if self._is_bool_in else fbuf
-            dst_buf[sid, :w] = _eval_unary_arr(self.op, src_buf[src, :w])
+            dst_buf[sid, :w] = _tape_unary_arr(self.op, src_buf[src, :w])
             return
         raw_in: float | bool = bool(bbuf[src, 0]) if self._is_bool_in else float(fbuf[src, 0])
         _write_scalar(dst_buf, sid, self._scalar_fn(raw_in), w)

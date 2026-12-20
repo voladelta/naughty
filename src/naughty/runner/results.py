@@ -1708,10 +1708,11 @@ class ReturnLedger:
 
 
 def _dedup_positions(positions: Sequence[Any]) -> Iterator[Any]:
-    """Yield positions ordered by ``(ts_opened, id)``, deduplicated per ``(inst, ts_opened)``."""
-    seen: set[tuple[str, int]] = set()
+    """Collapse snapshot copies by opening order while retaining simultaneous entries."""
+    seen: set[tuple[str, int, str]] = set()
     for pos in sorted(positions, key=lambda p: (int(p.ts_opened), str(p.id))):
-        key = (str(pos.instrument_id), int(pos.ts_opened))
+        opening_id = getattr(pos, "opening_order_id", None) or pos.id
+        key = (str(pos.instrument_id), int(pos.ts_opened), str(opening_id))
         if key in seen:
             continue
         seen.add(key)
@@ -1941,8 +1942,7 @@ def _extract_trades_columns(
     positions: Sequence[Any],
 ) -> tuple[dict[str, list[Any]], list[float], list[int]]:
     trades_raw: dict[str, list[Any]] = {k: [] for k in _TRADES_SCHEMA}
-    closed_pnls: list[float] = []
-    closed_durations_ns: list[int] = []
+    outcomes: list[tuple[int, float, int]] = []
 
     for pos in _dedup_positions(positions):
         rpnl = pos.realized_pnl
@@ -1952,8 +1952,8 @@ def _extract_trades_columns(
         is_closed = bool(pos.is_closed)
         dur_ns = int(pos.duration_ns)
         if is_closed:
-            closed_pnls.append(pnl_val)
-            closed_durations_ns.append(dur_ns)
+            close_ts = pos.ts_closed if pos.ts_closed is not None else int(pos.ts_opened) + dur_ns
+            outcomes.append((int(close_ts), pnl_val, dur_ns))
         avg_c = pos.avg_px_close
         ts_c = pos.ts_closed
         for key, val in (
@@ -1971,7 +1971,9 @@ def _extract_trades_columns(
             ("is_closed", is_closed),
         ):
             trades_raw[key].append(val)
-    return trades_raw, closed_pnls, closed_durations_ns
+    # Preserve entry order in the report, but measure streaks in realization order.
+    outcomes.sort(key=lambda outcome: outcome[0])
+    return trades_raw, [o[1] for o in outcomes], [o[2] for o in outcomes]
 
 
 def _compute_order_totals(orders: Sequence[Any]) -> tuple[float, float]:

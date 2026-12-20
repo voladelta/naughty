@@ -608,14 +608,22 @@ class _ReusableBacktestSession:
             nautilus_strategy if isinstance(nautilus_strategy, BacktestStrategyProtocol) else None
         )
 
+        # Tick fills can change equity after the last sampled bar.
+        last_fill = max((int(pos.ts_last) for pos in positions), default=0)
         raw_arrs = compiled.naughty_equity_arrays() if compiled is not None else None
         if raw_arrs is not None and raw_arrs[0].size > 0:
             ts_a = np.ascontiguousarray(raw_arrs[0], dtype=np.int64)
             val_a = np.ascontiguousarray(raw_arrs[1], dtype=np.float64).copy()
-            val_a[-1] = final_equity
+            if last_fill > ts_a[-1]:
+                ts_a = np.append(ts_a, last_fill)
+                val_a = np.append(val_a, final_equity)
+            else:
+                val_a[-1] = final_equity
             equity_arrays = (ts_a, val_a)
         elif self._base_ts_union:
             merged_ts = np.unique(np.concatenate(self._base_ts_union))
+            if merged_ts.size and last_fill > merged_ts[-1]:
+                merged_ts = np.append(merged_ts, last_fill)
             if merged_ts.size == 1:
                 equity_points = [(int(merged_ts[0]), final_equity)]
             elif merged_ts.size >= 2:

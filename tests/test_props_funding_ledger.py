@@ -320,9 +320,7 @@ def test_prop_funding_ledger_fsm_conservation_idempotency_and_json_roundtrip(
             rec = fsm.settle(
                 ts_event=ts_ev, symbol=sym, rate=rate, mark_price=mark_px, current_qty=cur_qty
             )
-            if ts_ev <= before.settled_ts_for(sym) or (
-                matched_snap is None and ts_ev <= before.watermark_ns
-            ):
+            if ts_ev <= max(before.watermark_ns, before.settled_ts_by_symbol.get(sym, -1)):
                 assert rec is None
                 assert fsm.state == before
             else:

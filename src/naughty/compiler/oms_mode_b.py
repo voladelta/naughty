@@ -1215,8 +1215,8 @@ class _ModeBExecutor:
         # 1b. Optional session_flatten for Mode B
         if (sf_spec := self._spec.session_flatten_spec) is not None:
             if self.next_flatten_ns is None:
-                self.next_flatten_ns = _next_flatten_ts_ns(ts_event, sf_spec)
-            elif ts_event >= self.next_flatten_ns:
+                self.next_flatten_ns = _next_flatten_ts_ns(ts_event - 1, sf_spec)
+            if ts_event >= self.next_flatten_ns:
                 self.next_flatten_ns = _next_flatten_ts_ns(ts_event, sf_spec)
                 self._abort_active_rebalance()
                 flattened = [
@@ -1230,7 +1230,8 @@ class _ModeBExecutor:
                 if flattened:
                     self._valuation.invalidate_step_equity()
                     self._diagnostics["session_flattens"] += 1
-                    return
+                # The bell also blocks fresh entries when every leg is already flat.
+                return
 
         # 1c. Immediate stale_expired / Universe.max_stale flatten on every base step
         self.check_stale_flattens(precomp=precomp)

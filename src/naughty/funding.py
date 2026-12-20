@@ -838,13 +838,14 @@ def _prune_settled_snapshots(
     settled_map: Mapping[str, int],
     watermark_ns: int,
 ) -> tuple[PendingPositionSnapshot, ...]:
-    return tuple(
-        snap
-        for snap in snapshots
-        if snap.quantities
-        and snap.cutoff_ns > watermark_ns
-        and not all(settled_map.get(sym, -1) >= snap.cutoff_ns for sym in snap.quantities)
-    )
+    # A completed later cutoff still proves which symbols were flat while
+    # an earlier cutoff blocks the watermark. Retire only a completed prefix.
+    for index, snap in enumerate(snapshots):
+        if snap.cutoff_ns > watermark_ns and any(
+            settled_map.get(sym, -1) < snap.cutoff_ns for sym in snap.quantities
+        ):
+            return snapshots[index:]
+    return ()
 
 
 def _phase_for(snapshots: tuple[PendingPositionSnapshot, ...]) -> FundingLedgerPhase:
@@ -856,6 +857,11 @@ def _handle_rebalance_cutoff(
     event: RebalanceCutoffEvent,
 ) -> tuple[FundingLedgerSnapshot, None]:
     cutoff_ns = int(event.cutoff_ns)
+    # Replays may observe post-rebalance positions. The first capture is authoritative.
+    if cutoff_ns <= state.watermark_ns or any(
+        snap.cutoff_ns == cutoff_ns for snap in state.pending_snapshots
+    ):
+        return state, None
     clean_quantities = _clean_nonzero_quantities(event.pre_rebalance_qty)
 
     # Keep only symbols that have not yet settled through cutoff_ns.
@@ -864,8 +870,8 @@ def _handle_rebalance_cutoff(
         for sym, qty in clean_quantities.items()
         if state.settled_ts_by_symbol.get(sym, -1) < cutoff_ns
     )
-    filtered_existing = [s for s in state.pending_snapshots if s.cutoff_ns != cutoff_ns]
-    if unsettled and cutoff_ns > state.watermark_ns:
+    filtered_existing = list(state.pending_snapshots)
+    if unsettled:
         filtered_existing.append(PendingPositionSnapshot(cutoff_ns=cutoff_ns, quantities=unsettled))
     filtered_existing.sort(key=lambda s: s.cutoff_ns)
     new_snaps = tuple(filtered_existing)
@@ -893,8 +899,8 @@ def _handle_funding_settlement(
     if not (math.isfinite(rate) and math.isfinite(mark_px) and mark_px > 0.0):
         return state, None
 
-    # Per-symbol idempotency: never double-settle the same or older funding timestamp.
-    if ts_event <= state.settled_ts_for(sym):
+    # Later snapshots cannot reopen startup history or a completed interval.
+    if ts_event <= state.watermark_ns or ts_event <= state.settled_ts_for(sym):
         return state, None
 
     matched_snap = (
@@ -902,10 +908,6 @@ def _handle_funding_settlement(
         if allow_snapshot_attribution
         else None
     )
-
-    # Reject historical events at/before startup watermark unless covered by a pending snapshot.
-    if matched_snap is None and ts_event <= state.watermark_ns:
-        return state, None
 
     attributed_via_snapshot = matched_snap is not None
     if matched_snap is not None:
@@ -916,6 +918,12 @@ def _handle_funding_settlement(
 
     new_settled = _upsert_settled_ts(state.settled_ts_by_symbol, sym, ts_event)
     new_snaps = _prune_settled_snapshots(state.pending_snapshots, new_settled, state.watermark_ns)
+    retired = len(state.pending_snapshots) - len(new_snaps)
+    # Once the snapshot is gone, late events for newly opened symbols
+    # must not fall back to the post-rebalance quantity.
+    new_watermark = (
+        state.pending_snapshots[retired - 1].cutoff_ns if retired else state.watermark_ns
+    )
     new_phase = _phase_for(new_snaps)
 
     if signed_qty == 0.0:
@@ -923,6 +931,7 @@ def _handle_funding_settlement(
             replace(
                 state,
                 phase=new_phase,
+                watermark_ns=new_watermark,
                 pending_snapshots=new_snaps,
                 settled_ts_by_symbol=new_settled,
             ),
@@ -956,6 +965,7 @@ def _handle_funding_settlement(
     next_state = replace(
         state,
         phase=new_phase,
+        watermark_ns=new_watermark,
         settlement_seq=next_seq,
         cumulative_funding=state.cumulative_funding + cashflow,
         pending_snapshots=new_snaps,

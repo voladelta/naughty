@@ -289,7 +289,7 @@ class RebalancerFSM:
             return 0.0
         if leg.state is StopCooldownState.COOLDOWN_SIGN_FLIP:
             raw_sign = 1 if raw_weight > _QTY_EPS else (-1 if raw_weight < -_QTY_EPS else 0)
-            if raw_sign != 0 and raw_sign != -leg.cooldown_from_sign:
+            if not math.isfinite(raw_weight) or raw_sign != -leg.cooldown_from_sign:
                 return 0.0
         leg.state = StopCooldownState.ACTIVE
         leg.cooldown_from_sign = 0

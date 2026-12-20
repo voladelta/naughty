@@ -1025,6 +1025,18 @@ class LiveLedger:
             self._conn.commit()
             return row_id
 
+    def _position_closed_locked(
+        self, position_id: str, ts_opened: int, *, ts_closed: int | None = None
+    ) -> bool:
+        # Netting accounts reuse position IDs. A replay for a completed round
+        # trip must not touch the current position or its accumulated fees.
+        query = "SELECT 1 FROM trades WHERE position_id = ? AND ts_opened = ?"
+        params: tuple[str, int] | tuple[str, int, int] = (position_id, int(ts_opened))
+        if ts_closed is not None:
+            query += " AND ts_closed = ?"
+            params = (position_id, int(ts_opened), int(ts_closed))
+        return self._conn.execute(query, params).fetchone() is not None
+
     def upsert_position(
         self,
         *,
@@ -1052,7 +1064,7 @@ class LiveLedger:
             mark_px=mark_f,
         )
         with self._lock:
-            if self._closed:
+            if self._closed or self._position_closed_locked(position_id, ts_opened):
                 return
             eff_comm = _as_double(commission, self._open_pos_commissions.get(position_id, 0.0))
             self._open_pos_commissions[position_id] = eff_comm
@@ -1128,7 +1140,9 @@ class LiveLedger:
             int(duration_ns) if duration_ns is not None else max(0, int(ts_closed) - int(ts_opened))
         )
         with self._lock:
-            if self._closed:
+            if self._closed or self._position_closed_locked(
+                position_id, ts_opened, ts_closed=ts_closed
+            ):
                 return
             tracked_comm = self._open_pos_commissions.pop(position_id, 0.0)
             comm_f = _as_double(commission, tracked_comm)

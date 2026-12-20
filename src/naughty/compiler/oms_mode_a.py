@@ -1640,20 +1640,21 @@ class _ModeAExecutor:
         is_live: bool,
     ) -> None:
         lfsm = self._lifecycles[idx]
-        iid = self._tradable_inst_ids[idx]
-        if self._valuation.get_inst_meta(idx, self._host.cache) is None:
+        # begin_exit ignores other states, so submitting there would orphan the order.
+        if lfsm.ctx.state is not LifecycleState.OPEN_PROTECTED:
             return
-
-        self.cancel_lifecycle_orders(lfsm.ctx, track_canceling_entry_idx=idx)
+        iid = self._tradable_inst_ids[idx]
 
         net_pos = self._host.portfolio.net_position(iid)
         if abs(float(net_pos)) <= _QTY_EPS:
+            self.cancel_lifecycle_orders(lfsm.ctx, track_canceling_entry_idx=idx)
             self.handle_position_flat(idx, int(self._host.clock.timestamp_ns()), precomp, is_live)
             return
 
         close_order = self._build_checked_reduce_only_market(idx, iid, net_pos, detail="close")
         if close_order is None:
             return
+        self.cancel_lifecycle_orders(lfsm.ctx, track_canceling_entry_idx=idx)
         self._valuation.invalidate_step_equity()
         close_cid = close_order.client_order_id
         self._order_to_tradable_idx[close_cid] = idx
@@ -3021,6 +3022,9 @@ class _ModeAExecutor:
         if outcome is UnfilledTerminationOutcome.RECOVER_OPEN_POSITION and not is_flat:
             lfsm.ctx.side = OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL
             lfsm.ctx.filled_qty = abs(net_qty)
+        if outcome is UnfilledTerminationOutcome.RECOVER_PROTECTION and not is_flat:
+            # A canceled protective order may already have reduced the position.
+            lfsm.ctx.filled_qty = min(lfsm.ctx.filled_qty, abs(net_qty))
         if outcome is UnfilledTerminationOutcome.RECOVER_SCALE_OUT and not is_flat:
             live_abs = abs(net_qty)
             lfsm.ctx.protected_qty = live_abs

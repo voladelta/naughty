@@ -2104,3 +2104,53 @@ def test_multi_month_and_zero_trade_reports(tmp_path: Path) -> None:
     zero_html = res_zero.tearsheet(tmp_path / "zero_tearsheet.html")
     assert zero_html.is_file()
     assert zero_html.stat().st_size > 1_000
+
+
+@pytest.mark.parametrize("restore", ["none", "current", "legacy"])
+@pytest.mark.parametrize(
+    ("long", "short", "remaining", "expected"),
+    [
+        (0.75, -0.5, 0.75, 0.25),
+        (0.5, -0.5, 0.5, 0.0),
+        (0.25, -0.5, 0.25, 0.0),
+        (0.75, -0.5, 0.125, 0.125),
+    ],
+)
+def test_pause_preserves_net_exit_only_after_hedge_removal(
+    restore: str, long: float, short: float, remaining: float, expected: float
+) -> None:
+    def build() -> CompositePortfolioModel:
+        return CompositePortfolioModel(
+            [
+                SleeveSpec(
+                    "core", _StatefulTestSleeve([{"BTC": long}, {"BTC": remaining}]), timeframe="1m"
+                ),
+                SleeveSpec("hedge", _StatefulTestSleeve([{"BTC": short}, {}]), timeframe="1m"),
+            ],
+            base_timeframe="1m",
+        )
+
+    ctx = PortfolioContext(
+        ts_event=_T0_NS,
+        symbols=("BTC",),
+        close={"BTC": 100.0},
+        volume={"BTC": 10.0},
+        aux={"BTC": {}},
+        positions={"BTC": 0.0},
+        actual_weights={"BTC": long + short if restore == "legacy" else 0.0},
+        equity=100_000.0,
+        active_mask={"BTC": True},
+        bars={"BTC": BarSnapshot(100.0, 100.0, 100.0, 100.0, 10.0)},
+    )
+    model = build()
+    assert model.target_weights(ctx).get("BTC", 0.0) == long + short
+    model.paused = True
+    if restore != "none":
+        state = model.save_state()
+        if restore == "legacy":
+            del state["net_weights"]
+        model = build()
+        model.load_state(state)
+    assert model.target_weights(ctx) == ({"BTC": expected} if expected else {})
+    model.paused = False
+    assert model.target_weights(ctx) == {"BTC": remaining}

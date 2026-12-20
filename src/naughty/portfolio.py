@@ -1450,6 +1450,8 @@ class CompositePortfolioModel:
     @paused.setter
     def paused(self, value: bool) -> None:
         require_bool_flag(value, "paused")
+        if value != self._paused:
+            self._cached_weights_version = -1
         self._paused = value
 
     @property
@@ -1742,6 +1744,19 @@ class CompositePortfolioModel:
 
         net_weights = self._aggregate_and_cap_weights(active_mask, effective_scales=eff_scales)
 
+        # Removing a hedge or rescaling a sleeve can increase net exposure
+        # even when every individual sleeve is reducing its own target.
+        if self._paused:
+            previous = self._cached_net_weights
+            if previous is None:
+                # Older checkpoints did not persist the last net targets.
+                previous = _decode_finite_float_map(ctx.actual_weights)
+            net_weights = {
+                sym: reduced
+                for sym, weight in net_weights.items()
+                if (reduced := _apply_pause_clamp(previous.get(sym, 0.0), weight)) != 0.0
+            }
+
         self._cached_weights_version = self._weights_version
         self._cached_active_mask = frozendict(active_mask)
         self._cached_effective_scales = dict(eff_scales) if eff_scales is not None else None
@@ -1820,6 +1835,8 @@ class CompositePortfolioModel:
             "paused": self._paused,
             "sleeves": {rt.spec.name: rt.save_state() for rt in self._sleeves},
         }
+        if self._cached_net_weights is not None:
+            out["net_weights"] = _encode_finite_float_map(self._cached_net_weights)
         if self._allocator is not None:
             out["allocator"] = self._allocator.save_state()
             out["alloc_started"] = self._allocation is not _AllocationPhase.WAITING_FOR_WEIGHTS
@@ -1881,7 +1898,8 @@ class CompositePortfolioModel:
                 for sym in restored_closes:
                     self._alloc_prev_close_ts.setdefault(sym, last_ts)
         self._weights_version += 1
-        self._cached_net_weights = None
+        if "net_weights" in state:
+            self._cached_net_weights = _decode_finite_float_map(state["net_weights"])
         self._cached_effective_scales = None
 
     def reset(self) -> None:
