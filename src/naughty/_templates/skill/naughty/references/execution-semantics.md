@@ -18,7 +18,7 @@ Tuesday is suppressed. A false Wednesday rearms that side for Thursday.
 Resting SL or TP orders can fill **before** that bar’s strategy evaluation.
 A false entry while already flat then resets the lock on the fill bar itself.
 Check callback order when replaying such exits. The simple market replay excludes brackets.
-The opposite side remains eligible throughout. With `reenter="immediate"`, the next
+The side lock alone does not block the opposite side. If both sides fire while flat and unlocked, the default `.entry_conflict("skip")` skips both. If one side is locked, the executor masks it before checking for a conflict. With `reenter="immediate"`, the next
 eligible bar can enter without a reset. While holding, an exit takes
 precedence over a same-side entry.
 

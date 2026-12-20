@@ -16,6 +16,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 import polars as pl
+from nautilus_trader.model import Currency, Money, Price, Quantity
 
 import naughty as nt
 from naughty.live.parity import _required_checkpoint_warmup_bars, _slice_prepared_dataset
@@ -157,6 +158,22 @@ def verify_signals(
     return dict(report, status="matched")
 
 
+_DYNAMIC_CALLS = {
+    ("importlib", "import_module"),
+    ("importlib.util", "spec_from_file_location"),
+    ("importlib.util", "module_from_spec"),
+    ("importlib.machinery", "SourceFileLoader"),
+    ("importlib.machinery", "SourcelessFileLoader"),
+    ("importlib.machinery", "ExtensionFileLoader"),
+    ("runpy", "run_path"),
+    ("runpy", "run_module"),
+    ("builtins", "__import__"),
+    ("builtins", "exec"),
+    ("builtins", "eval"),
+    ("builtins", "compile"),
+}
+
+
 def _collect_import_aliases(tree: ast.AST) -> tuple[dict[str, str], dict[str, str]]:
     mod_aliases: dict[str, str] = {}
     func_aliases: dict[str, str] = {}
@@ -166,20 +183,6 @@ def _collect_import_aliases(tree: ast.AST) -> tuple[dict[str, str], dict[str, st
         "importlib.machinery",
         "runpy",
         "builtins",
-    }
-    watched_funcs = {
-        ("importlib", "import_module"),
-        ("importlib.util", "spec_from_file_location"),
-        ("importlib.util", "module_from_spec"),
-        ("importlib.machinery", "SourceFileLoader"),
-        ("importlib.machinery", "SourcelessFileLoader"),
-        ("importlib.machinery", "ExtensionFileLoader"),
-        ("runpy", "run_path"),
-        ("runpy", "run_module"),
-        ("builtins", "__import__"),
-        ("builtins", "exec"),
-        ("builtins", "eval"),
-        ("builtins", "compile"),
     }
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -197,7 +200,10 @@ def _collect_import_aliases(tree: ast.AST) -> tuple[dict[str, str], dict[str, st
                         f"(disallowed 'from {node.module} import *') "
                         "so candidate_sha256 hashes all logic"
                     )
-                if (node.module, alias.name) in watched_funcs:
+                qualified = f"{node.module}.{alias.name}"
+                if qualified in watched_mods:
+                    mod_aliases[alias.asname or alias.name] = qualified
+                if (node.module, alias.name) in _DYNAMIC_CALLS:
                     func_aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
     return mod_aliases, func_aliases
 
@@ -205,20 +211,6 @@ def _collect_import_aliases(tree: ast.AST) -> tuple[dict[str, str], dict[str, st
 def _dynamic_import_name(
     node: ast.Call, mod_aliases: dict[str, str], func_aliases: dict[str, str]
 ) -> str | None:
-    watched_pairs = {
-        ("importlib", "import_module"),
-        ("importlib.util", "spec_from_file_location"),
-        ("importlib.util", "module_from_spec"),
-        ("importlib.machinery", "SourceFileLoader"),
-        ("importlib.machinery", "SourcelessFileLoader"),
-        ("importlib.machinery", "ExtensionFileLoader"),
-        ("runpy", "run_path"),
-        ("runpy", "run_module"),
-        ("builtins", "__import__"),
-        ("builtins", "exec"),
-        ("builtins", "eval"),
-        ("builtins", "compile"),
-    }
     func = node.func
     if isinstance(func, ast.Name):
         if func.id in {"__import__", "exec", "eval", "compile"}:
@@ -229,12 +221,12 @@ def _dynamic_import_name(
         if isinstance(func.value, ast.Name):
             mod = mod_aliases.get(func.value.id, func.value.id)
             pair = (mod, func.attr)
-            if pair in watched_pairs:
+            if pair in _DYNAMIC_CALLS:
                 return f"{pair[0]}.{pair[1]}"
         elif isinstance(func.value, ast.Attribute) and isinstance(func.value.value, ast.Name):
             root_mod = mod_aliases.get(func.value.value.id, func.value.value.id)
             pair = (f"{root_mod}.{func.value.attr}", func.attr)
-            if pair in watched_pairs:
+            if pair in _DYNAMIC_CALLS:
                 return f"{pair[0]}.{pair[1]}"
     return None
 
@@ -296,6 +288,8 @@ def load_candidate(candidate: Path, root: Path) -> tuple[str, nt.Strategy]:
                     f"Inline local module {top!r} so candidate_sha256 hashes all logic"
                 )
     strategy = runpy.run_path(str(candidate)).get("strategy")
+    if digest(candidate) != revision:
+        raise ValueError("Candidate changed while loading")
     if not isinstance(strategy, nt.Strategy):
         raise TypeError("Candidate module must expose a concrete nt.Strategy as 'strategy'")
     return revision, strategy
@@ -372,6 +366,12 @@ def _prepare_inputs(
         raise ValueError("Ambiguous column names")
     if "timestamp" not in lower:
         raise ValueError("Missing timestamp column")
+    for col in ("open", "high", "low", "close", "volume"):
+        if col not in lower:
+            raise nt.CompilationError(f"Missing OHLCV column {col!r}")
+        dtype = bars.schema[lower[col]]
+        if not dtype.is_numeric():
+            raise nt.CompilationError(f"Expected numeric OHLCV column {col!r}, got {dtype}")
     data_label = "holdout" if holdout is not None else "development"
     for col in bars.columns:
         if col.lower() == "ts_event":
@@ -411,6 +411,8 @@ def _prepare_inputs(
             dev_stream.seek(0)
             dev_bars = pl.read_parquet(dev_stream)
         dev_avail = _extract_timestamps_ns(dev_bars)
+        if dev_avail.max() >= holdout_start:
+            raise ValueError("Development snapshot overlaps holdout")
         if len(np.unique(dev_avail)) != len(dev_avail):
             raise ValueError("Development snapshot contains duplicate timestamps")
         if int(available.max()) <= int(dev_avail.max()):
@@ -483,6 +485,8 @@ def _prepare_inputs(
     # then start the engine flat with fresh capital on the first scored bar.
     venue = config.get("venue", "BINANCE_PERP")
     venue_spec = resolve_venue_spec(venue, fees=nt.Fees(**config["fees"]))
+    if not Money(float(capital), Currency.from_str(venue_spec.base_currency)).raw:
+        raise ValueError("capital rounds to zero in venue currency")
     settlement = config["settle_funding"] and venue_spec.asset_class is AssetClass.CRYPTO_PERP
     _validate_snapshot_costs(
         bars,
@@ -495,6 +499,8 @@ def _prepare_inputs(
         if venue_spec.fees.include_spread:
             _validate_scored_spread(window)
         if settlement:
+            # Warmup rates may feed indicators but cannot count as scored settlements.
+            _snapshot_funding_coverage(history)
             no_events = data_label in empty_windows
             funding_counts = _snapshot_funding_coverage(window, no_events=no_events)
             if holdout is not None and not no_events and not funding_counts["funding_settlement"]:
@@ -512,6 +518,13 @@ def _prepare_inputs(
         price_precision=dataset.price_precisions[symbol],
     )
     scored = _slice_prepared_dataset(dataset, ts_min=start_ns)
+    # Check the engine's fixed-point bounds before committing a holdout seal.
+    # Valid OHLC ranges make high the upper bound. Rollups can increase volume.
+    size_precision = 0 if venue_spec.asset_class is AssetClass.EQUITY else 6
+    for series in scored.bars_by_symbol_tf[symbol].values():
+        if len(series):
+            Price(float(series.high.max()), dataset.price_precisions[symbol])
+            Quantity(float(series.volume.max()), size_precision)
     aux = scored.bars_by_symbol_tf[symbol][timeframe].aux
     coverage = {
         name: int(pl.Series(aux[name]).is_finite().sum()) if name in aux else 0

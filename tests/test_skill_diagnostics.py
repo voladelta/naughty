@@ -579,3 +579,28 @@ def test_reconcile_csv_shape(tmp_path, header, row):
     )
     assert result.returncode == 2
     assert "Traceback" not in result.stderr
+
+
+def test_audit_detects_event_issues_hidden_by_publication_delays(tmp_path: Path) -> None:
+    audit = runpy.run_path(str(SCRIPTS / "audit_data.py"))["audit"]
+    path = tmp_path / "bars.parquet"
+    _bars().with_columns(
+        timestamp=pl.Series([1_735_693_200, 1_735_689_600, 1_735_693_200]),
+        ts_init=pl.Series([1_735_693_200, 1_735_696_800, 1_735_700_400]),
+    ).write_parquet(path)
+    report = audit(path, "1h", "close")
+    assert report["input_sorted"] and report["intervals_longer_than_step"] == 0
+    assert any("Duplicate event timestamps" in message for message in report["warnings"])
+    assert any("out of order" in message for message in report["warnings"])
+
+
+def test_audit_warns_about_invalid_cost_values_with_finite_coverage(tmp_path: Path) -> None:
+    audit = runpy.run_path(str(SCRIPTS / "audit_data.py"))["audit"]
+    path = tmp_path / "bars.parquet"
+    _bars().with_columns(
+        funding_settlement=pl.Series([None, 0.01, float("inf")]),
+        spread=pl.Series([0.0, 1.0, -1.0]),
+    ).write_parquet(path)
+    report = audit(path, "1h", "close", ("funding_settlement", "spread"))
+    assert any("Infinite funding_settlement" in message for message in report["warnings"])
+    assert any("Negative spread" in message for message in report["warnings"])

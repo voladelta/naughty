@@ -5,7 +5,7 @@ Read canonical docs for full AST specs, error types, and complete function signa
 
 ## Auxiliary Stream Unit Contract (`OxArchive` & `Hyperliquid`)
 
-- **Decimal ratios:** `premium`, `funding` (`+5 bps` = `0.0005`). On sub-hourly bars, forward-filled `funding` stays continuous for DSL guards while `PerpFundingModule` settles at UTC hour crossings. If no bar closes at `:00` (e.g. with `45m` bars), settlement can occur on the first bar after the boundary when the gap between bars is at most one hour. Explicit `funding_settlement` takes precedence.
+- **Decimal ratios:** `premium`, `funding` (`+5 bps` = `0.0005`). On sub-hourly bars, forward-filled `funding` stays continuous for DSL guards while `PerpFundingModule` settles at UTC hour crossings. If no bar closes at `:00` (e.g. with `45m` bars), settlement can occur on the first bar after the boundary when the gap between bars is at most one hour. For the first observation or a longer gap, the continuous-rate calculation looks back one nominal bar for a boundary crossing. Explicit `funding_settlement` takes precedence.
 - **Native coin units:** `oi`, `buy_vol`, `sell_vol`, `bid_sz`, `ask_sz`.
 - **USD notional:** `l1_depth_usd` (`(bid_sz + ask_sz) * close` on OxArchive historical paths vs. `(bid_sz + ask_sz) * mid` in live quotes), `liq_buy_usd` (short liq -> forced buy), `liq_sell_usd` (long liq -> forced sell), `nt.stream("quote_vol")` (falls back to `volume * close` on OxArchive trade-synth paths).
 - **Quote price points:** `oracle_px`, `mark_px`, `spread` (`ask - bid`, or `impact_ask - impact_bid` on `OxArchive` fast paths—distinct from `impact_spread_bps`).
@@ -27,7 +27,7 @@ Read canonical docs for full AST specs, error types, and complete function signa
 - **`nt.ta.bbands(...)` / `expr.bbands(...)`:** prefer attributes `bb.mid`, `bb.upper`, `bb.lower`, `bb.pct_b`, and normalized decimal `bb.width` (4-tuple order is `(upper, mid, lower, width)`). `nt.ta.keltner(...)` and `nt.ta.donchian(...)` return `(mid, upper, lower)`.
 - **`masked_*` stats:** ring buffer defaults to `lookback = max(period * 2, period + 14)`. Pass a larger `lookback=` for sparse `<50%` masks; `plan.warmup_by_tf` reports `period` bars, so live hydration may need `lookback` bars.
 - **`weekday_mask(tz="UTC", *, closed_bar=True)`:** `closed_bar=True` requires `tz="UTC"` for `00:00Z`-closing `.tf("1d")` bars; pass `closed_bar=False` for intraday or non-UTC bars.
-- **`@nt.indicator(window=W, *, min_periods=None)`:** `1 <= min_periods <= window` (default `None` requires `valid_count >= window`) emits causal prefix slices once `valid_count >= min_periods`; also accepts string parameter-name refs (e.g. `window="lookback", min_periods="period"`).
+- **`@nt.indicator(window=W, *, min_periods=None)`:** `1 <= min_periods <= window` (default `None` requires `valid_count >= window`) passes the available history up to `window` samples once warm. A nonfinite input tuple yields `NaN` without advancing the window or count. The decorator also accepts string parameter-name refs (e.g. `window="lookback", min_periods="period"`).
 - **`@nt.stateful_indicator`:** class must declare a `value` float attribute/field and implement `reset()`, `save_state() -> dict[str, Any]` and `load_state(state: Mapping[str, Any]) -> None`. `Expr[float]` inputs bind to `update(*args) -> float`; scalar config goes in named `__init__()` kwargs with no name overlap with `update()`.
 
 ## Binding

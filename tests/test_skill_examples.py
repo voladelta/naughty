@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import polars as pl
 import pytest
 
 import naughty as nt
@@ -105,3 +106,28 @@ def test_pairs_signal_invariant_to_quote_units() -> None:
         signals.append(result.watched()["z"].to_numpy())
     assert np.isfinite(signals[0]).any()
     np.testing.assert_allclose(*signals, atol=1e-8, rtol=0, equal_nan=True)
+
+
+def test_dynamic_stop_missing_during_warmup() -> None:
+    """A missing dynamic stop defers the TP only with arm_on_close."""
+
+    raw = runpy.run_path(str(EXAMPLES / "minimal_offline.py"))["load_data"]()
+    bars = raw.head(8).with_columns(
+        open=100.0, high=pl.Series([102.0, 102.0] + [106.0] * 6), low=99.0, close=101.0
+    )
+
+    def simulate(arm: bool, *, risk: bool) -> pl.DataFrame:
+        strategy = nt.Strategy("warmup_stop").long(enter=nt.close > 100.0)
+        strategy = strategy.size(risk_pct=0.01) if risk else strategy.size(qty=1)
+        strategy = strategy.stop_loss(
+            at=nt.close.lag(20) - 5.0, dynamic=True, arm_on_close=arm
+        ).take_profit(at=105.0)
+        strategy.inspect(timeframe="1h", symbol="BTC")
+        return nt.run(strategy, data=bars, symbol="BTC", timeframe="1h").trades()
+
+    assert simulate(False, risk=False)["ts_closed"].to_list() == [
+        bars["timestamp"].dt.epoch("ns")[2]
+    ]
+    assert simulate(True, risk=False)["ts_closed"].to_list() == [None]
+    assert simulate(False, risk=True).is_empty()
+    assert simulate(True, risk=True).is_empty()

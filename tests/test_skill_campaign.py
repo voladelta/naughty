@@ -182,6 +182,20 @@ def test_paired_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
         return sample.mean(axis=1) / sample.std(axis=1, ddof=1) * np.sqrt(8766)
 
     assert report["lower"]["7"] == pytest.approx(np.quantile(score(new) - score(old), 0.05 / 11))
+    # Binary scale extremes must not change point estimates or bootstrap decisions.
+    for scale in (1e-200, 1e200):
+        scaled = compare(trial(old * scale), trial(new * scale), policy)
+        assert scaled["sharpe"] == pytest.approx(report["sharpe"])
+        assert scaled["lower"] == pytest.approx(report["lower"])
+        assert scaled["cand_lower"] == pytest.approx(report["cand_lower"])
+    # Omitting an isolated jump leaves variable returns even if prefix sums cancel.
+    jumps = new * 1e-9
+    jumps[0] = 1.0
+    jump_report = compare(a, trial(jumps), policy)
+    assert jump_report["cand_lower"]["7"] == pytest.approx(np.quantile(score(jumps), 0.05 / 11))
+    assert jump_report["lower"]["7"] == pytest.approx(
+        np.quantile(score(jumps) - score(old), 0.05 / 11)
+    )
     assert compare(a, trial(np.zeros(n)), policy)["decision"] == "inconclusive"
     with pytest.raises(ValueError, match="fold starts"):
         compare(a, b, dict(policy, fold_starts=["2024-01-01T00:00:00Z"], min_fold_wins=1))

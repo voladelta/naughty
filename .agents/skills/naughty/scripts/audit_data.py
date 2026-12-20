@@ -1,6 +1,7 @@
 """Audit a single-symbol CSV or Parquet snapshot using Naughty's own timestamp rules."""
 
 import argparse
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -57,6 +58,7 @@ def audit(
     _, unit = parse_timeframe_spec(timeframe)
     step = parse_timeframe_ns(timeframe)
     shift_open_ns = step if bar_timestamps == "open" else 0
+    warnings: list[str] = []
     delayed_bars = 0
     input_sorted = True
     if frame.height > 0 and ts_col is not None:
@@ -73,6 +75,12 @@ def audit(
             raw_ts_init = _extract_col_timestamps_ns(frame[ts_init_col], ts_init_col)
             delayed_bars = int((raw_ts_init > raw_ts).sum())
             avail_ts = np.maximum(raw_ts, raw_ts_init)
+            # Delays can mask repeated or reordered event times on the runner clock.
+            if delayed_bars and np.any(raw_ts[1:] <= raw_ts[:-1]):
+                if np.unique(raw_ts).size != raw_ts.size:
+                    warnings.append("Duplicate event timestamps before applying ts_init.")
+                if np.any(raw_ts[1:] < raw_ts[:-1]):
+                    warnings.append("Event timestamps are out of order before applying ts_init.")
         input_sorted = bool(avail_ts.size <= 1 or np.all(avail_ts[1:] >= avail_ts[:-1]))
     bars = normalize_ohlcv_frame(frame, timeframe=timeframe, bar_timestamps=bar_timestamps)
     ts = bars.ts_event
@@ -92,11 +100,17 @@ def audit(
     missing = [key for key in required if not finite.get(key)]
     if missing:
         raise ValueError(f"Required streams missing or entirely non-finite: {missing}")
-    warnings: list[str] = []
     if not input_sorted:
         warnings.append("Input rows are not sorted by availability timestamp.")
     if delayed_bars:
         warnings.append(f"{delayed_bars} bars delayed by ts_init after base timestamp.")
+    warnings.extend(
+        f"Infinite {field} rates are invalid for campaign funding costs."
+        for field in ("funding", "funding_settlement")
+        if field in bars.aux and np.isinf(bars.aux[field]).any()
+    )
+    if "spread" in bars.aux and np.any(bars.aux["spread"] < 0):
+        warnings.append("Negative spread is invalid for campaign spread costs on scored rows.")
     has_num_funding = "funding" in frame.columns and frame["funding"].dtype.is_numeric()
     has_num_settlement = (
         "funding_settlement" in frame.columns and frame["funding_settlement"].dtype.is_numeric()
@@ -150,6 +164,8 @@ def main() -> None:
         nt.InvalidExprError,
         ValueError,
         OSError,
+        csv.Error,
+        OverflowError,
         pl.exceptions.PolarsError,
     ) as e:
         parser.error(str(e))

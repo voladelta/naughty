@@ -157,5 +157,5 @@ automatic research_ fields for directional rules or a scalar weight. For
 other weight models instrument your own decision series. A missing signal
 digest or terminal quantity requires independent verification. Run
 `uv run python .agents/skills/naughty/scripts/reconcile_equity.py` from the project root
-with the trial directory (development or holdout) and `--bars` before promoting a simple
+with the trial directory (development or holdout), `--bars <snapshot.parquet> --atol <absolute_tolerance> --strict` before promoting a simple
 market candidate. Preserve partial output on errors.

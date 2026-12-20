@@ -17,7 +17,7 @@ from pathlib import Path
 lazy from collections.abc import Callable, Iterable
 
 lazy import polars as pl
-lazy from nautilus_trader.model import Currency, Money, Price
+lazy from nautilus_trader.model import Currency, Money, Price, Quantity
 
 lazy import naughty as nt
 lazy from naughty.runner.data import (
@@ -53,14 +53,15 @@ def reconcile(
     if cash <= 0 or tolerance < 0:
         raise ValueError("Invalid capital or absolute tolerance")
     position = Decimal(0)
-    previous, count, event = -1, 0, ""
+    previous = None
+    count, event = 0, ""
     for row in rows:
         if None in row:
             raise ValueError("Unexpected extra CSV column(s)")
         if None in row.values():
             raise ValueError("Missing CSV field(s)")
         timestamp, event, price = int(row["ts_ns"]), row["event"], number(row["price"])
-        if timestamp < previous or price <= 0:
+        if (previous is not None and timestamp < previous) or price <= 0:
             raise ValueError(f"Invalid event time or price at {timestamp}")
         previous = timestamp
         if event == "fill":
@@ -123,6 +124,7 @@ def check_trial(
     venue_spec = resolve_venue_spec(
         config.get("venue", "BINANCE_PERP"), fees=nt.Fees(**config["fees"])
     )
+    size_precision = 0 if venue_spec.asset_class is AssetClass.EQUITY else 6
     fee_spec = venue_spec.fees
     quote_ccy = Currency.from_str(venue_spec.base_currency)
     settle_funding = (
@@ -207,7 +209,10 @@ def check_trial(
                 )
                 yield dict(common, event="funding", price=funding_px, rate=str(rate))
             for signed, execution in fills.pop(ts, []):
-                if number(str(bar[vol_col])) <= 0:
+                if (
+                    float(bar[vol_col]) <= 0
+                    or not Quantity(float(bar[vol_col]), size_precision).raw
+                ):
                     raise ValueError(f"Zero-volume fill at {ts}")
                 if execution != number(price):
                     raise ValueError(

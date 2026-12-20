@@ -9,6 +9,7 @@ import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import polars as pl
@@ -62,24 +63,25 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
         db.execute("BEGIN IMMEDIATE")
         records = rows(db)
         ho_records = holdout_rows(db)
-        temp = Path("results.tsv.tmp")
-        with temp.open("w", newline="") as stream:
-            writer = csv.DictWriter(
-                stream, fieldnames=COLUMNS, delimiter="\t", extrasaction="ignore"
-            )
-            writer.writeheader()
-            writer.writerows(
-                {
-                    **row,
-                    "signal_check": (
-                        json.dumps(row["signal_check"], allow_nan=False)
-                        if isinstance(row.get("signal_check"), dict)
-                        else row.get("signal_check", "")
-                    ),
-                }
-                for row in records
-            )
-        temp.replace("results.tsv")
+        with TemporaryDirectory(dir=".") as tmp:
+            temp = Path(tmp) / "results.tsv"
+            with temp.open("w", newline="") as stream:
+                writer = csv.DictWriter(
+                    stream, fieldnames=COLUMNS, delimiter="\t", extrasaction="ignore"
+                )
+                writer.writeheader()
+                writer.writerows(
+                    {
+                        **row,
+                        "signal_check": (
+                            json.dumps(row["signal_check"], allow_nan=False)
+                            if isinstance(row.get("signal_check"), dict)
+                            else row.get("signal_check", "")
+                        ),
+                    }
+                    for row in records
+                )
+            temp.replace("results.tsv")
     used = max(0, len(records) - 1)
     last = records[-1]
     return {
@@ -143,7 +145,7 @@ def trial_paths(trial: str) -> tuple[Path, Path]:
     for path in (saved, out):
         if path.exists() or path.is_symlink():
             raise ValueError(f"Trial path already exists: {path}")
-        if path.parent.exists() and not path.parent.is_dir():
+        if (path.parent.exists() or path.parent.is_symlink()) and not path.parent.is_dir():
             raise ValueError(f"Expected a directory: {path.parent}")
     return saved, out
 
@@ -250,9 +252,10 @@ def _check_holdout_reservation(
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
-    tmp = path.with_suffix(f"{path.suffix}.tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_bytes(data)
+        staged.replace(path)
 
 
 def _ensure_pending_revision(db: sqlite3.Connection, record: dict) -> None:

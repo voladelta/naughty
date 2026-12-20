@@ -93,9 +93,16 @@ def load_trial(path: Path) -> tuple[dict, pl.DataFrame]:
     return meta, frame
 
 
+def _rescale(x: np.ndarray) -> np.ndarray:
+    # Sharpe is scale invariant. Exact binary shifts keep squared returns in range.
+    _, exponent = np.frexp(np.max(np.abs(x), axis=0))
+    return np.ldexp(x, -exponent)
+
+
 def sharpe(x: np.ndarray, annual: float) -> float | None:
-    if len(x) == 0 or np.ptp(x) == 0:
+    if len(x) == 0 or x.max() == x.min():
         return None
+    x = _rescale(x)
     sd = x.std(ddof=1)
     return float(x.mean() * math.sqrt(annual) / sd) if sd > 0 else None
 
@@ -108,6 +115,7 @@ def bootstrap_bounds(
     sizes = np.full((n + block - 1) // block, block)
     sizes[-1] = n - (len(sizes) - 1) * block
     rng = np.random.default_rng(policy["seed"])
+    pair = _rescale(pair)
     center = pair.mean(axis=0)
     shifted = pair - center
     raw_ext = np.concatenate((pair, pair[:block]))
@@ -132,14 +140,20 @@ def bootstrap_bounds(
         flat = sums[:, 4:] == 0
         safe_var = np.where(flat, 1.0, var)
         bad = safe_var <= 0
-        if bad[:, 0].any():
-            bad_base = True
-        if bad[:, 1].any():
-            bad_cand = True
-        if bad_base and bad_cand:
-            return None, None
         safe_den = np.where(bad, 1.0, safe_var)
         scores = np.where(flat, 0.0, means * sqrt_annual / np.sqrt(safe_den))
+        # A draw missing a large outlier can lose all variance to cancellation.
+        # Recheck the original sampled values before declaring it degenerate.
+        for col, invalid in enumerate((bad_base, bad_cand)):
+            if invalid:
+                continue
+            for row in np.flatnonzero(bad[:, col]):
+                indices = (idx[row, :, None] + np.arange(block)).ravel()[:n] % n
+                score = sharpe(pair[indices, col], annual)
+                if score is None:
+                    scores[row, col] = np.nan
+                    break
+                scores[row, col] = score
         if not np.isfinite(scores[:, 0]).all():
             bad_base = True
         if not np.isfinite(scores[:, 1]).all():

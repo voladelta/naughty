@@ -621,3 +621,109 @@ def test_empty_holdout_funding_requires_declared_schedule(case):
     data.slice(220).with_columns(pl.col("funding_settlement").fill_null(0.001)).write_parquet(ho)
     with pytest.raises(ValueError, match="Declared no funding"):
         ev.preflight_holdout(strategy, ho)
+
+
+def test_campaign_temp_files_preserved(case, monkeypatch):
+    c, _, _ = case
+    Path("revisions").mkdir()
+    files = [Path("revisions/T000.py.tmp"), Path("results.tsv.tmp")]
+    for path in files:
+        path.write_text("unrelated data")
+    monkeypatch.setattr(sys, "argv", ["campaign.py", "init", "ema10.py"])
+    c.main()
+    assert all(path.read_text() == "unrelated data" for path in files)
+    assert Path("revisions/T000.py").read_bytes() == Path("ema10.py").read_bytes()
+
+
+def test_temporal_volume_not_numeric(case):
+    _, ev, raw = case
+    bars = raw.with_columns(volume=pl.col("timestamp").dt.date())
+    freeze(bars.head(240))
+    with pytest.raises(nt.CompilationError, match="volume"):
+        ev.evaluate(Path("ema10.py"), None)
+    bars.slice(220).write_parquet("hold.parquet")
+    with pytest.raises(nt.CompilationError, match="volume"):
+        ev.preflight_holdout(Path("ema10.py"), Path("hold.parquet"))
+
+
+@pytest.mark.parametrize("field", ["funding", "funding_settlement"])
+def test_infinite_warmup_rate(case, field):
+    _, ev, raw = case
+    bars = raw.head(240).with_columns(funding_settlement=0.0)
+    freeze(
+        bars.with_columns(
+            pl.when(pl.int_range(pl.len()) < 72).then(float("inf")).otherwise(0.0).alias(field)
+        )
+    )
+    with pytest.raises(ValueError, match=f"Infinite {field}"):
+        ev.evaluate(Path("ema10.py"), None)
+
+
+def test_from_importlib_submodule(case):
+    _, ev, _ = case
+    candidate = Path("loader.py")
+    candidate.write_text(
+        "from importlib import util as u\n"
+        "u.spec_from_file_location('helper', 'helper.py')\n" + Path("ema10.py").read_text()
+    )
+    with pytest.raises(ValueError, match=r"disallowed importlib\.util"):
+        ev.load_candidate(candidate, Path.cwd())
+
+
+def test_rounded_zero_volume_fill(case):
+    _, ev, raw = case
+    out = Path("trial")
+    ev.evaluate(Path("ema10.py"), out)
+    meta = json.loads((out / "result.json").read_text())
+    bars = Path("development.parquet")
+    raw.head(240).with_columns(volume=1e-8).write_parquet(bars)
+    meta["manifest"]["sha256"] = ev.digest(bars)
+    meta.pop("metadata_sha256")
+    meta["metadata_sha256"] = ev.metadata_digest(meta)
+    (out / "result.json").write_text(json.dumps(meta))
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    with pytest.raises(ValueError, match="Zero-volume fill"):
+        check(out, bars, "0.01", strict=True)
+
+
+@pytest.mark.parametrize("field", ["high", "volume"])
+def test_holdout_engine_range_preflight(case, field):
+    _, ev, raw = case
+    ho = Path("hold.parquet")
+    raw.slice(220).with_columns(
+        pl.when(pl.int_range(pl.len()) == 30).then(1e30).otherwise(pl.col(field)).alias(field)
+    ).write_parquet(ho)
+    with pytest.raises(ValueError, match="range"):
+        ev.preflight_holdout(Path("ema10.py"), ho)
+
+
+def test_holdout_checks_development_availability(case):
+    _, ev, raw = case
+    freeze(raw.head(240).with_columns(ts_init=pl.col("timestamp") + pl.duration(hours=1)))
+    ho = Path("hold.parquet")
+    raw.slice(220).write_parquet(ho)
+    with pytest.raises(ValueError, match="Development snapshot overlaps"):
+        ev.preflight_holdout(Path("ema10.py"), ho)
+
+
+def test_dangling_revision_dir_before_reservation(case):
+    c, _, _ = case
+    Path("revisions").symlink_to("missing", target_is_directory=True)
+    with pytest.raises(ValueError, match="Expected a directory"):
+        c.trial_paths("T000")
+
+
+def test_candidate_modified_while_loading(case):
+    _, ev, _ = case
+    s = Path("ema10.py")
+    s.write_text(s.read_text() + "from pathlib import Path\nPath(__file__).write_text('')\n")
+    with pytest.raises(ValueError, match="changed while loading"):
+        ev.load_candidate(s, Path.cwd())
+
+
+def test_event_chronology_across_epoch():
+    reconcile = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["reconcile"]
+    events = [{"ts_ns": str(ts), "event": "mark", "price": "1", "equity": "100"} for ts in (-10, 0)]
+    assert reconcile(events, "100", "0") == (2, 0)
+    with pytest.raises(ValueError, match="Invalid event time"):
+        reconcile(reversed(events), "100", "0")
