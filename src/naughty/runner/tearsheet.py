@@ -12,11 +12,11 @@ lazy from collections.abc import Sequence
 import numpy as np
 import polars as pl
 
+lazy import naughty.validation.stats as _vstats
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner.data import _DAY_NS
 lazy from naughty.runner.results import _compute_cagr, _drawdown_intervals
 lazy from naughty.runner.venues import AssetClass
-lazy import naughty.validation.stats as _vstats
 
 if TYPE_CHECKING:
     from naughty.runner.results import BacktestResult
