@@ -1319,8 +1319,6 @@ def _format_two_col_kv(
     return "\n".join(lines)
 
 
-
-
 def render_terminal(data: TearsheetData, *, width: int = 80) -> str:
     """Render a compact, agent- and terminal-friendly tearsheet with Braille charts."""
     w = max(68, width)
@@ -1621,8 +1619,20 @@ def _heatmap_cell_attrs(val: float) -> str:
     return f"class='{cls}' style='--hm-a:{alpha:.2f}'"
 
 
-def _build_html_tables(data: TearsheetData) -> dict[str, str]:
-    m = data.metrics
+def _html_kv_table(idx: str, title: str, rows: Sequence[tuple[str, str]]) -> str:
+    body = "".join(
+        f"<tr><td>{html.escape(k)}</td><td class='num'>{html.escape(v)}</td></tr>" for k, v in rows
+    )
+    return (
+        f'<div class="card"><div class="sec-head">'
+        f'<span class="sec-idx">{idx}</span><h3>{html.escape(title)}</h3></div>'
+        f'<table class="kv"><tbody>{body}</tbody></table></div>'
+    )
+
+
+def _html_kpis(performance: PerformanceSummary, capital: CapitalSummary) -> str:
+    """Eight headline KPI cards derived from the performance and capital groups."""
+    m = performance.metrics
     cards_spec = [
         (
             "Total Return",
