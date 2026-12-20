@@ -385,7 +385,7 @@ def bbands(
 
 
 def keltner(period: int = 20, mult: float = 2.0, atr_period: int | None = None) -> KeltnerOutput:
-    """Keltner Channel ``(middle, upper, lower)`` backed by Rust ``KeltnerChannel``."""
+    """Keltner Channel ``(mid, upper, lower)`` backed by Rust ``KeltnerChannel``."""
     return _project_outputs(
         KeltnerOutput,
         KeltnerNode(
@@ -395,7 +395,7 @@ def keltner(period: int = 20, mult: float = 2.0, atr_period: int | None = None) 
 
 
 def donchian(period: int = 20) -> DonchianOutput:
-    """Donchian Channel ``(middle, upper, lower)`` backed by Rust ``DonchianChannel``."""
+    """Donchian Channel ``(mid, upper, lower)`` backed by Rust ``DonchianChannel``."""
     return _project_outputs(DonchianOutput, DonchianNode(high=high, low=low, period=period))
 
 

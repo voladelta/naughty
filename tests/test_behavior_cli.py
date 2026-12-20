@@ -228,12 +228,11 @@ def test_skill_incoming_documentation_links() -> None:
             assert target.is_relative_to(_REPO_ROOT) and target.exists(), (page, href)
             if ".agents/skills/naughty/" in href:
                 assert target.is_relative_to(skill), (page, href)
-                if fragment.startswith("L"):
-                    last = int(fragment.split("-")[-1].removeprefix("L"))
-                    assert last <= len(target.read_text(encoding="utf-8").splitlines()), (
-                        page,
-                        href,
-                    )
+            if line_match := re.fullmatch(r"L(\d+)(?:-L(\d+))?", fragment):
+                start = int(line_match.group(1))
+                end = int(line_match.group(2) or line_match.group(1))
+                total_lines = len(target.read_text(encoding="utf-8").splitlines())
+                assert 1 <= start <= end <= total_lines, (page, href, total_lines)
 
 
 def test_cli_version_and_help_examples(capsys: CaptureFixture[str]) -> None:
