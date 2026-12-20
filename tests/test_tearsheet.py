@@ -15,6 +15,7 @@ import naughty as nt
 from naughty import cli
 from naughty.runner import results as _results
 from naughty.runner import tearsheet as _tearsheet
+from naughty.runner.venues import AssetClass
 from naughty.ta import close, sma
 
 
@@ -53,8 +54,6 @@ def _run_sample_backtest(n: int = 90, *, step: timedelta = timedelta(days=1)) ->
 
 def test_backtest_result_public_views_metric_and_asset_class() -> None:
     """Pin the public contract: views alias read-only, clones are independent, metrics resolve."""
-    from naughty.runner.venues import AssetClass
-
     eq_ts = np.array([1, 2, 3], dtype=np.int64)
     eq_vals = np.array([100.0, 110.0, 105.0])
     dd_vals = np.array([0.0, 0.0, -0.045])
@@ -92,7 +91,7 @@ def test_backtest_result_public_views_metric_and_asset_class() -> None:
     assert not ts_view.flags.writeable
     assert not eq_view.flags.writeable
     assert not res.drawdown_array().flags.writeable
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="read-only"):
         eq_view[0] = 0.0
 
     # Views alias the cached frames; the clone-returning methods remain independent snapshots.
