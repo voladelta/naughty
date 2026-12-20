@@ -121,8 +121,9 @@ before baseline for multiple symbols, `reference_symbols`, other timestamps or c
 
 Read signal_check for both baseline and candidate. For simple market rules,
 the evaluator replays watched signals against the side and timestamp of
-every trade leg. Default on_reset re-entry requires a false signal on a
-later flat bar after exit. Dynamic `.size(...)` expressions on simple market rules stay on
+every trade leg. With `on_reset`, the closed side stays locked until its
+entry signal is false on a later flat bar or the opposite side enters.
+Dynamic `.size(...)` expressions on simple market rules stay on
 automatic `signal_check` (`--check-only` does not simulate fills): put zero-size entry gates in
 `enter=` rather than `.size(...)`, and keep active sizes above venue minimum lot/notional and margin
 limits so `dust_skips` or `order_denials` do not fail the replay. A mismatch blocks review. For manual results,

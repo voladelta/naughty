@@ -4,9 +4,9 @@ See `docs/3.1-strategy-builder-and-specs.md` and `docs/3.3-strategy-plan-and-sta
 
 ## Mode A Constraints
 
-By default, closing a position locks its side until entry is false on a later flat bar. See [re-entry and signal replay](execution-semantics.md#replaying-market-entries).
+By default, closing a position locks its side until its entry signal is false on a later flat bar or the opposite side enters. See [re-entry and signal replay](execution-semantics.md#replaying-market-entries).
 
-- **Mode A `Order.limit(post_only=True)`** auto-sets `plan.min_resolution == "tick"` when `resolution="auto"` (fails `inspect()` if attached adapters lack tick support); Mode B `Order.post_only()` / `Order.limit_chase(post_only=True)` do not.
+- **Mode A `Order.limit(pct=0.01, post_only=True)`** auto-sets `plan.min_resolution == "tick"` when `resolution="auto"` (fails `inspect()` if attached adapters lack tick support); Mode B `Order.post_only()` / `Order.limit_chase(post_only=True)` do not.
 - **`Order.limit(at=..., dynamic=True)`** requires `at=` and `sl_anchor="fill_price"` (the default). Pass `modify_deadband_bps=` / `modify_qty_deadband_pct=` to skip tiny live equity-tick amends and preserve queue priority.
 - **`.entry_conflict("oco")`** submits paired resting OCO straddles when both sides fire on a flat bar; requires non-market orders on both sides and `sl_anchor="fill_price"`.
 - **`.long_limit_ladder(*levels)`** supports 2–5 absolute bid levels for single-symbol Mode A backtests only: long-only market trigger with `exit=False`, `size(pct_equity=...)`, shared reduce-only `take_profit(at=..., dynamic=True)` only, no SL/trailing/scale-out/max-hold/session-flatten, `entry_conflict="skip"`, and no `rank_by`/`max_slots`/`Universe.where`.
