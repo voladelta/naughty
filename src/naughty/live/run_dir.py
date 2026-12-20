@@ -234,14 +234,21 @@ class ControlRequest:
             self.path.unlink(missing_ok=True)
 
     def consume(self) -> dict[str, Any] | None:
-        """Atomically read and remove the request."""
+        """Atomically read and remove the request, or at least read it if removal fails.
+
+        Shutdown must still honor a pending flatten when the directory became read-only,
+        so an unwritable request falls back to a non-destructive peek.
+        """
         if not self.path.is_file():
             return None
-        with _control_lock(self.root):
-            payload = self.peek()
-            if payload is not None:
-                self.path.unlink(missing_ok=True)
-            return payload
+        try:
+            with _control_lock(self.root):
+                payload = self.peek()
+                if payload is not None:
+                    self.path.unlink(missing_ok=True)
+                return payload
+        except OSError:
+            return self.peek()
 
 
 class RunStatus(StrEnum):
