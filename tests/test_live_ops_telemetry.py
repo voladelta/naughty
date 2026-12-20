@@ -34,6 +34,12 @@ from naughty.live.ledger import (
     ledger_schema_prompt,
 )
 from naughty.live.ops import OpsServer, OpsServerConfig
+from naughty.live.run_dir import (
+    ControlKind,
+    RunDirectory,
+    StateDirLock,
+    read_strategy_halt_status,
+)
 from naughty.live.service import (
     RunManifest,
     ServiceError,
@@ -56,11 +62,7 @@ from naughty.live.sinks import (
     webhook_sink_from_env,
 )
 from naughty.live.state import (
-    StateDirLock,
     _JsonlEventLogger,
-    consume_halt_request,
-    consume_resume_request,
-    read_strategy_halt_status,
 )
 from naughty.live.state import (
     save_strategy_state as save_state_envelope,
@@ -589,14 +591,14 @@ def test_halt_resume_persistence_and_service_controls(tmp_path: Path) -> None:
         # halt_run / resume_run write control request files cleanly
         hr = halt_run(state_dir, reason="desk_pause")
         assert hr.request_written is True
-        req_h = consume_halt_request(state_dir)
+        req_h = RunDirectory(state_dir).control(ControlKind.HALT).consume()
         assert req_h is not None
         assert req_h["reason"] == "desk_pause"
-        assert consume_halt_request(state_dir) is None
+        assert RunDirectory(state_dir).control(ControlKind.HALT).consume() is None
 
         rr = resume_run(state_dir, reason="desk_resume")
         assert rr.request_written is True
-        req_r = consume_resume_request(state_dir)
+        req_r = RunDirectory(state_dir).control(ControlKind.RESUME).consume()
         assert req_r is not None
         assert req_r["reason"] == "desk_resume"
 
@@ -897,7 +899,10 @@ def test_ops_server_auth_exposure_sql_events_control_and_watcher(tmp_path: Path)
                 )
                 assert halt_res.status_code == 200
                 assert halt_res.json()["request_written"] is True
-                assert consume_halt_request(runs_dir / "btc-long") is not None
+                assert (
+                    RunDirectory(runs_dir / "btc-long").control(ControlKind.HALT).consume()
+                    is not None
+                )
 
                 resume_res = client.post(
                     "/v1/runs/btc-short/resume",
@@ -906,7 +911,10 @@ def test_ops_server_auth_exposure_sql_events_control_and_watcher(tmp_path: Path)
                 )
                 assert resume_res.status_code == 200
                 assert resume_res.json()["request_written"] is True
-                assert consume_resume_request(runs_dir / "btc-short") is not None
+                assert (
+                    RunDirectory(runs_dir / "btc-short").control(ControlKind.RESUME).consume()
+                    is not None
+                )
 
             # Watcher relays newly recorded operational event after startup watermark
             with LiveLedger(runs_dir / "btc-long" / LEDGER_FILENAME) as writer:
@@ -943,11 +951,11 @@ def test_cli_ops_schema_sql_halt_resume(tmp_path: Path, capsys: pytest.CaptureFi
 
         assert cli_main(["halt", str(state_dir), "--reason", "cli_test", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["request_written"] is True
-        assert consume_halt_request(state_dir) is not None
+        assert RunDirectory(state_dir).control(ControlKind.HALT).consume() is not None
 
         assert cli_main(["resume", str(state_dir), "--reason", "cli_test", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["request_written"] is True
-        assert consume_resume_request(state_dir) is not None
+        assert RunDirectory(state_dir).control(ControlKind.RESUME).consume() is not None
 
 
 def test_serve_forever_cannot_stop_a_replacement_server(

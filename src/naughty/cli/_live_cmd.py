@@ -50,7 +50,6 @@ lazy from naughty.cli._loader import (
 lazy from naughty.compiler.risk import RiskLimits
 lazy from naughty.expr import InvalidExprError, parse_wall_duration_ns
 lazy from naughty.live.ledger import (
-    LEDGER_FILENAME,
     LiveLedgerReader,
     ledger_schema_prompt,
 )
@@ -69,6 +68,7 @@ lazy from naughty.live.report import (
     render_table,
     report_to_json_payload,
 )
+lazy from naughty.live.run_dir import RunDirectory
 lazy from naughty.live.service import (
     LogSource,
     RunStatus,
@@ -776,7 +776,7 @@ def _cmd_ops_sql(args: argparse.Namespace) -> int:
         args.target,
         hint="Pass a run name or a state_dir containing ledger.db.",
     )
-    db_path = state_dir / LEDGER_FILENAME
+    db_path = RunDirectory(state_dir).ledger_path
     if not db_path.is_file():
         raise CliError(
             f"Ledger not found: {db_path}",
@@ -882,7 +882,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
         hint="Pass a run name or a state_dir containing ledger.db.",
     )
 
-    db_path = state_dir / LEDGER_FILENAME
+    db_path = RunDirectory(state_dir).ledger_path
     if not db_path.is_file():
         raise CliError(
             f"No ledger database found at {db_path}.",

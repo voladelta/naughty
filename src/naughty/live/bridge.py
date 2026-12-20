@@ -63,12 +63,10 @@ lazy from naughty.live.ledger import (
     DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
     LiveLedger,
 )
+lazy from naughty.live.run_dir import ControlKind, RunDirectory
 lazy from naughty.live.sinks import EventBus
 lazy from naughty.live.state import (
-    _acknowledge_controls,
     _JsonlEventLogger,
-    peek_halt_request,
-    peek_resume_request,
     save_strategy_state,
 )
 lazy from naughty.live.watchdog import LivenessMonitor, SystemdNotifier, require_finite_secs
@@ -1628,8 +1626,9 @@ class _LiveAuxBridgeActor(DataActor):
         strategy = self._compiled_live
         if root is None or strategy is None:
             return
-        halt = peek_halt_request(root)
-        resume = peek_resume_request(root)
+        run = RunDirectory(root)
+        halt = run.control(ControlKind.HALT).peek()
+        resume = run.control(ControlKind.RESUME).peek()
         if halt is not None and (resume is None or _halt_wins(halt, resume)):
             action = "remote_halt"
             strategy.naughty_halt(reason=str(halt.get("reason") or action))
@@ -1642,7 +1641,7 @@ class _LiveAuxBridgeActor(DataActor):
         if not self._checkpoint_state(reason=action):
             return
         try:
-            _acknowledge_controls(root, halt, resume, halted=action == "remote_halt")
+            run.acknowledge_controls(halt, resume, halted=action == "remote_halt")
         except OSError as exc:
             self._logger.log("control_ack_warning", reason=action, error=str(exc))
 

@@ -33,15 +33,13 @@ from naughty.live.sinks import (
     webhook_sink_from_env,
 )
 lazy from naughty.live.ledger import (
-    LEDGER_FILENAME,
     LEDGER_SCHEMA_VERSION,
     LiveLedgerReader,
     ledger_schema_prompt,
 )
+lazy from naughty.live.run_dir import RunDirectory, RunInspection, RunStatus
 lazy from naughty.live.service import (
     CommandRunner,
-    RunInspection,
-    RunStatus,
     default_runs_root,
     flatten_run,
     halt_run,
@@ -172,7 +170,7 @@ def _decode_event_data(data_json: str) -> dict[str, Any]:
 
 
 def _read_run_ledger_summary(state_dir: Path) -> dict[str, Any]:
-    db_path = state_dir / LEDGER_FILENAME
+    db_path = RunDirectory(state_dir).ledger_path
     summary: dict[str, Any] = {
         "has_ledger": False,
         "schema_version": None,
@@ -279,7 +277,7 @@ class _FleetWatcher:
 
     @staticmethod
     def _max_event_id(state_dir: Path) -> int:
-        db_path = state_dir / LEDGER_FILENAME
+        db_path = RunDirectory(state_dir).ledger_path
         if not db_path.is_file():
             return 0
         try:
@@ -326,7 +324,7 @@ class _FleetWatcher:
                     )
                 )
             watermarks.setdefault(ins.name, 0)
-            if sink is not None and (db_path := ins.state_dir / LEDGER_FILENAME).is_file():
+            if sink is not None and (db_path := RunDirectory(ins.state_dir).ledger_path).is_file():
                 try:
                     with LiveLedgerReader(db_path) as rdr:
                         rows = rdr.events(
@@ -446,7 +444,7 @@ class OpsServer:
             if mode_filter != "all" and run_mode != mode_filter:
                 continue
             scanned += 1
-            db_path = Path(run["state_dir"]) / LEDGER_FILENAME
+            db_path = RunDirectory(str(run["state_dir"])).ledger_path
             if not db_path.is_file():
                 continue
             env = str(run.get("environment") or "unknown")
@@ -513,7 +511,7 @@ class OpsServer:
             rname = str(run["name"])
             if run_filter and rname != run_filter:
                 continue
-            if not (db_path := Path(run["state_dir"]) / LEDGER_FILENAME).is_file():
+            if not (db_path := RunDirectory(str(run["state_dir"])).ledger_path).is_file():
                 continue
             try:
                 with LiveLedgerReader(db_path) as rdr:
@@ -752,7 +750,7 @@ class OpsServer:
                         },
                     )
                     return
-                if not (db_path := run_dir / LEDGER_FILENAME).is_file():
+                if not (db_path := RunDirectory(run_dir).ledger_path).is_file():
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "ledger_not_found"})
                     return
                 try:

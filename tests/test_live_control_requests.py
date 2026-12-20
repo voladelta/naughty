@@ -10,15 +10,16 @@ import pytest
 
 from naughty.live import bridge as bridge_module
 from naughty.live.bridge import _LiveAuxBridgeActor
-from naughty.live.state import (
+from naughty.live.run_dir import (
     HALT_REQUEST_FILENAME,
     RESUME_REQUEST_FILENAME,
-    consume_halt_request,
-    peek_halt_request,
-    peek_resume_request,
-    write_halt_request,
-    write_resume_request,
+    ControlKind,
+    RunDirectory,
 )
+
+
+def _control(root: Path, kind: ControlKind):
+    return RunDirectory(root).control(kind)
 
 
 @pytest.fixture
@@ -56,13 +57,14 @@ def test_competing_controls(
     assert bridge._compiled.naughty_halt.called == (winner == "halt")
     assert bridge._compiled.naughty_resume.called == (winner == "resume")
     assert (tmp_path / "strategy_state.json").is_file()
-    assert peek_halt_request(tmp_path) is peek_resume_request(tmp_path) is None
+    assert _control(tmp_path, ControlKind.HALT).peek() is None
+    assert _control(tmp_path, ControlKind.RESUME).peek() is None
 
 
 def test_checkpoint_failure_retries_on_next_poll(
     tmp_path: Path, bridge: _LiveAuxBridgeActor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    request = write_halt_request(tmp_path)
+    request = _control(tmp_path, ControlKind.HALT).write()
     with monkeypatch.context() as patch:
         patch.setattr(bridge_module, "save_strategy_state", Mock(side_effect=OSError("disk full")))
         bridge.poll_control_files()
@@ -76,15 +78,15 @@ def test_checkpoint_failure_retries_on_next_poll(
 def test_replacement_during_checkpoint_survives(
     tmp_path: Path, bridge: _LiveAuxBridgeActor
 ) -> None:
-    write_resume_request(tmp_path, reason="first")
+    _control(tmp_path, ControlKind.RESUME).write(reason="first")
 
     def replace_request() -> dict[str, bytes]:
-        write_resume_request(tmp_path, reason="second")
+        _control(tmp_path, ControlKind.RESUME).write(reason="second")
         return {}
 
     bridge._compiled.on_save.side_effect = replace_request
     bridge.poll_control_files()
-    pending = peek_resume_request(tmp_path)
+    pending = _control(tmp_path, ControlKind.RESUME).peek()
     assert pending is not None and pending["reason"] == "second"
 
 
@@ -99,8 +101,8 @@ def test_invalid_resume_does_not_enable_entries(
 def test_ack_failure_cannot_leave_an_older_resume_alone(
     tmp_path: Path, bridge: _LiveAuxBridgeActor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    resume = write_resume_request(tmp_path)
-    halt = write_halt_request(tmp_path)
+    resume = _control(tmp_path, ControlKind.RESUME).write()
+    halt = _control(tmp_path, ControlKind.HALT).write()
     unlink = Path.unlink
 
     def fail_resume(path: Path, *, missing_ok: bool = False) -> None:
@@ -120,7 +122,12 @@ def test_ack_failure_cannot_leave_an_older_resume_alone(
 
 def test_control_has_only_one_consumer(tmp_path: Path) -> None:
     gc.collect()  # Finalize thread-bound Nautilus actors before launching workers.
-    write_halt_request(tmp_path)
+    _control(tmp_path, ControlKind.HALT).write()
     with ThreadPoolExecutor(max_workers=8) as workers:
-        requests = list(workers.map(consume_halt_request, [tmp_path] * 16))
+        requests = list(
+            workers.map(
+                lambda root: _control(root, ControlKind.HALT).consume(),
+                [tmp_path] * 16,
+            )
+        )
     assert sum(request is not None for request in requests) == 1
