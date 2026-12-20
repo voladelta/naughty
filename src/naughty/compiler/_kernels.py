@@ -199,9 +199,9 @@ def session_range_step(
         running_high=run_high,
         running_low=run_low,
     )
-    hi_out = np.where(active, run_high, _NAN)
-    lo_out = np.where(active, run_low, _NAN)
-    return new_state, (hi_out, lo_out, 0.5 * (hi_out + lo_out), hi_out - lo_out)
+    # Inactive lanes carry the last running value: both drivers write only on active
+    # lanes (or carry), so an inactive-lane NaN would be a two-driver divergence.
+    return new_state, (run_high, run_low, 0.5 * (run_high + run_low), run_high - run_low)
 
 
 def session_range_final(state: SessionRangeState) -> SessionRangeState:

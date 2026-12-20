@@ -20,7 +20,12 @@ from naughty.compiler._kernels import (
     value_when_step,
 )
 from naughty.compiler._primitives import _eval_unary_arr, _make_streaming_evaluator
-from naughty.compiler.precompute import _eval_streaming_batch, _partition_median_1d
+from naughty.compiler.precompute import (
+    _eval_session_range_batch,
+    _eval_streaming_batch,
+    _eval_value_when_batch,
+    _partition_median_1d,
+)
 from naughty.compiler.tape import UnaryOp, _StreamingExec, _tape_unary_arr
 from naughty.ta.nodes import RetExpr, RetVolExpr, RollingOp, RollingStatExpr
 
@@ -171,7 +176,8 @@ def test_session_range_kernel_rollover_resets_and_inactive_preserves():
         state, session_id=1, high=np.array([1.0]), low=np.array([100.0]), active=np.array([False])
     )
     assert out is not None
-    assert np.isnan(out[0][0])  # inactive lanes emit nothing and keep their running state
+    assert out[0].tolist() == [12.0]  # inactive lanes carry their running state
+    assert out[1].tolist() == [4.0]
     _, out = session_range_step(
         state, session_id=1, high=np.array([1.0]), low=np.array([100.0]), active=np.array([True])
     )
@@ -184,6 +190,70 @@ def test_session_range_kernel_rollover_resets_and_inactive_preserves():
     assert out is not None
     assert out[0].tolist() == [3.0]
     assert out[1].tolist() == [2.0]
+
+
+def test_value_when_batch_matches_kernel_step_by_step() -> None:
+    rng = np.random.default_rng(7)
+    t_tf, lanes = 40, 4
+    src = rng.normal(size=(t_tf, lanes))
+    src[rng.random((t_tf, lanes)) < 0.3] = np.nan
+    when = rng.random((t_tf, lanes)) < 0.5
+    reset = rng.random((t_tf, lanes)) < 0.2
+    l_act = rng.random((t_tf, lanes)) < 0.7
+    for all_act in (True, False):
+        for reset_arr in (None, reset):
+            res, final = _eval_value_when_batch(
+                src, when, reset_arr, l_act, all_act, t_tf, lanes
+            )
+            state = value_when_init(lanes)
+            expected = np.empty((t_tf, lanes), dtype=np.float64)
+            for t in range(t_tf):
+                active = np.ones(lanes, dtype=np.bool_) if all_act else l_act[t]
+                state, expected[t] = value_when_step(
+                    state,
+                    src=src[t],
+                    when=when[t],
+                    reset=reset_arr[t] if reset_arr is not None else None,
+                    active=active,
+                )
+            np.testing.assert_array_equal(res, expected)
+            np.testing.assert_array_equal(final, expected[-1])
+
+
+def test_session_range_batch_matches_kernel_across_inactive_session_gaps() -> None:
+    rng = np.random.default_rng(11)
+    t_tf, lanes = 30, 3
+    # Sessions change, and whole stretches are _NO_SESSION (overnight gaps).
+    sess_ids = np.array([1, 1, 1, 2, 2, -1_000_000_000, 2, 2, 1, 1] * 3, dtype=np.int64)
+    high = rng.normal(100.0, 3.0, size=(t_tf, lanes))
+    low = high - rng.random((t_tf, lanes)) * 4.0
+    high[rng.random((t_tf, lanes)) < 0.2] = np.nan
+    low[rng.random((t_tf, lanes)) < 0.2] = np.nan
+    l_act = rng.random((t_tf, lanes)) < 0.65
+    for all_act in (True, False):
+        m_arr, final = _eval_session_range_batch(
+            sess_ids, high, low, l_act, all_act, t_tf, lanes
+        )
+        state = session_range_init(lanes)
+        expected = np.full((4, t_tf, lanes), np.nan)
+        for t in range(t_tf):
+            active = np.ones(lanes, dtype=np.bool_) if all_act else l_act[t]
+            state, out = session_range_step(
+                state,
+                session_id=int(sess_ids[t]),
+                high=high[t],
+                low=low[t],
+                active=active,
+            )
+            # No session or no output: the driver carries the current running values.
+            hi, lo = state.running_high, state.running_low
+            expected[:, t, :] = (
+                out if out is not None else (hi, lo, 0.5 * (hi + lo), hi - lo)
+            )
+        np.testing.assert_array_equal(m_arr, expected)
+        np.testing.assert_array_equal(final.running_high, state.running_high)
+        np.testing.assert_array_equal(final.running_low, state.running_low)
+        np.testing.assert_array_equal(final.last_session_ids, state.last_session_ids)
 
 
 _EDGE_UNARY_INPUTS = np.array(

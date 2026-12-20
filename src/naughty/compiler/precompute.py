@@ -20,17 +20,11 @@ lazy from naughty.compiler._kernels import (
     hold_final,
     hold_init,
     hold_step,
-    session_range_final,
-    session_range_init,
-    session_range_step,
     streaming_final,
     streaming_step,
     universe_select_final,
     universe_select_init,
     universe_select_step,
-    value_when_final,
-    value_when_init,
-    value_when_step,
 )
 lazy from naughty.compiler._primitives import (
     _MAX_VEC_WINDOW,
@@ -1283,18 +1277,56 @@ def _eval_value_when_batch(
     t_tf: int,
     lanes: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    res_arr = np.full((t_tf, lanes), _NAN, dtype=np.float64)
-    state = value_when_init(lanes)
-    for t in range(t_tf):
-        active = np.ones(lanes, dtype=np.bool_) if all_act else l_act[t]
-        state, res_arr[t] = value_when_step(
-            state,
-            src=src_arr[t],
-            when=when_arr[t],
-            reset=reset_arr[t] if reset_arr is not None else None,
-            active=active,
+    """Batched form of ``value_when_step``: forward-fill the last event per lane."""
+    if t_tf == 0:
+        return (
+            np.empty((0, lanes), dtype=np.float64),
+            np.full(lanes, _NAN, dtype=np.float64),
         )
-    return res_arr, value_when_final(state)
+    valid_upd = when_arr & np.isfinite(src_arr)
+    if not all_act:
+        valid_upd = valid_upd & l_act
+    if reset_arr is not None:
+        rst_eff = reset_arr if all_act else (reset_arr & l_act)
+        event = valid_upd | rst_eff
+    else:
+        event = valid_upd
+
+    row_idx = np.arange(t_tf, dtype=np.intp)[:, None]
+    last_ev = np.maximum.accumulate(np.where(event, row_idx, -1), axis=0)
+    has_ev = last_ev >= 0
+    safe_idx = np.where(has_ev, last_ev, 0)
+    lane_idx = np.arange(lanes, dtype=np.intp)[None, :]
+    vals_src = np.where(valid_upd, src_arr, _NAN) if reset_arr is not None else src_arr
+    res_arr = np.ascontiguousarray(
+        np.where(has_ev, vals_src[safe_idx, lane_idx], _NAN), dtype=np.float64
+    )
+    return res_arr, res_arr[-1].copy()
+
+
+def _segment_prefix_high_low(
+    act_sids: np.ndarray,
+    h_sub: np.ndarray,
+    l_sub: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-session causal running max/min over compacted in-session rows."""
+    n_act = int(act_sids.shape[0])
+    comp_hi = np.where(np.isfinite(h_sub), h_sub, -np.inf)
+    comp_lo = np.where(np.isfinite(l_sub), l_sub, np.inf)
+    if n_act > 1:
+        splits = np.flatnonzero(act_sids[1:] != act_sids[:-1]) + 1
+        bounds = (0, *splits.tolist(), n_act)
+    else:
+        bounds = (0, n_act)
+    for b_i in range(len(bounds) - 1):
+        s0 = bounds[b_i]
+        s1 = bounds[b_i + 1]
+        if s1 - s0 > 1:
+            comp_hi[s0:s1] = np.maximum.accumulate(comp_hi[s0:s1], axis=0)
+            comp_lo[s0:s1] = np.minimum.accumulate(comp_lo[s0:s1], axis=0)
+    comp_hi = np.where(np.isfinite(comp_hi), comp_hi, _NAN)
+    comp_lo = np.where(np.isfinite(comp_lo), comp_lo, _NAN)
+    return comp_hi, comp_lo
 
 
 def _eval_session_range_batch(
@@ -1306,28 +1338,49 @@ def _eval_session_range_batch(
     t_tf: int,
     lanes: int,
 ) -> tuple[np.ndarray, SessionRangeFinalState]:
-    """Drive the shared session-range kernel across ``(t_tf, lanes)``."""
+    """Batched form of ``session_range_step``: per-session segmented prefix max/min.
+
+    Inactive lanes and ``_NO_SESSION`` rows carry the last running value, matching the
+    kernel's carry contract and the tape driver's write-on-active-lanes behaviour.
+    """
     m_arr = np.full((4, t_tf, lanes), _NAN, dtype=np.float64)
-    state = session_range_init(lanes)
-    for t in range(t_tf):
-        session_id = int(sess_ids[t])
-        if session_id == _NO_SESSION:
-            continue
-        active = np.ones(lanes, dtype=np.bool_) if all_act else l_act[t]
-        state, out = session_range_step(
-            state,
-            session_id=session_id,
-            high=high_arr[t],
-            low=low_arr[t],
-            active=active,
+    final_sids = np.full(lanes, _NO_SESSION, dtype=np.int64)
+    final_high = np.full(lanes, _NAN, dtype=np.float64)
+    final_low = np.full(lanes, _NAN, dtype=np.float64)
+    if t_tf == 0:
+        return m_arr, SessionRangeFinalState(
+            last_session_ids=final_sids, running_high=final_high, running_low=final_low
         )
-        if out is not None:
-            m_arr[:, t, :] = np.asarray(out)
-    final = session_range_final(state)
+
+    base_in = sess_ids != _NO_SESSION
+
+    def _fill(mask: np.ndarray, h_in: np.ndarray, l_in: np.ndarray, col: int | slice) -> None:
+        act_rows = np.flatnonzero(mask)
+        if act_rows.size == 0:
+            return
+        act_sids = sess_ids[act_rows]
+        comp_hi, comp_lo = _segment_prefix_high_low(act_sids, h_in[act_rows], l_in[act_rows])
+        comp_idx = np.cumsum(mask, dtype=np.intp) - 1
+        has_seen = comp_idx >= 0
+        safe_c = np.where(has_seen, comp_idx, 0)
+        seen_m = has_seen[:, None] if h_in.ndim == 2 else has_seen
+        hi_out = np.where(seen_m, comp_hi[safe_c], _NAN)
+        lo_out = np.where(seen_m, comp_lo[safe_c], _NAN)
+        m_arr[0, :, col] = hi_out
+        m_arr[1, :, col] = lo_out
+        m_arr[2, :, col] = 0.5 * (hi_out + lo_out)
+        m_arr[3, :, col] = hi_out - lo_out
+        final_sids[col] = int(act_sids[-1])
+        final_high[col] = comp_hi[-1]
+        final_low[col] = comp_lo[-1]
+
+    if all_act:
+        _fill(base_in, high_arr, low_arr, slice(None))
+    else:
+        for idx in range(lanes):
+            _fill(base_in & l_act[:, idx], high_arr[:, idx], low_arr[:, idx], idx)
     return m_arr, SessionRangeFinalState(
-        last_session_ids=final.last_session_ids,
-        running_high=final.running_high,
-        running_low=final.running_low,
+        last_session_ids=final_sids, running_high=final_high, running_low=final_low
     )
 
 
