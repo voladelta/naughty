@@ -20,13 +20,11 @@ lazy from naughty.expr import (
     resolve_ffill_limit,
 )
 lazy from naughty.runner.data import (
-    BarArraySeries,
     BarTimestampAlignment,
     DataInput,
     TimeBound,
     _parse_time_bound_ns,
     _PreparedDataset,
-    resample_closed_bars,
 )
 lazy from naughty.runner.results import (
     BacktestResult,
@@ -268,7 +266,7 @@ class WalkForwardResult:
             oos_ret, oos_sr, oos_dd, oos_trades = _extract_oos_metrics(
                 f.test_result,
                 oos_start_ts_ns=cutoff,
-                asset_class=f.test_result._asset_class,
+                asset_class=f.test_result.asset_class(),
             )
             rows.append(
                 {
@@ -403,7 +401,7 @@ def _oos_equity_slice(
     res: BacktestResult,
     oos_start_ts_ns: int | None,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
-    eq_ts, eq_vals = res._equity_arrays()
+    eq_ts, eq_vals = res.equity_arrays()
     if oos_start_ts_ns is not None and eq_ts.size > 0:
         idx = int(np.searchsorted(eq_ts, oos_start_ts_ns, side="left"))
         init_cap = float(eq_vals[idx - 1]) if idx > 0 else res.initial_capital
@@ -438,7 +436,7 @@ def _extract_oos_metrics(
         tf_ns=parse_timeframe_ns(res.timeframe),
         asset_class=asset_class,
     )
-    trades = res._ensure_trades_df()
+    trades = res.trades_view()
     oos_trades = (
         int(trades.filter(pl.col("ts_opened") >= oos_start_ts_ns).height)
         if trades.height > 0
@@ -455,7 +453,7 @@ def _extract_score(
     asset_class: AssetClass | None = None,
 ) -> float:
     if oos_start_ts_ns is None:
-        return res._resolve_metric(metric)
+        return res.metric(metric)
     if metric not in _OOS_SUPPORTED_METRICS:
         raise InvalidExprError(
             f"Metric {metric!r} is not supported for out-of-sample evaluation; "
@@ -484,7 +482,7 @@ def _extract_score(
             }[metric]
         )
 
-    trades = res._ensure_trades_df()
+    trades = res.trades_view()
     if metric == "trade_count":
         return (
             float(trades.filter(pl.col("ts_opened") >= oos_start_ts_ns).height)
@@ -511,71 +509,6 @@ def _extract_score(
         losses = abs(float(np.sum(pnls[pnls < 0.0])))
         return (wins / losses) if losses > 1e-12 else (float("inf") if wins > 0.0 else 0.0)
     return final_eq - init_cap
-
-
-def _slice_bar_series(
-    series: BarArraySeries,
-    start_ts_ns: int,
-    end_ts_ns: int,
-) -> BarArraySeries:
-    lo = int(np.searchsorted(series.ts_event, start_ts_ns, side="left"))
-    hi = int(np.searchsorted(series.ts_event, end_ts_ns, side="right"))
-    return BarArraySeries(
-        ts_event=np.ascontiguousarray(series.ts_event[lo:hi], dtype=np.int64),
-        open=np.ascontiguousarray(series.open[lo:hi], dtype=np.float64),
-        high=np.ascontiguousarray(series.high[lo:hi], dtype=np.float64),
-        low=np.ascontiguousarray(series.low[lo:hi], dtype=np.float64),
-        close=np.ascontiguousarray(series.close[lo:hi], dtype=np.float64),
-        volume=np.ascontiguousarray(series.volume[lo:hi], dtype=np.float64),
-        aux={k: np.ascontiguousarray(v[lo:hi], dtype=np.float64) for k, v in series.aux.items()},
-    )
-
-
-def _slice_prepared_dataset(
-    dataset: _PreparedDataset,
-    *,
-    start_ts_ns: int,
-    end_ts_ns: int,
-) -> _PreparedDataset:
-    base_tf = dataset.timeframe
-    base_tf_ns = parse_timeframe_ns(base_tf)
-    new_bars: dict[str, dict[str, BarArraySeries]] = {}
-    for sym, tf_map in dataset.bars_by_symbol_tf.items():
-        if base_tf not in tf_map:
-            new_bars[sym] = {
-                tf: _slice_bar_series(series, start_ts_ns, end_ts_ns)
-                for tf, series in tf_map.items()
-            }
-            continue
-        sliced_base = _slice_bar_series(tf_map[base_tf], start_ts_ns, end_ts_ns)
-        sym_tfs: dict[str, BarArraySeries] = {base_tf: sliced_base}
-        for tf in sorted((k for k in tf_map if k != base_tf), key=parse_timeframe_ns):
-            if parse_timeframe_ns(tf) >= base_tf_ns and len(sliced_base) > 0:
-                sym_tfs[tf] = resample_closed_bars(
-                    sliced_base, base_timeframe=base_tf, target_timeframe=tf
-                )
-            else:
-                sym_tfs[tf] = _slice_bar_series(tf_map[tf], start_ts_ns, end_ts_ns)
-        new_bars[sym] = sym_tfs
-
-    new_ticks = {
-        sym: [t for t in ticks if start_ts_ns <= int(t.ts_event) <= end_ts_ns]
-        for sym, ticks in dataset.ticks_by_symbol.items()
-    }
-    # Stage 1 stores only membership changes. Carry the active cohort into the slice.
-    overrides = {}
-    for key, schedule in dataset.stage1_universe_overrides.items():
-        active = max((ts for ts in schedule if ts <= start_ts_ns), default=None)
-        changes = {ts: cohort for ts, cohort in schedule.items() if start_ts_ns < ts <= end_ts_ns}
-        if active is not None and start_ts_ns <= end_ts_ns:
-            changes[start_ts_ns] = schedule[active]
-        overrides[key] = changes
-    return replace(
-        dataset,
-        bars_by_symbol_tf=new_bars,
-        ticks_by_symbol=new_ticks,
-        stage1_universe_overrides=overrides,
-    )
 
 
 def _run_mcpt_worker_chunk(
@@ -815,7 +748,7 @@ def mcpt[**P](
         mode: MCPTMode = "oos"
         if is_template:
             # Select winning parameter set strictly on unpermuted IS (< oos_ts_ns).
-            is_ds = _slice_prepared_dataset(dataset, start_ts_ns=-1 << 62, end_ts_ns=oos_ts_ns - 1)
+            is_ds = dataset.slice(-1 << 62, oos_ts_ns - 1)
             is_results = _run_prepared_items(
                 replace(base_cfg, dataset=is_ds),
                 indexed_items,
@@ -1047,9 +980,7 @@ def walk_forward[**P](
         for fold_idx, (tr_start_ts, tr_end_ts, warm_start_ts, te_start_ts, te_end_ts) in enumerate(
             splits
         ):
-            train_ds = _slice_prepared_dataset(
-                dataset, start_ts_ns=tr_start_ts, end_ts_ns=tr_end_ts
-            )
+            train_ds = dataset.slice(tr_start_ts, tr_end_ts)
             train_results = _run_prepared_items(
                 replace(base_cfg, dataset=train_ds),
                 indexed_items,
@@ -1065,9 +996,7 @@ def walk_forward[**P](
                 train_scores[best_i],
             )
 
-            test_ds = _slice_prepared_dataset(
-                dataset, start_ts_ns=warm_start_ts, end_ts_ns=te_end_ts
-            )
+            test_ds = dataset.slice(warm_start_ts, te_end_ts)
             test_res = _run_prepared_items(
                 replace(base_cfg, dataset=test_ds),
                 [best_item],
