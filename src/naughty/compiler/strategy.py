@@ -57,6 +57,11 @@ lazy from naughty.compiler._primitives import (
     normalize_bar_close_ts_ns,
 )
 lazy from naughty.compiler.barrier import BarrierFSM, BarrierPhase, FlushBatch
+lazy from naughty.compiler.executor_protocol import (
+    ExecutorProtocol,
+    ModeAExecutorAdapter,
+    ModeBExecutorAdapter,
+)
 lazy from naughty.compiler.hydration import (
     _AuxStreamCursor,
     _write_ohlcv_row,
@@ -511,6 +516,11 @@ class NaughtyStrategy(NautilusStrategy):
             timeout_cb=self._on_rebalance_timeout_alert,
             stale_position=self._cfg.stale_position,
             max_stale_bars=resolve_ffill_limit(self._plan.universe_spec.max_stale, base_timeframe),
+        )
+        self._executor: ExecutorProtocol = (
+            ModeAExecutorAdapter(self._mode_a)
+            if self._plan.mode is StrategyMode.MODE_A
+            else ModeBExecutorAdapter(self._mode_b)
         )
 
     # --- Public Introspection, Risk & Emergency Flatten Hooks ---
@@ -1640,10 +1650,7 @@ class NaughtyStrategy(NautilusStrategy):
                     precomp=precomp,
                 )
                 self.naughty_evaluate_risk_equity(pre_eq, ts_event)
-            if self._plan.mode is StrategyMode.MODE_A:
-                self._mode_a.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
-            else:
-                self._mode_b.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
+            self._executor.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
 
         eq = (
             val.step_equity_val
@@ -1820,8 +1827,7 @@ class NaughtyStrategy(NautilusStrategy):
         for lfsm in self._lifecycles:
             lfsm.ctx = LifecycleContext()
         self._order_to_tradable_idx.clear()
-        self._mode_a.reset()
-        self._mode_b.reset()
+        self._executor.reset()
         self._rebalancer.reset()
         if self._risk_guard is not None:
             self._risk_guard.reset()
@@ -2068,18 +2074,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._valuation.invalidate_equity()
         if self._risk_guard is not None:
             self._risk_guard.on_order_accepted()
-        match self._plan.mode:
-            case StrategyMode.MODE_A:
-                self._mode_a.on_order_filled(
-                    event, precomp=self._precomp, is_live=self._barrier.is_live
-                )
-            case StrategyMode.MODE_B:
-                self._mode_b.on_order_filled(
-                    event.client_order_id,
-                    precomp=self._precomp,
-                    is_live=self._barrier.is_live,
-                    ts_event=int(event.ts_event),
-                )
+        self._executor.on_order_filled(event, precomp=self._precomp, is_live=self._barrier.is_live)
         if (obs := self._observer) is not None:
             obs.on_order_filled(event, strategy=self)
 
@@ -2091,32 +2086,22 @@ class NaughtyStrategy(NautilusStrategy):
         is_rejected: bool = False,
         reason: str = "",
     ) -> None:
-        match self._plan.mode:
-            case StrategyMode.MODE_A:
-                self._mode_a.handle_terminal_nonfill(
-                    cid,
-                    inst_id,
-                    precomp=self._precomp,
-                    is_live=self._barrier.is_live,
-                    reason=reason,
-                )
-            case StrategyMode.MODE_B:
-                self._mode_b.on_order_terminal(
-                    cid,
-                    precomp=self._precomp,
-                    is_live=self._barrier.is_live,
-                    is_rejected=is_rejected,
-                )
+        self._executor.on_order_terminal(
+            cid,
+            inst_id,
+            precomp=self._precomp,
+            is_live=self._barrier.is_live,
+            is_rejected=is_rejected,
+            reason=reason,
+        )
 
     def on_order_accepted(self, event: OrderAccepted) -> None:
         if self._risk_guard is not None:
             self._risk_guard.on_order_accepted()
-        if self._plan.mode is StrategyMode.MODE_A:
-            self._mode_a.on_order_accepted(event, precomp=self._precomp)
+        self._executor.on_order_accepted(event, precomp=self._precomp)
 
     def on_order_updated(self, event: OrderUpdated) -> None:
-        if self._plan.mode is StrategyMode.MODE_A:
-            self._mode_a.on_order_updated(event)
+        self._executor.on_order_updated(event)
 
     def _record_order_rejection(
         self,
@@ -2186,8 +2171,7 @@ class NaughtyStrategy(NautilusStrategy):
     def _handle_modify_failed(
         self, event: OrderModifyRejected | OrderModifyDenied, *, event_name: str
     ) -> None:
-        if self._plan.mode is StrategyMode.MODE_A:
-            self._mode_a.on_order_modify_failed(event.client_order_id, event.instrument_id)
+        self._executor.on_order_modify_failed(event.client_order_id, event.instrument_id)
         self._record_order_rejection(event, event_name=event_name, pop_tca=False)
 
     def on_order_modify_rejected(self, event: OrderModifyRejected) -> None:
@@ -2201,8 +2185,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._handle_terminal_nonfill_order(event.client_order_id, event.instrument_id)
 
     def on_order_cancel_rejected(self, event: OrderCancelRejected) -> None:
-        if self._plan.mode is StrategyMode.MODE_A:
-            self._mode_a.on_order_cancel_rejected(event.client_order_id, event.instrument_id)
+        self._executor.on_order_cancel_rejected(event.client_order_id, event.instrument_id)
 
     def on_order_expired(self, event: OrderExpired) -> None:
         self._order_tca.pop(event.client_order_id, None)
@@ -2261,18 +2244,16 @@ class NaughtyStrategy(NautilusStrategy):
             self._record_position_realized_pnl_delta(event, closed=True)
         if (obs := self._observer) is not None:
             obs.on_position_closed(event, strategy=self)
-        if (
-            self._plan.mode is not StrategyMode.MODE_A
-            or self._plan.long_limit_slots
-            or idx is None
-            or not is_flat
-        ):
+        if self._plan.long_limit_slots or idx is None or not is_flat:
             return
-        self._mode_a.cancel_lifecycle_orders(
+        self._executor.cancel_lifecycle_orders(
             self._lifecycles[idx].ctx, track_canceling_entry_idx=idx
         )
-        self._mode_a.handle_position_flat(
-            idx, int(event.ts_event), self._precomp, self._barrier.is_live
+        self._executor.handle_position_flat(
+            idx,
+            int(event.ts_event),
+            precomp=self._precomp,
+            is_live=self._barrier.is_live,
         )
 
 

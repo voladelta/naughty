@@ -31,6 +31,7 @@ from nautilus_trader.model import (
     OmsType,
     OrderAccepted,
     OrderCanceled,
+    OrderCancelRejected,
     OrderDenied,
     OrderExpired,
     OrderFilled,
@@ -41,6 +42,7 @@ from nautilus_trader.model import (
     OrderSide,
     OrderStatus,
     OrderType,
+    OrderUpdated,
     PositionId,
     Price,
     Quantity,
@@ -72,6 +74,7 @@ from naughty.compiler import (
     compile_strategy,
 )
 from naughty.compiler._primitives import _build_inst_meta, _quantize_qty_down
+from naughty.compiler.executor_protocol import ExecutorProtocol
 from naughty.compiler.invariants import (
     OmsInvariantError,
     check_mode_a_entry_notional,
@@ -755,6 +758,170 @@ def _build_sim_strategy(
     if start:
         strat.on_start()
     return ex, strat
+
+
+class _FakeExecutor:
+    """Records protocol dispatches from the strategy without running an OMS."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def _record(self, name: str, *args: Any, **kwargs: Any) -> None:
+        self.calls.append((name, args, kwargs))
+
+    def evaluate(self, *args: Any, **kwargs: Any) -> None:
+        self._record("evaluate", *args, **kwargs)
+
+    def on_order_filled(self, *args: Any, **kwargs: Any) -> None:
+        self._record("on_order_filled", *args, **kwargs)
+
+    def on_order_terminal(self, *args: Any, **kwargs: Any) -> None:
+        self._record("on_order_terminal", *args, **kwargs)
+
+    def on_order_accepted(self, *args: Any, **kwargs: Any) -> None:
+        self._record("on_order_accepted", *args, **kwargs)
+
+    def on_order_updated(self, *args: Any, **kwargs: Any) -> None:
+        self._record("on_order_updated", *args, **kwargs)
+
+    def on_order_modify_failed(self, *args: Any, **kwargs: Any) -> None:
+        self._record("on_order_modify_failed", *args, **kwargs)
+
+    def on_order_cancel_rejected(self, *args: Any, **kwargs: Any) -> None:
+        self._record("on_order_cancel_rejected", *args, **kwargs)
+
+    def reset(self) -> None:
+        self._record("reset")
+
+    def cancel_lifecycle_orders(self, *args: Any, **kwargs: Any) -> None:
+        self._record("cancel_lifecycle_orders", *args, **kwargs)
+
+    def handle_position_flat(self, *args: Any, **kwargs: Any) -> None:
+        self._record("handle_position_flat", *args, **kwargs)
+
+
+def _protocol_order_events(
+    ex: _SimExchange,
+) -> tuple[ClientOrderId, InstrumentId, dict[str, Any]]:
+    """Build one Nautilus event of each kind for a synthetic, never-submitted order."""
+    iid = next(iter(ex.instruments))
+    inst = ex.instruments[iid]
+    cid = ClientOrderId("O-PROTOCOL-1")
+    ts = int(ex.clock.timestamp_ns())
+    qty = Quantity.from_decimal_dp(Decimal("1"), 3)
+    px = inst.make_price(100.0)
+    base = (ex.trader_id, ex.strategy_id, iid, cid)
+    vod = VenueOrderId(f"V-{cid}")
+    events = {
+        "accepted": OrderAccepted(*base, vod, ex.account_id, UUID4(), ts, ts, False),
+        "updated": OrderUpdated(*base, qty, UUID4(), ts, ts, False),
+        "filled": OrderFilled(
+            *base,
+            vod,
+            ex.account_id,
+            TradeId("T-PROTOCOL-1"),
+            OrderSide.BUY,
+            OrderType.MARKET,
+            qty,
+            px,
+            ex.ccy,
+            LiquiditySide.TAKER,
+            UUID4(),
+            ts,
+            ts,
+            False,
+            PositionId(f"P-{iid}"),
+        ),
+        "canceled": OrderCanceled(*base, UUID4(), ts, ts, False),
+        "modify_rejected": OrderModifyRejected(
+            *base, "SIM_MODIFY_REJECT", UUID4(), ts, ts, False, vod, ex.account_id
+        ),
+        "cancel_rejected": OrderCancelRejected(*base, "SIM_CANCEL_REJECT", UUID4(), ts, ts, False),
+    }
+    return cid, iid, events
+
+
+def _protocol_dispatch_spec(mode: str) -> Strategy:
+    if mode == "mode_a":
+        return (
+            Strategy("protocol_dispatch_a")
+            .long(enter=close > 100.0, exit=close < 95.0)
+            .size(pct_equity=0.5)
+        )
+    return Strategy("protocol_dispatch_b").weights({"BTCUSDT": close.on("BTCUSDT")}, every="1h")
+
+
+@pytest.mark.parametrize("mode", ["mode_a", "mode_b"])
+def test_strategy_order_callbacks_delegate_to_executor_protocol(mode: str) -> None:
+    btc = make_linear_perp("BTCUSDT")
+    ex, strat = _build_sim_strategy(_protocol_dispatch_spec(mode), {"BTCUSDT": btc})
+    fake = _FakeExecutor()
+    assert isinstance(fake, ExecutorProtocol)
+    strat._executor = fake
+    cid, _, events = _protocol_order_events(ex)
+
+    strat.on_order_accepted(events["accepted"])
+    strat.on_order_updated(events["updated"])
+    strat.on_order_filled(events["filled"])
+    strat.on_order_canceled(events["canceled"])
+    strat.on_order_modify_rejected(events["modify_rejected"])
+    strat.on_order_cancel_rejected(events["cancel_rejected"])
+
+    assert [name for name, _, _ in fake.calls] == [
+        "on_order_accepted",
+        "on_order_updated",
+        "on_order_filled",
+        "on_order_terminal",
+        "on_order_modify_failed",
+        "on_order_cancel_rejected",
+    ]
+    assert fake.calls[0][1][0].client_order_id == cid
+    assert fake.calls[2][1][0].client_order_id == cid
+    assert fake.calls[3][1][0] == cid
+    assert fake.calls[3][2]["reason"] == ""
+    assert fake.calls[4][1][0] == cid
+
+
+def _protocol_contract_adapters() -> dict[str, _SimStrategy]:
+    btc = make_linear_perp("BTCUSDT")
+    _, mode_a = _build_sim_strategy(
+        Strategy("protocol_contract_a")
+        .long(enter=close > 100.0, exit=close < 95.0)
+        .size(pct_equity=0.5),
+        {"BTCUSDT": btc},
+    )
+    _, mode_b = _build_sim_strategy(
+        Strategy("protocol_contract_b").weights({"BTCUSDT": close.on("BTCUSDT")}, every="1h"),
+        {"BTCUSDT": btc},
+    )
+    return {"mode_a": mode_a, "mode_b": mode_b}
+
+
+@pytest.mark.parametrize("mode", ["mode_a", "mode_b"])
+def test_executor_protocol_contract_unknown_order_events_are_inert(mode: str) -> None:
+    strat = _protocol_contract_adapters()[mode]
+    executor = strat._executor
+    assert isinstance(executor, ExecutorProtocol)
+    ex = strat._ex
+    cid, iid, events = _protocol_order_events(ex)
+    submitted_before = len(ex.submitted_log)
+
+    executor.on_order_accepted(events["accepted"], precomp=strat._precomp)
+    executor.on_order_updated(events["updated"])
+    executor.on_order_filled(events["filled"], precomp=strat._precomp, is_live=False)
+    executor.on_order_terminal(cid, iid, precomp=strat._precomp, is_live=False)
+    executor.on_order_terminal(
+        cid, iid, precomp=strat._precomp, is_live=False, is_rejected=True, reason="rejected"
+    )
+    executor.on_order_modify_failed(cid, iid)
+    executor.on_order_cancel_rejected(cid, iid)
+    executor.cancel_lifecycle_orders()
+    executor.handle_position_flat(
+        0, int(ex.clock.timestamp_ns()), precomp=strat._precomp, is_live=False
+    )
+    executor.reset()
+
+    assert len(ex.submitted_log) == submitted_before
 
 
 def test_repeated_halt_preserves_flatten_and_stopped_halt_reason() -> None:
