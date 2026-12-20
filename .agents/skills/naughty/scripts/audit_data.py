@@ -17,6 +17,9 @@ from naughty.runner.data import (
     _check_timestamp_range,
     _extract_col_timestamps_ns,
     _format_ns_utc_iso,
+    _read_ohlcv_csv,
+    _validate_snapshot_costs,
+    _validate_snapshot_prices,
     normalize_ohlcv_frame,
 )
 
@@ -34,11 +37,7 @@ def audit(
     with path.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
         source.seek(0)
-        frame = (
-            pl.read_csv(source, try_parse_dates=True, infer_schema_length=10_000)
-            if is_csv
-            else pl.read_parquet(source)
-        )
+        frame = _read_ohlcv_csv(source) if is_csv else pl.read_parquet(source)
     lower_map = {c.lower(): c for c in frame.columns}
     if len(lower_map) != frame.width:
         raise ValueError("Duplicate case-insensitive column names.")
@@ -79,14 +78,8 @@ def audit(
     ts = bars.ts_event
     origin_ns = _MONDAY_EPOCH_OFFSET_NS if unit == "w" else 0
     spacing = np.diff(ts)
-    invalid_range = (bars.high < np.maximum(bars.open, bars.close)) | (
-        bars.low > np.minimum(bars.open, bars.close)
-    )
-    if invalid_range.any():
-        raise ValueError(f"Inconsistent OHLC range on {invalid_range.sum()} bars.")
-    non_positive = (bars.open <= 0) | (bars.high <= 0) | (bars.low <= 0) | (bars.close <= 0)
-    if non_positive.any():
-        raise ValueError(f"Non-positive OHLC prices on {non_positive.sum()} bars.")
+    _validate_snapshot_prices(bars)
+    _validate_snapshot_costs(frame, funding=True, spread=True)
     finite = {key: int(np.isfinite(values).sum()) for key, values in bars.aux.items()}
     non_finite = {
         key: {

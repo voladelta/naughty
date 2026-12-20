@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import naughty as nt
@@ -75,3 +76,29 @@ def test_skill_missing_stream_fails_before_loading() -> None:
     )
     with pytest.raises(nt.CompilationError, match="unavailable_metric"):
         strategy.inspect(timeframe="1h", symbol="BTCUSDT")
+
+
+def test_pairs_signal_invariant_to_quote_units() -> None:
+    example = runpy.run_path(str(EXAMPLES / "mode_b.py"))
+    strategy = example["pair_arb"].watch(z=example["z"])
+    raw = runpy.run_path(str(EXAMPLES / "minimal_offline.py"))["load_data"]()
+    x = np.arange(raw.height)
+    prices = {
+        "ETHUSDT": 2000 + 30 * np.cos(x / 15) + 40 * np.sin(x / 7),
+        "BTCUSDT": 50000 + 800 * np.cos(x / 20) + 900 * np.sin(x / 7),
+    }
+    signals = []
+    for scale in (1, 10):
+        data = {
+            symbol: raw.with_columns(
+                open=price * scale,
+                close=price * scale,
+                high=(price + 1) * scale,
+                low=(price - 1) * scale,
+            )
+            for symbol, price in prices.items()
+        }
+        result = nt.run(strategy, data=data, timeframe="1h")
+        signals.append(result.watched()["z"].to_numpy())
+    assert np.isfinite(signals[0]).any()
+    np.testing.assert_allclose(*signals, atol=1e-8, rtol=0, equal_nan=True)

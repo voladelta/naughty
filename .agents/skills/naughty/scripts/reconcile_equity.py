@@ -20,7 +20,11 @@ lazy import polars as pl
 lazy from nautilus_trader.model import Currency, Money, Price
 
 lazy import naughty as nt
-lazy from naughty.runner.data import _parse_time_bound_ns, infer_price_precision
+lazy from naughty.runner.data import (
+    _parse_time_bound_ns,
+    _validate_snapshot_costs,
+    infer_price_precision,
+)
 lazy from naughty.runner.venues import AssetClass, resolve_venue_spec
 
 SIDECARS = ("signals.parquet", "trades.parquet", "equity.parquet", "returns.parquet")
@@ -120,6 +124,7 @@ def check_trial(
     settle_funding = (
         bool(config["settle_funding"]) and venue_spec.asset_class is AssetClass.CRYPTO_PERP
     )
+    _validate_snapshot_costs(bars, funding=settle_funding, spread=fee_spec.include_spread)
     funding_col = "funding" if "funding" in bars.columns else None
     settlement_col = (
         "funding_settlement"
@@ -170,6 +175,8 @@ def check_trial(
         qty *= {"BUY": 1, "SELL": -1}[trade["side"]]
         legs = [(trade["ts_opened"], qty, trade["avg_px_open"])]
         if trade["is_closed"]:
+            if trade["ts_closed"] is None or trade["ts_closed"] < trade["ts_opened"]:
+                raise ValueError(f"Invalid trade chronology at {trade['ts_opened']}")
             legs.append((trade["ts_closed"], -qty, trade["avg_px_close"]))
         commission = Decimal(0)
         for ts, signed, raw_price in legs:

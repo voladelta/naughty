@@ -582,7 +582,7 @@ def test_reconcile_case_ns_and_evaluator_hardening(tmp_path: Path) -> None:
     manifest = tmp_path / "manifest.json"
     base_cfg = json.loads(manifest.read_text())
 
-    # Exact lowercase aux lookup: uppercase Funding_Settlement/Spread/Funding are ignored by both.
+    # Reject mismatched casing before enabled costs can silently disappear.
     case_dir = tmp_path / "upper_aux"
     case_dir.mkdir()
     snap = case_dir / "development.parquet"
@@ -602,12 +602,12 @@ def test_reconcile_case_ns_and_evaluator_hardening(tmp_path: Path) -> None:
     cand.write_text(
         "import naughty as nt\nstrategy = nt.Strategy('u').long(enter=nt.close > 0).size(qty=1)\n"
     )
-    summary = evaluate(cand, None, quiet=True)
-    assert summary is not None and "warnings" not in summary
-    evaluate(cand, case_dir / "out")
-    assert check(case_dir / "out", snap, "0.01") == (288, 1)
+    with pytest.raises(ValueError, match="Funding_Settlement"):
+        evaluate(cand, None, quiet=True)
+    with pytest.raises(ValueError, match="Funding_Settlement"):
+        evaluate(cand, case_dir / "out")
 
-    # Non-numeric string funding_settlement/mark_px are safely ignored without TypeError.
+    # String-valued cost fields must be converted explicitly.
     str_dir = tmp_path / "str_aux"
     str_dir.mkdir()
     str_snap = str_dir / "development.parquet"
@@ -624,8 +624,8 @@ def test_reconcile_case_ns_and_evaluator_hardening(tmp_path: Path) -> None:
             }
         )
     )
-    evaluate(cand, str_dir / "out")
-    assert check(str_dir / "out", str_snap, "0.01") == (288, 1)
+    with pytest.raises(ValueError, match="funding_settlement"):
+        evaluate(cand, str_dir / "out")
 
     # Sub-microsecond score_start filtering must not truncate to microseconds.
     ns_dir = tmp_path / "ns_bound"
@@ -936,7 +936,7 @@ def test_evaluate_hardening_guards_and_holdout_pin(tmp_path: Path) -> None:
     _, loaded = load_candidate(builtin_cand, tmp_path)
     assert loaded.name == "b"
 
-    # --check-only warning matches reconcile_equity dtype checks for funding & funding_settlement.
+    # Check-only rejects malformed funding and settlement fields.
     data = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
     manifest = tmp_path / "manifest.json"
     base_cfg = json.loads(manifest.read_text())
@@ -950,15 +950,15 @@ def test_evaluate_hardening_guards_and_holdout_pin(tmp_path: Path) -> None:
     manifest.write_text(
         json.dumps({**base_cfg, "sha256": hashlib.sha256(snap.read_bytes()).hexdigest()})
     )
-    bad_settle_summary = evaluate(simple_cand, None, quiet=True)
-    assert bad_settle_summary is not None and bad_settle_summary.get("warnings")
+    with pytest.raises(ValueError, match="funding_settlement"):
+        evaluate(simple_cand, None, quiet=True)
 
     data.with_columns(funding=pl.lit("not_numeric")).write_parquet(snap)
     manifest.write_text(
         json.dumps({**base_cfg, "sha256": hashlib.sha256(snap.read_bytes()).hexdigest()})
     )
-    nonnum_fund_summary = evaluate(simple_cand, None, quiet=True)
-    assert nonnum_fund_summary is not None and "warnings" not in nonnum_fund_summary
+    with pytest.raises(ValueError, match="funding"):
+        evaluate(simple_cand, None, quiet=True)
 
     # preflight_holdout returns ho_sha and evaluate rejects a mismatched expected_holdout_sha256.
     dev_path = tmp_path / "development.parquet"

@@ -707,6 +707,8 @@ def test_dry_run_parity_universe_and_skipped_trades(
     result = _run_json(capsys, [*args, str(bars), "--json"])
     assert result["traded_symbols"] == ["ETH", "SOL"]
     assert result["parity"]["trade_parity_checked"] is False
+    assert result["parity"]["batch_trades"] >= 2
+    assert result["parity"]["hydrated_trades"] >= 0
     assert result["parity"]["warmup_trades_skipped"] == 2
     assert cli.main([*args, str(bars)]) == 0
     assert "Trade comparison skipped" in capsys.readouterr().out

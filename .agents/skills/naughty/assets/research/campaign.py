@@ -209,7 +209,8 @@ def _check_holdout_reservation(
     else:
         first = ho_records[0]
         allow_baseline = (
-            trial_id == "T000"
+            manifest.get("compare_baseline", True)
+            and trial_id == "T000"
             and first["decision"] == "evaluated"
             and ho_sha == first["holdout_sha256"]
             and all(h["trial_id"] != "T000" for h in ho_records)
@@ -505,7 +506,12 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
     target, _ = _check_holdout_reservation(records, ho_records, args.trial, args.holdout, manifest)
     verify(target)
     saved = Path(target["parameters"])
-    return preflight_holdout(saved, args.holdout, policy=policy)
+    snapshot = preflight_holdout(saved, args.holdout, policy=policy)
+    if not ho_records and manifest.get("compare_baseline", True):
+        baseline = Path(records[0]["parameters"])
+        if preflight_holdout(baseline, args.holdout, policy=policy) != snapshot:
+            raise ValueError("Holdout snapshot changed since preflight")
+    return snapshot
 
 
 def main() -> None:
@@ -559,13 +565,10 @@ def main() -> None:
                 Path(record["evidence"]).parent.mkdir(exist_ok=True)
             else:
                 print(f"Reserved {args.trial}", file=sys.stderr, flush=True)
-                saved.parent.mkdir(exist_ok=True)
-                source = db.execute(
-                    "SELECT source FROM trials WHERE id=?", (args.trial,)
-                ).fetchone()[0]
-                if saved.exists():
-                    raise FileExistsError(f"Trial path already exists: {saved}")
-                _write_atomic(saved, source)
+                # A concurrent status check may already have restored this revision.
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    _ensure_pending_revision(db, record)
             phase = "Evaluation"
             try:
                 out = Path(record["evidence"])

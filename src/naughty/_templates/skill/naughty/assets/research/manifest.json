@@ -6,6 +6,8 @@
   "symbol": "BTC",
   "timeframe": "1h",
   "venue": "BINANCE_PERP",
+  "compare_baseline": true,
+  "price_precision": 8,
   "capital": 100000,
   "fees": {"maker": 0.0002, "taker": 0.0005},
   "settle_funding": true

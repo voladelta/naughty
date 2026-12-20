@@ -4,6 +4,7 @@ import argparse
 import ast
 import hashlib
 import json
+import math
 import runpy
 import sys
 import sysconfig
@@ -23,6 +24,8 @@ from naughty.runner.data import (
     _parse_time_bound_ns,
     _prepare_dataset,
     _quantize_fixed_f64,
+    _validate_snapshot_costs,
+    _validate_snapshot_prices,
 )
 from naughty.runner.session import execute_nautilus_backtest
 from naughty.runner.venues import AssetClass, resolve_venue_spec
@@ -317,6 +320,16 @@ def _prepare_inputs(
 ) -> _PreparedInputs:
     root = Path(__file__).parent
     config = json.loads((root / "manifest.json").read_text())
+    capital = config.get("capital")
+    if type(capital) not in (int, float) or not math.isfinite(capital) or capital <= 0:
+        raise ValueError("capital must be positive and finite")
+    if type(config.get("compare_baseline", True)) is not bool:
+        raise ValueError("compare_baseline must be a JSON boolean")
+    if type(config.get("settle_funding")) is not bool:
+        raise ValueError("settle_funding must be a JSON boolean")
+    min_ho = config.get("min_holdout_bars", 2)
+    if type(min_ho) is not int or min_ho < 2:
+        raise ValueError("Invalid min_holdout_bars in manifest.json")
     if "score_start" not in config:
         raise ValueError("Set a common score_start in manifest.json and rerun all candidates")
     score_start = boundary_ns(config["score_start"])
@@ -378,16 +391,8 @@ def _prepare_inputs(
     history = bars.filter(available < start_ns)
     scored_bars = bars.height - history.height
     if holdout is not None:
-        if scored_bars < 2:
-            raise ValueError("Holdout requires at least 2 scored bars")
-        min_ho = config.get("min_holdout_bars")
-        if min_ho is not None:
-            if type(min_ho) is not int or min_ho < 2:
-                raise ValueError("Invalid min_holdout_bars in manifest.json")
-            if scored_bars < min_ho:
-                raise ValueError(
-                    f"Holdout requires at least {min_ho} scored bars (got {scored_bars})"
-                )
+        if scored_bars < min_ho:
+            raise ValueError(f"Holdout requires at least {min_ho} scored bars (got {scored_bars})")
         dev_path = root / config["development"]
         if not dev_path.is_file():
             raise ValueError(f"Development snapshot not found: {dev_path}")
@@ -405,6 +410,9 @@ def _prepare_inputs(
         dev_min, dev_max = int(dev_avail.min()), int(dev_avail.max())
         hist_avail = available[available < start_ns]
         overlap_mask = (hist_avail >= dev_min) & (hist_avail <= dev_max)
+        # A prefix entirely before development cannot substitute for its known tail.
+        if np.any(hist_avail < dev_min) and not np.isin(dev_avail, hist_avail).all():
+            raise ValueError("Holdout warmup prefix does not match development snapshot")
         if overlap_mask.any():
             ov_hist = history.filter(pl.Series(overlap_mask))
             ov_ts = hist_avail[overlap_mask]
@@ -451,13 +459,20 @@ def _prepare_inputs(
     # then start the engine flat with fresh capital on the first scored bar.
     venue = config.get("venue", "BINANCE_PERP")
     venue_spec = resolve_venue_spec(venue, fees=nt.Fees(**config["fees"]))
+    _validate_snapshot_costs(
+        bars,
+        funding=config["settle_funding"] and venue_spec.asset_class is AssetClass.CRYPTO_PERP,
+        spread=venue_spec.fees.include_spread,
+    )
     dataset = _prepare_dataset(
         bars,
         symbol=symbol,
         timeframe=timeframe,
         required_timeframes=plan.timeframes,
         venue_spec=venue_spec,
+        price_precisions={symbol: config.get("price_precision", 8)},
     )
+    _validate_snapshot_prices(dataset.bars_by_symbol_tf[symbol][timeframe])
     scored = _slice_prepared_dataset(dataset, ts_min=start_ns)
     aux = scored.bars_by_symbol_tf[symbol][timeframe].aux
     coverage = {
@@ -527,9 +542,7 @@ def evaluate(
         dataset,
         scored,
         coverage,
-    ) = _prepare_inputs(
-        candidate, holdout=holdout, expected_holdout_sha256=expected_holdout_sha256
-    )
+    ) = _prepare_inputs(candidate, holdout=holdout, expected_holdout_sha256=expected_holdout_sha256)
     if output is None:
         check_warnings: list[str] = []
         has_numeric_funding = "funding" in bars.columns and bars["funding"].dtype.is_numeric()

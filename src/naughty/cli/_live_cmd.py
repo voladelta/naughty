@@ -209,6 +209,8 @@ def _cmd_run_dry(args: argparse.Namespace) -> int:
         parity_payload = {
             "passed": report.passed,
             "trade_parity_checked": report.trade_parity_checked,
+            "batch_trades": report.batch_trades,
+            "hydrated_trades": report.hydrated_trades,
             "warmup_trades_skipped": report.warmup_trades_skipped,
             "compared_bars": report.compared_bars,
             "max_abs_diff": report.max_abs_diff,

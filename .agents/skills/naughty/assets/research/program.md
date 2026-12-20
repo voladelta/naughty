@@ -11,6 +11,8 @@
 
 ## Development harness
 
+Set `price_precision` to the instrument’s fixed number of decimal places (0–8) before initialization. The default 8 is a template value. Use positive finite capital and a JSON boolean for `settle_funding`. Store enabled cost columns in lowercase numeric form. Supply holdout warmup covering the required history and matching the development tail wherever they overlap. By default both the finalist and T000 must pass preflight on identical bytes before sealing. Freeze `compare_baseline` as false only if the mandate excludes the holdout baseline. That also disables the subsequent T000 run.
+
 For a single symbol with complete UTC close-stamped bars, copy a trusted self-contained
 candidate exposing a concrete `nt.Strategy` as `strategy` into this directory (`evaluate.py`
 performs best-effort static checks—not a security sandbox—against relative, local sibling, and

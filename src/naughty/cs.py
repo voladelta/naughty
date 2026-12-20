@@ -642,6 +642,15 @@ def _project_neutral_capped_1d(
         if slope <= 0.0:
             break
         w[free] = np.clip(w[free] - (r / slope) * u_f, -cap, cap)
+    # At very large multipliers neighboring breakpoints can round to the
+    # same float. Correct the residual in weight space, moving only inward.
+    residual = float(np.dot(u, w))
+    if abs(residual) > tol:
+        contributions = u * w
+        same_side = contributions > 0 if residual > 0 else contributions < 0
+        mass = float(np.sum(contributions[same_side]))
+        if mass:
+            w[same_side] *= max(0.0, 1.0 - residual / mass)
     return w
 
 
@@ -698,7 +707,9 @@ def _neutralize_1d(
             g_hi = float(np.add.reduce(np.abs(w_hi)))
             if g_hi >= gross - gross_tol:
                 break
-            if abs(g_hi - prev_g) <= 1e-14 * max(1.0, g_hi) and alpha_hi > alpha_0 * 1e6:
+            # A saturated solution may be unable to attain the gross target.
+            # Don't amplify roundoff by doubling a stationary projection.
+            if abs(g_hi - prev_g) <= gross_tol and np.max(np.abs(w_hi - w_lo)) <= gross_tol:
                 return w_hi
             alpha_lo = alpha_hi
             w_lo = w_hi
@@ -722,6 +733,11 @@ def _neutralize_1d(
             alpha_lo = mid
         else:
             alpha_hi = mid
+    # If the search exhausted representable multipliers, preserve both
+    # neutrality and individual caps while enforcing the gross ceiling.
+    actual = float(np.sum(np.abs(w_mid)))
+    if actual > gross:
+        w_mid *= gross / actual
     return w_mid
 
 

@@ -1,5 +1,6 @@
 """OHLCV data ingestion, closed-bar HTF resampling, precision inference, and dataset assembly."""
 
+import csv
 import logging
 import math
 import re
@@ -457,6 +458,41 @@ def _extract_timestamps_ns(df: pl.DataFrame, *, shift_open_ns: int = 0) -> np.nd
     return ts
 
 
+def _read_ohlcv_csv(stream: Any) -> pl.DataFrame:
+    # Polars auto-renames repeated headers. Check the original record first.
+    wrapper = io.TextIOWrapper(stream, encoding="utf-8-sig", newline="")
+    try:
+        header = next((row for row in csv.reader(wrapper) if row), [])
+    finally:
+        wrapper.detach()
+        stream.seek(0)
+    if len({name.lower() for name in header}) != len(header):
+        raise ValueError("Duplicate case-insensitive column names in CSV.")
+    # Let _extract_col_timestamps_ns parse strings directly at ns resolution.
+    return pl.read_csv(stream, try_parse_dates=False, infer_schema_length=10_000)
+
+
+def _validate_snapshot_costs(frame: pl.DataFrame, *, funding: bool, spread: bool) -> None:
+    """Reject cost fields that numeric auxiliary extraction would silently omit."""
+    fields = {"funding", "funding_settlement", "mark_px"} if funding else set()
+    if spread:
+        fields.add("spread")
+    for name, dtype in frame.schema.items():
+        if name.lower() in fields and (name != name.lower() or not dtype.is_numeric()):
+            raise ValueError(f"Required streams for costs must be lowercase and numeric: {name}")
+
+
+def _validate_snapshot_prices(bars: BarArraySeries) -> None:
+    """Apply strict audit rules before any campaign scoring or sealing."""
+    invalid = (bars.high < np.maximum(bars.open, bars.close)) | (
+        bars.low > np.minimum(bars.open, bars.close)
+    )
+    if invalid.any():
+        raise ValueError(f"Inconsistent OHLC range on {invalid.sum()} bars.")
+    if (bars.low <= 0).any():
+        raise ValueError(f"Non-positive OHLC prices on {(bars.low <= 0).sum()} bars.")
+
+
 def _to_polars_frame(source: SingleDataSource) -> pl.DataFrame:
     if isinstance(source, pl.DataFrame):
         return source
@@ -468,11 +504,10 @@ def _to_polars_frame(source: SingleDataSource) -> pl.DataFrame:
             raise CompilationError(f"Data file not found: {path}.")
         is_csv = path.suffix.lower() == ".csv"
         try:
-            return (
-                pl.read_csv(path, try_parse_dates=True, infer_schema_length=10_000)
-                if is_csv
-                else pl.read_parquet(path)
-            )
+            if is_csv:
+                with path.open("rb") as stream:
+                    return _read_ohlcv_csv(stream)
+            return pl.read_parquet(path)
         except pl.exceptions.PolarsError as exc:
             kind = "CSV" if is_csv else "Parquet"
             raise CompilationError(f"Failed to read {kind} file {path}: {exc}.") from exc
@@ -1822,6 +1857,7 @@ def _prepare_dataset(
     end: TimeBound | None = None,
     duration: WallDurationInput | None = None,
     prune_empty_unpinned: bool | None = None,
+    price_precisions: Mapping[str, int] | None = None,
     _ticks_from_adapters: bool = False,
     _parsed_bounds_ns: tuple[int | None, int | None] | None = None,
     _trailing_duration_ns: int | None = None,
@@ -2000,6 +2036,11 @@ def _prepare_dataset(
                 merged_inst_specs.pop(drop_sym, None)
                 data_ticks.pop(drop_sym, None)
                 user_syms.discard(drop_sym)
+    if price_precisions is not None:
+        for alias, precision in price_precisions.items():
+            if alias not in inst_map or type(precision) is not int or not 0 <= precision <= 8:
+                raise ValueError(f"Invalid price precision for {alias}: {precision}")
+            precisions[alias] = precision
     completed_series = _complete_timeframes(
         series_by_sym,
         inst_map,

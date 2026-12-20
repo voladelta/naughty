@@ -328,6 +328,9 @@ def test_audit_reports_unsorted_ts_init_aux_funding_and_blank_symbol(tmp_path: P
             "funding_settlement": ["bad", "bad", "bad", "bad"],
         }
     ).write_parquet(aux_path)
+    with pytest.raises(ValueError, match="funding_settlement"):
+        audit(aux_path, "1h", "close", ("funding",))
+    pl.read_parquet(aux_path).drop("funding_settlement").write_parquet(aux_path)
     a_report = audit(aux_path, "1h", "close", ("funding",))
     assert a_report["finite_aux_rows"] == {"funding": 1}
     assert a_report["non_finite_aux_rows"] == {"funding": {"null": 1, "nan_or_inf": 2}}
@@ -450,9 +453,7 @@ def test_reconcile_edge_cases_and_security_checks(tmp_path: Path) -> None:
             "0.0",
         )
     extra_col = tmp_path / "extra.csv"
-    extra_col.write_text(
-        "ts_ns,event,qty,price,fee,rate,equity\n1,mark,,10,,,100,extra\n"
-    )
+    extra_col.write_text("ts_ns,event,qty,price,fee,rate,equity\n1,mark,,10,,,100,extra\n")
     extra_proc = subprocess.run(
         [sys.executable, str(rec_path), str(extra_col), "--capital", "100", "--atol", "0.0"],
         capture_output=True,

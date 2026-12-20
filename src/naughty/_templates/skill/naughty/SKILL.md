@@ -19,7 +19,7 @@ Use `import naughty as nt`. Follow the requested task through its endpoint. Load
 - **Backtest or sweep** with [adapters](references/data-and-adapters.md) or explicit data. [Audit inputs](references/data-integrity.md) before scoring. Report [results](references/backtesting.md), assumptions and unexplained diagnostics.
 - **Validate or optimize** with [applicable tests](references/validation.md). Count all scored alternatives. Distinguish exploratory winners from verified improvements.
 - **Autoresearch** only when requested. Follow the [campaign protocol](references/autoresearch.md) through a reproducible report. Stop before deployment.
-- **Prepare or operate** using [parity and operations](references/live-and-cli.md). Check parity for custom indicators, stateful operations and multi-sleeve models. Readiness ends with evidence and blockers. Start paper, signal feed or real execution only within explicit authorization for that mode.
+- **Prepare or operate** using [parity and operations](references/live-and-cli.md). Check parity for custom indicators, stateful operations and multi-sleeve models. Readiness ends with evidence and blockers. Start paper, signal feed or real execution only within explicit authorization for that mode. Check signal subscribers first. A gateway routing to a real account also requires live authorization.
 
 ## Invariants
 
