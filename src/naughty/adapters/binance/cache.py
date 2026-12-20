@@ -1,19 +1,17 @@
 """Thread-safe local Parquet + metadata cache sync and interval coverage for Binance Vision."""
 
-import math
 import re
 import threading
-from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final
 lazy import json
-lazy from collections.abc import Callable, Sequence
+lazy from collections.abc import Callable, Mapping, Sequence
 lazy from pathlib import Path
 
 lazy import polars as pl
 
 from naughty.adapters._http import atomic_write_file, atomic_write_json
-from naughty.adapters.base import coerce_date, sort_and_dedup_ts, timeframe_to_ns
+from naughty.adapters.base import AdapterError, coerce_date, sort_and_dedup_ts, timeframe_to_ns
 from naughty.adapters.binance.parsers import (
     archive_date_span,
     extract_csv_from_zip,
@@ -57,7 +55,9 @@ def read_meta(meta_path: Path) -> dict[str, Any]:
         raw = json.loads(meta_path.read_text())
     except OSError, ValueError:
         return {}
-    return dict(raw) if isinstance(raw, Mapping) else {}
+    if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1:
+        return {}
+    return raw
 
 
 def _parse_entry_date(raw: object) -> date | None:
@@ -208,24 +208,13 @@ def ts_window_expr(start_ns: int | None = None, end_ns: int | None = None) -> pl
     return (pl.col("ts_event") <= end_ns) if end_ns is not None else None
 
 
-def _align_frame_to_schema(
-    df: pl.DataFrame,
-    schema: Mapping[str, pl.DataType],
-) -> pl.DataFrame:
-    """Ensure ``df`` contains all columns in ``schema`` (padding missing floats with ``NaN``)."""
-    if df.columns == list(schema):
-        return df
-    existing = set(df.columns)
-    exprs: list[pl.Expr] = []
-    for col, dt in schema.items():
-        if col in existing:
-            exprs.append(pl.col(col).cast(dt))
-        elif dt.is_float():
-            exprs.append(pl.lit(math.nan, dtype=dt).alias(col))
-        else:
-            exprs.append(pl.lit(None, dtype=dt).alias(col))
-    extra = [pl.col(c) for c in df.columns if c not in schema]
-    return df.select([*exprs, *extra])
+def _validate_cache_schema(df: pl.DataFrame, schema: Mapping[str, pl.DataType]) -> pl.DataFrame:
+    if dict(df.schema) != dict(schema):
+        raise AdapterError(
+            f"Incompatible Binance cache schema: expected {dict(schema)}, got {dict(df.schema)}. "
+            "Use refresh=True to fetch a fresh cache."
+        )
+    return df.select(list(schema))
 
 
 def _is_valid_timeframe_suffix(token: str) -> bool:
@@ -306,6 +295,7 @@ def sync_archive_cache(
             else {}
         )
 
+        reuse = reuse and all(meta.get(k) == v for k, v in meta_fields.items())
         win_expr = ts_window_expr(slice_start_ns, slice_end_ns)
         if reuse and is_cache_hit(
             pq_path,
@@ -320,19 +310,19 @@ def sync_archive_cache(
                 if win_expr is None
                 else pl.scan_parquet(pq_path).filter(win_expr).collect()
             )
-            return _align_frame_to_schema(cached_df, schema)
+            return _validate_cache_schema(cached_df, schema)
 
         target_keys = resolve_target_keys()
         cached_archives = (
             {a for a in meta.get("archives", []) if isinstance(a, str)} if reuse else set()
         )
-        frames = [_align_frame_to_schema(pl.read_parquet(pq_path), schema)] if reuse else []
+        frames = [_validate_cache_schema(pl.read_parquet(pq_path), schema)] if reuse else []
 
         new_keys = [k for k in target_keys if k not in cached_archives]
         for key in new_keys:
             parsed = parse_csv(extract_csv_from_zip(download_zip(key), source_label=key))
             if not parsed.is_empty():
-                frames.append(_align_frame_to_schema(parsed, schema))
+                frames.append(parsed)
             cached_archives.add(key)
 
         combined = (
@@ -362,9 +352,7 @@ def sync_archive_cache(
                     entry["unbounded_as_of"] = eff_today.isoformat()
                 covered.append(entry)
 
-        needs_write = (
-            bool(new_keys) or refresh or not has_parquet or covered != meta.get("covered_ranges")
-        )
+        needs_write = bool(new_keys) or not reuse or covered != meta.get("covered_ranges")
         if needs_write and (
             not combined.is_empty() or cached_archives or (refresh and has_parquet)
         ):

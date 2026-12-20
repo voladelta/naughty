@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import polars as pl
+import pytest
 
 import naughty as nt
 from conftest import DAY_NS, HOUR_NS, T0_NS, make_bars, make_linear_perp, run_engine
@@ -812,16 +813,18 @@ def test_three_way_verify_parity_mode_b_and_mode_a_pit_universe() -> None:
     assert np.array_equal(comp_shrunk._tape.valid_bars_seen, snap.valid_bars_seen)
 
 
-def test_universe_cohort_state_legacy_payload_compat() -> None:
-    """UniverseCohortState.from_payload decodes both canonical phase and legacy boolean keys."""
+def test_universe_cohort_state_requires_phase() -> None:
+    """The cohort phase is mandatory and symbol identity survives restore."""
     sym_to_idx = {"BTC": 0, "ETH": 1, "SOL": 2}
     excl = np.asarray([False, True, False], dtype=np.bool_)
 
-    # Legacy LATCHED payload (filters excluded ETH and unknown NEW)
+    with pytest.raises(ValueError, match="UniverseCohortPhase"):
+        UniverseCohortState.from_payload({}, tradable_sym_to_idx=sym_to_idx, excluded_mask=excl)
+
+    # LATCHED payload (filters excluded ETH and unknown NEW)
     st_latched = UniverseCohortState.from_payload(
         {
-            "has_initial_pick": True,
-            "underfilled_this_step": False,
+            "phase": "latched",
             "latched_bucket_id": 7,
             "latched_symbols": ["BTC", "ETH", "SOL", "NEW"],
         },
@@ -835,11 +838,10 @@ def test_universe_cohort_state_legacy_payload_compat() -> None:
     assert not st_latched.should_reconstitute(every_ns=HOUR_NS, bucket_id=7)
     assert st_latched.should_reconstitute(every_ns=HOUR_NS, bucket_id=8)
 
-    # Legacy UNDERFILLED payload preserves prior cohort & bucket for hysteresis + retry
+    # UNDERFILLED payload preserves prior cohort & bucket for hysteresis + retry
     st_under = UniverseCohortState.from_payload(
         {
-            "has_initial_pick": True,
-            "underfilled_this_step": True,
+            "phase": "underfilled",
             "latched_bucket_id": 7,
             "latched_symbols": ["BTC", "SOL"],
         },
@@ -927,3 +929,18 @@ def test_vectorized_rolling_median_0ulp_parity_with_nans_and_gaps() -> None:
     )
     assert rep.passed, rep.summary()
     assert rep.max_abs_diff == 0.0
+
+
+def test_cohort_outputs_follow_symbol_order_on_restore() -> None:
+    strategy = nt.Strategy("rank").universe(top=1, by=nt.volume).weights(nt.close * 0.0)
+    instruments = {"BTC": "BTC-USD-PERP.HYPERLIQUID", "ETH": "ETH-USD-PERP.HYPERLIQUID"}
+    tape = strategy.compile(instruments=instruments, timeframe="1h")._tape
+    sid, ex = next(iter(tape.universe_select_execs.items()))
+    selected = ex.tradable_sym_to_idx["BTC"]
+    ex.state = UniverseCohortState(phase=UniverseCohortPhase.LATCHED, cohort=frozenset({selected}))
+    tape.bbuf[sid, :] = False
+    tape.bbuf[sid, selected] = True
+    state = tape.dump_universe_select_state()
+    state[str(sid)]["outputs"].reverse()
+    tape.load_universe_select_state(state, strict=True, lane_map=(1, 0))
+    assert tape.bbuf[sid, selected] and not tape.bbuf[sid, 1 - selected]

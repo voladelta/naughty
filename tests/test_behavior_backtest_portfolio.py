@@ -2106,7 +2106,7 @@ def test_multi_month_and_zero_trade_reports(tmp_path: Path) -> None:
     assert zero_html.stat().st_size > 1_000
 
 
-@pytest.mark.parametrize("restore", ["none", "current", "legacy"])
+@pytest.mark.parametrize("restore", ["none", "current", "missing_net_weights"])
 @pytest.mark.parametrize(
     ("long", "short", "remaining", "expected"),
     [
@@ -2137,7 +2137,7 @@ def test_pause_preserves_net_exit_only_after_hedge_removal(
         volume={"BTC": 10.0},
         aux={"BTC": {}},
         positions={"BTC": 0.0},
-        actual_weights={"BTC": long + short if restore == "legacy" else 0.0},
+        actual_weights={"BTC": 0.0},
         equity=100_000.0,
         active_mask={"BTC": True},
         bars={"BTC": BarSnapshot(100.0, 100.0, 100.0, 100.0, 10.0)},
@@ -2147,8 +2147,11 @@ def test_pause_preserves_net_exit_only_after_hedge_removal(
     model.paused = True
     if restore != "none":
         state = model.save_state()
-        if restore == "legacy":
+        if restore == "missing_net_weights":
             del state["net_weights"]
+            with pytest.raises(TypeError, match="net_weights"):
+                model.load_state(state)
+            return
         model = build()
         model.load_state(state)
     assert model.target_weights(ctx) == ({"BTC": expected} if expected else {})

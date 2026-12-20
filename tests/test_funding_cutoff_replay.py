@@ -68,3 +68,35 @@ def test_startup_watermark_is_inclusive_even_with_a_later_snapshot(historical_ho
     record = _settle(ledger, "BTC", hour=3)
     assert record is not None and record.attributed_via_snapshot
     assert record.cashflow == -2.0
+
+
+def test_funding_restore_rejects_unsupported_version():
+    snapshot = FundingLedgerFSM().to_dict()
+    with pytest.raises(ValueError, match="Unsupported funding ledger version"):
+        FundingLedgerFSM.from_dict({**snapshot, "version": snapshot["version"] + 1})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"version": True},
+        {"phase": "idle"},
+        {"watermark_ns": 1.5},
+        {"pending_snapshots": [{"cutoff_ns": HOUR_NS}]},
+        {"pending_snapshots": [None]},
+        {"settled_ts_by_symbol": None},
+    ],
+)
+def test_funding_restore_rejects_malformed_state(change):
+    ledger = FundingLedgerFSM()
+    ledger.record_rebalance_cutoff(HOUR_NS, {"BTC": 2.0})
+    snapshot = dict(ledger.to_dict())
+    with pytest.raises((TypeError, ValueError)):
+        FundingLedgerFSM.from_dict(snapshot | change)
+
+
+def test_funding_restore_cannot_guess_a_missing_watermark():
+    snapshot = dict(FundingLedgerFSM().to_dict())
+    del snapshot["watermark_ns"]
+    with pytest.raises(ValueError, match="snapshot fields"):
+        FundingLedgerFSM.from_dict(snapshot)

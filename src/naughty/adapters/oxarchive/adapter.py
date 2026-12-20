@@ -812,7 +812,7 @@ class OxArchive(BaseAdapter):
 
     def hydrate_warmup(
         self,
-        symbol: str = "xyz:XYZ100",
+        symbol: str,
         *,
         lookback_minutes: int = 90,
         timeframe: str = "1m",
@@ -1039,14 +1039,13 @@ class OxArchive(BaseAdapter):
                 [s for s in symbols if self.can_provide_symbol(s)], frozenset(), False
             )
 
-        traded = getattr(plan, "traded_symbols", ()) or getattr(plan, "tradable_symbols", ()) or ()
+        traded = getattr(plan, "traded_symbols", ()) or ()
         if traded_cands := [s for s in traded if self.can_provide_symbol(s)]:
             return _BacktestCandidates(traded_cands, frozenset(), False)
 
         discovered = self.discover_symbols()
         if not discovered:
-            fallback = ["xyz:XYZ100"] if self._symbols is None else []
-            return _BacktestCandidates(fallback, frozenset(), False)
+            return _BacktestCandidates([], frozenset(), False)
 
         excluded = _plan_excluded_ox_symbols(plan)
         raw_refs = sorted(

@@ -3,7 +3,7 @@
 Design invariants:
 - Stdlib ``sqlite3`` only (zero third-party dependencies).
 - ``PRAGMA journal_mode=WAL``, ``PRAGMA synchronous=NORMAL``, ``PRAGMA busy_timeout=5000``,
-  ``PRAGMA foreign_keys=ON``, ``PRAGMA user_version=1`` so concurrent ``naughty report`` readers
+  ``PRAGMA foreign_keys=ON``, ``PRAGMA user_version=4`` so concurrent ``naughty report`` readers
   never block or contend with an active paper/live writer.
 - Zero double-counting of commissions: NautilusTrader v2 ``PositionOpened`` / ``PositionChanged``
   / ``PositionClosed`` ``realized_pnl`` ALREADY deducts fill commissions, so
@@ -42,7 +42,7 @@ lazy from naughty.funding import FundingLedgerFSM, FundingSettlementRecord
 lazy from naughty.live.sinks import SEVERITY_RANK, EventSeverity, LiveEvent, parse_severity
 
 LEDGER_FILENAME: Final[str] = "ledger.db"
-LEDGER_SCHEMA_VERSION: Final[int] = 3
+LEDGER_SCHEMA_VERSION: Final[int] = 4
 _BUSY_TIMEOUT_MS: Final[int] = 5_000
 DEFAULT_EQUITY_RAW_RETENTION_SECS: Final[int] = 7 * 86_400
 DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS: Final[int] = 3_600
@@ -217,6 +217,21 @@ CREATE TABLE IF NOT EXISTS positions (
     commission REAL NOT NULL,
     ts_opened INTEGER NOT NULL,
     ts_updated INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS position_progress (
+    position_id TEXT NOT NULL,
+    ts_opened INTEGER NOT NULL,
+    ts_event INTEGER NOT NULL,
+    commission REAL NOT NULL,
+    PRIMARY KEY(position_id, ts_opened)
+);
+
+CREATE TABLE IF NOT EXISTS pending_position_fees (
+    position_id TEXT NOT NULL,
+    ts_event INTEGER NOT NULL,
+    commission REAL NOT NULL,
+    PRIMARY KEY(position_id, ts_event)
 );
 
 CREATE TABLE IF NOT EXISTS fills (
@@ -592,22 +607,27 @@ def _compute_max_drawdown(
     return max_dd
 
 
+def _require_current_schema(version: int) -> None:
+    if version != LEDGER_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Unsupported ledger.db schema version {version}; "
+            f"expected {LEDGER_SCHEMA_VERSION}. Use a new state directory."
+        )
+
+
 def _configure_writer_connection(conn: sqlite3.Connection) -> None:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    fresh = version == 0 and not conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+    if not fresh:
+        _require_current_schema(version)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA foreign_keys=ON")
-    version_row = conn.execute("PRAGMA user_version").fetchone()
-    current_version = int(version_row[0]) if version_row is not None else 0
-    if current_version == 0:
-        conn.executescript(_SCHEMA_SQL)
-        conn.execute(f"PRAGMA user_version={LEDGER_SCHEMA_VERSION}")
-        conn.commit()
-        return
-    if current_version != LEDGER_SCHEMA_VERSION:
-        raise RuntimeError(
-            f"Unsupported ledger.db schema version {current_version}; "
-            f"expected {LEDGER_SCHEMA_VERSION}."
+    if fresh:
+        conn.executescript(
+            f"BEGIN IMMEDIATE;\n{_SCHEMA_SQL}\n"
+            f"PRAGMA user_version={LEDGER_SCHEMA_VERSION};\nCOMMIT;"
         )
 
 
@@ -656,9 +676,11 @@ class LiveLedger:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
-        _configure_writer_connection(self._conn)
-        self._open_pos_commissions: dict[str, float] = {}
-        self._load_open_position_commissions()
+        try:
+            _configure_writer_connection(self._conn)
+        except Exception:
+            self._conn.close()
+            raise
 
     @classmethod
     def for_state_dir(cls, state_dir: str | Path) -> LiveLedger:
@@ -671,11 +693,6 @@ class LiveLedger:
         target = Path(path)
         db_path = (target / LEDGER_FILENAME) if target.is_dir() else target
         return LiveLedgerReader(db_path)
-
-    def _load_open_position_commissions(self) -> None:
-        rows = self._conn.execute("SELECT position_id, commission FROM positions").fetchall()
-        for row in rows:
-            self._open_pos_commissions[str(row["position_id"])] = float(row["commission"])
 
     @property
     def closed(self) -> bool:
@@ -960,45 +977,48 @@ class LiveLedger:
         with self._lock:
             if self._closed:
                 return False
-            cur = self._conn.execute(
-                """
-                INSERT OR IGNORE INTO fills (
-                    event_id, trade_id, client_order_id, venue_order_id, position_id,
-                    instrument_id, symbol, side, order_type, liquidity_side,
-                    qty, price, notional, commission, commission_currency, ts_event,
-                    decision_px, ts_submitted, reduce_only, order_context
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO fills (
+                        event_id, trade_id, client_order_id, venue_order_id, position_id,
+                        instrument_id, symbol, side, order_type, liquidity_side,
+                        qty, price, notional, commission, commission_currency, ts_event,
+                        decision_px, ts_submitted, reduce_only, order_context
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event_id,
+                        trade_id,
+                        client_order_id,
+                        venue_order_id,
+                        position_id,
+                        instrument_id,
+                        symbol,
+                        side,
+                        order_type,
+                        liquidity_side,
+                        float(qty),
+                        float(price),
+                        notional,
+                        comm_f,
+                        commission_currency,
+                        int(ts_event),
+                        dec_px_f,
+                        ts_sub_i,
+                        ro_i,
+                        ctx_s,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event_id,
-                    trade_id,
-                    client_order_id,
-                    venue_order_id,
-                    position_id,
-                    instrument_id,
-                    symbol,
-                    side,
-                    order_type,
-                    liquidity_side,
-                    float(qty),
-                    float(price),
-                    notional,
-                    comm_f,
-                    commission_currency,
-                    int(ts_event),
-                    dec_px_f,
-                    ts_sub_i,
-                    ro_i,
-                    ctx_s,
-                ),
-            )
-            inserted = cur.rowcount == 1
-            if inserted and position_id:
-                self._open_pos_commissions[position_id] = (
-                    self._open_pos_commissions.get(position_id, 0.0) + comm_f
-                )
-            self._conn.commit()
+                inserted = cur.rowcount == 1
+                if inserted and position_id:
+                    self._conn.execute(
+                        "INSERT INTO pending_position_fees VALUES (?, ?, ?) "
+                        "ON CONFLICT(position_id, ts_event) DO UPDATE "
+                        "SET commission = commission + excluded.commission",
+                        (position_id, int(ts_event), comm_f),
+                    )
             return inserted
 
     def record_event(self, event: LiveEvent) -> int | None:
@@ -1030,12 +1050,39 @@ class LiveLedger:
     ) -> bool:
         # Netting accounts reuse position IDs. A replay for a completed round
         # trip must not touch the current position or its accumulated fees.
-        query = "SELECT 1 FROM trades WHERE position_id = ? AND ts_opened = ?"
-        params: tuple[str, int] | tuple[str, int, int] = (position_id, int(ts_opened))
-        if ts_closed is not None:
-            query += " AND ts_closed = ?"
-            params = (position_id, int(ts_opened), int(ts_closed))
-        return self._conn.execute(query, params).fetchone() is not None
+        if ts_closed is None:
+            # A later completed generation also rules out this stale open.
+            row = self._conn.execute(
+                "SELECT 1 FROM trades WHERE position_id = ? AND ts_opened >= ?",
+                (position_id, int(ts_opened)),
+            )
+        else:
+            row = self._conn.execute(
+                "SELECT 1 FROM trades WHERE position_id = ? AND ts_opened = ? AND ts_closed = ?",
+                (position_id, int(ts_opened), int(ts_closed)),
+            )
+        return row.fetchone() is not None
+
+    def _consume_position_fees_locked(
+        self, position_id: str, ts_opened: int, ts_event: int, commission: float | None
+    ) -> float:
+        # Consume each fill once, even if a position closes and reopens at the
+        # same timestamp. A cache-provided cumulative commission takes priority.
+        params = (position_id, int(ts_opened), int(ts_event))
+        pending = self._conn.execute(
+            "SELECT COALESCE(SUM(commission), 0) FROM pending_position_fees "
+            "WHERE position_id = ? AND ts_event BETWEEN ? AND ?",
+            params,
+        ).fetchone()
+        self._conn.execute(
+            "DELETE FROM pending_position_fees WHERE position_id = ? AND ts_event BETWEEN ? AND ?",
+            params,
+        )
+        previous = self._conn.execute(
+            "SELECT commission FROM position_progress WHERE position_id = ? AND ts_opened = ?",
+            (position_id, int(ts_opened)),
+        ).fetchone()
+        return _as_double(commission, (previous[0] if previous else 0.0) + pending[0])
 
     def upsert_position(
         self,
@@ -1057,62 +1104,77 @@ class LiveLedger:
         """Insert or update an open position row keyed by ``position_id``."""
         mult_f = float(multiplier) if math.isfinite(float(multiplier)) and multiplier > 0.0 else 1.0
         mark_f = float(mark_px) if math.isfinite(float(mark_px)) and mark_px > 0.0 else avg_px_open
-        notional, upnl, upnl_pct = _compute_position_mtm(
-            signed_qty=float(signed_qty),
-            multiplier=mult_f,
-            avg_px_open=float(avg_px_open),
-            mark_px=mark_f,
-        )
         with self._lock:
             if self._closed or self._position_closed_locked(position_id, ts_opened):
                 return
-            eff_comm = _as_double(commission, self._open_pos_commissions.get(position_id, 0.0))
-            self._open_pos_commissions[position_id] = eff_comm
-            self._conn.execute(
-                """
-                INSERT INTO positions (
-                    position_id, instrument_id, symbol, side, qty, signed_qty, multiplier,
-                    avg_px_open, mark_px, notional, unrealized_pnl, unrealized_pnl_pct,
-                    realized_pnl, commission, ts_opened, ts_updated
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(position_id) DO UPDATE SET
-                    instrument_id = excluded.instrument_id,
-                    symbol = excluded.symbol,
-                    side = excluded.side,
-                    qty = excluded.qty,
-                    signed_qty = excluded.signed_qty,
-                    multiplier = excluded.multiplier,
-                    avg_px_open = excluded.avg_px_open,
-                    mark_px = excluded.mark_px,
-                    notional = excluded.notional,
-                    unrealized_pnl = excluded.unrealized_pnl,
-                    unrealized_pnl_pct = excluded.unrealized_pnl_pct,
-                    realized_pnl = excluded.realized_pnl,
-                    commission = excluded.commission,
-                    ts_opened = excluded.ts_opened,
-                    ts_updated = MAX(positions.ts_updated, excluded.ts_updated)
-                """,
-                (
-                    position_id,
-                    instrument_id,
-                    symbol,
-                    side,
-                    abs(float(qty)),
-                    float(signed_qty),
-                    mult_f,
-                    float(avg_px_open),
-                    mark_f,
-                    notional,
-                    upnl,
-                    upnl_pct,
-                    float(realized_pnl),
-                    eff_comm,
-                    int(ts_opened),
-                    int(ts_updated),
-                ),
+            current = self._conn.execute(
+                "SELECT ts_opened, ts_updated, mark_px, ts_event FROM positions "
+                "JOIN position_progress USING (position_id, ts_opened) WHERE position_id = ?",
+                (position_id,),
+            ).fetchone()
+            if current is not None:
+                if (ts_opened, ts_updated) < (current["ts_opened"], current["ts_event"]):
+                    return
+                if ts_updated < current["ts_updated"]:
+                    mark_f = current["mark_px"]
+            notional, upnl, upnl_pct = _compute_position_mtm(
+                signed_qty=float(signed_qty),
+                multiplier=mult_f,
+                avg_px_open=float(avg_px_open),
+                mark_px=mark_f,
             )
-            self._conn.commit()
+            with self._conn:
+                eff_comm = self._consume_position_fees_locked(
+                    position_id, ts_opened, ts_updated, commission
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO positions (
+                        position_id, instrument_id, symbol, side, qty, signed_qty, multiplier,
+                        avg_px_open, mark_px, notional, unrealized_pnl, unrealized_pnl_pct,
+                        realized_pnl, commission, ts_opened, ts_updated
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(position_id) DO UPDATE SET
+                        instrument_id = excluded.instrument_id,
+                        symbol = excluded.symbol,
+                        side = excluded.side,
+                        qty = excluded.qty,
+                        signed_qty = excluded.signed_qty,
+                        multiplier = excluded.multiplier,
+                        avg_px_open = excluded.avg_px_open,
+                        mark_px = excluded.mark_px,
+                        notional = excluded.notional,
+                        unrealized_pnl = excluded.unrealized_pnl,
+                        unrealized_pnl_pct = excluded.unrealized_pnl_pct,
+                        realized_pnl = excluded.realized_pnl,
+                        commission = excluded.commission,
+                        ts_opened = excluded.ts_opened,
+                        ts_updated = MAX(positions.ts_updated, excluded.ts_updated)
+                    """,
+                    (
+                        position_id,
+                        instrument_id,
+                        symbol,
+                        side,
+                        abs(float(qty)),
+                        float(signed_qty),
+                        mult_f,
+                        float(avg_px_open),
+                        mark_f,
+                        notional,
+                        upnl,
+                        upnl_pct,
+                        float(realized_pnl),
+                        eff_comm,
+                        int(ts_opened),
+                        int(ts_updated),
+                    ),
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO position_progress VALUES (?, ?, ?, ?)",
+                    (position_id, int(ts_opened), int(ts_updated), eff_comm),
+                )
 
     def close_position(
         self,
@@ -1144,38 +1206,48 @@ class LiveLedger:
                 position_id, ts_opened, ts_closed=ts_closed
             ):
                 return
-            tracked_comm = self._open_pos_commissions.pop(position_id, 0.0)
-            comm_f = _as_double(commission, tracked_comm)
-            net_pnl = rpnl_f
-            gross_pnl = rpnl_f + comm_f
-            self._conn.execute("DELETE FROM positions WHERE position_id = ?", (position_id,))
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO trades (
-                    position_id, instrument_id, symbol, side, qty,
-                    avg_px_open, avg_px_close, gross_pnl, commission,
-                    realized_pnl, net_pnl, ts_opened, ts_closed, duration_ns
+            # A delayed close still belongs in trade history, but the active
+            # position and its accumulated fees may belong to a later round trip.
+            with self._conn:
+                comm_f = self._consume_position_fees_locked(
+                    position_id, ts_opened, ts_closed, commission
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    position_id,
-                    instrument_id,
-                    symbol,
-                    side,
-                    abs(float(qty)),
-                    float(avg_px_open),
-                    float(avg_px_close),
-                    gross_pnl,
-                    comm_f,
-                    rpnl_f,
-                    net_pnl,
-                    int(ts_opened),
-                    int(ts_closed),
-                    dur,
-                ),
-            )
-            self._conn.commit()
+                self._conn.execute(
+                    "DELETE FROM positions WHERE position_id = ? AND ts_opened <= ?",
+                    (position_id, int(ts_opened)),
+                )
+                self._conn.execute(
+                    "DELETE FROM position_progress WHERE position_id = ? AND ts_opened = ?",
+                    (position_id, int(ts_opened)),
+                )
+                net_pnl = rpnl_f
+                gross_pnl = rpnl_f + comm_f
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO trades (
+                        position_id, instrument_id, symbol, side, qty,
+                        avg_px_open, avg_px_close, gross_pnl, commission,
+                        realized_pnl, net_pnl, ts_opened, ts_closed, duration_ns
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        position_id,
+                        instrument_id,
+                        symbol,
+                        side,
+                        abs(float(qty)),
+                        float(avg_px_open),
+                        float(avg_px_close),
+                        gross_pnl,
+                        comm_f,
+                        rpnl_f,
+                        net_pnl,
+                        int(ts_opened),
+                        int(ts_closed),
+                        dur,
+                    ),
+                )
 
     def update_mark_prices(self, marks: Mapping[str, float], *, ts_updated: int) -> int:
         """Mark open positions to market using latest prices. Returns count of updated rows."""
@@ -1185,7 +1257,9 @@ class LiveLedger:
             if self._closed:
                 return 0
             rows = self._conn.execute(
-                "SELECT position_id, symbol, signed_qty, multiplier, avg_px_open FROM positions"
+                "SELECT position_id, symbol, signed_qty, multiplier, avg_px_open FROM positions "
+                "WHERE ts_updated <= ?",
+                (int(ts_updated),),
             ).fetchall()
             if not rows:
                 return 0
@@ -1594,10 +1668,12 @@ class LiveLedgerObserver:
         return 1.0
 
     @staticmethod
-    def _position_commission(strategy: NaughtyStrategy, position_id: Any) -> float | None:
+    def _position_commission(
+        strategy: NaughtyStrategy, position_id: Any, ts_opened: int
+    ) -> float | None:
         with contextlib.suppress(RuntimeError, AttributeError):
             pos = strategy.cache.position(position_id)
-            if pos is not None:
+            if pos is not None and pos.ts_opened == ts_opened:
                 comms = pos.commissions()
                 if comms:
                     return sum(_as_double(m, 0.0) for m in comms)
@@ -1686,7 +1762,7 @@ class LiveLedgerObserver:
         sqty = _as_double(event.signed_qty, 0.0)
         avg_open = _as_double(event.avg_px_open, 0.0)
         mark_px = _as_double(event.last_px, avg_open)
-        comm = self._position_commission(strategy, event.position_id)
+        comm = self._position_commission(strategy, event.position_id, ts_opened)
         ts_ev = int(event.ts_event)
         self._ledger.upsert_position(
             position_id=str(event.position_id),
@@ -1714,8 +1790,8 @@ class LiveLedgerObserver:
     def on_position_closed(self, event: PositionClosed, *, strategy: NaughtyStrategy) -> None:
         iid = event.instrument_id
         sym = self._resolve_symbol(iid)
-        comm = self._position_commission(strategy, event.position_id)
         ts_opened = int(event.ts_opened)
+        comm = self._position_commission(strategy, event.position_id, ts_opened)
         ts_closed = int(event.ts_closed) if event.ts_closed is not None else int(event.ts_event)
         raw_dur = getattr(event, "duration", None)
         dur_ns = int(raw_dur) if raw_dur is not None else max(0, ts_closed - ts_opened)
@@ -1752,14 +1828,11 @@ class LiveLedgerReader:
             raise FileNotFoundError(f"Ledger database not found: {self.path}")
         self._conn = _connect_readonly(self.path)
         self._closed = False
-        version_row = self._conn.execute("PRAGMA user_version").fetchone()
-        current_version = int(version_row[0]) if version_row is not None else 0
-        if current_version != LEDGER_SCHEMA_VERSION:
+        try:
+            _require_current_schema(self.schema_version)
+        except Exception:
             self.close()
-            raise RuntimeError(
-                f"Unsupported ledger.db schema version {current_version}; "
-                f"expected {LEDGER_SCHEMA_VERSION}."
-            )
+            raise
 
     def close(self) -> None:
         if not self._closed:
@@ -1973,8 +2046,7 @@ class LiveLedgerReader:
 
         conn = _connect_readonly(self.path)
         try:
-            if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
-                conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_048_576)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_048_576)
             conn.set_authorizer(_authorizer)
             conn.set_progress_handler(_progress, 1_000)
             try:
@@ -2018,8 +2090,7 @@ class LiveLedgerReader:
 
     @property
     def schema_version(self) -> int:
-        row = self._conn.execute("PRAGMA user_version").fetchone()
-        return int(row[0]) if row is not None else 0
+        return int(self._conn.execute("PRAGMA user_version").fetchone()[0])
 
     def capital_flows(
         self,

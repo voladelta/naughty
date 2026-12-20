@@ -19,7 +19,6 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo
-lazy import importlib.metadata
 lazy from collections.abc import Iterable, Mapping, Sequence
 
 lazy import numpy as np
@@ -43,29 +42,23 @@ from naughty.streams import (
     AuxStreamUpdate,
     ResolutionLiteral,
 )
+lazy import naughty as _nt
 lazy from naughty.strategy import StrategyPlan
 
 NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 MAX_ALLOWED_RPS: Final[float] = 42.0
-_FALLBACK_VERSION: Final[str] = "0.4.3"
 
 
 class AdapterError(NaughtyError):
     """Base exception for all naughty data/venue adapter failures."""
 
 
-class AdapterAuthError(AdapterError, RuntimeError):
-    """Missing or invalid credentials required by an adapter.
-
-    Subclasses both ``AdapterError`` and ``RuntimeError`` for backward compatibility.
-    """
+class AdapterAuthError(AdapterError):
+    """Missing or invalid credentials required by an adapter."""
 
 
-class AdapterRequestError(AdapterError, RuntimeError):
-    """HTTP or transport failure raised by a network-backed adapter.
-
-    Subclasses both ``AdapterError`` and ``RuntimeError`` for backward compatibility.
-    """
+class AdapterRequestError(AdapterError):
+    """HTTP or transport failure raised by a network-backed adapter."""
 
     def __init__(
         self,
@@ -111,11 +104,8 @@ class LiquidationTick:
 
 
 def package_version() -> str:
-    """Return the installed ``naughty`` package version with a safe fallback."""
-    try:
-        return importlib.metadata.version("naughty")
-    except importlib.metadata.PackageNotFoundError:
-        return _FALLBACK_VERSION
+    """Use the same version as the public package API."""
+    return _nt.__version__
 
 
 def is_tradfi_reference_symbol(symbol: str) -> bool:

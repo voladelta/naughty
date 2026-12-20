@@ -12,8 +12,7 @@ lazy import numpy as np
 from naughty.expr.errors import InvalidExprError
 
 _NS_PER_SEC: Final[int] = 1_000_000_000
-_SAFE_NS_UPPER: Final[int] = 4_600_000_000_000_000_000  # ~year 2115 (exact float64 whole-sec ns)
-_SUBSEC_ROUNDING_GUARD_NS: Final[int] = 999_999_000
+_SAFE_NS_UPPER: Final[int] = 4_600_000_000_000_000_000  # ~year 2115
 _SECONDS_PER_HOUR: Final[int] = 3_600
 _SECONDS_PER_DAY: Final[int] = 86_400
 _ALL_WEEKDAYS_MASK: Final[int] = 0x7F
@@ -79,12 +78,13 @@ def _resolve_safe_hour_offsets(
 
 def _local_clock(zone: ZoneInfo, ts_ns: int) -> tuple[int, int]:
     """Return local ``(day_num, sec_of_day)`` via cached hour-bucket fast path or exact datetime."""
-    if 0 <= ts_ns <= _SAFE_NS_UPPER and (ts_ns % _NS_PER_SEC) < _SUBSEC_ROUNDING_GUARD_NS:
-        ts_sec = ts_ns // _NS_PER_SEC
+    # Floor before timezone conversion so subsecond closes never round into a new session.
+    ts_sec = ts_ns // _NS_PER_SEC
+    if 0 <= ts_ns <= _SAFE_NS_UPPER:
         off = _get_hour_utc_offset(zone, ts_sec // _SECONDS_PER_HOUR)
         if off is not None:
             return divmod(ts_sec + off, _SECONDS_PER_DAY)
-    dt = datetime.fromtimestamp(ts_ns / float(_NS_PER_SEC), tz=UTC).astimezone(zone)
+    dt = datetime.fromtimestamp(int(ts_sec), tz=UTC).astimezone(zone)
     return (
         dt.date().toordinal() - _EPOCH_ORDINAL,
         dt.hour * _SECONDS_PER_HOUR + dt.minute * 60 + dt.second,
@@ -107,7 +107,7 @@ def _fast_local_clock_array(
     arr: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Vectorized ``(day_num, sec_of_day, fast_ok)`` for 1D ``int64`` ns timestamps."""
-    safe = (arr >= 0) & (arr <= _SAFE_NS_UPPER) & ((arr % _NS_PER_SEC) < _SUBSEC_ROUNDING_GUARD_NS)
+    safe = (arr >= 0) & (arr <= _SAFE_NS_UPPER)
     ts_sec = arr // _NS_PER_SEC
     offs, ok = _resolve_safe_hour_offsets(zone, ts_sec, safe)
     local_sec = ts_sec + offs

@@ -1,9 +1,8 @@
 """Tests for live real-capital safety: risk breakers, emergency flatten, checkpoint integrity,
-SQLite ledger v1->v2 migration, live funding attribution, and shared-account isolation.
+live funding attribution, and shared-account isolation.
 """
 
 import json
-import sqlite3
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -541,11 +540,11 @@ class TestEmergencyFlattenAndCli:
 
 
 # =============================================================================
-# 3. Checkpoint Integrity & SQLite Ledger Migration
+# 3. Checkpoint Integrity
 # =============================================================================
 
 
-class TestCheckpointIntegrityAndMigration:
+class TestCheckpointIntegrity:
     def test_plan_fingerprint_detects_strategy_edits(self) -> None:
         s1 = _simple_long_strategy("alpha", ema_period=3)
         s1_same = _simple_long_strategy("alpha", ema_period=3)
@@ -570,7 +569,9 @@ class TestCheckpointIntegrityAndMigration:
         assert payload["plan_hash"] == c1.naughty_plan_fingerprint()
 
         # 1) Wrong version rejected
-        bad_ver = {key: json.dumps({**payload, "version": 99}).encode("utf-8")}
+        bad_ver = {
+            key: json.dumps(payload | {"version": STRATEGY_STATE_VERSION + 1}).encode("utf-8")
+        }
         with pytest.raises(CheckpointCompatibilityError, match="version"):
             c1.on_load(bad_ver)
 
@@ -596,7 +597,7 @@ class TestCheckpointIntegrityAndMigration:
         assert c_edited._tape.prev_close[0, 0] == pytest.approx(12_345.0)
 
         # 5) Corrupted 2D array shape rejected (previously silently skipped by _load_2d_array)
-        bad_shape_payload = json.loads(saved[key].decode("utf-8"))
+        bad_shape_payload = payload.copy()
         bad_shape_payload["prev_close"] = [[1.0, 2.0, 3.0]]  # wrong shape
         bad_shape_state = {key: json.dumps(bad_shape_payload).encode("utf-8")}
         with pytest.raises(CheckpointCompatibilityError, match="prev_close"):
@@ -616,7 +617,7 @@ class TestCheckpointIntegrityAndMigration:
             expected_timeframe="1h",
             expected_plan_hash=fp,
         )
-        assert raw is not None and "naughty_state_v1" in raw
+        assert raw is not None and "naughty_state" in raw
         assert fl is None
 
         with pytest.raises(CheckpointCompatibilityError, match="strategy_name"):
@@ -626,14 +627,19 @@ class TestCheckpointIntegrityAndMigration:
         with pytest.raises(CheckpointCompatibilityError, match="plan_hash"):
             load_envelope_state(state_path, expected_plan_hash="deadbeef")
 
-    def test_ledger_rejects_unsupported_schema_versions(self, tmp_path: Path) -> None:
-        for bad_ver in (1, 99):
-            db_path = tmp_path / f"bad_v{bad_ver}.db"
-            with sqlite3.connect(str(db_path)) as conn:
-                conn.execute(f"PRAGMA user_version = {bad_ver}")
-                conn.commit()
-            with pytest.raises(RuntimeError, match=r"Unsupported ledger\.db schema version"):
-                LiveLedger(db_path)
+        original = json.loads(state_path.read_text())
+        for key in ("strategy_name", "timeframe", "plan_hash", "strategy_state_b64"):
+            state_path.write_text(json.dumps({k: v for k, v in original.items() if k != key}))
+            with pytest.raises(CheckpointCompatibilityError):
+                load_envelope_state(state_path)
+        for changes in (
+            {"version": original["version"] + 1},
+            {"funding_ledger": {}},
+            {"strategy_state_b64": {"naughty_state": "!"}},
+        ):
+            state_path.write_text(json.dumps(original | changes))
+            with pytest.raises(CheckpointCompatibilityError):
+                load_envelope_state(state_path)
 
 
 # =============================================================================

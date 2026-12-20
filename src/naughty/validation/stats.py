@@ -687,9 +687,10 @@ class RademacherResult:
                 self._fmt_score(r_val, signed=False) for _, r_val in self.block_sensitivity
             )
             rows.append((f"Block R (s={blk_lbl})", blk_vals))
-        if self.kappa is not None and self.best_lower_bound is not None:
+        if self.kappa is not None:
             ok_tag = "ok" if self.kappa_satisfied else "VIOLATED"
             rows.append(("Score Bound (kappa)", f"{self.kappa:.4g} ({ok_tag})"))
+        if self.best_lower_bound is not None:
             rows.append(
                 (
                     f"Bounded Lower ({(1.0 - self.delta) * 100.0:.0f}%)",
@@ -804,13 +805,9 @@ def _antithetic_rademacher_max(
     t_len, n_vars = score_mat.shape
     if t_len == 0 or n_vars == 0 or divisor <= 0.0:
         return 0.0, 0.0
-    if n_draws == 1:
-        eps1 = rng.choice((-1.0, 1.0), size=(1, t_len))
-        val = float(np.max((eps1 @ score_mat) / divisor))
-        return val, 0.0
-
-    n_pairs = n_draws // 2
-    rem = n_draws - 2 * n_pairs
+    # Even the final odd projection has a free antithetic counterpart.
+    # Using only its maximum could turn a search penalty into a bonus.
+    n_pairs = (n_draws + 1) // 2
     pair_means = np.empty(n_pairs, dtype=np.float64)
     chunk = max(1, min(_RAD_CHUNK_SIZE, n_pairs, 2_000_000 // max(t_len, 1)))
 
@@ -822,17 +819,7 @@ def _antithetic_rademacher_max(
 
     pair_avg = float(np.mean(pair_means))
     pair_var = float(np.var(pair_means, ddof=1)) if n_pairs >= 2 else 0.0
-    if rem == 0:
-        se = math.sqrt(pair_var / float(n_pairs)) if n_pairs >= 2 else 0.0
-        return pair_avg, se
-
-    eps_rem = rng.choice((-1.0, 1.0), size=(1, t_len))
-    m_rem = float(np.max((eps_rem @ score_mat) / divisor))
-    mean_all = (2.0 * float(np.sum(pair_means)) + m_rem) / float(n_draws)
-    # Conservative combined SE across n_pairs antithetic pairs and 1 independent draw.
-    rem_var = max(pair_var, (m_rem - pair_avg) ** 2)
-    se = math.sqrt((4.0 * float(n_pairs) * pair_var + rem_var) / float(n_draws * n_draws))
-    return mean_all, se
+    return pair_avg, math.sqrt(pair_var / float(n_pairs))
 
 
 def _dedup_standardized_columns(
@@ -1242,6 +1229,11 @@ def deflated_sharpe_ratio(
     )
 
 
+def _log_growth(returns: np.ndarray) -> np.ndarray:
+    """A complete loss leaves zero wealth for the rest of the compounded path."""
+    return np.log1p(returns, out=np.full_like(returns, -np.inf), where=returns > -1.0)
+
+
 def _compute_path_stats_precomp(
     samples_2d: np.ndarray,
     log1p_r_2d: np.ndarray,
@@ -1320,7 +1312,7 @@ def block_bootstrap(
     else:
         sqrt_ppy = math.sqrt(ppy)
         years = float(n) / ppy
-        log1p_r = np.log1p(np.clip(r, -0.999999, None))
+        log1p_r = _log_growth(r)
         log1p_kf = np.log1p(np.clip(r * kf, -0.95, 5.0))
 
         obs_sr_arr, _, obs_cagr_arr, obs_dd_arr, obs_gm_arr = _compute_path_stats_precomp(
@@ -1446,9 +1438,8 @@ def trade_monte_carlo(
         obs_dd = dd_med = dd_q90 = dd_q95 = dd_q99 = ror = 0.0
     else:
         eq = cap + np.cumsum(pnls)
-        obs_dd = float(
-            max(0.0, 1.0 - float(np.min(eq / np.maximum.accumulate(np.maximum(eq, cap)))))
-        )
+        observed_peaks = np.maximum.accumulate(np.maximum(eq, cap))
+        obs_dd = float(np.max((observed_peaks - eq) / observed_peaks))
         rng = _resolve_rng(seed)
         sim_dds = np.empty(ns, dtype=np.float64)
 
@@ -1465,8 +1456,10 @@ def trade_monte_carlo(
             b += cap
             np.maximum(b, cap, out=p)
             np.maximum.accumulate(p, axis=1, out=p)
+            # Subtract before dividing so exact threshold hits (e.g. 20/100) count.
+            np.subtract(p, b, out=b)
             b /= p
-            sim_dds[start_s : start_s + batch] = np.maximum(1.0 - np.min(b, axis=1), 0.0)
+            sim_dds[start_s : start_s + batch] = np.max(b, axis=1)
 
         dd_med, dd_q90, dd_q95, dd_q99 = (
             float(v) for v in np.quantile(sim_dds, (0.50, 0.90, 0.95, 0.99))
@@ -1508,7 +1501,7 @@ def stability_report(
     for chunk in np.array_split(r, min(nb, int(r.size))) if r.size > 0 else ():
         if chunk.size == 0:
             continue
-        blk_rets.append(float(np.expm1(np.sum(np.log1p(np.clip(chunk, -0.999999, None))))))
+        blk_rets.append(float(np.expm1(np.sum(_log_growth(chunk)))))
         sd = float(np.std(chunk, ddof=1)) if chunk.size >= 2 else 0.0
         blk_srs.append((float(np.mean(chunk)) / sd) * sqrt_ppy if sd > 1e-15 else 0.0)
 
@@ -1715,17 +1708,25 @@ def cscv_pbo(
                 ),
             )
     else:
+        # Keep losses separate: multiplying a zero split weight by -inf produces NaN.
+        ruined = np.asarray([np.any(blk <= -1.0, axis=0) for blk in split_blocks], dtype=float)
+        total_ruined = ruined.sum(axis=0)
+        has_ruin = bool(total_ruined.any())
         blk_sum_log1p = np.asarray(
-            [np.sum(np.log1p(np.clip(blk, -0.999999, None)), axis=0) for blk in split_blocks],
-            dtype=np.float64,
+            [np.sum(np.log1p(np.where(blk > -1.0, blk, 0.0)), axis=0) for blk in split_blocks]
         )
         tot_sum_log1p = np.sum(blk_sum_log1p, axis=0)[None, :]
 
         def _score_pair(ind_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             is_log = ind_b @ blk_sum_log1p
+            oos_log = tot_sum_log1p - is_log
+            if has_ruin:
+                is_ruined = ind_b @ ruined
+                is_log[is_ruined > 0] = -np.inf
+                oos_log[is_ruined < total_ruined] = -np.inf
             return (
                 np.expm1(np.clip(is_log, -700.0, 700.0)),
-                np.expm1(np.clip(tot_sum_log1p - is_log, -700.0, 700.0)),
+                np.expm1(np.clip(oos_log, -700.0, 700.0)),
             )
 
     combos_arr, use_symmetry, n_combos = _build_cscv_combinations(s_eff, max_c=max_c, seed=seed)
@@ -1928,6 +1929,9 @@ def rademacher_complexity(
             f"block_len={blk} leaves fewer than 2 blocks on T={t_len} observations."
         )
 
+    # The winner, normalization and bounds must use the same complete blocks.
+    t_len -= t_len % blk
+    mat = mat[:t_len]
     clean = np.ascontiguousarray(
         np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0),
         dtype=np.float64,
@@ -2030,7 +2034,7 @@ def rademacher_complexity(
         kappa=kappa_val,
         kappa_satisfied=kappa_ok,
         estimation_haircut=est_haircut,
-        best_lower_bound=(best_adj - est_haircut) if est_haircut is not None else None,
+        best_lower_bound=(best_adj - est_haircut) if kappa_ok and est_haircut is not None else None,
         observed_scores=observed,
         adjusted_scores=adjusted,
     )

@@ -1,9 +1,12 @@
 """Transition boundaries that don't require an exchange simulator."""
 
+import json
+
 import pytest
 from nautilus_trader.indicators import BollingerBands, MovingAverageType
 from nautilus_trader.model import ClientOrderId, OrderSide
 
+import naughty as nt
 from naughty.compiler._primitives import _FlatGuardedBollingerBands
 from naughty.compiler.lifecycle import (
     FrozenRiskSpec,
@@ -12,6 +15,7 @@ from naughty.compiler.lifecycle import (
     ScaleOutPhase,
     StopPhase,
 )
+from naughty.compiler.persistence import CheckpointCompatibilityError
 from naughty.compiler.precompute import PrecomputedTapeState, PrecomputePhase
 from naughty.compiler.rebalancer import RebalancerFSM, RebalanceStage
 from naughty.strategy import StopCooldown
@@ -87,10 +91,12 @@ def test_partial_fill_does_not_redefer_stop_and_trim_survives_checkpoint() -> No
     trim = ClientOrderId("trim")
     fsm.begin_scale_out(scale_out_order_id=trim, protected_qty=1)
     fsm.ctx.move_to_breakeven(10)
-    legacy = fsm.ctx.to_dict()
-    assert legacy["scale_out_done"] is True and legacy["be_moved"] is True
-    fsm.ctx = LifecycleContext.from_dict(legacy)
-    assert fsm.ctx.to_dict() == legacy
+    fsm.ctx.protection_rearm_attempts = 2
+    payload = fsm.ctx.to_dict()
+    assert payload["scale_out_done"] is True and payload["be_moved"] is True
+    fsm.ctx = LifecycleContext.from_dict(payload)
+    assert fsm.ctx.protection_rearm_attempts == 2
+    assert fsm.ctx.to_dict() == payload
     assert fsm.ctx.scale_out_phase is ScaleOutPhase.PENDING
     with pytest.raises(RuntimeError, match="untracked"):
         fsm.ctx.finish_scale_out(ClientOrderId("stale"), filled=True)
@@ -119,3 +125,34 @@ def test_increases_wait_for_reductions_and_consume_targets_once() -> None:
         fsm.take_phase2_targets()
     fsm.finish_phase2()
     assert fsm.ctx.stage is RebalanceStage.IDLE
+
+
+def test_compiler_requires_current_complete_checkpoint_before_restore() -> None:
+    strategy = nt.Strategy("strict").long(enter=nt.close > 1).size(pct_equity=0.2)
+    compiled = strategy.compile(instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}, timeframe="1h")
+    blob = compiled.on_save()["naughty_state"]
+    original = json.loads(blob)
+    with pytest.raises(CheckpointCompatibilityError):
+        compiled.on_load({"unknown": blob})
+    for field in (
+        "timeframe",
+        "timeframes",
+        "plan_hash",
+        "all_symbols",
+        "tradable_symbols",
+        "hold_latches",
+        "lifecycles",
+        "rebalancer",
+        "valuation",
+        "diagnostics",
+    ):
+        data = dict(original)
+        del data[field]
+        with pytest.raises(CheckpointCompatibilityError, match=field):
+            compiled.on_load({"naughty_state": json.dumps(data).encode()})
+    for field in ("protected_qty", "protection_rearm_attempts"):
+        data = json.loads(blob)
+        del data["lifecycles"]["BTC"][field]
+        with pytest.raises(CheckpointCompatibilityError, match=field):
+            compiled.on_load({"naughty_state": json.dumps(data).encode()})
+    assert compiled.on_save()["naughty_state"] == blob

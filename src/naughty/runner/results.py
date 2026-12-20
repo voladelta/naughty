@@ -244,6 +244,35 @@ def _canonical_params_json(params: Mapping[str, Any]) -> str:
     )
 
 
+def _ledger_timestamps(values: np.ndarray) -> np.ndarray:
+    """Validate epoch nanoseconds before any narrowing conversion."""
+    raw = np.asarray(values).ravel()
+    if raw.dtype.kind == "M":
+        ns = raw.astype("datetime64[ns]")
+        valid = not np.isnat(ns).any() and np.array_equal(ns.astype(raw.dtype), raw)
+        raw = ns
+    elif raw.dtype.kind == "f":
+        valid = bool(np.all((raw >= -(2**63)) & (raw < 2**63) & (raw == np.trunc(raw))))
+    else:
+        valid = raw.dtype.kind in "iu" and (not raw.size or int(raw.max()) < 2**63)
+    if not valid:
+        raise InvalidExprError("ts_event must contain representable int64 nanosecond timestamps.")
+    return np.ascontiguousarray(raw, dtype=np.int64)
+
+
+def _check_ledger_samples(ts: np.ndarray, returns: np.ndarray) -> None:
+    if np.any(ts[1:] == ts[:-1]):
+        raise InvalidExprError("Duplicate ts_event within a ReturnLedger candidate.")
+    if not np.all(np.isfinite(returns)):
+        raise InvalidExprError("ReturnLedger requires finite net returns.")
+
+
+def _ledger_snapshot(values: np.ndarray) -> np.ndarray:
+    snapshot = values.copy(order="C")
+    snapshot.flags.writeable = False
+    return snapshot
+
+
 def _sort_ts_returns(ts: np.ndarray, rets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     c_ts = np.ascontiguousarray(ts, dtype=np.int64).ravel()
     c_rets = np.ascontiguousarray(rets, dtype=np.float64).ravel()
@@ -290,7 +319,7 @@ def _matrix_column_scores(mat: np.ndarray, *, ppy: float) -> tuple[np.ndarray, n
         )
     else:
         sharpes = np.zeros(n_cols, dtype=np.float64)
-    log_sums = np.sum(np.log1p(np.clip(mat, -0.999999, None)), axis=0)
+    log_sums = np.sum(_vstats._log_growth(mat), axis=0)
     tot_rets = np.expm1(np.clip(log_sums, -700.0, 700.0))
     return sharpes, tot_rets
 
@@ -1084,6 +1113,7 @@ def _record_from_backtest_result(
 ) -> CandidateRecord:
     raw_ts, raw_rets = res._step_return_series()
     ts, rets = _sort_ts_returns(raw_ts, raw_rets)
+    _check_ledger_samples(ts, rets)
     name = strategy_label if strategy_label is not None else res.strategy_name
     p_dict = dict(res.params)
     p_json = _canonical_params_json(p_dict)
@@ -1106,8 +1136,8 @@ def _record_from_backtest_result(
         data_fingerprint=_compute_data_fingerprint(res.timeframe, ts),
         code_version=code_ver,
         recorded_at_utc=recorded_utc,
-        ts_event=ts,
-        net_returns=rets,
+        ts_event=_ledger_snapshot(ts),
+        net_returns=_ledger_snapshot(rets),
     )
 
 
@@ -1124,12 +1154,15 @@ def _rollup_returns_to_coarse(
     idx = np.searchsorted(coarse_ts, fine_ts, side="left")
     in_bounds = idx < coarse_ts.size
     safe_idx = np.where(in_bounds, idx, 0)
-    valid = in_bounds & (fine_ts > (coarse_ts[safe_idx] - coarse_tf_ns))
+    # searchsorted guarantees a nonnegative distance for in-bounds rows.
+    # Unsigned subtraction keeps the full span across the signed epoch limits.
+    distance = coarse_ts[safe_idx].astype(np.uint64) - fine_ts.astype(np.uint64)
+    valid = in_bounds & (distance < coarse_tf_ns)
     if not bool(np.any(valid)):
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
 
     v_idx = idx[valid]
-    v_log = np.log1p(np.clip(fine_rets[valid], -0.999999, None))
+    v_log = _vstats._log_growth(fine_rets[valid])
     n_c = int(coarse_ts.size)
     counts = np.bincount(v_idx, minlength=n_c)
     covered = counts > 0
@@ -1229,6 +1262,7 @@ class ReturnLedger:
                     else np.empty(0, dtype=np.float64)
                 )
                 ts, rets = _sort_ts_returns(eq_ts, step_r)
+                _check_ledger_samples(ts, rets)
                 asset_cls = wf.folds[0].test_result._asset_class if wf.folds else None
                 ppy = _annualization_periods(parse_timeframe_ns(wf.timeframe), asset_cls)
                 wf_params: dict[str, Any] = {
@@ -1266,8 +1300,8 @@ class ReturnLedger:
                         data_fingerprint=_compute_data_fingerprint(str(wf.timeframe), ts),
                         code_version=code_ver,
                         recorded_at_utc=rec_utc,
-                        ts_event=ts,
-                        net_returns=rets,
+                        ts_event=_ledger_snapshot(ts),
+                        net_returns=_ledger_snapshot(rets),
                     )
                 )
             else:
@@ -1306,14 +1340,21 @@ class ReturnLedger:
                 f"params_list length ({len(params_list)}) must match column count ({n_vars})."
             )
         if ts_event is None:
+            if t_len * tf_ns >= 2**63:
+                raise InvalidExprError("Generated ts_event exceeds the int64 nanosecond range.")
             ts = np.arange(1, t_len + 1, dtype=np.int64) * tf_ns
         else:
-            ts = np.ascontiguousarray(ts_event, dtype=np.int64).ravel()
+            ts = _ledger_timestamps(ts_event)
             if ts.size != t_len:
                 raise InvalidExprError(
                     f"ts_event length ({ts.size}) must match matrix row count ({t_len})."
                 )
 
+        if np.any(ts[1:] < ts[:-1]):
+            order = np.argsort(ts, kind="stable")
+            ts, mat = ts[order], mat[order]
+        _check_ledger_samples(ts, mat)
+        ts = _ledger_snapshot(ts)
         code_ver = _resolve_code_version(code_version)
         rec_utc = _utc_iso(recorded_at_utc)
         fp = _compute_data_fingerprint(timeframe, ts)
@@ -1339,8 +1380,8 @@ class ReturnLedger:
                 data_fingerprint=fp,
                 code_version=code_ver,
                 recorded_at_utc=rec_utc,
-                ts_event=(pair := _sort_ts_returns(ts, mat[:, j]))[0],
-                net_returns=pair[1],
+                ts_event=ts,
+                net_returns=_ledger_snapshot(mat[:, j]),
             )
             for j in range(n_vars)
         ]
@@ -1398,33 +1439,29 @@ class ReturnLedger:
     @classmethod
     def from_frame(cls, df: pl.DataFrame) -> ReturnLedger:
         """Reconstruct a :class:`ReturnLedger` from a Polars DataFrame exported by ``to_polars``."""
-        required = {
-            "run_order",
-            "strategy_name",
-            "params_json",
-            "timeframe",
-            "ts_event",
-            "net_return",
-        }
-        missing = sorted(required - set(df.columns))
+        missing = sorted(_RETURN_LEDGER_SCHEMA.keys() - set(df.columns))
         if missing:
             raise InvalidExprError(f"ReturnLedger frame is missing required column(s): {missing}.")
         if df.height == 0:
             return cls(records=())
-
+        if any(df[key].null_count() for key in _RETURN_LEDGER_SCHEMA):
+            raise InvalidExprError("ReturnLedger archive columns cannot contain nulls.")
         sorted_df = df.sort(["run_order", "ts_event"])
         parts = sorted_df.partition_by("run_order", maintain_order=True)
         records: list[CandidateRecord] = []
         for idx, part in enumerate(parts):
             first = part.row(0, named=True)
+            for key, _ in _CANDIDATE_META_SCHEMA:
+                if part[key].n_unique() != 1:
+                    raise InvalidExprError(
+                        f"Conflicting {key} values for run_order {first['run_order']!r}."
+                    )
             tf = str(first["timeframe"])
-            tf_ns = parse_timeframe_ns(tf)
-            ppy = (
-                float(first["periods_per_year"])
-                if "periods_per_year" in part.columns and first["periods_per_year"] is not None
-                else _annualization_periods(tf_ns)
+            parse_timeframe_ns(tf)
+            ppy = _vstats._validate_finite_float(
+                first["periods_per_year"], "periods_per_year", gt=0.0
             )
-            raw_p_json = str(first["params_json"]) if first["params_json"] is not None else "{}"
+            raw_p_json = str(first["params_json"])
             try:
                 parsed_params = json.loads(raw_p_json)
             except json.JSONDecodeError as exc:
@@ -1436,54 +1473,35 @@ class ReturnLedger:
                     f"params_json in ReturnLedger row {idx} must decode to a JSON object."
                 )
 
-            raw_kind = str(first.get("source_kind") or "sweep")
-            if raw_kind in ("sweep", "backtest", "walk_forward", "matrix"):
-                kind: LedgerSourceKind = raw_kind
-            else:
-                kind = "sweep"
-            ts = part.get_column("ts_event").to_numpy().astype(np.int64, copy=False)
+            kind = str(first["source_kind"])
+            if kind not in ("sweep", "backtest", "walk_forward", "matrix"):
+                raise InvalidExprError(f"Unknown ReturnLedger source_kind {kind!r}.")
+            ts = _ledger_timestamps(part.get_column("ts_event").to_numpy())
             rets = part.get_column("net_return").to_numpy().astype(np.float64, copy=False)
             s_ts, s_rets = _sort_ts_returns(ts, rets)
-
-            s_name = str(first["strategy_name"])
-            cand_id = str(first.get("candidate_id") or f"{s_name}#{idx}")
-            fp = str(first.get("data_fingerprint") or _compute_data_fingerprint(tf, s_ts))
-            c_ver = str(first.get("code_version") or _resolve_code_version())
-            rec_utc = str(first.get("recorded_at_utc") or "")
-
-            def_sr, def_ret = _matrix_column_scores(s_rets[:, None], ppy=ppy)
-            sr = (
-                float(first["sharpe"])
-                if "sharpe" in part.columns and first["sharpe"] is not None
-                else float(def_sr[0])
-            )
-            tot_r = (
-                float(first["total_return"])
-                if "total_return" in part.columns and first["total_return"] is not None
-                else float(def_ret[0])
-            )
+            _check_ledger_samples(s_ts, s_rets)
 
             records.append(
                 CandidateRecord(
                     run_order=idx,
-                    candidate_id=cand_id,
+                    candidate_id=first["candidate_id"],
                     source_kind=kind,
-                    strategy_name=s_name,
+                    strategy_name=first["strategy_name"],
                     params=parsed_params,
                     params_json=_canonical_params_json(parsed_params),
                     timeframe=tf,
                     periods_per_year=ppy,
-                    initial_capital=float(first.get("initial_capital") or 100_000.0),
-                    sharpe=sr,
-                    total_return=tot_r,
-                    fee_drag_pct=float(first.get("fee_drag_pct") or 0.0),
-                    total_commissions=float(first.get("total_commissions") or 0.0),
-                    total_funding_pnl=float(first.get("total_funding_pnl") or 0.0),
-                    data_fingerprint=fp,
-                    code_version=c_ver,
-                    recorded_at_utc=rec_utc,
-                    ts_event=s_ts,
-                    net_returns=s_rets,
+                    initial_capital=float(first["initial_capital"]),
+                    sharpe=float(first["sharpe"]),
+                    total_return=float(first["total_return"]),
+                    fee_drag_pct=float(first["fee_drag_pct"]),
+                    total_commissions=float(first["total_commissions"]),
+                    total_funding_pnl=float(first["total_funding_pnl"]),
+                    data_fingerprint=first["data_fingerprint"],
+                    code_version=first["code_version"],
+                    recorded_at_utc=first["recorded_at_utc"],
+                    ts_event=_ledger_snapshot(s_ts),
+                    net_returns=_ledger_snapshot(s_rets),
                 )
             )
         return cls(records=tuple(records))
@@ -1507,7 +1525,11 @@ class ReturnLedger:
         combined: list[CandidateRecord] = []
         for raw_p in paths:
             p, suffix = _validate_ledger_path(raw_p)
-            df = pl.read_parquet(p) if suffix == ".parquet" else pl.read_csv(p)
+            if suffix == ".parquet":
+                df = pl.read_parquet(p)
+            else:
+                text_cols = {k: dtype for k, dtype in _CANDIDATE_META_SCHEMA if dtype == pl.String}
+                df = pl.read_csv(p, schema_overrides=text_cols)
             for rec in cls.from_frame(df).records:
                 combined.append(replace(rec, run_order=len(combined)))
         return cls(records=tuple(combined))
@@ -1575,13 +1597,14 @@ class ReturnLedger:
         if metric not in ("sharpe", "total_return"):
             raise InvalidExprError(f"metric must be 'sharpe' or 'total_return', got {metric!r}.")
         _, mat, ppy = self.aligned_return_matrix()
-        if mat.shape[0] < 2:
-            scores = [
-                rec.sharpe if metric == "sharpe" else rec.total_return for rec in self.records
-            ]
-        else:
-            srs, rets = _matrix_column_scores(mat, ppy=ppy)
-            scores = (srs if metric == "sharpe" else rets).tolist()
+        required = 2 if metric == "sharpe" else 1
+        if mat.shape[0] < required:
+            raise InvalidExprError(
+                f"ReturnLedger.best({metric!r}) requires at least {required} aligned "
+                f"observations, got {mat.shape[0]}."
+            )
+        srs, rets = _matrix_column_scores(mat, ppy=ppy)
+        scores = (srs if metric == "sharpe" else rets).tolist()
         return self.records[_vstats._best_score_index(scores, should_maximize=True)]
 
     def rademacher(
@@ -1832,6 +1855,26 @@ def _compute_trade_streaks(closed_pnls: Sequence[float]) -> tuple[int, int]:
     return max_wins, max_losses
 
 
+def _compute_cagr(
+    eq_ts: np.ndarray, initial_capital: float, final_equity: float, tf_ns: int
+) -> float:
+    if eq_ts.size < 2 or initial_capital <= 0.0 or final_equity < 0.0:
+        return 0.0
+    years = (int(eq_ts[-1]) - int(eq_ts[0]) + tf_ns) / _NS_PER_YEAR
+    if years <= 0.0:
+        return 0.0
+    if final_equity == 0.0:
+        return -1.0
+    # Match bootstrap's finite exponent bound for very short profitable runs.
+    ratio = final_equity / initial_capital
+    growth = (
+        math.log(ratio)
+        if 0.0 < ratio < math.inf
+        else (math.log(final_equity) - math.log(initial_capital))
+    )
+    return math.expm1(min(growth / years, 700.0))
+
+
 def _compute_return_metrics(
     eq_ts: np.ndarray,
     eq_vals: np.ndarray,
@@ -1866,12 +1909,7 @@ def _compute_return_metrics(
             sortino = (mean_r / downside_rms) * sqrt_ppy
 
     total_return = (final_equity / initial_capital) - 1.0 if initial_capital > 0.0 else 0.0
-    cagr = 0.0
-    if eq_ts.size >= 2 and final_equity > 0.0 and initial_capital > 0.0:
-        elapsed_ns = int(eq_ts[-1]) - int(eq_ts[0]) + tf_ns
-        years = float(elapsed_ns) / _NS_PER_YEAR
-        if years > 0.0:
-            cagr = (final_equity / initial_capital) ** (1.0 / years) - 1.0
+    cagr = _compute_cagr(eq_ts, initial_capital, final_equity, tf_ns)
     calmar = (cagr / max_dd) if max_dd > 1e-12 else 0.0
     return drawdowns, max_dd, total_return, cagr, sharpe, sortino, calmar
 

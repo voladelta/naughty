@@ -1,6 +1,9 @@
 from types import SimpleNamespace
+from typing import cast
+from unittest.mock import Mock
 
 import numpy as np
+from nautilus_trader.trading import Strategy as NautilusStrategy
 
 from naughty.runner.results import (
     _compute_trade_streaks,
@@ -58,14 +61,15 @@ def test_overlapping_positions_streak_uses_realization_order():
 
 
 def test_tick_exit_after_last_bar_does_not_rewrite_prior_equity():
-    session = SimpleNamespace(
+    session = Mock(
+        spec=_ReusableBacktestSession,
         _base_ts_union=[np.array([1, 2])],
         _init_cap=100,
         _collect_snapshot_equity=lambda **kwargs: None,
     )
     _, points, *_ = _ReusableBacktestSession._extract_strategy_telemetry(
         session,
-        None,
+        NautilusStrategy(),
         final_equity=110,
         positions=[_position("A", 1, 3, 10)],
     )
@@ -81,10 +85,11 @@ def test_compiled_equity_preserves_mark_before_tick_exit():
         naughty_diagnostics=dict,
     )
     arrays, *_ = _ReusableBacktestSession._extract_strategy_telemetry(
-        SimpleNamespace(),
-        strategy,
+        Mock(spec=_ReusableBacktestSession),
+        cast("NautilusStrategy", strategy),
         final_equity=110,
         positions=[_position("A", 1, 3, 10)],
     )
+    assert arrays is not None
     assert arrays[0].tolist() == [1, 2, 3]
     assert arrays[1].tolist() == [100, 103, 110]

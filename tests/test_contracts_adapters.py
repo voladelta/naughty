@@ -385,7 +385,7 @@ def test_base_errors_secrets_and_atomic_json(
 ) -> None:
     for err_cls in (base.AdapterAuthError, base.AdapterRequestError):
         assert issubclass(err_cls, base.AdapterError)
-        assert issubclass(err_cls, RuntimeError)
+        assert not issubclass(err_cls, RuntimeError)
 
     req_err = base.AdapterRequestError("boom", status_code=503, url="/v1/test")
     assert (req_err.status_code, req_err.url) == (503, "/v1/test")
@@ -750,9 +750,7 @@ def test_hl_presets_asset_ctx_and_configs(tmp_path: Path, monkeypatch: pytest.Mo
     with pytest.raises(base.AdapterAuthError):
         hl.Hyperliquid(env_file=tmp_path / "missing.env").build_live_exec_config()
 
-    empty_bundle = adapter.load_backtest(
-        SimpleNamespace(traded_symbols=(), tradable_symbols=None), timeframe="1h"
-    )
+    empty_bundle = adapter.load_backtest(SimpleNamespace(traded_symbols=()), timeframe="1h")
     assert empty_bundle is not None
     assert empty_bundle.instruments == {}
 

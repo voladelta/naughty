@@ -14,6 +14,7 @@ import polars as pl
 
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner.data import _DAY_NS
+lazy from naughty.runner.results import _compute_cagr
 lazy from naughty.runner.venues import AssetClass
 lazy from naughty.validation import stats as _vstats
 
@@ -72,7 +73,6 @@ _BRAILLE_BITS: Final[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]
 _MAX_HTML_POINTS: Final[int] = 10_000
 _DAY_SECS: Final[float] = 86_400.0
 _DAY_NS_F: Final[float] = 86_400.0 * 1_000_000_000.0
-_NS_PER_YEAR: Final[float] = 365.25 * _DAY_NS_F
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,11 +410,11 @@ def _compute_benchmark_stats(
         if eq_vals.size > 0 and initial_capital > 0.0
         else 0.0
     )
-    b_cagr = 0.0
-    if eq_ts.size >= 2 and float(bench_vals[-1]) > 0.0 and initial_capital > 0.0:
-        years = float(int(eq_ts[-1]) - int(eq_ts[0]) + tf_ns) / _NS_PER_YEAR
-        if years > 0.0:
-            b_cagr = (float(bench_vals[-1]) / initial_capital) ** (1.0 / years) - 1.0
+    b_cagr = (
+        _compute_cagr(eq_ts, initial_capital, float(bench_vals[-1]), tf_ns)
+        if bench_vals.size
+        else 0.0
+    )
 
     b_peaks = np.maximum.accumulate(np.maximum(bench_vals, initial_capital))
     b_dd = np.where(b_peaks > 0.0, np.maximum((b_peaks - bench_vals) / b_peaks, 0.0), 0.0)

@@ -303,8 +303,6 @@ def list_supported_nautilus_venues() -> tuple[str, ...]:
 def _filter_supported_kwargs(
     callable_obj: Any,
     kwargs: Mapping[str, Any],
-    *,
-    fallback_all: bool = True,
 ) -> dict[str, Any]:
     """Filter non-``None`` entries of ``kwargs`` to keyword params accepted by ``callable_obj``."""
     non_null = {k: v for k, v in kwargs.items() if v is not None}
@@ -313,7 +311,7 @@ def _filter_supported_kwargs(
     try:
         sig = inspect.signature(callable_obj)
     except TypeError, ValueError:
-        return non_null if fallback_all else {}
+        return non_null
     params = sig.parameters
     if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
         return non_null
@@ -336,26 +334,17 @@ def discover_venue_live_universe(
     account_address: str | None = None,
     vault_address: str | None = None,
 ) -> list[str] | None:
-    """Invoke ``live_venue.discover_live_universe``.
-
-    Forwards non-empty ``account_address`` / ``vault_address`` only when accepted by the
-    venue callable's signature (explicit keyword parameters or ``**kwargs``), preserving
-    compatibility with adapters whose ``discover_live_universe`` only accepts ``exclude=``.
-
-    Returns ``None`` when ``live_venue`` does not implement ``discover_live_universe``.
-    """
+    """Pass the full discovery context to venues supporting dynamic universes."""
     fn = getattr(live_venue, "discover_live_universe", None)
     if not callable(fn):
         return None
-    extra = _filter_supported_kwargs(
-        fn,
-        {
-            "account_address": account_address.strip() or None if account_address else None,
-            "vault_address": vault_address.strip() or None if vault_address else None,
-        },
-        fallback_all=False,
+    return list(
+        fn(
+            exclude=set(exclude),
+            account_address=(account_address or "").strip() or None,
+            vault_address=(vault_address or "").strip() or None,
+        )
     )
-    return list(fn(exclude=set(exclude), **extra))
 
 
 class NautilusVenue(BaseAdapter):
@@ -587,7 +576,13 @@ class NautilusVenue(BaseAdapter):
             label="execution client",
         )
 
-    def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
+    def discover_live_universe(
+        self,
+        *,
+        exclude: set[str] | None = None,
+        account_address: str | None = None,
+        vault_address: str | None = None,
+    ) -> tuple[str, ...]:
         """Discover tradeable symbols on this venue if a ``universe_fetcher`` was provided."""
         if self._universe_fetcher is None:
             raise AdapterError(
@@ -615,7 +610,7 @@ def resolve_live_venue(
     """Resolve a venue name or adapter instance to a ``LiveVenueAdapter``.
 
     Accepts:
-    - ``None`` -> ``Hyperliquid(hip3=default_hip3)`` (backward-compatible default)
+    - ``None`` -> ``Hyperliquid(hip3=default_hip3)``
     - Any ``LiveVenueAdapter`` instance (``Hyperliquid``, ``Binance``, ``NautilusVenue``, ...)
     - Venue name string:
       - ``"hyperliquid"`` / ``"hl"`` -> ``Hyperliquid(hip3=default_hip3)``

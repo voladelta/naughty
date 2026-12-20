@@ -4,11 +4,10 @@ Covers:
 - Paginated S3 ``CommonPrefixes`` XML discovery (delisted-inclusive), local ``catalog_symbols.json``
   cache hit/TTL/refresh, offline kline directory fallback, and non-overlapping ``[start, end]``
   symbol skipping in ``Binance.load_backtest``.
-- ``Binance`` ``quote_vol`` capabilities, CSV parsing, causal resampling, and backward compatibility
-  with legacy 6-column cached Parquet files.
+- ``Binance`` ``quote_vol`` capabilities, CSV parsing, causal resampling, and cache schemas.
 - ``OxArchive.discover_symbols()`` and ``OxArchive.load_backtest()`` over consolidated
   ``hl_1h_all.parquet`` + per-symbol cached Parquets (including delisted coins with 0 bars in later
-  windows and legacy ``xyz:XYZ100`` fallback preservation).
+  windows and empty discovery).
 - ``discover_hl_universe(include_delisted=True)`` and ``Hyperliquid.discover_universe(...)`` vs
   default ``include_delisted=False``.
 """
@@ -35,7 +34,11 @@ from naughty.adapters import oxarchive as ox
 from naughty.adapters.binance.adapter import CATALOG_SYMBOLS_FILE, CATALOG_SYMBOLS_TTL_SECS
 from naughty.adapters.binance.parsers import parse_s3_common_prefixes_xml
 from naughty.adapters.oxarchive import adapter as ox_adapter_mod
-from naughty.adapters.oxarchive.cache import write_symbol_bar_cache
+from naughty.adapters.oxarchive.cache import (
+    read_symbol_bar_cache,
+    symbol_bar_cache_path,
+    write_symbol_bar_cache,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -229,6 +232,18 @@ def test_binance_discover_symbols_paginated_cache_ttl_and_offline_fallback(
         )
         assert len(seen_params) == 2
 
+        catalog = json.loads(catalog_path.read_text("utf-8"))
+        for change in (
+            {"version": catalog["version"] + 1},
+            {"updated_at": None},
+            {"market": None},
+            {"include_daily": None},
+        ):
+            http_mod.atomic_write_json(catalog_path, catalog | change)
+            seen_params.clear()
+            assert adapter.discover_symbols() == syms
+            assert len(seen_params) == 2
+
         # Expired TTL re-fetches when online; falls back to stale JSON when offline
         stale_payload = json.loads(catalog_path.read_text("utf-8"))
         stale_payload["updated_at"] = time.time() - CATALOG_SYMBOLS_TTL_SECS - 10.0
@@ -374,11 +389,11 @@ def test_binance_load_backtest_pit_discovery_exclusions_and_non_overlapping_skip
 
 
 # ---------------------------------------------------------------------------
-# 2. Binance quote_vol Parsing, Resampling & Legacy Parquet Cache Compatibility
+# 2. Binance quote_vol Parsing, Resampling & Parquet Cache Schema
 # ---------------------------------------------------------------------------
 
 
-def test_binance_quote_vol_capabilities_parsing_resampling_and_legacy_cache(
+def test_binance_quote_vol_capabilities_parsing_resampling_and_cache_schema(
     tmp_path: Path,
 ) -> None:
     for mkt in ("usdm", "coinm", "spot"):
@@ -421,28 +436,7 @@ def test_binance_quote_vol_capabilities_parsing_resampling_and_legacy_cache(
     assert df_5m["quote_vol"][0] == pytest.approx(sum(expected_qv))
     assert df_5m["volume"][0] == pytest.approx(50.0)
 
-    # Backward compatibility with pre-existing 6-column cached Parquet lacking quote_vol
-    cache_dir = tmp_path / "legacy_pq_cache"
-    klines_dir = cache_dir / "klines"
-    klines_dir.mkdir(parents=True)
-
-    legacy_jan_df = df_qav.drop("quote_vol")
-    assert "quote_vol" not in legacy_jan_df.columns
-    pq_path = klines_dir / "BTCUSDT_1m.parquet"
-    meta_path = klines_dir / "BTCUSDT_1m.meta.json"
-    legacy_jan_df.write_parquet(pq_path)
-    http_mod.atomic_write_json(
-        meta_path,
-        {
-            "version": 1,
-            "symbol": "BTCUSDT",
-            "market": "spot",
-            "timeframe": "1m",
-            "archives": ["data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2026-01.zip"],
-            "covered_ranges": [{"start": "2026-01-01", "end": "2026-01-31", "daily": False}],
-        },
-    )
-
+    cache_dir = tmp_path / "spot_cache"
     feb_ms = _utc_ms(2026, 2, 1)
     spot_jan_key = "data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2026-01.zip"
     spot_feb_key = "data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2026-02.zip"
@@ -469,37 +463,36 @@ def test_binance_quote_vol_capabilities_parsing_resampling_and_legacy_cache(
         transport=httpx.MockTransport(_spot_handler),
         sleeper=_noop_sleep,
     ) as spot_adapter:
-        # 1. Pure cache hit on legacy 6-col Parquet (1m and resampled 5m) -> 0 HTTP requests
-        jan_1m = spot_adapter.load_bars(
-            "BTCUSDT", timeframe="1m", start="2026-01-01", end="2026-01-31"
-        ).bars["BTCUSDT"]["1m"]
+        # Corrupt a cache produced by the current writer.
+        spot_adapter.load_bars("BTCUSDT", timeframe="1m", start="2026-01-01", end="2026-01-31")
+        pq_path = cache_dir / "klines" / "BTCUSDT_1m.parquet"
+        pl.read_parquet(pq_path).drop("quote_vol").write_parquet(pq_path)
+        requests_seen.clear()
+        with pytest.raises(base.AdapterError, match="quote_vol"):
+            spot_adapter.load_bars("BTCUSDT", timeframe="1m", start="2026-01-01", end="2026-01-31")
         assert requests_seen == []
-        assert "quote_vol" in jan_1m.columns
-        assert all(math.isnan(v) for v in jan_1m["quote_vol"].to_list())
+        jan_1m = spot_adapter.load_bars(
+            "BTCUSDT", timeframe="1m", start="2026-01-01", end="2026-01-31", refresh=True
+        ).bars["BTCUSDT"]["1m"]
+        assert jan_1m["quote_vol"].to_list() == pytest.approx(expected_qv)
+        requests_seen.clear()
 
         jan_5m = spot_adapter.load_bars(
             "BTCUSDT", timeframe="5m", start="2026-01-01", end="2026-01-31"
         ).bars["BTCUSDT"]["5m"]
         assert requests_seen == []
         assert jan_5m.height == 1
-        assert math.isnan(jan_5m["quote_vol"][0])
+        assert jan_5m["quote_vol"][0] == pytest.approx(sum(expected_qv))
 
-        # 2. Incremental cache append (legacy 6-col Jan + fresh 7-col Feb) concatenates cleanly
+        # Incremental cache append preserves January volume.
         merged_1m = spot_adapter.load_bars(
             "BTCUSDT", timeframe="1m", start="2026-01-01", end="2026-02-28"
         ).bars["BTCUSDT"]["1m"]
         assert merged_1m.height == 10
-        assert all(math.isnan(v) for v in merged_1m["quote_vol"][:5].to_list())
+        assert merged_1m["quote_vol"][:5].to_list() == pytest.approx(expected_qv)
         assert merged_1m["quote_vol"][5:].to_list() == pytest.approx(
             [2_000.0, 2_100.0, 2_200.0, 2_300.0, 2_400.0]
         )
-
-        # 3. refresh=True upgrades all cached rows to finite quote_vol
-        refreshed_1m = spot_adapter.load_bars(
-            "BTCUSDT", timeframe="1m", start="2026-01-01", end="2026-02-28", refresh=True
-        ).bars["BTCUSDT"]["1m"]
-        assert refreshed_1m.height == 10
-        assert refreshed_1m["quote_vol"][:5].to_list() == pytest.approx(expected_qv)
 
 
 # ---------------------------------------------------------------------------
@@ -602,47 +595,24 @@ def test_oxarchive_discover_symbols_consolidated_per_symbol_delisted_and_fallbac
     assert set(bundle_2022.bars) == {"LUNA"}
     assert bundle_2022.bars["LUNA"]["1h"].height == 4
 
-    # Legacy xyz:XYZ100 fallback preserved ONLY when neither explicit symbols nor cache exists
-    requested_paths: list[str] = []
-
-    def _legacy_handler(req: httpx.Request) -> httpx.Response:
-        requested_paths.append(req.url.path)
-        if "/candles/" in req.url.path:
-            start_ms = int(req.url.params["start"])
-            return httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {
-                            "timestamp": start_ms,
-                            "open": 20_000.0,
-                            "high": 20_010.0,
-                            "low": 19_990.0,
-                            "close": 20_005.0,
-                            "volume": 5.0,
-                        }
-                    ]
-                },
-            )
-        return httpx.Response(200, json={"data": []})
+    def _unexpected_request(req: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Empty discovery must not request {req.url}")
 
     empty_ox = ox.OxArchive(
         api_key="test-key",
         cache_dir=tmp_path / "empty_ox_cache",
-        transport=httpx.MockTransport(_legacy_handler),
+        transport=httpx.MockTransport(_unexpected_request),
         retries=1,
         sleeper=_noop_sleep,
     )
     assert empty_ox.discover_symbols() == ()
-    legacy_bundle = empty_ox.load_backtest(
+    empty_bundle = empty_ox.load_backtest(
         SimpleNamespace(traded_symbols=(), required_streams=frozenset(), min_resolution="bar"),
         timeframe="1h",
         start="2026-08-01",
         end="2026-08-01",
     )
-    assert legacy_bundle is not None
-    assert set(legacy_bundle.bars) == {"xyz:XYZ100"}
-    assert any("XYZ100" in p for p in requested_paths)
+    assert empty_bundle is None
 
 
 # ---------------------------------------------------------------------------
@@ -949,3 +919,14 @@ def test_oxarchive_consolidated_vectorized_resample_mid_bucket_delist_on_grid_pa
 
     with pytest.raises(ValueError, match="finer timeframe"):
         ox.load_consolidated_1h_cache(cache_dir, target_timeframe="15m")
+
+
+def test_rest_cache_requires_coverage_metadata(tmp_path: Path) -> None:
+    path = symbol_bar_cache_path(tmp_path, "BTC", interval="1h")
+    path.parent.mkdir()
+    frame = _make_1h_frame(_utc_ms(2026, 1, 1), 4, 100.0)
+    frame.write_parquet(path)
+    assert read_symbol_bar_cache(tmp_path, "BTC", interval="1h") is None
+    write_symbol_bar_cache(tmp_path, "BTC", frame.tail(2), interval="1h")
+    current = read_symbol_bar_cache(tmp_path, "BTC", interval="1h")
+    assert current is not None and current.equals(frame.tail(2))

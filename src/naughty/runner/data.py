@@ -380,29 +380,44 @@ def _epoch_ns_scale(max_abs: float) -> int:
     return 1_000 if max_abs < _EPOCH_US_CUTOFF else 1
 
 
+def _check_timestamp_range(low: int, high: int, label: str) -> None:
+    if low < -(1 << 63) or high >= 1 << 63:
+        raise CompilationError(f"{label} exceeds the int64 UTC nanosecond range.")
+
+
 def _extract_col_timestamps_ns(series: pl.Series, ts_col: str) -> np.ndarray:
     if series.null_count() > 0:
         raise CompilationError(f"Timestamp column {ts_col!r} cannot contain null values.")
     dtype = series.dtype
-    dt_s: pl.Series | None = None
-    if isinstance(dtype, pl.Datetime):
-        dt_s = series.dt.convert_time_zone("UTC")
-    elif dtype == pl.Date:
-        dt_s = series.cast(pl.Datetime("ns", "UTC"))
-    elif dtype == pl.String:
+    label = f"Timestamp column {ts_col!r}"
+    if isinstance(dtype, pl.Datetime) or dtype == pl.Date:
+        try:
+            return series.cast(pl.Datetime("ns", "UTC")).cast(pl.Int64).to_numpy()
+        except pl.exceptions.PolarsError as exc:
+            raise CompilationError(f"{label} exceeds the int64 UTC nanosecond range.") from exc
+    if dtype == pl.String:
         try:
             dt_s = series.str.to_datetime(time_unit="ns", time_zone="UTC")
+            # Polars can silently wrap out-of-range strings when parsing directly to ns.
+            # A wider calendar range at microsecond precision exposes that wrap.
+            wide = series.str.to_datetime(time_unit="us", time_zone="UTC")
+            if not dt_s.dt.epoch("us").equals(wide.cast(pl.Int64)):
+                raise CompilationError(f"{label} exceeds the int64 UTC nanosecond range.")
+            return dt_s.cast(pl.Int64).to_numpy()
         except pl.exceptions.PolarsError as exc:
             raise CompilationError(
                 f"Failed to parse string timestamp column {ts_col!r}: {exc}."
             ) from exc
-    if dt_s is not None:
-        return dt_s.dt.epoch("ns").to_numpy().astype(np.int64, copy=False)
     if dtype.is_integer():
-        arr = series.to_numpy().astype(np.int64, copy=False)
-        if arr.size == 0:
-            return arr
-        scale = _epoch_ns_scale(max(abs(int(np.min(arr))), abs(int(np.max(arr)))))
+        if series.is_empty():
+            return np.empty(0, dtype=np.int64)
+        try:
+            arr = series.cast(pl.Int64).to_numpy()
+        except pl.exceptions.PolarsError as exc:
+            raise CompilationError(f"{label} exceeds the int64 UTC nanosecond range.") from exc
+        low, high = int(arr.min()), int(arr.max())
+        scale = _epoch_ns_scale(max(abs(low), abs(high)))
+        _check_timestamp_range(low * scale, high * scale, label)
         return arr * scale if scale != 1 else arr
     if dtype.is_float():
         f_arr = series.to_numpy().astype(np.float64, copy=False)
@@ -413,7 +428,9 @@ def _extract_col_timestamps_ns(series: pl.Series, ts_col: str) -> np.ndarray:
                 f"Timestamp column {ts_col!r} cannot contain NaN or infinite values."
             )
         scale = _epoch_ns_scale(max(abs(float(np.min(f_arr))), abs(float(np.max(f_arr)))))
-        return np.rint(f_arr * float(scale)).astype(np.int64)
+        rounded = np.rint(f_arr * float(scale))
+        _check_timestamp_range(int(rounded.min()), int(rounded.max()), label)
+        return rounded.astype(np.int64)
 
     raise CompilationError(f"Unsupported timestamp column dtype {dtype} for column {ts_col!r}.")
 
@@ -428,7 +445,10 @@ def _extract_timestamps_ns(df: pl.DataFrame, *, shift_open_ns: int = 0) -> np.nd
         )
 
     ts = _extract_col_timestamps_ns(df.get_column(ts_col), ts_col)
-    if shift_open_ns:
+    if shift_open_ns and ts.size:
+        _check_timestamp_range(
+            int(ts.min()) + shift_open_ns, int(ts.max()) + shift_open_ns, "Bar close timestamp"
+        )
         ts = ts + shift_open_ns
     ts_init_col = lower_map.get("ts_init")
     if ts_init_col is not None and ts_init_col != ts_col:
@@ -464,7 +484,7 @@ def _sort_unique_ts(ts: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         return ts, None
     order = np.argsort(ts, kind="mergesort")
     ts = ts[order]
-    if bool(np.any(np.diff(ts) <= 0)):
+    if bool(np.any(ts[1:] == ts[:-1])):
         raise CompilationError("Duplicate timestamps detected in single-symbol OHLCV series.")
     return ts, order
 
@@ -506,6 +526,8 @@ def _validate_or_normalize_bar_series(series: BarArraySeries) -> BarArraySeries:
         )
     if np.issubdtype(ts_raw.dtype, np.floating) and not bool(np.all(np.isfinite(ts_raw))):
         raise CompilationError("BarArraySeries ts_event cannot contain NaN or infinite values.")
+    if not np.issubdtype(ts_raw.dtype, np.signedinteger):
+        _check_timestamp_range(int(ts_raw.min()), int(ts_raw.max()), "BarArraySeries ts_event")
     ts = np.asarray(ts_raw, dtype=np.int64)
     n = int(ts.shape[0])
 
@@ -672,9 +694,14 @@ def resample_closed_bars(
 
     _, target_unit = parse_timeframe_spec(target_timeframe)
     origin_ns = _MONDAY_EPOCH_OFFSET_NS if target_unit == "w" else 0
-    bucket_closes = ((base.ts_event - origin_ns - 1) // target_ns + 1) * target_ns + origin_ns
     first_open_ns = int(base.ts_event[0]) - base_ns
     last_close_ns = int(base.ts_event[-1])
+    # A discarded edge bucket can start or end outside int64. Keep its
+    # intermediate boundaries exact until both partial edges have been removed.
+    times = base.ts_event
+    if first_open_ns - target_ns < -(1 << 63) or last_close_ns + target_ns >= 1 << 63:
+        times = times.astype(object)
+    bucket_closes = ((times - origin_ns - 1) // target_ns + 1) * target_ns + origin_ns
 
     # base.ts_event is strictly monotonic so bucket_closes is monotonically non-decreasing:
     # locate bucket runs in O(N) without O(N log N) sorting.
@@ -1022,11 +1049,16 @@ def _bars_to_series(
         parse_timeframe_ns(timeframe) if (bar_timestamps == "open" and timeframe is not None) else 0
     )
     n = len(bars)
-    ts_raw = np.fromiter(
-        (max(int(b.ts_event) + offset_ns, int(b.ts_init)) for b in bars),
-        dtype=np.int64,
-        count=n,
-    )
+    try:
+        ts_raw = np.fromiter(
+            (max(int(b.ts_event) + offset_ns, int(b.ts_init)) for b in bars),
+            dtype=np.int64,
+            count=n,
+        )
+    except OverflowError as exc:
+        raise CompilationError(
+            "Bar close timestamp exceeds the int64 UTC nanosecond range."
+        ) from exc
     ts, order = _sort_unique_ts(ts_raw)
     ordered = bars if order is None else [bars[i] for i in order.tolist()]
     ohlcv = {
@@ -1743,11 +1775,16 @@ def _complete_timeframes(
         base_series = sym_tfs[timeframe]
         for tf in all_tfs:
             if tf not in sym_tfs:
-                finer_candidates = [
-                    k for k in sym_tfs if parse_timeframe_ns(k) <= parse_timeframe_ns(tf)
-                ]
-                src_tf = (
-                    max(finer_candidates, key=parse_timeframe_ns) if finer_candidates else timeframe
+                # Always aggregate from the finest supplied series. A previously
+                # synthesized timeframe can straddle this target's boundaries.
+                src_tf = min(
+                    (
+                        k
+                        for k in series_by_sym[alias]
+                        if parse_timeframe_ns(k) <= parse_timeframe_ns(tf)
+                    ),
+                    key=parse_timeframe_ns,
+                    default=timeframe,
                 )
                 sym_tfs[tf] = resample_closed_bars(
                     sym_tfs[src_tf],

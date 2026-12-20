@@ -322,7 +322,9 @@ def test_poll_buffer_preserves_universe_add_and_bridge_poll_universe_once() -> N
         def canonical_symbol(self, symbol: str) -> str:
             return symbol.split("-", maxsplit=1)[0].split(".", maxsplit=1)[0]
 
-        def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
+        def discover_live_universe(
+            self, *, exclude: set[str] | None = None, **kwargs: Any
+        ) -> tuple[str, ...]:
             ex = exclude or set()
             return tuple(s for s in self.universe if s not in ex)
 
@@ -409,14 +411,6 @@ def test_discover_live_universe_forwards_account_and_vault_addresses() -> None:
             self.calls.append(account_address)
             return ("BTC",)
 
-    class _LegacyVenue:
-        def __init__(self) -> None:
-            self.calls: list[set[str] | None] = []
-
-        def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
-            self.calls.append(exclude)
-            return ("BTC", "ETH")
-
     # 1. Explicit params receive stripped non-empty addresses
     v_explicit = _ExplicitAddrVenue()
     assert discover_venue_live_universe(
@@ -427,27 +421,20 @@ def test_discover_live_universe_forwards_account_and_vault_addresses() -> None:
     ) == ["BTC", "DOGE"]
     assert seen_explicit[-1] == ({"PEPE"}, "0xACCT", "0xVAULT")
 
-    # 2. **kwargs venues only receive non-empty addresses (no stray None kwargs)
+    # 2. Blank addresses are normalized to None
     v_kw = _KwargsVenue()
     assert discover_venue_live_universe(
         v_kw, exclude=set(), account_address="  ", vault_address=None
     ) == ["BTC"]
-    assert v_kw.calls[-1] == {"exclude": set()}
+    assert v_kw.calls[-1] == {"exclude": set(), "account_address": None, "vault_address": None}
     assert discover_venue_live_universe(v_kw, exclude=set(), account_address="0xA") == ["BTC"]
-    assert v_kw.calls[-1] == {"exclude": set(), "account_address": "0xA"}
+    assert v_kw.calls[-1] == {"exclude": set(), "account_address": "0xA", "vault_address": None}
 
-    # 3. Single-parameter and legacy venues ignore unsupported kwargs without TypeError
-    v_acct = _AccountOnlyVenue()
-    assert discover_venue_live_universe(
-        v_acct, exclude=set(), account_address="0xA", vault_address="0xV"
-    ) == ["BTC"]
-    assert v_acct.calls == ["0xA"]
-
-    v_legacy = _LegacyVenue()
-    assert discover_venue_live_universe(
-        v_legacy, exclude={"ETH"}, account_address="0xA", vault_address="0xV"
-    ) == ["BTC", "ETH"]
-    assert v_legacy.calls == [{"ETH"}]
+    # Discovery must never silently discard a vault address.
+    with pytest.raises(TypeError, match="vault_address"):
+        discover_venue_live_universe(
+            _AccountOnlyVenue(), account_address="0xA", vault_address="0xV"
+        )
 
     # 4. _build_live_instrument_map forwards account/vault into startup discovery
     dyn_strat = nt.Strategy("dyn_addr").universe(top=5, by=nt.volume).weights(nt.close * 0.0)

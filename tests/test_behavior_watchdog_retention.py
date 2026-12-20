@@ -63,7 +63,7 @@ class _LivenessBridgeHarness(_LiveAuxBridgeActor):
     def cache(self) -> Any:
         return SimpleNamespace(
             instrument=lambda _iid: True,
-            positions_open=list,
+            positions_open=lambda **_kwargs: [],
         )
 
     @property

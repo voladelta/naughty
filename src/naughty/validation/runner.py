@@ -690,6 +690,8 @@ def _summarize_mcpt_scores(
     should_maximize: bool,
 ) -> tuple[float, float, float]:
     """Return ``(p_value, z_score, percentile)`` using Phipson-Smyth ``(1 + extreme) / (N + 1)``."""
+    # Undefined scores have no rank. Infinities (e.g. profit factor) still do.
+    perm_scores = perm_scores[~np.isnan(perm_scores)]
     n_p = int(perm_scores.size)
     if math.isnan(real_score) or n_p == 0:
         return 1.0, 0.0, 0.0

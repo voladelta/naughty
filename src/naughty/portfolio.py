@@ -1747,10 +1747,7 @@ class CompositePortfolioModel:
         # Removing a hedge or rescaling a sleeve can increase net exposure
         # even when every individual sleeve is reducing its own target.
         if self._paused:
-            previous = self._cached_net_weights
-            if previous is None:
-                # Older checkpoints did not persist the last net targets.
-                previous = _decode_finite_float_map(ctx.actual_weights)
+            previous = self._cached_net_weights or {}
             net_weights = {
                 sym: reduced
                 for sym, weight in net_weights.items()
@@ -1834,9 +1831,8 @@ class CompositePortfolioModel:
         out: dict[str, Any] = {
             "paused": self._paused,
             "sleeves": {rt.spec.name: rt.save_state() for rt in self._sleeves},
+            "net_weights": _encode_finite_float_map(self._cached_net_weights or {}),
         }
-        if self._cached_net_weights is not None:
-            out["net_weights"] = _encode_finite_float_map(self._cached_net_weights)
         if self._allocator is not None:
             out["allocator"] = self._allocator.save_state()
             out["alloc_started"] = self._allocation is not _AllocationPhase.WAITING_FOR_WEIGHTS
@@ -1849,8 +1845,11 @@ class CompositePortfolioModel:
 
     def load_state(self, state: Mapping[str, Any]) -> None:
         """Restore composite state, sleeve models, rollups, allocator, and cached weights."""
+        raw_net = state.get("net_weights")
+        if not isinstance(raw_net, Mapping):
+            raise TypeError("Composite checkpoint requires net_weights.")
         self.reset()
-        self._paused = bool(state.get("paused", False))
+        self._paused = bool(state["paused"])
         raw_sleeves = state.get("sleeves")
         if isinstance(raw_sleeves, Mapping):
             loaded_rollups: dict[int, CausalBarRollup] = {}
@@ -1885,7 +1884,7 @@ class CompositePortfolioModel:
                 )
             restored_closes = _decode_finite_float_map(state.get("alloc_prev_closes"))
             self._alloc_prev_closes.update(restored_closes)
-            raw_prev_ts = state.get("alloc_prev_close_ts")
+            raw_prev_ts = state["alloc_prev_close_ts"]
             if isinstance(raw_prev_ts, Mapping):
                 for sym, raw_ts in raw_prev_ts.items():
                     if (
@@ -1894,12 +1893,8 @@ class CompositePortfolioModel:
                         and (sym_ts := _decode_opt_int(raw_ts)) is not None
                     ):
                         self._alloc_prev_close_ts[sym] = sym_ts
-            if last_ts is not None:
-                for sym in restored_closes:
-                    self._alloc_prev_close_ts.setdefault(sym, last_ts)
         self._weights_version += 1
-        if "net_weights" in state:
-            self._cached_net_weights = _decode_finite_float_map(state["net_weights"])
+        self._cached_net_weights = _decode_finite_float_map(raw_net)
         self._cached_effective_scales = None
 
     def reset(self) -> None:

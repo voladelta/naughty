@@ -463,18 +463,20 @@ def test_two_stage_cs_dag_slot_isolation_and_by_timeframes() -> None:
     assert nw_ranks[0].uni_mask_slot is None
     assert nw_ranks[1].uni_mask_slot == plan_nw.universe_where_slot
 
-    # 4. Lifting .cs ban in legacy fast-path universe(where=...) + Stage-2 isolation
+    # 4. Lifting .cs ban in direct universe(where=...) + Stage-2 isolation
     cs_where = close.cs.top(10)
-    strat_legacy_cs = (
-        nt.Strategy("legacy_cs_where").universe(where=cs_where).weights(close.cs.zscore())
+    strat_direct_cs = (
+        nt.Strategy("direct_cs_where").universe(where=cs_where).weights(close.cs.zscore())
     )
-    plan_leg = strat_legacy_cs.inspect(timeframe="1h")
-    assert plan_leg.universe_where_slot is not None
-    leg_uni_slot = plan_leg.slots[plan_leg.universe_where_slot]
+    plan_direct = strat_direct_cs.inspect(timeframe="1h")
+    assert plan_direct.universe_where_slot is not None
+    leg_uni_slot = plan_direct.slots[plan_direct.universe_where_slot]
     assert not isinstance(leg_uni_slot.expr, UniverseSelectExpr)
     assert leg_uni_slot.uni_mask_slot is None
-    assert plan_leg.weights_slot is not None
-    assert plan_leg.slots[plan_leg.weights_slot].uni_mask_slot == plan_leg.universe_where_slot
+    assert plan_direct.weights_slot is not None
+    assert (
+        plan_direct.slots[plan_direct.weights_slot].uni_mask_slot == plan_direct.universe_where_slot
+    )
 
     # 5. Parameter-only Universe(min_age="30d") produces 0-child per-symbol UniverseSelectExpr
     plan_age = (
@@ -513,7 +515,7 @@ def test_stage2_htf_cs_static_guard() -> None:
     with pytest.raises(InvalidExprError, match=r"expr\.tf\('1d'\)\.cs"):
         bad_stage2.inspect(timeframe="1h")
 
-    # Also bad when legacy universe(where=...) mask is active
+    # Also bad when direct universe(where=...) mask is active
     bad_where_htf = (
         nt.Strategy("bad_where_htf")
         .universe(where=close > 1.0)

@@ -42,7 +42,7 @@ lazy from naughty.portfolio import PortfolioModel
 lazy from naughty.strategy import StrategyMode, StrategyPlan
 lazy from naughty.strategy.plan import _ROOT_SLOT_SPECS
 
-STRATEGY_STATE_VERSION: Final[int] = 1
+STRATEGY_STATE_VERSION: Final[int] = 2
 
 
 class CheckpointCompatibilityError(NaughtyError, ValueError):
@@ -358,16 +358,18 @@ def load_strategy_state(
     valuation: _PortfolioValuation | None = None,
     spec: Any = None,
 ) -> tuple[bool, int, int | None, bool, str | None]:
-    """Validate and atomically restore persisted strategy state.
+    """Validate and restore persisted strategy state.
 
     Verifies checkpoint ``version``, ``strategy_name``, ``timeframe``, ``timeframes``,
     ``plan_hash``, and 2D array shapes BEFORE mutating any runtime state, raising
     ``CheckpointCompatibilityError`` on strategy drift or corruption.
 
-    Returns ``(loaded_ok, last_flushed_ts, mode_b_next_flatten_ns)``.
+    Returns ``(loaded_ok, last_flushed_ts, mode_b_next_flatten_ns, halted, halt_reason)``.
     """
     raw_bytes = state.get(_STATE_BLOB_KEY)
     if raw_bytes is None:
+        if state:
+            raise CheckpointCompatibilityError(f"Missing checkpoint blob {_STATE_BLOB_KEY!r}.")
         return False, -1, None, False, None
     try:
         payload = json.loads(raw_bytes.decode())
@@ -398,7 +400,7 @@ def load_strategy_state(
         )
 
     saved_tf = payload.get("timeframe")
-    if saved_tf is not None and saved_tf != plan.base_timeframe:
+    if saved_tf != plan.base_timeframe:
         raise CheckpointCompatibilityError(
             f"Checkpoint timeframe mismatch: checkpoint has {saved_tf!r}, "
             f"current strategy uses {plan.base_timeframe!r}."
@@ -406,7 +408,7 @@ def load_strategy_state(
 
     expected_tfs = [sub.timeframe for sub in tape.sub_tapes]
     saved_tfs = payload.get("timeframes")
-    if saved_tfs is not None and saved_tfs != expected_tfs:
+    if saved_tfs != expected_tfs:
         raise CheckpointCompatibilityError(
             f"Checkpoint timeframes mismatch: checkpoint has {saved_tfs!r}, "
             f"current strategy uses {expected_tfs!r}."
@@ -414,7 +416,7 @@ def load_strategy_state(
 
     expected_hash = compute_plan_fingerprint(plan, tape, portfolio_model=portfolio_model, spec=spec)
     saved_hash = payload.get("plan_hash")
-    if saved_hash is not None and saved_hash != expected_hash:
+    if saved_hash != expected_hash:
         raise CheckpointCompatibilityError(
             f"Checkpoint AST/slot plan_hash mismatch for strategy {plan.strategy_name!r}: "
             f"checkpoint={saved_hash!r}, current={expected_hash!r}. "
@@ -422,28 +424,29 @@ def load_strategy_state(
             "use a fresh state_dir or explicitly reset incompatible state."
         )
 
-    # Determine optional symbol remapping for dynamic-universe additions/delistings
-    saved_all_raw = payload.get("all_symbols")
-    saved_all_syms: list[str] | None = (
-        [str(s) for s in saved_all_raw]
-        if isinstance(saved_all_raw, list) and all(isinstance(s, str) for s in saved_all_raw)
-        else None
-    )
-    saved_trad_raw = payload.get("tradable_symbols")
-    saved_trad_syms: list[str] | None = (
-        [str(s) for s in saved_trad_raw]
-        if isinstance(saved_trad_raw, list) and all(isinstance(s, str) for s in saved_trad_raw)
-        else None
-    )
+    def saved_symbols(key: str) -> list[str]:
+        symbols = payload.get(key)
+        if (
+            not isinstance(symbols, list)
+            or not all(isinstance(sym, str) for sym in symbols)
+            or len(set(symbols)) != len(symbols)
+        ):
+            raise CheckpointCompatibilityError(f"Invalid checkpoint symbols for {key}.")
+        return symbols
+
+    saved_all_syms = saved_symbols("all_symbols")
+    saved_trad_syms = saved_symbols("tradable_symbols")
+    if not set(saved_trad_syms).issubset(saved_all_syms):
+        raise CheckpointCompatibilityError("Unknown tradable_symbols in checkpoint.")
 
     col_map: tuple[int | None, ...] | None = None
     saved_cols: int | None = None
-    if saved_all_syms is not None and tuple(saved_all_syms) != tape.all_symbols:
+    if tuple(saved_all_syms) != tape.all_symbols:
         col_map = _build_symbol_remap(saved_all_syms, tape.all_symbols)
         saved_cols = len(saved_all_syms)
 
     tradable_lane_map: tuple[int | None, ...] | None = None
-    if saved_trad_syms is not None and tuple(saved_trad_syms) != tradable_symbols:
+    if tuple(saved_trad_syms) != tradable_symbols:
         tradable_lane_map = _build_symbol_remap(saved_trad_syms, tradable_symbols)
 
     array_specs: tuple[tuple[str, np.ndarray, Callable[[Any], Any]], ...] = (
@@ -477,27 +480,34 @@ def load_strategy_state(
         ("universe_select_states", tape.universe_select_execs),
     ):
         section = payload.get(key)
-        if section is None:
-            continue
-        if not isinstance(section, Mapping):
+        if not isinstance(section, Mapping) or section.keys() != {str(sid) for sid in exec_map}:
             raise CheckpointCompatibilityError(
-                f"Checkpoint section {key!r} must be an object, got {type(section).__name__}."
+                f"Checkpoint section {key!r} must contain exactly slot_ids {sorted(exec_map)}."
             )
-        for sid_str in section:
-            try:
-                sid = int(sid_str)
-            except (TypeError, ValueError) as exc:
-                raise CheckpointCompatibilityError(
-                    f"Checkpoint section {key!r} has non-integer slot_id {sid_str!r}."
-                ) from exc
-            if sid not in exec_map:
-                raise CheckpointCompatibilityError(
-                    f"Checkpoint section {key!r} references slot_id {sid} which does not exist "
-                    f"in the compiled strategy tape (valid: {sorted(exec_map)})."
-                )
+
+    if "mode_b_next_flatten_ns" not in payload:
+        raise CheckpointCompatibilityError("Missing mode_b_next_flatten_ns in checkpoint.")
+    last_ts = payload.get("last_flushed_ts_event")
+    if isinstance(last_ts, bool) or not isinstance(last_ts, int):
+        raise CheckpointCompatibilityError("Invalid last_flushed_ts_event in checkpoint.")
+    for key, required in (
+        ("rebalancer", True),
+        ("diagnostics", True),
+        ("portfolio_model", portfolio_model is not None),
+        ("valuation", valuation is not None),
+        ("risk_guard", risk_guard is not None),
+    ):
+        if required and not isinstance(payload.get(key), Mapping):
+            raise CheckpointCompatibilityError(f"Missing or invalid checkpoint section {key!r}.")
+    lc_map = payload.get("lifecycles")
+    if not isinstance(lc_map, Mapping) or lc_map.keys() != set(saved_trad_syms):
+        raise CheckpointCompatibilityError("Invalid checkpoint lifecycles.")
+    try:
+        contexts = {sym: LifecycleContext.from_dict(lc_map[sym]) for sym in saved_trad_syms}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CheckpointCompatibilityError(f"Invalid checkpoint lifecycle: {exc}") from exc
 
     # --- 2. All validations passed -> apply state restore ---
-    last_ts = int(payload.get("last_flushed_ts_event", -1))
     barrier.ctx.last_flushed_ts_event = last_ts
     if last_ts >= 0:
         barrier.ctx.phase = BarrierPhase.FLUSHED
@@ -514,48 +524,33 @@ def load_strategy_state(
 
     try:
         tape.load_stateful_slots(payload, strict=True, tradable_lane_map=tradable_lane_map)
-    except ValueError as exc:
+    except (ValueError, KeyError, TypeError) as exc:
         raise CheckpointCompatibilityError(str(exc)) from exc
     sync_timeframe_bridges(tape)
 
-    lc_map = payload.get("lifecycles")
     order_to_tradable_idx.clear()
-    if isinstance(lc_map, Mapping):
-        for idx, (sym, lfsm) in enumerate(zip(tradable_symbols, lifecycles, strict=True)):
-            sym_raw = lc_map.get(sym)
-            if isinstance(sym_raw, Mapping):
-                lfsm.ctx = LifecycleContext.from_dict(sym_raw)
-                for cid in lfsm.ctx.tracked_order_ids():
-                    order_to_tradable_idx[cid] = idx
+    for idx, (sym, lfsm) in enumerate(zip(tradable_symbols, lifecycles, strict=True)):
+        if sym in contexts:
+            lfsm.ctx = contexts[sym]
+            for cid in lfsm.ctx.tracked_order_ids():
+                order_to_tradable_idx[cid] = idx
 
-    reb_raw = payload.get("rebalancer")
-    if isinstance(reb_raw, Mapping):
-        rebalancer.ctx.load_from_dict(reb_raw, lane_map=tradable_lane_map)
-        rebalancer.rebuild_stop_index()
+    rebalancer.ctx.load_from_dict(payload["rebalancer"], lane_map=tradable_lane_map)
+    rebalancer.rebuild_stop_index()
+    mode_b_next_flatten_ns = _parse_opt_int(payload["mode_b_next_flatten_ns"])
 
-    mode_b_next_flatten_ns = _parse_opt_int(payload.get("mode_b_next_flatten_ns"))
-
-    diag_raw = payload.get("diagnostics")
-    if isinstance(diag_raw, Mapping):
-        for k in (*_DIAGNOSTIC_KEYS, "universe_drop_exits"):
-            if k in diag_raw:
-                diagnostics[k] = int(diag_raw[k])
-        barrier.late_bars = diagnostics["late_bars"]
+    diag_raw = payload["diagnostics"]
+    for k in (*_DIAGNOSTIC_KEYS, "universe_drop_exits"):
+        if k in diag_raw:
+            diagnostics[k] = int(diag_raw[k])
+    barrier.late_bars = diagnostics["late_bars"]
 
     if portfolio_model is not None:
-        pm_raw = payload.get("portfolio_model")
-        if isinstance(pm_raw, Mapping):
-            portfolio_model.load_state(pm_raw)
-
+        portfolio_model.load_state(payload["portfolio_model"])
     if risk_guard is not None:
-        rg_raw = payload.get("risk_guard")
-        if isinstance(rg_raw, Mapping):
-            risk_guard.load_from_dict(rg_raw)
-
+        risk_guard.load_from_dict(payload["risk_guard"])
     if valuation is not None:
-        val_raw = payload.get("valuation")
-        if isinstance(val_raw, Mapping):
-            valuation.load_state(val_raw)
+        valuation.load_state(payload["valuation"])
 
     halted = bool(payload.get("halted", False))
     raw_halt_reason = payload.get("halt_reason")

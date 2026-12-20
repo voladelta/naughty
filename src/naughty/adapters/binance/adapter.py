@@ -904,7 +904,13 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         )
         return parse_binance_percent_price_bounds(resp.json(), symbols=symbols)
 
-    def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
+    def discover_live_universe(
+        self,
+        *,
+        exclude: set[str] | None = None,
+        account_address: str | None = None,
+        vault_address: str | None = None,
+    ) -> tuple[str, ...]:
         """Discover live tradeable Binance symbols via NautilusTrader's instrument loader."""
         excl = {s.upper() for s in (exclude or set())}
         try:
@@ -1076,23 +1082,20 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         self, catalog_path: Path, *, allow_expired: bool
     ) -> tuple[str, ...] | None:
         meta = read_meta(catalog_path)
-        if not meta:
+        updated_at = meta.get("updated_at")
+        if (
+            meta.get("market") != self.market.value
+            or not isinstance(meta.get("include_daily"), bool)
+            or not isinstance(updated_at, int | float)
+            or isinstance(updated_at, bool)
+            or not math.isfinite(updated_at)
+        ):
             return None
-        if (cached_mkt := meta.get("market")) is not None and cached_mkt != self.market.value:
+        if not allow_expired and (
+            (self.include_daily and not meta["include_daily"])
+            or time.time() - updated_at >= CATALOG_SYMBOLS_TTL_SECS
+        ):
             return None
-        if not allow_expired:
-            if self.include_daily and not bool(meta.get("include_daily", False)):
-                return None
-            raw_ts = meta.get("updated_at")
-            if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool):
-                updated_at = float(raw_ts)
-            else:
-                try:
-                    updated_at = catalog_path.stat().st_mtime
-                except OSError:
-                    return None
-            if (time.time() - updated_at) >= CATALOG_SYMBOLS_TTL_SECS:
-                return None
         raw_syms = meta.get("symbols")
         if not isinstance(raw_syms, list):
             return None
@@ -1470,11 +1473,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         if symbols is not None:
             candidate_syms = [s for s in symbols if self.can_provide_symbol(s)]
         else:
-            traded = (
-                getattr(plan, "traded_symbols", None)
-                or getattr(plan, "tradable_symbols", None)
-                or ()
-            )
+            traded = getattr(plan, "traded_symbols", None) or ()
             if traded:
                 candidate_syms = [s for s in traded if self.can_provide_symbol(s)]
             else:

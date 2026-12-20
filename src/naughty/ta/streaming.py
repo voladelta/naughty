@@ -7,6 +7,7 @@ from enum import StrEnum
 from typing import Any, Final
 lazy from collections import deque
 lazy from collections.abc import Callable, Mapping
+lazy from fractions import Fraction
 
 lazy import numpy as np
 lazy from nautilus_trader.indicators import (
@@ -36,7 +37,6 @@ _MEDIAN_BISECT_MAX_WINDOW: Final[int] = 2048
 _UDF_PREALLOC_VIEWS_MAX_W: Final[int] = 2048
 _MIN_RESYNC_INTERVAL: Final[int] = 256
 _WELFORD_SCALE_GUARD: Final[float] = 1e-22
-_WELFORD_PEAK_DROP_RATIO: Final[float] = 1e-10
 _WELFORD_VAR_PEAK_DROP_RATIO: Final[float] = 1e-4
 _WELFORD_VAR_MEAN_GUARD: Final[float] = 1e-10
 
@@ -576,6 +576,20 @@ class StreamingRollingStats:
         self._initialized = False
 
 
+def _exact_beta(xs: list[float], ys: list[float]) -> float:
+    """Fallback for non-flat windows with overflow, underflow or severe cancellation."""
+    n = len(xs)
+    x = [Fraction(v) for v in xs]
+    y = [Fraction(v) for v in ys]
+    sx = sum(x)
+    covariance = n * sum(a * b for a, b in zip(x, y, strict=True)) - sx * sum(y)
+    variance = n * sum(a * a for a in x) - sx * sx
+    try:
+        return float(covariance / variance)
+    except OverflowError:
+        return _nan
+
+
 @dataclass(slots=True)
 class StreamingRollingBeta:
     """NaN-gated O(1) bivariate Welford streaming evaluator for ``Cov_n(y, x) / Var_n(x)``."""
@@ -593,11 +607,15 @@ class StreamingRollingBeta:
     _m2_x: float = field(init=False, repr=False, compare=False, default=0.0)
     _cov_xy: float = field(init=False, repr=False, compare=False, default=0.0)
     _value: float = field(init=False, repr=False, compare=False, default=math.nan)
-    _prev_x: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _origin_x: float = field(init=False, repr=False, compare=False, default=0.0)
+    _origin_y: float = field(init=False, repr=False, compare=False, default=0.0)
+    _m2_y: float = field(init=False, repr=False, compare=False, default=0.0)
+    _peak_m2_y: float = field(init=False, repr=False, compare=False, default=0.0)
     _peak_m2_x: float = field(init=False, repr=False, compare=False, default=0.0)
     _resync_counter: int = field(init=False, repr=False, compare=False, default=0)
     _initialized: bool = field(init=False, repr=False, compare=False, default=False)
     _flat_run_x: int = field(init=False, repr=False, compare=False, default=0)
+    _flat_run_y: int = field(init=False, repr=False, compare=False, default=0)
 
     def __post_init__(self) -> None:
         _require_param_int_ge(self.window, 2, "window", "StreamingRollingBeta")
@@ -628,115 +646,94 @@ class StreamingRollingBeta:
             self._value = _nan
             return _nan
 
+        x, y = float(x), float(y)
         win = self.window
-        self._flat_run_x = self._flat_run_x + 1 if x == self._prev_x else 1
-        self._prev_x = x
-
-        ry = self._ring_y
-        rx = self._ring_x
+        rx, ry = self._ring_x, self._ring_y
         head = self._head
-        cnt = self._count
-        if cnt < win:
-            ry[head] = y
-            rx[head] = x
-            nxt = head + 1
-            self._head = 0 if nxt == win else nxt
-            cnt += 1
-            self._count = cnt
-            dx = x - self._mean_x
-            new_mean_x = self._mean_x + dx / cnt
-            dy = y - self._mean_y
-            new_mean_y = self._mean_y + dy / cnt
-            m2_x = self._m2_x + dx * (x - new_mean_x)
-            cov_xy = self._cov_xy + dx * (y - new_mean_y)
-            self._mean_y = new_mean_y
-            self._mean_x = new_mean_x
-            self._m2_x = m2_x
-            self._cov_xy = cov_xy
-            if m2_x > self._peak_m2_x:
-                self._peak_m2_x = m2_x
-            if cnt < win:
+        self._flat_run_x = self._flat_run_x + 1 if x == rx[head - 1] else 1
+        self._flat_run_y = self._flat_run_y + 1 if y == ry[head - 1] else 1
+        old_x, old_y = rx[head], ry[head]
+        rx[head], ry[head] = x, y
+        self._head = 0 if head + 1 == win else head + 1
+
+        if self._count < win:
+            self._count += 1
+            if self._count < win:
                 self._value = _nan
                 return _nan
-        else:
-            old_y = ry[head]
-            old_x = rx[head]
-            ry[head] = y
-            rx[head] = x
-            nxt = head + 1
-            self._head = 0 if nxt == win else nxt
-            mx = self._mean_x
-            my = self._mean_y
-            u_n = x - mx
-            u_o = old_x - mx
-            v_n = y - my
-            v_o = old_y - my
-            du = u_n - u_o
-            dv = v_n - v_o
-            new_mean_x = mx + du / win
-            new_mean_y = my + dv / win
-            m2_x = self._m2_x + (u_n * u_n - u_o * u_o) - (du * du) / win
-            cov_xy = self._cov_xy + (u_n * v_n - u_o * v_o) - (du * dv) / win
-            self._mean_y = new_mean_y
-            self._mean_x = new_mean_x
-            self._m2_x = m2_x
-            self._cov_xy = cov_xy
-
-        if self._flat_run_x >= win:
-            self._mean_x = x
-            self._m2_x = 0.0
-            self._cov_xy = 0.0
-            self._value = _nan
-            self._peak_m2_x = 0.0
-            self._resync_counter = 0
             self._initialized = True
-            return _nan
+            self._resync_counter = self._resync_interval
 
-        peak = self._peak_m2_x
-        if m2_x > peak:
-            peak = m2_x
-            self._peak_m2_x = m2_x
-        rc = self._resync_counter + 1
-        self._resync_counter = rc
-        mm_x = new_mean_x * new_mean_x
-        scale_guard = _WELFORD_SCALE_GUARD * (mm_x if mm_x > 1.0 else 1.0) * win
+        if self._flat_run_x >= win or self._flat_run_y >= win:
+            # Rebuild both moments when the first non-flat window arrives.
+            self._resync_counter = self._resync_interval
+            self._value = _nan if self._flat_run_x >= win else 0.0
+            return self._value
+
+        self._resync_counter += 1
+        if self._resync_counter < self._resync_interval:
+            # Keep both means relative to a nearby sample. Absolute means can
+            # round to an endpoint even when the spread is representable.
+            u_n = (x - self._origin_x) - self._mean_x
+            u_o = (old_x - self._origin_x) - self._mean_x
+            v_n = (y - self._origin_y) - self._mean_y
+            v_o = (old_y - self._origin_y) - self._mean_y
+            du, dv = u_n - u_o, v_n - v_o
+            self._mean_x += du / win
+            self._mean_y += dv / win
+            self._m2_x += (u_n * u_n - u_o * u_o) - (du * du) / win
+            self._m2_y += (v_n * v_n - v_o * v_o) - (dv * dv) / win
+            self._cov_xy += (u_n * v_n - u_o * v_o) - (du * dv) / win
+            self._peak_m2_x = max(self._m2_x, self._peak_m2_x)
+            self._peak_m2_y = max(self._m2_y, self._peak_m2_y)
+
+        # Removing a large step from either axis can lose the remaining
+        # covariance to cancellation, even when the other variance is stable.
         if (
-            rc >= self._resync_interval
-            or m2_x <= scale_guard
-            or m2_x <= _WELFORD_PEAK_DROP_RATIO * peak
+            self._resync_counter >= self._resync_interval
+            or self._m2_x <= _WELFORD_VAR_PEAK_DROP_RATIO * self._peak_m2_x
+            or self._m2_y <= _WELFORD_VAR_PEAK_DROP_RATIO * self._peak_m2_y
+            or not (_isfinite(self._m2_x) and _isfinite(self._m2_y))
         ):
             arr_x = _copy_list_ring(rx, self._head, win, self._scratch_x)
             arr_y = _copy_list_ring(ry, self._head, win, self._scratch_y)
-            new_mean_y = float(arr_y.mean())
-            if bool(np.all(arr_x == arr_x[0])):
-                new_mean_x = float(arr_x[0])
-                m2_x = 0.0
-                cov_xy = 0.0
-            else:
-                new_mean_x = float(arr_x.mean())
-                dx_arr = arr_x - new_mean_x
-                dy_arr = arr_y - new_mean_y
-                m2_x = float(np.dot(dx_arr, dx_arr))
-                cov_xy = float(np.dot(dx_arr, dy_arr))
-            self._mean_y = new_mean_y
-            self._mean_x = new_mean_x
-            self._m2_x = m2_x
-            self._cov_xy = cov_xy
-            self._peak_m2_x = m2_x
+            self._origin_x, self._origin_y = float(arr_x[0]), float(arr_y[0])
+            # Nonrepresentable moments use the exact fallback below.
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                arr_x -= self._origin_x
+                arr_y -= self._origin_y
+                self._mean_x, self._mean_y = float(arr_x.mean()), float(arr_y.mean())
+                arr_x -= self._mean_x
+                arr_y -= self._mean_y
+                self._m2_x = self._peak_m2_x = float(np.dot(arr_x, arr_x))
+                self._m2_y = self._peak_m2_y = float(np.dot(arr_y, arr_y))
+                self._cov_xy = float(np.dot(arr_x, arr_y))
             self._resync_counter = 0
 
-        self._initialized = True
-        out = _nan if m2_x <= 0.0 else cov_xy / m2_x
-        self._value = out
-        return out
+        # Near-orthogonal windows can lose the entire slope when y spans
+        # many orders of magnitude more than x.
+        if (
+            not (_isfinite(self._m2_x) and _isfinite(self._m2_y) and _isfinite(self._cov_xy))
+            or self._m2_x <= 0.0
+            or self._m2_y <= 0.0
+            or (
+                self._m2_y > self._m2_x * 1e8
+                and abs(self._cov_xy) <= 1e-10 * _sqrt(self._m2_x) * _sqrt(self._m2_y)
+            )
+        ):
+            self._value = _exact_beta(rx, ry)
+        else:
+            self._value = self._cov_xy / self._m2_x
+        return self._value
 
     def reset(self) -> None:
         """Reset streaming buffers and bivariate accumulators."""
         self._ring_y = [_nan] * self.window
         self._ring_x = [_nan] * self.window
-        self._head = self._count = self._resync_counter = self._flat_run_x = 0
+        self._head = self._count = self._resync_counter = self._flat_run_x = self._flat_run_y = 0
         self._mean_y = self._mean_x = self._m2_x = self._cov_xy = self._peak_m2_x = 0.0
-        self._value = self._prev_x = _nan
+        self._origin_x = self._origin_y = self._m2_y = self._peak_m2_y = 0.0
+        self._value = _nan
         self._initialized = False
 
 

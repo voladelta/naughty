@@ -251,6 +251,12 @@ Full architecture and API reference lives in [`docs/`](./docs/README.md):
 
 - Agent Skill Runbook: [`.agents/skills/naughty/SKILL.md`](./.agents/skills/naughty/SKILL.md)
 
+## Before 1.0
+
+We support only the current API and saved formats. When changing a contract, update callers, tests, and documentation together. Remove obsolete readers and aliases. Reject incompatible state and rebuild outdated caches from source.
+
+Live and paper runs use [ledger schema 4](./docs/8.4-ledger-funding-attribution-and-watchdog.md) and [strategy checkpoints version 2](./docs/8.3-state-directory-locking-and-control-requests.md). Keep prior run directories for reference and use a fresh state directory for new runs. A fresh directory does not restore open orders or positions from a previous checkpoint.
+
 ## Verification
 
 ```bash

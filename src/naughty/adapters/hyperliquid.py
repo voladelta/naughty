@@ -672,7 +672,13 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
     def build_exec_client_factory(self) -> HyperliquidExecutionClientFactory:
         return HyperliquidExecutionClientFactory()
 
-    def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
+    def discover_live_universe(
+        self,
+        *,
+        exclude: set[str] | None = None,
+        account_address: str | None = None,
+        vault_address: str | None = None,
+    ) -> tuple[str, ...]:
         return tuple(self.fetch_perp_universe(exclude=exclude or ()))
 
     @property
@@ -1103,11 +1109,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         """Supply Hyperliquid venue preset, instrument mapping, and default fees for backtests."""
         del timeframe, start, end
         traded = list(
-            symbols
-            if symbols is not None
-            else (
-                getattr(plan, "traded_symbols", ()) or getattr(plan, "tradable_symbols", ()) or ()
-            )
+            symbols if symbols is not None else (getattr(plan, "traded_symbols", ()) or ())
         )
         matched = [s for s in traded if self.can_provide_symbol(s)]
         instruments = {s: self.resolve_instrument_id(s) for s in matched}

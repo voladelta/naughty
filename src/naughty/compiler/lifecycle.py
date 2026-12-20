@@ -117,18 +117,18 @@ class FrozenRiskSpec:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> FrozenRiskSpec:
-        sl_k = raw.get("sl_kind")
-        tp_k = raw.get("tp_kind")
-        tr_k = raw.get("trail_kind")
+        sl_k = raw["sl_kind"]
+        tp_k = raw["tp_kind"]
+        tr_k = raw["trail_kind"]
         return cls(
-            sl_anchor=StopAnchor(str(raw.get("sl_anchor", StopAnchor.FILL_PRICE.value))),
-            limit_anchor_px=_decode_opt_float(raw.get("limit_anchor_px")),
+            sl_anchor=StopAnchor(str(raw["sl_anchor"])),
+            limit_anchor_px=_decode_opt_float(raw["limit_anchor_px"]),
             sl_kind=PriceRuleKind(str(sl_k)) if sl_k is not None else None,
-            sl_val=_decode_opt_float(raw.get("sl_val")),
+            sl_val=_decode_opt_float(raw["sl_val"]),
             tp_kind=PriceRuleKind(str(tp_k)) if tp_k is not None else None,
-            tp_val=_decode_opt_float(raw.get("tp_val")),
+            tp_val=_decode_opt_float(raw["tp_val"]),
             trail_kind=PriceRuleKind(str(tr_k)) if tr_k is not None else None,
-            trail_val=_decode_opt_float(raw.get("trail_val")),
+            trail_val=_decode_opt_float(raw["trail_val"]),
         )
 
 
@@ -185,7 +185,7 @@ class LifecycleContext:
     protection_rearm_attempts: int = 0
     frozen_risk: FrozenRiskSpec = field(default_factory=FrozenRiskSpec)
 
-    # Derive the phases from the public, checkpoint-compatible fields. Keeping a
+    # Derive the phases from the persisted fields. Keeping a
     # second mutable copy would let restored contexts disagree with the executor.
     @property
     def scale_out_phase(self) -> ScaleOutPhase:
@@ -294,6 +294,7 @@ class LifecycleContext:
             "hold_bars_elapsed": self.hold_bars_elapsed,
             "filled_qty": self.filled_qty,
             "protected_qty": self.protected_qty,
+            "protection_rearm_attempts": self.protection_rearm_attempts,
             "avg_entry_px": _encode_opt_float(self.avg_entry_px),
             "flatten_deadline_ns": self.flatten_deadline_ns,
             "scale_out_done": self.scale_out_done,
@@ -306,48 +307,60 @@ class LifecycleContext:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> LifecycleContext:
-        fr_raw = raw.get("frozen_risk")
-        oco_fr_raw = raw.get("oco_frozen_risk")
-        filled_raw = raw.get("filled_qty", 0.0)
-        filled_f = float(filled_raw) if isinstance(filled_raw, int | float) else 0.0
-        prot_raw = raw.get("protected_qty", filled_f)
-        prot_f = float(prot_raw) if isinstance(prot_raw, int | float) else filled_f
+        fr_raw = raw["frozen_risk"]
+        oco_fr_raw = raw["oco_frozen_risk"]
+        if not isinstance(fr_raw, Mapping) or (
+            oco_fr_raw is not None and not isinstance(oco_fr_raw, Mapping)
+        ):
+            raise ValueError("Invalid frozen risk in lifecycle checkpoint.")
+
+        def quantity(key: str) -> float:
+            qty = raw[key]
+            if (
+                isinstance(qty, bool)
+                or not isinstance(qty, int | float)
+                or not math.isfinite(qty)
+                or qty < 0
+            ):
+                raise ValueError(f"Invalid {key} in lifecycle checkpoint.")
+            return float(qty)
+
+        attempts = raw["protection_rearm_attempts"]
+        if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
+            raise ValueError("Invalid protection_rearm_attempts in lifecycle checkpoint.")
 
         return cls(
-            state=LifecycleState(str(raw.get("state", LifecycleState.FLAT_READY.value))),
-            side=_parse_side(raw.get("side")),
-            lockout_side=_parse_side(raw.get("lockout_side")),
-            pending_reverse_side=_parse_side(raw.get("pending_reverse_side")),
-            entry_order_id=_parse_cid(raw.get("entry_order_id")),
-            oco_side=_parse_side(raw.get("oco_side")),
-            oco_entry_order_id=_parse_cid(raw.get("oco_entry_order_id")),
-            oco_entry_deadline_ns=_parse_opt_int(raw.get("oco_entry_deadline_ns")),
+            state=LifecycleState(str(raw["state"])),
+            side=_parse_side(raw["side"]),
+            lockout_side=_parse_side(raw["lockout_side"]),
+            pending_reverse_side=_parse_side(raw["pending_reverse_side"]),
+            entry_order_id=_parse_cid(raw["entry_order_id"]),
+            oco_side=_parse_side(raw["oco_side"]),
+            oco_entry_order_id=_parse_cid(raw["oco_entry_order_id"]),
+            oco_entry_deadline_ns=_parse_opt_int(raw["oco_entry_deadline_ns"]),
             oco_frozen_risk=(
-                FrozenRiskSpec.from_dict(oco_fr_raw) if isinstance(oco_fr_raw, Mapping) else None
+                FrozenRiskSpec.from_dict(oco_fr_raw) if oco_fr_raw is not None else None
             ),
-            sl_order_id=_parse_cid(raw.get("sl_order_id")),
-            tp_order_id=_parse_cid(raw.get("tp_order_id")),
-            trail_order_id=_parse_cid(raw.get("trail_order_id")),
-            exit_order_id=_parse_cid(raw.get("exit_order_id")),
-            entry_submitted_ts=_parse_int(raw.get("entry_submitted_ts")),
-            entry_bars_elapsed=_parse_int(raw.get("entry_bars_elapsed")),
-            entry_deadline_ns=_parse_opt_int(raw.get("entry_deadline_ns")),
-            opened_ts_event=_parse_int(raw.get("opened_ts_event")),
-            hold_bars_elapsed=_parse_int(raw.get("hold_bars_elapsed")),
-            filled_qty=filled_f,
-            protected_qty=prot_f,
-            avg_entry_px=_decode_opt_float(raw.get("avg_entry_px")),
-            flatten_deadline_ns=_parse_opt_int(raw.get("flatten_deadline_ns")),
-            scale_out_done=bool(raw.get("scale_out_done", False)),
-            scale_out_order_id=_parse_cid(raw.get("scale_out_order_id")),
-            be_moved=bool(raw.get("be_moved", False)),
-            be_price=_decode_opt_float(raw.get("be_price")),
-            sl_arm_deferred=bool(raw.get("sl_arm_deferred", False)),
-            frozen_risk=(
-                FrozenRiskSpec.from_dict(fr_raw)
-                if isinstance(fr_raw, Mapping)
-                else FrozenRiskSpec()
-            ),
+            sl_order_id=_parse_cid(raw["sl_order_id"]),
+            tp_order_id=_parse_cid(raw["tp_order_id"]),
+            trail_order_id=_parse_cid(raw["trail_order_id"]),
+            exit_order_id=_parse_cid(raw["exit_order_id"]),
+            entry_submitted_ts=_parse_int(raw["entry_submitted_ts"]),
+            entry_bars_elapsed=_parse_int(raw["entry_bars_elapsed"]),
+            entry_deadline_ns=_parse_opt_int(raw["entry_deadline_ns"]),
+            opened_ts_event=_parse_int(raw["opened_ts_event"]),
+            hold_bars_elapsed=_parse_int(raw["hold_bars_elapsed"]),
+            filled_qty=quantity("filled_qty"),
+            protected_qty=quantity("protected_qty"),
+            protection_rearm_attempts=attempts,
+            avg_entry_px=_decode_opt_float(raw["avg_entry_px"]),
+            flatten_deadline_ns=_parse_opt_int(raw["flatten_deadline_ns"]),
+            scale_out_done=bool(raw["scale_out_done"]),
+            scale_out_order_id=_parse_cid(raw["scale_out_order_id"]),
+            be_moved=bool(raw["be_moved"]),
+            be_price=_decode_opt_float(raw["be_price"]),
+            sl_arm_deferred=bool(raw["sl_arm_deferred"]),
+            frozen_risk=FrozenRiskSpec.from_dict(fr_raw),
         )
 
 

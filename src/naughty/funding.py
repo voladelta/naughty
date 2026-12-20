@@ -19,6 +19,7 @@ lazy import json
 lazy from collections import deque
 lazy from collections.abc import Iterable, Mapping
 lazy from dataclasses import replace
+lazy from itertools import pairwise
 
 from nautilus_trader.backtest import SimulationModule
 lazy import numpy as np
@@ -654,10 +655,14 @@ class PendingPositionSnapshot:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> PendingPositionSnapshot:
-        raw_qty = data.get("quantities", {})
-        quantities = (
-            _clean_nonzero_quantities(raw_qty) if isinstance(raw_qty, Mapping) else frozendict()
-        )
+        if data.keys() != PendingPositionSnapshotDict.__required_keys__:
+            raise ValueError("Invalid pending position snapshot fields.")
+        raw_qty = data["quantities"]
+        if not isinstance(raw_qty, Mapping):
+            raise TypeError("Missing funding snapshot quantities.")
+        quantities = _clean_nonzero_quantities(raw_qty)
+        if not quantities or len(quantities) != len(raw_qty):
+            raise ValueError("Invalid funding snapshot quantities.")
         return cls(
             cutoff_ns=_coerce_num(data["cutoff_ns"], int, "cutoff_ns"),
             quantities=quantities,
@@ -762,39 +767,34 @@ class FundingLedgerSnapshot:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> FundingLedgerSnapshot:
-        raw_snaps = data.get("pending_snapshots", [])
-        snaps = (
-            tuple(
-                sorted(
-                    (
-                        PendingPositionSnapshot.from_dict(item)
-                        for item in raw_snaps
-                        if isinstance(item, Mapping)
-                    ),
-                    key=lambda s: s.cutoff_ns,
-                )
-            )
-            if isinstance(raw_snaps, list | tuple)
-            else ()
+        if data.keys() != FundingLedgerSnapshotDict.__required_keys__:
+            raise ValueError("Invalid funding ledger snapshot fields.")
+        if type(data["version"]) is not int or data["version"] != 1:
+            raise ValueError(f"Unsupported funding ledger version {data['version']!r}.")
+        raw_snaps = data["pending_snapshots"]
+        if not isinstance(raw_snaps, list) or not all(
+            isinstance(item, Mapping) for item in raw_snaps
+        ):
+            raise ValueError("Invalid pending_snapshots.")
+        snaps = tuple(PendingPositionSnapshot.from_dict(item) for item in raw_snaps)
+        if any(a.cutoff_ns >= b.cutoff_ns for a, b in pairwise(snaps)):
+            raise ValueError("Funding cutoffs must be strictly increasing.")
+        phase = _phase_for(snaps)
+        if data["phase"] != phase.value:
+            raise ValueError("Funding phase does not match pending snapshots.")
+        raw_settled = data["settled_ts_by_symbol"]
+        if not isinstance(raw_settled, Mapping):
+            raise TypeError("Invalid settled_ts_by_symbol.")
+        settled = frozendict(
+            (str(sym), _coerce_num(ts, int, "settled_ts")) for sym, ts in raw_settled.items()
         )
-        raw_settled = data.get("settled_ts_by_symbol", {})
-        settled: frozendict[str, int] = (
-            frozendict(
-                sorted(
-                    (str(sym), _coerce_num(ts, int, "settled_ts"))
-                    for sym, ts in raw_settled.items()
-                )
-            )
-            if isinstance(raw_settled, Mapping)
-            else frozendict()
-        )
-        cum_f = _coerce_num(data.get("cumulative_funding", 0.0), float, "cumulative_funding")
+        cum_f = _coerce_num(data["cumulative_funding"], float, "cumulative_funding")
         if not math.isfinite(cum_f):
             raise ValueError(f"Non-finite cumulative_funding in ledger state: {cum_f!r}.")
         return cls(
-            phase=_phase_for(snaps),
-            watermark_ns=_coerce_num(data.get("watermark_ns", -1), int, "watermark_ns"),
-            settlement_seq=_coerce_num(data.get("settlement_seq", 0), int, "settlement_seq"),
+            phase=phase,
+            watermark_ns=_coerce_num(data["watermark_ns"], int, "watermark_ns"),
+            settlement_seq=_coerce_num(data["settlement_seq"], int, "settlement_seq"),
             cumulative_funding=cum_f,
             pending_snapshots=snaps,
             settled_ts_by_symbol=settled,
@@ -802,7 +802,11 @@ class FundingLedgerSnapshot:
 
 
 def _coerce_num[T: (int, float)](raw: object, typ: type[T], field_name: str) -> T:
-    if isinstance(raw, bool) or not isinstance(raw, int | float | str):
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, int | float)
+        or (typ is int and not isinstance(raw, int))
+    ):
         label = "integer" if typ is int else "float"
         raise TypeError(f"Expected {label} for {field_name}, got {raw!r}.")
     return typ(raw)

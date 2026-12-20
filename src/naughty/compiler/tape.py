@@ -221,37 +221,20 @@ class UniverseCohortState:
         tradable_sym_to_idx: Mapping[str, int],
         excluded_mask: np.ndarray,
     ) -> UniverseCohortState:
-        raw_phase = entry.get("phase")
-        if isinstance(raw_phase, str):
-            try:
-                phase = UniverseCohortPhase(raw_phase)
-            except ValueError:
-                phase = UniverseCohortPhase.UNINITIALIZED
-        else:
-            underfilled = bool(entry.get("underfilled_this_step", False))
-            has_init = bool(entry.get("has_initial_pick", False))
-            if underfilled:
-                phase = UniverseCohortPhase.UNDERFILLED
-            elif has_init:
-                phase = UniverseCohortPhase.LATCHED
-            else:
-                phase = UniverseCohortPhase.UNINITIALIZED
-
-        raw_bid = entry.get("latched_bucket_id")
-        bucket_id = (
-            int(raw_bid) if isinstance(raw_bid, int) and not isinstance(raw_bid, bool) else None
+        phase = UniverseCohortPhase(entry.get("phase"))
+        bucket_id = entry["latched_bucket_id"]
+        if bucket_id is not None and (
+            isinstance(bucket_id, bool) or not isinstance(bucket_id, int)
+        ):
+            raise ValueError("Invalid latched_bucket_id in cohort checkpoint.")
+        raw_syms = entry["latched_symbols"]
+        if not isinstance(raw_syms, list) or not all(isinstance(sym, str) for sym in raw_syms):
+            raise ValueError("Invalid latched_symbols in cohort checkpoint.")
+        cohort = frozenset(
+            idx
+            for sym in raw_syms
+            if (idx := tradable_sym_to_idx.get(sym)) is not None and not bool(excluded_mask[idx])
         )
-        raw_syms = entry.get("latched_symbols")
-        if isinstance(raw_syms, list):
-            cohort = frozenset(
-                idx
-                for s in raw_syms
-                if isinstance(s, str)
-                and (idx := tradable_sym_to_idx.get(s)) is not None
-                and not bool(excluded_mask[idx])
-            )
-        else:
-            cohort = frozenset()
         return cls(phase=phase, bucket_id=bucket_id, cohort=cohort)
 
 
@@ -1853,9 +1836,7 @@ class CompiledTape:
         strict: bool = False,
         lane_map: tuple[int | None, ...] | None = None,
     ) -> None:
-        del lane_map
         u = self.num_tradable
-        b_idx = self.base_tf_idx
         for sid_str, entry in raw.items():
             sid = int(sid_str)
             ex = self.universe_select_execs.get(sid)
@@ -1873,18 +1854,13 @@ class CompiledTape:
                 excluded_mask=ex.excluded_mask,
             )
             self.bbuf[sid, :] = False
-            out_raw = entry.get("outputs")
-            if isinstance(out_raw, list) and len(out_raw) == u:
-                for i, v in enumerate(out_raw):
-                    self.bbuf[sid, i] = bool(v)
-            elif ex.state.is_active:
-                max_sb = ex.max_stale_bars
-                for i in ex.state.cohort:
-                    self.bbuf[sid, i] = (
-                        bool(self.has_init_bar[b_idx, i])
-                        and not bool(self.stale_expired[b_idx, i])
-                        and (max_sb is None or int(self.missing_streak[b_idx, i]) <= max_sb)
-                    )
+            if (
+                not self._load_1d_list(
+                    entry.get("outputs"), self.bbuf[sid, :u], bool, is_vec=True, lane_map=lane_map
+                )
+                and strict
+            ):
+                raise ValueError(f"Invalid universe_select outputs for slot_id {sid}.")
 
     def dump_stateful_slots(self) -> dict[str, Any]:
         """Dump all stateful slot maps under their canonical persisted-payload keys."""

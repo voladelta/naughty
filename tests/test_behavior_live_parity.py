@@ -75,6 +75,7 @@ from naughty.funding import (
 )
 from naughty.live import (
     LEDGER_FILENAME,
+    LEDGER_SCHEMA_VERSION,
     RUN_MANIFEST_FILENAME,
     CommandResult,
     LiveLedger,
@@ -516,7 +517,7 @@ class _BridgeTestHarness(_LiveAuxBridgeActor):
         instruments = self._instruments
         return SimpleNamespace(
             instrument=lambda iid: instruments.get(iid, True) if instruments else True,
-            positions_open=self._open_positions_fn,
+            positions_open=lambda **_kwargs: self._open_positions_fn(),
         )
 
     @property
@@ -919,7 +920,7 @@ def test_ledger_wal_concurrency_window_baseline_and_csv_export(tmp_path: Path) -
     with LiveLedger(db_path) as writer:
         with sqlite3.connect(str(db_path)) as conn:
             assert str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
-            assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 3
+            assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == LEDGER_SCHEMA_VERSION
 
         start_ledger_session(writer, "wal-win", 80_000.0, t0, symbols=("BTC", "ETH"))
         errors: list[Exception] = []
@@ -1349,6 +1350,25 @@ def test_live_node_guards_builder_knobs_and_universe_exclusion(
             )
 
 
+def test_strategy_position_query_never_retries_without_ownership_filter() -> None:
+    calls = []
+
+    class FilterFailure(_BridgeTestHarness):
+        @property
+        def cache(self) -> Any:
+            def positions_open(**kwargs: Any) -> list[Any]:
+                calls.append(kwargs)
+                if kwargs:
+                    raise TypeError("unsupported strategy filter")
+                return []
+
+            return SimpleNamespace(positions_open=positions_open)
+
+    bridge = FilterFailure().configure_for_test(compiled_strategy=SimpleNamespace(strategy_id="A"))
+    assert bridge._current_open_quantities() is None
+    assert calls == [{"strategy_id": "A"}]
+
+
 def test_live_forwards_account_and_vault_addresses_to_discovery_exec_and_bridge(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1415,34 +1435,6 @@ def test_live_forwards_account_and_vault_addresses_to_discovery_exec_and_bridge(
     venue.extra_position_symbols = ("OPENPOS", "LATERPOS")
     assert bridge.poll_universe_once() == ("LATERPOS",)
     assert venue.discovery_calls[-1] == ({"PURR"}, acct_addr, vault_addr)
-
-    # 4. Legacy subclass whose discover_live_universe only takes exclude= remains compatible
-    class _LegacySubHL(nt.Hyperliquid):
-        def __init__(self) -> None:
-            super().__init__(hip3=False, env_file=tmp_path / "missing.env")
-            self.calls: list[set[str] | None] = []
-
-        def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
-            self.calls.append(exclude)
-            return ("BTC",)
-
-    legacy_venue = _LegacySubHL()
-    legacy_strat = (
-        nt.Strategy("legacy_live")
-        .use(legacy_venue)
-        .weights(model=_CountingPortfolioModel(), every="1h")
-    )
-    _patch_live_node(monkeypatch)
-    legacy_res = nt.live(
-        legacy_strat,
-        timeframe="1h",
-        private_key=pk,
-        account_address=acct_addr,
-        vault_address=vault_addr,
-        confirm_live=True,
-    )
-    assert legacy_res.traded_symbols == ("BTC",)
-    assert legacy_venue.calls == [set()]
 
 
 def test_bridge_on_start_ws_asset_ctxs_dex_filtering_premium_and_funding_cutoff(

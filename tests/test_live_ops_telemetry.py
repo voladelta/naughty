@@ -1,5 +1,6 @@
-"""Tests for live ops telemetry, schema v3 TCA/SQL, sinks, Mode B, halt/resume, and OpsServer."""
+"""Tests for live ops telemetry, ledger TCA/SQL, sinks, Mode B, halt/resume, and OpsServer."""
 
+import contextlib
 import errno
 import gc
 import json
@@ -9,7 +10,6 @@ import sqlite3
 import threading
 import time
 from contextlib import ExitStack
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -87,7 +87,7 @@ class _RecordingSink:
         self.closed = True
 
 
-def _seed_v3_ledger(
+def _seed_ledger(
     db_path: Path,
     *,
     run_name: str = "alpha-live",
@@ -96,7 +96,7 @@ def _seed_v3_ledger(
     positions: list[tuple[str, float, float, float]] | None = None,
     events: list[LiveEvent] | None = None,
 ) -> None:
-    """Populate a schema-v3 ledger with realistic fills, trades, funding, positions, and events."""
+    """Populate a ledger with realistic fills, trades, funding, positions, and events."""
     t0 = 1_700_000_000 * _NS_PER_SEC
     with LiveLedger(db_path) as ledger:
         ledger.record_session_start(
@@ -242,16 +242,14 @@ def _seed_managed_run(
     if running and lock_stack is not None:
         lock_stack.enter_context(StateDirLock(state_dir))
     if halted:
-        inner = {
-            "halted": True,
-            "halt_reason": halt_reason or "manual_halt",
-            "risk_guard": {"tripped": False},
-        }
-        dummy_strat = SimpleNamespace(
-            on_save=lambda: {"naughty_state_v1": json.dumps(inner).encode("utf-8")}
+        dummy_strat = (
+            nt.Strategy("ops_halt")
+            .weights(nt.close * 0.0)
+            .compile(instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}, timeframe="1h")
         )
+        dummy_strat.naughty_halt(halt_reason or "manual_halt")
         save_state_envelope(state_dir / "strategy_state.json", dummy_strat)
-    _seed_v3_ledger(
+    _seed_ledger(
         state_dir / LEDGER_FILENAME,
         run_name=name,
         mode=mode,
@@ -388,13 +386,13 @@ def test_webhook_sink_coalescing_and_formatters(monkeypatch: pytest.MonkeyPatch)
 
 
 # ---------------------------------------------------------------------------
-# 2. Schema v3, TCA views, v2 compatibility, & C-sandboxed SQL
+# 2. Ledger schema, TCA views and SQL sandbox
 # ---------------------------------------------------------------------------
 
 
-def test_ledger_v3_tca_views_and_sql_sandbox(tmp_path: Path) -> None:
+def test_ledger_tca_views_and_sql_sandbox(tmp_path: Path) -> None:
     db_path = tmp_path / LEDGER_FILENAME
-    _seed_v3_ledger(
+    _seed_ledger(
         db_path,
         events=[
             make_live_event(
@@ -407,7 +405,7 @@ def test_ledger_v3_tca_views_and_sql_sandbox(tmp_path: Path) -> None:
     )
 
     with LiveLedgerReader(db_path) as rdr:
-        assert rdr.schema_version == LEDGER_SCHEMA_VERSION == 3
+        assert rdr.schema_version == LEDGER_SCHEMA_VERSION
         fills = rdr.fills()
         assert len(fills) == 2
         assert fills[0].decision_px == pytest.approx(100.0)
@@ -468,21 +466,35 @@ def test_ledger_v3_tca_views_and_sql_sandbox(tmp_path: Path) -> None:
                 rdr.query_sql(bad_sql)
 
     prompt = ledger_schema_prompt()
+    assert "position_progress" in prompt
+    assert "pending_position_fees" in prompt
     assert "v_execution_tca" in prompt
     assert "v_daily_pnl" in prompt
     assert "v_symbol_pnl" in prompt
     assert "events" in prompt
 
 
-def test_ledger_rejects_outdated_schema_version(tmp_path: Path) -> None:
-    """Outdated pre-1.0 ledger schema versions fail loudly on write open."""
-    db_path = tmp_path / "old_ledger.db"
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute("PRAGMA user_version = 2")
-        conn.commit()
+def test_writer_does_not_initialize_an_unrelated_database(tmp_path: Path) -> None:
+    path = tmp_path / LEDGER_FILENAME
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE unrelated (id INTEGER)")
+    original = path.read_bytes()
+    with pytest.raises(RuntimeError, match="Unsupported ledger"):
+        LiveLedger(path)
+    assert path.read_bytes() == original
 
-    with pytest.raises(RuntimeError, match=r"Unsupported ledger\.db schema version 2"):
-        LiveLedger(db_path)
+
+def test_unsupported_ledger_version_preserves_database(tmp_path: Path) -> None:
+    db_path = tmp_path / LEDGER_FILENAME
+    version = LEDGER_SCHEMA_VERSION + 1
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(f"PRAGMA user_version = {version}")
+
+    original = db_path.read_bytes()
+    for opener in (LiveLedger, LiveLedger.open_readonly):
+        with pytest.raises(RuntimeError, match=rf"Unsupported ledger\.db schema version {version}"):
+            opener(db_path)
+        assert db_path.read_bytes() == original
 
 
 # ---------------------------------------------------------------------------
@@ -808,7 +820,7 @@ def test_ops_server_auth_exposure_sql_events_control_and_watcher(tmp_path: Path)
 
                 # GET /v1/schema
                 sch = client.get("/v1/schema", headers=read_hdr).json()
-                assert sch["schema_version"] == 3
+                assert sch["schema_version"] == LEDGER_SCHEMA_VERSION
                 assert "v_execution_tca" in sch["prompt"]
 
                 # GET /metrics

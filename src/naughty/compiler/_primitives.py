@@ -129,7 +129,7 @@ _DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
     "rebalance_timeouts",
 )
 
-_STATE_BLOB_KEY: Final[str] = "naughty_state_v1"
+_STATE_BLOB_KEY: Final[str] = "naughty_state"
 _COOLDOWN_NEVER_FIRED: Final[int] = -1_000_000_000
 _EMPTY_FLOAT_MAP: Final[frozendict[str, float]] = frozendict()
 _EMPTY_HISTORY_MAP: Final[frozendict[str, tuple[BarHistoryEntry, ...]]] = frozendict()

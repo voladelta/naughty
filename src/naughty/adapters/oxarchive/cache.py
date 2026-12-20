@@ -575,7 +575,10 @@ def read_symbol_bar_cache_with_coverage(
         return None, {}
     if df.is_empty() or "ts_event" not in df.columns:
         return None, {}
-    return sort_and_dedup_ts(df), _parse_coverage_metadata(path)
+    coverage = _parse_coverage_metadata(path)
+    if _OHLCV_COVERAGE_KEY not in coverage:
+        return None, {}
+    return sort_and_dedup_ts(df), coverage
 
 
 def read_symbol_bar_cache(
@@ -599,33 +602,17 @@ def plan_symbol_cache_fetch(
     required_cols: set[str],
 ) -> tuple[int, int] | None:
     """Return ``None`` on a 100% cache hit, or ``(fetch_start_ms, fetch_end_ms)`` on a miss."""
-    bar_ns = bar_ms * 1_000_000
     start_aligned = (req_lo_ns // 1_000_000) - bar_ms
     end_aligned = req_hi_ns // 1_000_000
     if cached is None or cached.is_empty() or not required_cols.issubset(set(cached.columns)):
         return start_aligned, end_aligned
 
     keys = (_OHLCV_COVERAGE_KEY, *sorted(required_cols))
-    if all(k in coverage for k in keys):
-        common: list[tuple[int, int]] = list(coverage[keys[0]])
-        for k in keys[1:]:
-            common = _intersect_interval_lists(common, coverage[k])
-            if not common:
-                return start_aligned, end_aligned
-    else:
-        # Fallback for Parquet files written without coverage metadata: require contiguous slice
-        # and guard against NaN-padded columns that are finite elsewhere in the cache.
-        sliced = cached.filter(pl.col("ts_event").is_between(req_lo_ns, req_hi_ns))
-        if sliced.is_empty():
+    common = coverage.get(keys[0], [])
+    for key in keys[1:]:
+        common = _intersect_interval_lists(common, coverage.get(key, []))
+        if not common:
             return start_aligned, end_aligned
-        for col in required_cols:
-            if int(sliced[col].is_finite().sum()) == 0 and int(cached[col].is_finite().sum()) > 0:
-                return start_aligned, end_aligned
-        s_min = int(sliced["ts_event"][0])
-        s_max = int(sliced["ts_event"][-1])
-        if sliced.height != ((s_max - s_min) // bar_ns) + 1:
-            return start_aligned, end_aligned
-        common = [(s_min, s_max)]
 
     for lo, hi in common:
         if lo <= req_lo_ns and hi >= req_hi_ns:

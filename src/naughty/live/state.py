@@ -19,8 +19,9 @@ from naughty.live._defaults import (
     DEFAULT_EVENTS_MAX_BYTES,
 )
 lazy from naughty.adapters._http import atomic_write_json as _atomic_write_json
-lazy from naughty.compiler.persistence import CheckpointCompatibilityError
-lazy from naughty.compiler.protocol import LiveStrategyProtocol
+lazy from naughty.compiler import NaughtyStrategy
+lazy from naughty.compiler._primitives import _STATE_BLOB_KEY
+lazy from naughty.compiler.persistence import STRATEGY_STATE_VERSION, CheckpointCompatibilityError
 lazy from naughty.funding import FundingLedgerFSM
 
 if sys.platform == "win32":  # pragma: no cover - Windows fallback
@@ -36,7 +37,7 @@ EVENTS_FILENAME: Final[str] = "events.jsonl"
 FLATTEN_REQUEST_FILENAME: Final[str] = ".flatten_request"
 HALT_REQUEST_FILENAME: Final[str] = ".halt_request"
 RESUME_REQUEST_FILENAME: Final[str] = ".resume_request"
-STRATEGY_STATE_ENVELOPE_VERSION: Final[int] = 1
+STRATEGY_STATE_ENVELOPE_VERSION: Final[int] = 2
 logger = logging.getLogger(__name__)
 
 
@@ -248,16 +249,19 @@ def read_strategy_halt_status(state_dir: str | Path) -> tuple[bool, bool, str | 
         return False, False, None
     try:
         envelope = json.loads(path.read_text())
-        if not isinstance(envelope, Mapping):
+        if (
+            not isinstance(envelope, Mapping)
+            or envelope.get("version") != STRATEGY_STATE_ENVELOPE_VERSION
+        ):
             return False, False, None
         raw_b64 = envelope.get("strategy_state_b64")
         if not isinstance(raw_b64, Mapping):
             return False, False, None
-        blob = raw_b64.get("naughty_state_v1")
+        blob = raw_b64.get(_STATE_BLOB_KEY)
         if not isinstance(blob, str):
             return False, False, None
         inner = json.loads(base64.b64decode(blob.encode("ascii")).decode("utf-8"))
-        if not isinstance(inner, Mapping):
+        if not isinstance(inner, Mapping) or inner.get("version") != STRATEGY_STATE_VERSION:
             return False, False, None
         halted = bool(inner.get("halted", False))
         raw_reason = inner.get("halt_reason")
@@ -272,37 +276,22 @@ def read_strategy_halt_status(state_dir: str | Path) -> tuple[bool, bool, str | 
 
 def save_strategy_state(
     path: Path,
-    compiled_strategy: Any,
+    compiled_strategy: NaughtyStrategy,
     funding_ledger: FundingLedgerFSM | None = None,
 ) -> None:
     """Atomically persist ``compiled_strategy.on_save()`` and ``FundingLedgerFSM`` state."""
-    saved = compiled_strategy.on_save() if hasattr(compiled_strategy, "on_save") else None
-    encoded_state = (
-        {str(k): base64.b64encode(bytes(v)).decode("ascii") for k, v in saved.items()}
-        if isinstance(saved, Mapping)
-        else {}
-    )
-    if isinstance(compiled_strategy, LiveStrategyProtocol):
-        plan_obj = compiled_strategy.naughty_plan
-        strategy_name = plan_obj.strategy_name
-        timeframe = plan_obj.base_timeframe
-        plan_hash = compiled_strategy.naughty_plan_fingerprint()
-    else:
-        strategy_name = None
-        timeframe = None
-        plan_hash = None
-
+    saved = compiled_strategy.on_save()
+    plan = compiled_strategy.naughty_plan
     payload: dict[str, Any] = {
         "version": STRATEGY_STATE_ENVELOPE_VERSION,
         "saved_at_utc": datetime.now(tz=UTC).isoformat(),
-        "strategy_state_b64": encoded_state,
+        "strategy_state_b64": {
+            key: base64.b64encode(value).decode("ascii") for key, value in saved.items()
+        },
+        "strategy_name": plan.strategy_name,
+        "timeframe": plan.base_timeframe,
+        "plan_hash": compiled_strategy.naughty_plan_fingerprint(),
     }
-    if isinstance(strategy_name, str) and strategy_name:
-        payload["strategy_name"] = strategy_name
-    if isinstance(timeframe, str) and timeframe:
-        payload["timeframe"] = timeframe
-    if isinstance(plan_hash, str) and plan_hash:
-        payload["plan_hash"] = plan_hash
     if funding_ledger is not None:
         payload["funding_ledger"] = funding_ledger.to_dict()
     _atomic_write_json(path, payload)
@@ -337,42 +326,35 @@ def load_strategy_state(
             f"Unsupported strategy_state.json version {raw_ver!r} at {path}; "
             f"expected {STRATEGY_STATE_ENVELOPE_VERSION}."
         )
-    if (
-        expected_strategy_name is not None
-        and (saved_name := payload.get("strategy_name")) is not None
-        and saved_name != expected_strategy_name
+    for field, expected in (
+        ("strategy_name", expected_strategy_name),
+        ("timeframe", expected_timeframe),
+        ("plan_hash", expected_plan_hash),
     ):
-        raise CheckpointCompatibilityError(
-            f"strategy_state.json strategy_name mismatch at {path}: "
-            f"checkpoint={saved_name!r}, current={expected_strategy_name!r}."
-        )
-    if (
-        expected_timeframe is not None
-        and (saved_tf := payload.get("timeframe")) is not None
-        and saved_tf != expected_timeframe
-    ):
-        raise CheckpointCompatibilityError(
-            f"strategy_state.json timeframe mismatch at {path}: "
-            f"checkpoint={saved_tf!r}, current={expected_timeframe!r}."
-        )
-    if (
-        expected_plan_hash is not None
-        and (saved_hash := payload.get("plan_hash")) is not None
-        and saved_hash != expected_plan_hash
-    ):
-        raise CheckpointCompatibilityError(
-            f"strategy_state.json plan_hash mismatch at {path}: "
-            f"checkpoint={saved_hash!r}, current={expected_plan_hash!r}."
-        )
+        actual = payload.get(field)
+        if (
+            not isinstance(actual, str)
+            or not actual
+            or (expected is not None and actual != expected)
+        ):
+            raise CheckpointCompatibilityError(
+                f"strategy_state.json {field} mismatch at {path}: "
+                f"checkpoint={actual!r}, current={expected!r}."
+            )
 
     raw_b64 = payload.get("strategy_state_b64")
-    strategy_state = (
-        {str(k): base64.b64decode(str(v).encode("ascii")) for k, v in raw_b64.items()}
-        if isinstance(raw_b64, Mapping)
-        else None
-    )
+    if not isinstance(raw_b64, Mapping) or not raw_b64.get(_STATE_BLOB_KEY):
+        raise CheckpointCompatibilityError(
+            f"Missing {_STATE_BLOB_KEY} in strategy_state.json at {path}."
+        )
     raw_ledger = payload.get("funding_ledger")
-    ledger = FundingLedgerFSM.from_dict(raw_ledger) if isinstance(raw_ledger, Mapping) else None
+    if "funding_ledger" in payload and not isinstance(raw_ledger, Mapping):
+        raise CheckpointCompatibilityError(f"Invalid funding_ledger at {path}.")
+    try:
+        strategy_state = {k: base64.b64decode(v, validate=True) for k, v in raw_b64.items()}
+        ledger = FundingLedgerFSM.from_dict(raw_ledger) if isinstance(raw_ledger, Mapping) else None
+    except (ValueError, TypeError, KeyError) as exc:
+        raise CheckpointCompatibilityError(f"Invalid checkpoint at {path}: {exc}") from exc
     return strategy_state, ledger
 
 

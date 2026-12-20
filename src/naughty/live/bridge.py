@@ -679,12 +679,9 @@ class _LiveAuxBridgeActor(DataActor):
         eff_required_streams: frozenset[str] | None = (
             frozenset(required_streams) if required_streams is not None else None
         )
-        plan_obj: Any = None
-        if hasattr(compiled_strategy, "naughty_plan"):
-            raw_plan = compiled_strategy.naughty_plan
-            plan_obj = raw_plan() if callable(raw_plan) else raw_plan
-            if eff_required_streams is None:
-                eff_required_streams = frozenset(getattr(plan_obj, "required_streams", frozenset()))
+        plan_obj = getattr(compiled_strategy, "naughty_plan", None)
+        if plan_obj is not None and eff_required_streams is None:
+            eff_required_streams = frozenset(plan_obj.required_streams)
 
         self._custom_aux_pollers = _bind_custom_aux_pollers(
             custom_aux_pollers, eff_required_streams
@@ -749,17 +746,9 @@ class _LiveAuxBridgeActor(DataActor):
 
     def _current_open_quantities(self) -> dict[str, float] | None:
         """Read current strategy-owned open positions from cache; return ``None`` on failure."""
-        strat_id = (
-            getattr(self._compiled, "strategy_id", None) if self._compiled is not None else None
-        )
+        strat_id = getattr(self._compiled, "strategy_id", None)
         try:
-            if strat_id is not None:
-                try:
-                    open_positions = self.cache.positions_open(strategy_id=strat_id)
-                except TypeError:
-                    open_positions = self.cache.positions_open()
-            else:
-                open_positions = self.cache.positions_open()
+            open_positions = self.cache.positions_open(strategy_id=strat_id)
         except Exception as exc:
             self._logger.log("positions_cache_warning", error=str(exc))
             return None
