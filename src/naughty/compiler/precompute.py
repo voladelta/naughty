@@ -10,8 +10,29 @@ lazy from collections.abc import Mapping, Sequence
 lazy import numpy as np
 lazy from numpy.lib.stride_tricks import sliding_window_view
 
+lazy from naughty.compiler._kernels import (
+    UniverseCohortState,
+    UniverseSelectConfig,
+    UniverseSelectInputs,
+    cooldown_final,
+    cooldown_init,
+    cooldown_step,
+    hold_final,
+    hold_init,
+    hold_step,
+    session_range_final,
+    session_range_init,
+    session_range_step,
+    streaming_final,
+    streaming_step,
+    universe_select_final,
+    universe_select_init,
+    universe_select_step,
+    value_when_final,
+    value_when_init,
+    value_when_step,
+)
 lazy from naughty.compiler._primitives import (
-    _COOLDOWN_NEVER_FIRED,
     _MAX_VEC_WINDOW,
     _MONDAY_EPOCH_OFFSET_NS,
     _NAUTILUS_SCALAR_EXPRS,
@@ -29,10 +50,7 @@ lazy from naughty.compiler.tape import (
     _DAY_NS_F,
     BarStateSnapshot,
     CompiledTape,
-    UniverseCohortState,
     _compile_tape,
-    _compute_universe_candidate_mask,
-    _compute_universe_live_mask,
     _tape_unary_arr,
     _unpack_cs_child_slots,
     _write_slot,
@@ -365,6 +383,21 @@ class _CachedSessionRangeSlot:
 class _CachedStatefulSlot:
     values: np.ndarray
     final_state: Any
+
+
+@dataclass(slots=True)
+class _SlotEvalState:
+    """All cross-slot evaluation state threaded through the precompute driver."""
+
+    slot_vals: dict[int, np.ndarray]
+    slot_tf: dict[int, int]
+    multi_slot_vals: dict[int, np.ndarray]
+    hold_final: dict[int, np.ndarray]
+    cooldown_final: dict[int, CooldownFinalState]
+    value_when_final: dict[int, np.ndarray]
+    session_range_final: dict[int, SessionRangeFinalState]
+    udf_final: dict[int, list[dict[str, Any]]]
+    universe_select_final: dict[int, UniverseSelectFinalState]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1186,20 +1219,12 @@ def _eval_streaming_batch(
             _eval_rolling_median_vectorized(in_arrs[0], l_act, all_act, expr.window, res_arr)
             return res_arr, udf_lane_states
 
-    for idx in range(lanes):
-        ev: Any = _make_streaming_evaluator(expr)
-        ev_upd = ev.update
-        out_l = [_NAN] * t_tf
-        ts, cols = _lane_time_iter(in_arrs, idx, l_act, all_act)
-        if n_in == 1:
-            for t, v0 in zip(ts, cols[0], strict=True):
-                out_l[t] = ev_upd(v0)
-        else:
-            for t, vals in zip(ts, zip(*cols, strict=True), strict=True):
-                out_l[t] = ev_upd(*vals)
-        res_arr[:, idx] = out_l
-        if is_udf:
-            udf_lane_states.append(ev.save_state())
+    evaluators = [_make_streaming_evaluator(expr) for _ in range(lanes)]
+    for t in range(t_tf):
+        active = np.ones(lanes, dtype=np.bool_) if all_act else l_act[t]
+        res_arr[t] = streaming_step(evaluators, [arr[t] for arr in in_arrs], active)
+    if is_udf:
+        udf_lane_states = streaming_final(evaluators)
     return res_arr, udf_lane_states
 
 
@@ -1212,28 +1237,20 @@ def _eval_hold_batch(
     t_tf: int,
     lanes: int,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Drive the shared hold kernel across ``(t_tf, lanes)``."""
     conflict_enter = expr.on_conflict is HoldConflict.ENTER
     res_arr = np.zeros((t_tf, lanes), dtype=np.bool_)
-    final_latches = np.zeros(lanes, dtype=np.bool_)
-    for idx in range(lanes):
-        en_l = en_arr[:, idx].tolist()
-        ex_l = ex_arr[:, idx].tolist()
-        act_l = None if all_act else l_act[:, idx].tolist()
-        out_l = [False] * t_tf
-        latch = False
-        for t in range(t_tf):
-            if act_l is None or act_l[t]:
-                en, ex = en_l[t], ex_l[t]
-                if en and ex:
-                    latch = conflict_enter
-                elif en:
-                    latch = True
-                elif ex:
-                    latch = False
-            out_l[t] = latch
-        res_arr[:, idx] = out_l
-        final_latches[idx] = latch
-    return res_arr, final_latches
+    state = hold_init(lanes)
+    for t in range(t_tf):
+        active = np.ones(lanes, dtype=np.bool_) if all_act else l_act[t]
+        state, res_arr[t] = hold_step(
+            state,
+            enter=en_arr[t],
+            exit_=ex_arr[t],
+            active=active,
+            conflict_enter=conflict_enter,
+        )
+    return res_arr, hold_final(state)
 
 
 def _eval_cooldown_batch(
@@ -1246,25 +1263,15 @@ def _eval_cooldown_batch(
 ) -> tuple[np.ndarray, CooldownFinalState]:
     cd_bars = expr.bars
     res_arr = np.zeros((t_tf, lanes), dtype=np.bool_)
-    final_sc = np.zeros(lanes, dtype=np.int64)
-    final_lf = np.full(lanes, _COOLDOWN_NEVER_FIRED, dtype=np.int64)
-    final_out: list[bool] = [False] * lanes
-    all_ts = range(t_tf)
-    for idx in range(lanes):
-        src_l = src_arr[:, idx].tolist()
-        out_l = [False] * t_tf
-        sc = 0
-        lf = _COOLDOWN_NEVER_FIRED
-        for t in all_ts if all_act else np.flatnonzero(l_act[:, idx]).tolist():
-            if src_l[t] and (lf < 0 or (sc - lf) >= cd_bars):
-                lf = sc
-                out_l[t] = True
-            sc += 1
-        res_arr[:, idx] = out_l
-        final_sc[idx] = sc
-        final_lf[idx] = lf
-        final_out[idx] = out_l[-1] if t_tf > 0 else False
-    return res_arr, CooldownFinalState(step_counts=final_sc, last_fired=final_lf, outputs=final_out)
+    state = cooldown_init(lanes)
+    for t in range(t_tf):
+        active = np.ones(lanes, dtype=np.bool_) if all_act else l_act[t]
+        state, res_arr[t] = cooldown_step(state, src=src_arr[t], active=active, bars=cd_bars)
+    final = cooldown_final(state)
+    final_out: list[bool] = [bool(v) for v in res_arr[-1]] if t_tf > 0 else [False] * lanes
+    return res_arr, CooldownFinalState(
+        step_counts=final.step_counts, last_fired=final.last_fired, outputs=final_out
+    )
 
 
 def _eval_value_when_batch(
@@ -1276,55 +1283,18 @@ def _eval_value_when_batch(
     t_tf: int,
     lanes: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    if t_tf == 0:
-        return (
-            np.empty((0, lanes), dtype=np.float64),
-            np.full(lanes, _NAN, dtype=np.float64),
+    res_arr = np.full((t_tf, lanes), _NAN, dtype=np.float64)
+    state = value_when_init(lanes)
+    for t in range(t_tf):
+        active = np.ones(lanes, dtype=np.bool_) if all_act else l_act[t]
+        state, res_arr[t] = value_when_step(
+            state,
+            src=src_arr[t],
+            when=when_arr[t],
+            reset=reset_arr[t] if reset_arr is not None else None,
+            active=active,
         )
-    valid_upd = when_arr & np.isfinite(src_arr)
-    if not all_act:
-        valid_upd = valid_upd & l_act
-    if reset_arr is not None:
-        rst_eff = reset_arr if all_act else (reset_arr & l_act)
-        event = valid_upd | rst_eff
-    else:
-        event = valid_upd
-
-    row_idx = np.arange(t_tf, dtype=np.intp)[:, None]
-    last_ev = np.maximum.accumulate(np.where(event, row_idx, -1), axis=0)
-    has_ev = last_ev >= 0
-    safe_idx = np.where(has_ev, last_ev, 0)
-    lane_idx = np.arange(lanes, dtype=np.intp)[None, :]
-    vals_src = np.where(valid_upd, src_arr, _NAN) if reset_arr is not None else src_arr
-    res_arr = np.ascontiguousarray(
-        np.where(has_ev, vals_src[safe_idx, lane_idx], _NAN), dtype=np.float64
-    )
-    return res_arr, res_arr[-1].copy()
-
-
-def _segment_prefix_high_low(
-    act_sids: np.ndarray,
-    h_sub: np.ndarray,
-    l_sub: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute per-session causal running max/min over compacted in-session rows."""
-    n_act = int(act_sids.shape[0])
-    comp_hi = np.where(np.isfinite(h_sub), h_sub, -np.inf)
-    comp_lo = np.where(np.isfinite(l_sub), l_sub, np.inf)
-    if n_act > 1:
-        splits = np.flatnonzero(act_sids[1:] != act_sids[:-1]) + 1
-        bounds = (0, *splits.tolist(), n_act)
-    else:
-        bounds = (0, n_act)
-    for b_i in range(len(bounds) - 1):
-        s0 = bounds[b_i]
-        s1 = bounds[b_i + 1]
-        if s1 - s0 > 1:
-            comp_hi[s0:s1] = np.maximum.accumulate(comp_hi[s0:s1], axis=0)
-            comp_lo[s0:s1] = np.minimum.accumulate(comp_lo[s0:s1], axis=0)
-    comp_hi = np.where(np.isfinite(comp_hi), comp_hi, _NAN)
-    comp_lo = np.where(np.isfinite(comp_lo), comp_lo, _NAN)
-    return comp_hi, comp_lo
+    return res_arr, value_when_final(state)
 
 
 def _eval_session_range_batch(
@@ -1336,44 +1306,28 @@ def _eval_session_range_batch(
     t_tf: int,
     lanes: int,
 ) -> tuple[np.ndarray, SessionRangeFinalState]:
+    """Drive the shared session-range kernel across ``(t_tf, lanes)``."""
     m_arr = np.full((4, t_tf, lanes), _NAN, dtype=np.float64)
-    final_sids = np.full(lanes, _NO_SESSION, dtype=np.int64)
-    final_high = np.full(lanes, _NAN, dtype=np.float64)
-    final_low = np.full(lanes, _NAN, dtype=np.float64)
-    if t_tf == 0:
-        return m_arr, SessionRangeFinalState(
-            last_session_ids=final_sids, running_high=final_high, running_low=final_low
+    state = session_range_init(lanes)
+    for t in range(t_tf):
+        session_id = int(sess_ids[t])
+        if session_id == _NO_SESSION:
+            continue
+        active = np.ones(lanes, dtype=np.bool_) if all_act else l_act[t]
+        state, out = session_range_step(
+            state,
+            session_id=session_id,
+            high=high_arr[t],
+            low=low_arr[t],
+            active=active,
         )
-
-    base_in = sess_ids != _NO_SESSION
-
-    def _fill(mask: np.ndarray, h_in: np.ndarray, l_in: np.ndarray, col: int | slice) -> None:
-        act_rows = np.flatnonzero(mask)
-        if act_rows.size == 0:
-            return
-        act_sids = sess_ids[act_rows]
-        comp_hi, comp_lo = _segment_prefix_high_low(act_sids, h_in[act_rows], l_in[act_rows])
-        comp_idx = np.cumsum(mask, dtype=np.intp) - 1
-        has_seen = comp_idx >= 0
-        safe_c = np.where(has_seen, comp_idx, 0)
-        seen_m = has_seen[:, None] if h_in.ndim == 2 else has_seen
-        hi_out = np.where(seen_m, comp_hi[safe_c], _NAN)
-        lo_out = np.where(seen_m, comp_lo[safe_c], _NAN)
-        m_arr[0, :, col] = hi_out
-        m_arr[1, :, col] = lo_out
-        m_arr[2, :, col] = 0.5 * (hi_out + lo_out)
-        m_arr[3, :, col] = hi_out - lo_out
-        final_sids[col] = int(act_sids[-1])
-        final_high[col] = comp_hi[-1]
-        final_low[col] = comp_lo[-1]
-
-    if all_act:
-        _fill(base_in, high_arr, low_arr, slice(None))
-    else:
-        for idx in range(lanes):
-            _fill(base_in & l_act[:, idx], high_arr[:, idx], low_arr[:, idx], idx)
+        if out is not None:
+            m_arr[:, t, :] = np.asarray(out)
+    final = session_range_final(state)
     return m_arr, SessionRangeFinalState(
-        last_session_ids=final_sids, running_high=final_high, running_low=final_low
+        last_session_ids=final.last_session_ids,
+        running_high=final.running_high,
+        running_low=final.running_low,
     )
 
 
@@ -1412,24 +1366,8 @@ def _eval_universe_select_batch(
     ffilled_base = frames.ffilled_2d[base_tf_idx][:, :num_tradable]
     stale_base = frames.stale_2d[base_tf_idx][:, :num_tradable]
     streak_base = frames.missing_streak_2d[base_tf_idx][:, :num_tradable]
-    live_2d = _compute_universe_live_mask(active_base, stale_base, streak_base, max_sb)
 
     override = tape.stage1_override_box[0]
-    if override is not None:
-        if override.sorted_ts.size > 0:
-            ov_idx = np.searchsorted(override.sorted_ts, ts_tf, side="right") - 1
-            valid_ov = ov_idx >= 0
-            if bool(np.any(valid_ov)):
-                res_arr[valid_ov] = (
-                    override.masks_2d[ov_idx[valid_ov], :num_tradable]
-                    & live_2d[valid_ov]
-                    & (~excl_mask[None, :])
-                )
-        return res_arr, UniverseSelectFinalState(
-            cohort_state=UniverseCohortState(),
-            outputs=res_arr[-1].copy(),
-        )
-
     every_ns = (
         None if u_spec.every is None or u_spec.every == "base" else u_spec.resolve_every_ns(base_tf)
     )
@@ -1437,7 +1375,7 @@ def _eval_universe_select_batch(
     by_htf_indices = tuple(tf_name_to_idx[tf] for tf in expr.by_timeframes if tf != base_tf)
 
     htf_fresh_masks: list[np.ndarray] = []
-    for htf_i in by_htf_indices:
+    for htf_i in by_htf_indices if override is None else ():
         htf_ts = frames.ts_grids[htf_i]
         htf_ok = np.zeros((t_tf, num_tradable), dtype=np.bool_)
         if htf_ts.size > 0:
@@ -1457,20 +1395,6 @@ def _eval_universe_select_batch(
         else np.empty((0, 0), dtype=np.int64)
     )
     fv_1d = frames.first_valid_ts_1d[base_tf_idx][:num_tradable]
-    cand_2d = _compute_universe_candidate_mask(
-        active_base=active_base,
-        ffilled_base=ffilled_base,
-        stale_base=stale_base,
-        live_base=live_2d,
-        excluded_mask=excl_mask,
-        htf_fresh_masks=htf_fresh_masks,
-        min_age_spec=age_spec,
-        valid_bars_base=vbs_base,
-        first_valid_ts_base=fv_1d,
-        ts_ns=ts_tf,
-        where_vals=where_arr,
-        by_vals=by_arr,
-    )
 
     eff_min = u_spec.min_size if u_spec.min_size is not None else 1
     is_ranked = u_spec.is_ranked
@@ -1478,38 +1402,40 @@ def _eval_universe_select_batch(
     k_val = u_spec.top if u_spec.top is not None else (u_spec.bottom or 0)
     buf_val = u_spec.buffer
 
-    state = UniverseCohortState()
-    latched_mask_1d = np.zeros(num_tradable, dtype=np.bool_)
+    config = UniverseSelectConfig(
+        num_tradable=num_tradable,
+        is_ranked=is_ranked,
+        is_top=is_top,
+        k=k_val,
+        buffer=buf_val,
+        eff_min_size=eff_min,
+        every_ns=every_ns,
+        anchor_ns=anchor_ns,
+        min_age_spec=age_spec,
+        max_stale_bars=max_sb,
+        tradable_symbols=trad_syms,
+        excluded_mask=excl_mask,
+    )
+    state = universe_select_init()
     ts_list = ts_tf.tolist()
-
     for t in range(t_tf):
-        ts_ev = ts_list[t]
-        bucket_id = (ts_ev - anchor_ns) // every_ns if every_ns is not None else None
-        if state.should_reconstitute(every_ns, bucket_id):
-            prev_cohort = state.cohort
-            eligible = np.flatnonzero(cand_2d[t]).tolist()
-            state.apply_reconstitution(
-                eligible,
-                eff_min_size=eff_min,
-                is_ranked=is_ranked,
-                by_vals=by_arr[t] if by_arr is not None else None,
-                tradable_symbols=trad_syms,
-                is_top=is_top,
-                k=k_val,
-                buffer=buf_val,
-                every_ns=every_ns,
-                bucket_id=bucket_id,
-            )
-            if state.cohort is not prev_cohort and state.cohort != prev_cohort:
-                latched_mask_1d.fill(False)
-                for idx_i in state.cohort:
-                    latched_mask_1d[idx_i] = True
-
-        if state.is_active:
-            res_arr[t] = latched_mask_1d & live_2d[t]
+        inputs = UniverseSelectInputs(
+            ts_ev=ts_list[t],
+            active_base=active_base[t],
+            stale_base=stale_base[t],
+            streak_base=streak_base[t],
+            ffilled_base=ffilled_base[t],
+            valid_bars_base=vbs_base[t] if age_spec is not None else np.empty(0, dtype=np.int64),
+            first_valid_ts_base=fv_1d,
+            htf_fresh_masks=tuple(m[t] for m in htf_fresh_masks),
+            where_vals=where_arr[t] if where_arr is not None else None,
+            by_vals=by_arr[t] if by_arr is not None else None,
+            override=override,
+        )
+        state, res_arr[t] = universe_select_step(state, inputs, config)
 
     return res_arr, UniverseSelectFinalState(
-        cohort_state=state,
+        cohort_state=universe_select_final(state),
         outputs=res_arr[-1].copy(),
     )
 
@@ -1531,15 +1457,26 @@ def _eval_all_slots(
     tf_name_to_idx = {sub.timeframe: sub.tf_idx for sub in sub_tapes}
     sym_to_idx = tape.sym_to_idx
 
-    slot_vals: dict[int, np.ndarray] = {}
-    slot_tf: dict[int, int] = {}
-    multi_slot_vals: dict[int, np.ndarray] = {}
-    hold_final: dict[int, np.ndarray] = {}
-    cooldown_final: dict[int, CooldownFinalState] = {}
-    value_when_final: dict[int, np.ndarray] = {}
-    session_range_final: dict[int, SessionRangeFinalState] = {}
-    udf_final: dict[int, list[dict[str, Any]]] = {}
-    universe_select_final: dict[int, UniverseSelectFinalState] = {}
+    state = _SlotEvalState(
+        slot_vals={},
+        slot_tf={},
+        multi_slot_vals={},
+        hold_final={},
+        cooldown_final={},
+        value_when_final={},
+        session_range_final={},
+        udf_final={},
+        universe_select_final={},
+    )
+    slot_vals = state.slot_vals
+    slot_tf = state.slot_tf
+    multi_slot_vals = state.multi_slot_vals
+    hold_final = state.hold_final
+    cooldown_final = state.cooldown_final
+    value_when_final = state.value_when_final
+    session_range_final = state.session_range_final
+    udf_final = state.udf_final
+    universe_select_final = state.universe_select_final
 
     uni_where_slot = plan.universe_where_slot
     uni_spec_cse = plan.universe_spec.cse_key()
@@ -1655,15 +1592,7 @@ def _eval_all_slots(
                 t_tf=t_tf,
                 active_tf=active_tf,
                 frames=frames,
-                slot_vals=slot_vals,
-                slot_tf=slot_tf,
-                multi_slot_vals=multi_slot_vals,
-                hold_final=hold_final,
-                cooldown_final=cooldown_final,
-                value_when_final=value_when_final,
-                session_range_final=session_range_final,
-                udf_final=udf_final,
-                universe_select_final=universe_select_final,
+                state=state,
                 sym_to_idx=sym_to_idx,
                 sym_idx=sym_idx,
                 lanes=lanes,
@@ -1708,15 +1637,7 @@ def _eval_single_slot(
     t_tf: int,
     active_tf: np.ndarray,
     frames: _TfFrameBundle,
-    slot_vals: dict[int, np.ndarray],
-    slot_tf: dict[int, int],
-    multi_slot_vals: dict[int, np.ndarray],
-    hold_final: dict[int, np.ndarray],
-    cooldown_final: dict[int, CooldownFinalState],
-    value_when_final: dict[int, np.ndarray],
-    session_range_final: dict[int, SessionRangeFinalState],
-    udf_final: dict[int, list[dict[str, Any]]],
-    universe_select_final: dict[int, UniverseSelectFinalState],
+    state: _SlotEvalState,
     sym_to_idx: dict[str, int],
     sym_idx: int | None,
     lanes: int,
@@ -1726,6 +1647,15 @@ def _eval_single_slot(
     sid = slot.slot_id
     expr = slot.expr
     is_vec = slot.is_per_symbol
+    slot_vals = state.slot_vals
+    slot_tf = state.slot_tf
+    multi_slot_vals = state.multi_slot_vals
+    hold_final = state.hold_final
+    cooldown_final = state.cooldown_final
+    value_when_final = state.value_when_final
+    session_range_final = state.session_range_final
+    udf_final = state.udf_final
+    universe_select_final = state.universe_select_final
 
     if isinstance(expr, SessionClockExpr):
         b_1d = np.asarray(expr.evaluate_ts_ns_array(ts_tf, tf_ns), dtype=np.bool_)
