@@ -16,7 +16,7 @@ lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner.data import _DAY_NS
 lazy from naughty.runner.results import _compute_cagr, _drawdown_intervals
 lazy from naughty.runner.venues import AssetClass
-lazy from naughty.validation import stats as _vstats
+lazy import naughty.validation.stats as _vstats
 
 if TYPE_CHECKING:
     from naughty.runner.results import BacktestResult
