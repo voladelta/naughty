@@ -613,7 +613,6 @@ class StreamingRollingBeta:
     _peak_m2_y: float = field(init=False, repr=False, compare=False, default=0.0)
     _peak_m2_x: float = field(init=False, repr=False, compare=False, default=0.0)
     _resync_counter: int = field(init=False, repr=False, compare=False, default=0)
-    _initialized: bool = field(init=False, repr=False, compare=False, default=False)
     _flat_run_x: int = field(init=False, repr=False, compare=False, default=0)
     _flat_run_y: int = field(init=False, repr=False, compare=False, default=0)
 
@@ -634,7 +633,7 @@ class StreamingRollingBeta:
 
     @property
     def initialized(self) -> bool:
-        return self._initialized
+        return self._count >= self.window
 
     @property
     def value(self) -> float:
@@ -661,7 +660,6 @@ class StreamingRollingBeta:
             if self._count < win:
                 self._value = _nan
                 return _nan
-            self._initialized = True
             self._resync_counter = self._resync_interval
 
         if self._flat_run_x >= win or self._flat_run_y >= win:
@@ -734,7 +732,6 @@ class StreamingRollingBeta:
         self._mean_y = self._mean_x = self._m2_x = self._cov_xy = self._peak_m2_x = 0.0
         self._origin_x = self._origin_y = self._m2_y = self._peak_m2_y = 0.0
         self._value = _nan
-        self._initialized = False
 
 
 @dataclass(slots=True)
@@ -750,7 +747,6 @@ class StreamingAdx:
     _plus_di: float = field(init=False, repr=False, compare=False, default=math.nan)
     _minus_di: float = field(init=False, repr=False, compare=False, default=math.nan)
     _valid_bars: int = field(init=False, repr=False, compare=False, default=0)
-    _initialized: bool = field(init=False, repr=False, compare=False, default=False)
 
     def __post_init__(self) -> None:
         _require_param_int_ge(self.period, 1, "period", "StreamingAdx")
@@ -766,7 +762,7 @@ class StreamingAdx:
 
     @property
     def initialized(self) -> bool:
-        return self._initialized
+        return self._dx_rma.initialized
 
     @property
     def value(self) -> float:
@@ -822,7 +818,6 @@ class StreamingAdx:
             return _nan
         val = _clamp_0_100(dx_rma.value)
         self._value = val
-        self._initialized = True
         return val
 
     def reset(self) -> None:
@@ -833,7 +828,6 @@ class StreamingAdx:
         self._tr_smooth = 0.0
         self._value = self._plus_di = self._minus_di = _nan
         self._valid_bars = 0
-        self._initialized = False
 
 
 @dataclass(slots=True)
@@ -1075,7 +1069,6 @@ class StreamingEwma:
     _ewm: float = field(init=False, repr=False, compare=False, default=math.nan)
     _value: float = field(init=False, repr=False, compare=False, default=math.nan)
     _count: int = field(init=False, repr=False, compare=False, default=0)
-    _initialized: bool = field(init=False, repr=False, compare=False, default=False)
 
     def __post_init__(self) -> None:
         a = _require_param_pos_float(self.alpha, "alpha", "StreamingEwma")
@@ -1087,7 +1080,7 @@ class StreamingEwma:
 
     @property
     def initialized(self) -> bool:
-        return self._initialized
+        return self._count >= self.min_periods
 
     @property
     def value(self) -> float:
@@ -1098,22 +1091,15 @@ class StreamingEwma:
         if not _isfinite(x):
             self._value = _nan
             return _nan
-        cnt = self._count + 1
-        self._count = cnt
-        ewm = x if cnt == 1 else (self.alpha * x + self._one_minus_alpha * self._ewm)
-        self._ewm = ewm
-        if cnt < self.min_periods:
-            self._value = _nan
-            return _nan
-        self._initialized = True
-        self._value = ewm
-        return ewm
+        self._count += 1
+        self._ewm = x if self._count == 1 else self.alpha * x + self._one_minus_alpha * self._ewm
+        self._value = self._ewm if self.initialized else _nan
+        return self._value
 
     def reset(self) -> None:
         """Reset EWMA accumulator."""
         self._ewm = self._value = math.nan
         self._count = 0
-        self._initialized = False
 
 
 __all__ = [

@@ -194,6 +194,16 @@ class LifecycleContext:
         return ScaleOutPhase.COMPLETE if self.scale_out_done else ScaleOutPhase.READY
 
     @property
+    def can_start_automatic_scale_out(self) -> bool:
+        return (
+            self.state is LifecycleState.OPEN_PROTECTED
+            and self.side is not None
+            and self.entry_order_id is None
+            and self.oco_entry_order_id is None
+            and self.scale_out_phase is ScaleOutPhase.READY
+        )
+
+    @property
     def stop_phase(self) -> StopPhase:
         if self.sl_arm_deferred:
             return StopPhase.DEFERRED
@@ -679,7 +689,10 @@ class LifecycleFSM:
         self.ctx.sl_order_id = None
         self.ctx.tp_order_id = None
         self.ctx.trail_order_id = None
-        self.ctx.scale_out_order_id = None
+        # A full exit cancels the outstanding trim. If the exit fails, protect
+        # the live position without clamping it to the abandoned runner size.
+        if self.ctx.scale_out_order_id is not None:
+            self.ctx.finish_scale_out(self.ctx.scale_out_order_id, filled=False)
         self.ctx.sl_arm_deferred = False
         self.ctx.exit_order_id = exit_order_id
         self.ctx.pending_reverse_side = reverse_to

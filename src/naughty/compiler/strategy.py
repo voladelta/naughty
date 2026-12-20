@@ -1605,7 +1605,7 @@ class NaughtyStrategy(NautilusStrategy):
             and self._run_phase is _RunPhase.ACTIVE
             and precomp.active
             and self._plan.mode is StrategyMode.MODE_A
-            and val.flat_cash_valid
+            and (flat_cash := val.cached_flat_cash) is not None
             and not val.open_inst_ids
         ):
             row = precomp.row
@@ -1620,7 +1620,7 @@ class NaughtyStrategy(NautilusStrategy):
                         for dst_col, src_cols in precomp.watch_cols:
                             dst_col.append(src_cols[sym_i][row])
                 self._equity_ts.append(ts_event)
-                self._equity_vals.append(val.flat_cash_total)
+                self._equity_vals.append(flat_cash)
                 return
 
         if self._portfolio_model is not None:

@@ -379,12 +379,20 @@ class _FleetWatcher:
                 logger.warning("ops watcher poll error: %s", exc)
 
 
-class _ServerState(StrEnum):
-    """Explicit lifecycle FSM state of ``OpsServer``."""
-
+class _ServerPhase(StrEnum):
     STOPPED = "stopped"
-    RUNNING = "running"
     STOPPING = "stopping"
+
+
+@dataclass(frozen=True, slots=True)
+class _RunningServer:
+    httpd: ThreadingHTTPServer
+    thread: threading.Thread
+
+    @property
+    def address(self) -> tuple[str, int]:
+        host, port = self.httpd.server_address[:2]
+        return str(host), int(port)
 
 
 class OpsServer:
@@ -397,17 +405,13 @@ class OpsServer:
         self._watcher_stop = threading.Event()
         self._watcher_thread: threading.Thread | None = None
         self._started_mono: float = time.monotonic()
-        self._state: _ServerState = _ServerState.STOPPED
-        self._httpd: ThreadingHTTPServer | None = None
-        self._server_thread: threading.Thread | None = None
+        self._state: _ServerPhase | _RunningServer = _ServerPhase.STOPPED
         self._lock = threading.Lock()
 
     @property
     def server_address(self) -> tuple[str, int] | None:
-        if self._httpd is None:
-            return None
-        addr = self._httpd.server_address
-        return (str(addr[0]), int(addr[1]))
+        state = self._state
+        return state.address if isinstance(state, _RunningServer) else None
 
     @property
     def base_url(self) -> str:
@@ -849,11 +853,13 @@ class OpsServer:
 
     def start(self) -> tuple[str, int]:
         """Start HTTP server and watcher in daemon threads; return ``(host, port)``."""
+        return self._start().address
+
+    def _start(self) -> _RunningServer:
         with self._lock:
-            if self._state is _ServerState.RUNNING:
-                assert self.server_address is not None
-                return self.server_address
-            if self._state is _ServerState.STOPPING:
+            if isinstance(self._state, _RunningServer):
+                return self._state
+            if self._state is _ServerPhase.STOPPING:
                 raise RuntimeError("OpsServer cannot start while stopping.")
             if self._watcher_thread is not None and self._watcher_thread.is_alive():
                 raise RuntimeError("OpsServer cannot start while the previous watcher is stopping.")
@@ -883,10 +889,8 @@ class OpsServer:
                 httpd.server_close()
                 self._stop_watcher()
                 raise
-            self._httpd = httpd
-            self._server_thread = server_thread
-            self._state = _ServerState.RUNNING
-            return (str(httpd.server_address[0]), int(httpd.server_address[1]))
+            self._state = _RunningServer(httpd, server_thread)
+            return self._state
 
     def _stop_watcher(self) -> None:
         self._watcher_stop.set()
@@ -895,42 +899,45 @@ class OpsServer:
 
     def serve_forever(self) -> None:
         """Start the watcher and block serving HTTP requests until interrupted."""
-        host, port = self.start()
+        running = self._start()
+        host, port = running.address
         logger.info(
             "naughty ops server listening on http://%s:%d (runs_dir=%s)", host, port, self._runs_dir
         )
         try:
-            while self._server_thread is not None and self._server_thread.is_alive():
-                self._server_thread.join(timeout=0.5)
+            while running.thread.is_alive():
+                running.thread.join(timeout=0.5)
         except KeyboardInterrupt:
             pass
         finally:
-            self.stop()
+            self._stop(expected=running)
 
     def stop(self) -> None:
         """Stop the HTTP server, background watcher, and flush any attached event sink."""
+        self._stop()
+
+    def _stop(self, *, expected: _RunningServer | None = None) -> None:
         with self._lock:
-            if self._state is not _ServerState.RUNNING:
+            state = self._state
+            if not isinstance(state, _RunningServer) or (
+                expected is not None and state is not expected
+            ):
                 return
-            self._state = _ServerState.STOPPING
-            httpd, thread = self._httpd, self._server_thread
-            self._httpd = None
-            self._server_thread = None
+            self._state = _ServerPhase.STOPPING
         try:
-            if httpd is not None:
-                with contextlib.suppress(Exception):
-                    httpd.shutdown()
-                with contextlib.suppress(Exception):
-                    httpd.server_close()
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=2.0)
+            with contextlib.suppress(Exception):
+                state.httpd.shutdown()
+            with contextlib.suppress(Exception):
+                state.httpd.server_close()
+            if state.thread.is_alive():
+                state.thread.join(timeout=2.0)
             self._stop_watcher()
             if self._cfg.event_sink is not None:
                 with contextlib.suppress(Exception):
                     self._cfg.event_sink.close()
         finally:
             with self._lock:
-                self._state = _ServerState.STOPPED
+                self._state = _ServerPhase.STOPPED
 
     def __enter__(self) -> Self:
         self.start()

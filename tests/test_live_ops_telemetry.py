@@ -714,6 +714,27 @@ def test_ops_bind_failure_leaves_no_watcher_and_allows_retry(tmp_path: Path) -> 
         assert server.server_address is not None
 
 
+def test_ops_restart_waits_for_shutdown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = OpsServer(OpsServerConfig(runs_dir=tmp_path, port=0))
+    stop_watcher = server._stop_watcher
+
+    def check_stopping() -> None:
+        stop_watcher()
+        assert server.server_address is None
+        with pytest.raises(RuntimeError, match="cannot start while stopping"):
+            server.start()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "_stop_watcher", check_stopping)
+        with server:
+            assert server.start() == server.server_address
+
+    server.stop()
+    assert server.server_address is None
+    with server:
+        assert server.server_address is not None
+
+
 def test_ops_server_auth_exposure_sql_events_control_and_watcher(tmp_path: Path) -> None:
     runs_dir = tmp_path / "runs"
     runs_dir.mkdir()
@@ -927,3 +948,26 @@ def test_cli_ops_schema_sql_halt_resume(tmp_path: Path, capsys: pytest.CaptureFi
         assert cli_main(["resume", str(state_dir), "--reason", "cli_test", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["request_written"] is True
         assert consume_resume_request(state_dir) is not None
+
+
+def test_serve_forever_cannot_stop_a_replacement_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = OpsServer(OpsServerConfig(runs_dir=tmp_path, port=0))
+    join = threading.Thread.join
+    restarted = []
+
+    def restart_between_joins(thread: threading.Thread, timeout: float | None = None) -> None:
+        if timeout == 0.5 and thread.name.startswith("naughty-ops-http-"):
+            assert not restarted, "serve_forever followed the replacement thread"
+            server.stop()
+            restarted.append(server.start())
+        else:
+            join(thread, timeout)
+
+    monkeypatch.setattr(threading.Thread, "join", restart_between_joins)
+    try:
+        server.serve_forever()
+        assert server.server_address == restarted[0]
+    finally:
+        server.stop()

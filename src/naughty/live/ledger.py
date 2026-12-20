@@ -625,10 +625,10 @@ def _configure_writer_connection(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA foreign_keys=ON")
     if fresh:
-        conn.executescript(
-            f"BEGIN IMMEDIATE;\n{_SCHEMA_SQL}\n"
-            f"PRAGMA user_version={LEDGER_SCHEMA_VERSION};\nCOMMIT;"
-        )
+        with conn:
+            conn.executescript(
+                f"BEGIN IMMEDIATE;\n{_SCHEMA_SQL}\nPRAGMA user_version={LEDGER_SCHEMA_VERSION};"
+            )
 
 
 def _connect_readonly(path: Path) -> sqlite3.Connection:
@@ -866,48 +866,49 @@ class LiveLedger:
         with self._lock:
             if self._closed:
                 return
-            self._conn.execute(
-                """
-                INSERT INTO session_meta (
-                    id, run_name, mode, strategy_name, trader_id, timeframe, environment,
-                    symbols_json, reference_symbols_json, initial_capital, quote_currency,
-                    started_at_ns, updated_at_ns, stopped_at_ns, last_equity
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO session_meta (
+                        id, run_name, mode, strategy_name, trader_id, timeframe, environment,
+                        symbols_json, reference_symbols_json, initial_capital, quote_currency,
+                        started_at_ns, updated_at_ns, stopped_at_ns, last_equity
+                    )
+                    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        run_name = excluded.run_name,
+                        mode = excluded.mode,
+                        strategy_name = excluded.strategy_name,
+                        trader_id = excluded.trader_id,
+                        timeframe = excluded.timeframe,
+                        environment = excluded.environment,
+                        symbols_json = excluded.symbols_json,
+                        reference_symbols_json = excluded.reference_symbols_json,
+                        initial_capital = CASE
+                            WHEN session_meta.initial_capital > 0.0
+                                THEN session_meta.initial_capital
+                            ELSE excluded.initial_capital
+                        END,
+                        quote_currency = excluded.quote_currency,
+                        updated_at_ns = MAX(session_meta.updated_at_ns, excluded.updated_at_ns),
+                        stopped_at_ns = NULL
+                    """,
+                    (
+                        run_name,
+                        mode,
+                        strategy_name,
+                        trader_id,
+                        timeframe,
+                        environment,
+                        syms_json,
+                        refs_json,
+                        cap,
+                        quote_currency,
+                        now_ns,
+                        now_ns,
+                        cap if cap > 0.0 else None,
+                    ),
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    run_name = excluded.run_name,
-                    mode = excluded.mode,
-                    strategy_name = excluded.strategy_name,
-                    trader_id = excluded.trader_id,
-                    timeframe = excluded.timeframe,
-                    environment = excluded.environment,
-                    symbols_json = excluded.symbols_json,
-                    reference_symbols_json = excluded.reference_symbols_json,
-                    initial_capital = CASE
-                        WHEN session_meta.initial_capital > 0.0 THEN session_meta.initial_capital
-                        ELSE excluded.initial_capital
-                    END,
-                    quote_currency = excluded.quote_currency,
-                    updated_at_ns = MAX(session_meta.updated_at_ns, excluded.updated_at_ns),
-                    stopped_at_ns = NULL
-                """,
-                (
-                    run_name,
-                    mode,
-                    strategy_name,
-                    trader_id,
-                    timeframe,
-                    environment,
-                    syms_json,
-                    refs_json,
-                    cap,
-                    quote_currency,
-                    now_ns,
-                    now_ns,
-                    cap if cap > 0.0 else None,
-                ),
-            )
-            self._conn.commit()
 
     def record_session_stop(
         self,
@@ -925,17 +926,17 @@ class LiveLedger:
         with self._lock:
             if self._closed:
                 return
-            self._conn.execute(
-                """
-                UPDATE session_meta
-                SET stopped_at_ns = ?,
-                    updated_at_ns = MAX(updated_at_ns, ?),
-                    last_equity = COALESCE(?, last_equity)
-                WHERE id = 1
-                """,
-                (ts_ns, ts_ns, eq),
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE session_meta
+                    SET stopped_at_ns = ?,
+                        updated_at_ns = MAX(updated_at_ns, ?),
+                        last_equity = COALESCE(?, last_equity)
+                    WHERE id = 1
+                    """,
+                    (ts_ns, ts_ns, eq),
+                )
 
     def record_fill(
         self,
@@ -1027,23 +1028,22 @@ class LiveLedger:
         with self._lock:
             if self._closed:
                 return None
-            cur = self._conn.execute(
-                """
-                INSERT INTO events (ts_event, severity, event, symbol, message, data_json)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    int(event.ts_event),
-                    event.severity.value,
-                    event.event,
-                    event.symbol,
-                    event.message,
-                    data_json,
-                ),
-            )
-            row_id = int(cur.lastrowid) if cur.lastrowid is not None else None
-            self._conn.commit()
-            return row_id
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO events (ts_event, severity, event, symbol, message, data_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(event.ts_event),
+                        event.severity.value,
+                        event.event,
+                        event.symbol,
+                        event.message,
+                        data_json,
+                    ),
+                )
+                return int(cur.lastrowid) if cur.lastrowid is not None else None
 
     def _position_closed_locked(
         self, position_id: str, ts_opened: int, *, ts_closed: int | None = None
@@ -1282,19 +1282,19 @@ class LiveLedger:
                 updates.append((mark_f, notional, upnl, upnl_pct, ts_i, str(row["position_id"])))
             if not updates:
                 return 0
-            self._conn.executemany(
-                """
-                UPDATE positions
-                SET mark_px = ?,
-                    notional = ?,
-                    unrealized_pnl = ?,
-                    unrealized_pnl_pct = ?,
-                    ts_updated = MAX(ts_updated, ?)
-                WHERE position_id = ?
-                """,
-                updates,
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.executemany(
+                    """
+                    UPDATE positions
+                    SET mark_px = ?,
+                        notional = ?,
+                        unrealized_pnl = ?,
+                        unrealized_pnl_pct = ?,
+                        ts_updated = MAX(ts_updated, ?)
+                    WHERE position_id = ?
+                    """,
+                    updates,
+                )
             return len(updates)
 
     def record_funding(self, rec: FundingSettlementRecord) -> None:
@@ -1302,26 +1302,26 @@ class LiveLedger:
         with self._lock:
             if self._closed:
                 return
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO funding_settlements (
-                    seq, ts_event, symbol, rate, signed_qty, mark_price,
-                    cashflow, attributed_via_snapshot
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO funding_settlements (
+                        seq, ts_event, symbol, rate, signed_qty, mark_price,
+                        cashflow, attributed_via_snapshot
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(rec.seq),
+                        int(rec.ts_event),
+                        str(rec.symbol),
+                        float(rec.rate),
+                        float(rec.signed_qty),
+                        float(rec.mark_price),
+                        float(rec.cashflow),
+                        1 if rec.attributed_via_snapshot else 0,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    int(rec.seq),
-                    int(rec.ts_event),
-                    str(rec.symbol),
-                    float(rec.rate),
-                    float(rec.signed_qty),
-                    float(rec.mark_price),
-                    float(rec.cashflow),
-                    1 if rec.attributed_via_snapshot else 0,
-                ),
-            )
-            self._conn.commit()
 
     def seed_initial_capital(
         self,
@@ -1337,17 +1337,17 @@ class LiveLedger:
         with self._lock:
             if self._closed:
                 return False
-            cur = self._conn.execute(
-                """
-                UPDATE session_meta
-                SET initial_capital = ?,
-                    last_equity = COALESCE(last_equity, ?),
-                    updated_at_ns = MAX(updated_at_ns, ?)
-                WHERE id = 1 AND initial_capital <= 0.0
-                """,
-                (cap_f, cap_f, ts_i),
-            )
-            self._conn.commit()
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    UPDATE session_meta
+                    SET initial_capital = ?,
+                        last_equity = COALESCE(last_equity, ?),
+                        updated_at_ns = MAX(updated_at_ns, ?)
+                    WHERE id = 1 AND initial_capital <= 0.0
+                    """,
+                    (cap_f, cap_f, ts_i),
+                )
             return cur.rowcount == 1
 
     def record_capital_flow(
@@ -1366,22 +1366,22 @@ class LiveLedger:
         with self._lock:
             if self._closed:
                 return None
-            cur = self._conn.execute(
-                """
-                INSERT INTO capital_flows (ts_event, amount, source, note)
-                VALUES (?, ?, ?, ?)
-                """,
-                (ts_i, amt_f, str(source), str(note)),
-            )
-            self._conn.execute(
-                """
-                UPDATE session_meta
-                SET updated_at_ns = MAX(updated_at_ns, ?)
-                WHERE id = 1
-                """,
-                (ts_i,),
-            )
-            self._conn.commit()
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO capital_flows (ts_event, amount, source, note)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (ts_i, amt_f, str(source), str(note)),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE session_meta
+                    SET updated_at_ns = MAX(updated_at_ns, ?)
+                    WHERE id = 1
+                    """,
+                    (ts_i,),
+                )
             return int(cur.lastrowid) if cur.lastrowid is not None else None
 
     def record_equity_snapshot(
@@ -1419,45 +1419,45 @@ class LiveLedger:
                 if funding_pnl is None:
                     funding_pnl = calc_fund
             cash_f = _as_double(cash_balance, eq_f - float(unrealized_pnl))
-            self._conn.execute(
-                """
-                INSERT INTO equity_snapshots (
-                    ts_event, equity, cash_balance, unrealized_pnl,
-                    realized_pnl, funding_pnl, open_positions
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO equity_snapshots (
+                        ts_event, equity, cash_balance, unrealized_pnl,
+                        realized_pnl, funding_pnl, open_positions
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(ts_event) DO UPDATE SET
+                        equity = excluded.equity,
+                        cash_balance = excluded.cash_balance,
+                        unrealized_pnl = excluded.unrealized_pnl,
+                        realized_pnl = excluded.realized_pnl,
+                        funding_pnl = excluded.funding_pnl,
+                        open_positions = excluded.open_positions
+                    """,
+                    (
+                        ts_i,
+                        eq_f,
+                        cash_f,
+                        float(unrealized_pnl),
+                        float(realized_pnl),
+                        float(funding_pnl),
+                        int(open_positions),
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(ts_event) DO UPDATE SET
-                    equity = excluded.equity,
-                    cash_balance = excluded.cash_balance,
-                    unrealized_pnl = excluded.unrealized_pnl,
-                    realized_pnl = excluded.realized_pnl,
-                    funding_pnl = excluded.funding_pnl,
-                    open_positions = excluded.open_positions
-                """,
-                (
-                    ts_i,
-                    eq_f,
-                    cash_f,
-                    float(unrealized_pnl),
-                    float(realized_pnl),
-                    float(funding_pnl),
-                    int(open_positions),
-                ),
-            )
-            self._conn.execute(
-                """
-                UPDATE session_meta
-                SET last_equity = ?,
-                    initial_capital = CASE
-                        WHEN initial_capital <= 0.0 AND ? > 0.0 THEN ?
-                        ELSE initial_capital
-                    END,
-                    updated_at_ns = MAX(updated_at_ns, ?)
-                WHERE id = 1
-                """,
-                (eq_f, eq_f, eq_f, ts_i),
-            )
-            self._conn.commit()
+                self._conn.execute(
+                    """
+                    UPDATE session_meta
+                    SET last_equity = ?,
+                        initial_capital = CASE
+                            WHEN initial_capital <= 0.0 AND ? > 0.0 THEN ?
+                            ELSE initial_capital
+                        END,
+                        updated_at_ns = MAX(updated_at_ns, ?)
+                    WHERE id = 1
+                    """,
+                    (eq_f, eq_f, eq_f, ts_i),
+                )
 
     def _query_pnl_totals_locked(self) -> tuple[float, float, float, int]:
         pos_row = self._conn.execute(
@@ -1526,98 +1526,97 @@ class LiveLedger:
                     return 0
                 anchor_ns = int(row[0])
 
-            deleted = 0
-            if max_age is not None:
-                age_cutoff = anchor_ns - max_age
+            with self._conn:
+                deleted = 0
+                if max_age is not None:
+                    age_cutoff = anchor_ns - max_age
+                    before = self._conn.total_changes
+                    self._conn.execute(
+                        "DELETE FROM equity_snapshots WHERE ts_event < ?",
+                        (age_cutoff,),
+                    )
+                    deleted += self._conn.total_changes - before
+
+                cutoff_ns = anchor_ns - raw_ret
                 before = self._conn.total_changes
                 self._conn.execute(
-                    "DELETE FROM equity_snapshots WHERE ts_event < ?",
-                    (age_cutoff,),
+                    """
+                    WITH older AS (
+                        SELECT ts_event, equity, (ts_event / ?) AS bucket_id
+                        FROM equity_snapshots
+                        WHERE ts_event < ?
+                    ),
+                    with_peak AS (
+                        SELECT
+                            ts_event,
+                            equity,
+                            bucket_id,
+                            MAX(equity) OVER (
+                                PARTITION BY bucket_id ORDER BY ts_event ASC
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                            ) AS run_peak
+                        FROM older
+                    ),
+                    ranked AS (
+                        SELECT
+                            ts_event,
+                            equity,
+                            bucket_id,
+                            run_peak,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY bucket_id ORDER BY ts_event DESC
+                            ) AS rn_last,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY bucket_id ORDER BY equity ASC, ts_event ASC
+                            ) AS rn_min,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY bucket_id ORDER BY equity DESC, ts_event ASC
+                            ) AS rn_max,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY bucket_id
+                                ORDER BY CASE
+                                    WHEN run_peak > 0.0 THEN (run_peak - equity) / run_peak
+                                    ELSE 0.0
+                                END DESC,
+                                ts_event ASC
+                            ) AS rn_dd,
+                            MIN(equity) OVER (PARTITION BY bucket_id) AS min_eq,
+                            MAX(equity) OVER (PARTITION BY bucket_id) AS max_eq
+                        FROM with_peak
+                    ),
+                    dd_trough AS (
+                        SELECT bucket_id, ts_event AS trough_ts, run_peak AS peak_eq
+                        FROM ranked
+                        WHERE rn_dd = 1 AND run_peak > equity
+                    ),
+                    dd_peak AS (
+                        SELECT r.bucket_id, MIN(r.ts_event) AS peak_ts
+                        FROM ranked r
+                        JOIN dd_trough d
+                          ON r.bucket_id = d.bucket_id
+                         AND r.ts_event < d.trough_ts
+                         AND r.equity = d.peak_eq
+                        GROUP BY r.bucket_id
+                    ),
+                    keep AS (
+                        SELECT ts_event
+                        FROM ranked
+                        WHERE rn_last = 1
+                           OR (min_eq < max_eq AND (rn_min = 1 OR rn_max = 1))
+                           OR (rn_dd = 1 AND run_peak > equity)
+                        UNION
+                        SELECT peak_ts AS ts_event FROM dd_peak
+                    )
+                    DELETE FROM equity_snapshots
+                    WHERE ts_event < ?
+                      AND ts_event NOT IN (SELECT ts_event FROM keep)
+                    """,
+                    (bucket, cutoff_ns, cutoff_ns),
                 )
                 deleted += self._conn.total_changes - before
-
-            cutoff_ns = anchor_ns - raw_ret
-            before = self._conn.total_changes
-            self._conn.execute(
-                """
-                WITH older AS (
-                    SELECT ts_event, equity, (ts_event / ?) AS bucket_id
-                    FROM equity_snapshots
-                    WHERE ts_event < ?
-                ),
-                with_peak AS (
-                    SELECT
-                        ts_event,
-                        equity,
-                        bucket_id,
-                        MAX(equity) OVER (
-                            PARTITION BY bucket_id ORDER BY ts_event ASC
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                        ) AS run_peak
-                    FROM older
-                ),
-                ranked AS (
-                    SELECT
-                        ts_event,
-                        equity,
-                        bucket_id,
-                        run_peak,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY bucket_id ORDER BY ts_event DESC
-                        ) AS rn_last,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY bucket_id ORDER BY equity ASC, ts_event ASC
-                        ) AS rn_min,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY bucket_id ORDER BY equity DESC, ts_event ASC
-                        ) AS rn_max,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY bucket_id
-                            ORDER BY CASE
-                                WHEN run_peak > 0.0 THEN (run_peak - equity) / run_peak
-                                ELSE 0.0
-                            END DESC,
-                            ts_event ASC
-                        ) AS rn_dd,
-                        MIN(equity) OVER (PARTITION BY bucket_id) AS min_eq,
-                        MAX(equity) OVER (PARTITION BY bucket_id) AS max_eq
-                    FROM with_peak
-                ),
-                dd_trough AS (
-                    SELECT bucket_id, ts_event AS trough_ts, run_peak AS peak_eq
-                    FROM ranked
-                    WHERE rn_dd = 1 AND run_peak > equity
-                ),
-                dd_peak AS (
-                    SELECT r.bucket_id, MIN(r.ts_event) AS peak_ts
-                    FROM ranked r
-                    JOIN dd_trough d
-                      ON r.bucket_id = d.bucket_id
-                     AND r.ts_event < d.trough_ts
-                     AND r.equity = d.peak_eq
-                    GROUP BY r.bucket_id
-                ),
-                keep AS (
-                    SELECT ts_event
-                    FROM ranked
-                    WHERE rn_last = 1
-                       OR (min_eq < max_eq AND (rn_min = 1 OR rn_max = 1))
-                       OR (rn_dd = 1 AND run_peak > equity)
-                    UNION
-                    SELECT peak_ts AS ts_event FROM dd_peak
-                )
-                DELETE FROM equity_snapshots
-                WHERE ts_event < ?
-                  AND ts_event NOT IN (SELECT ts_event FROM keep)
-                """,
-                (bucket, cutoff_ns, cutoff_ns),
-            )
-            deleted += self._conn.total_changes - before
-            if deleted > 0:
-                self._conn.commit()
-                if wal_checkpoint:
-                    with contextlib.suppress(sqlite3.Error):
-                        self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            if deleted > 0 and wal_checkpoint:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             return deleted
 
 
@@ -2163,6 +2162,12 @@ class LiveLedgerReader:
         anchor_end_ns: int | None = None,
     ) -> LedgerReport:
         """Compute full-session or trailing-window ``LedgerReport`` with PnL & risk statistics."""
+        # SQLite otherwise releases its read snapshot between SELECTs.
+        with self._conn:
+            self._conn.execute("BEGIN")
+            return self._read_report(duration_ns, anchor_end_ns)
+
+    def _read_report(self, duration_ns: int | None, anchor_end_ns: int | None) -> LedgerReport:
         meta = self.meta()
         window_start_ns: int | None = None
         window_end_ns: int | None = None

@@ -1577,3 +1577,19 @@ def test_udf_indicator_masked_stats_and_template_pickle_and_parallel_sweep() -> 
         .sort(["period", "mult"])
         .equals(serial.to_polars().sort(["period", "mult"]))
     )
+
+
+def test_streaming_readiness_survives_missing_values_until_reset() -> None:
+    ewma = StreamingEwma(alpha=0.5, min_periods=2)
+    beta = StreamingRollingBeta(window=2)
+    adx = StreamingAdx(period=1)
+    indicators = (ewma, beta, adx)
+    for value, ready in [(1.0, False), (math.nan, False), (1.0, True), (math.nan, True)]:
+        ewma.update(value)
+        beta.update(value, value)
+        adx.update(value, value, value)
+        for evaluator in indicators:
+            assert evaluator.initialized is ready
+    for evaluator in indicators:
+        evaluator.reset()
+        assert not evaluator.initialized

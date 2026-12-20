@@ -14,7 +14,7 @@ import polars as pl
 
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner.data import _DAY_NS
-lazy from naughty.runner.results import _compute_cagr
+lazy from naughty.runner.results import _compute_cagr, _drawdown_intervals
 lazy from naughty.runner.venues import AssetClass
 lazy from naughty.validation import stats as _vstats
 
@@ -204,73 +204,33 @@ def detect_drawdown_episodes(
     if n == 0 or eq_ts.size != n:
         return []
 
-    raw: list[tuple[int, int, int | None, float, int, float, int | None, bool]] = []
-    in_dd = False
-    peak_idx = 0
-    trough_idx = 0
-    max_depth = 0.0
+    intervals = _drawdown_intervals(eq_ts, drawdowns, tf_ns)
+    if intervals is None:
+        return []
 
-    for i in range(n):
-        dd = float(drawdowns[i])
-        if dd > 1e-12:
-            if not in_dd:
-                in_dd = True
-                peak_idx = i - 1 if i > 0 else 0
-                trough_idx = i
-                max_depth = dd
-            elif dd > max_depth:
-                max_depth = dd
-                trough_idx = i
-        elif in_dd:
-            dur_bars = max(1, i - peak_idx)
-            rec_bars = max(1, i - trough_idx)
-            dur_ns = max(tf_ns, int(eq_ts[i]) - int(eq_ts[peak_idx]))
-            raw.append(
-                (
-                    int(eq_ts[peak_idx]),
-                    int(eq_ts[trough_idx]),
-                    int(eq_ts[i]),
-                    max_depth,
-                    dur_bars,
-                    float(dur_ns) / _DAY_NS_F,
-                    rec_bars,
-                    True,
-                )
-            )
-            in_dd = False
-
-    if in_dd:
-        last_idx = n - 1
-        dur_bars = max(1, last_idx - peak_idx + (1 if peak_idx == last_idx else 0))
-        dur_ns = max(tf_ns, int(eq_ts[last_idx]) - int(eq_ts[peak_idx]) + tf_ns)
-        raw.append(
-            (
-                int(eq_ts[peak_idx]),
-                int(eq_ts[trough_idx]),
-                None,
-                max_depth,
-                dur_bars,
-                float(dur_ns) / _DAY_NS_F,
-                None,
-                False,
+    order = np.lexsort((eq_ts[intervals.peaks], -intervals.depths))
+    episodes = []
+    for rank, i in enumerate(order.tolist(), start=1):
+        start = int(intervals.starts[i])
+        stop = int(intervals.stops[i])
+        trough = start
+        if stop - start > 1:
+            trough += int(drawdowns[start:stop].argmax())
+        recovered = stop < n
+        episodes.append(
+            DrawdownEpisode(
+                rank=rank,
+                peak_ts=int(eq_ts[intervals.peaks[i]]),
+                trough_ts=int(eq_ts[trough]),
+                recovery_ts=int(eq_ts[stop]) if recovered else None,
+                depth=float(intervals.depths[i]),
+                duration_bars=int(intervals.duration_bars[i]),
+                duration_days=float(intervals.duration_days[i]),
+                recovery_bars=stop - trough if recovered else None,
+                recovered=recovered,
             )
         )
-
-    raw.sort(key=lambda ep: (-ep[3], ep[0]))
-    return [
-        DrawdownEpisode(
-            rank=idx + 1,
-            peak_ts=ep[0],
-            trough_ts=ep[1],
-            recovery_ts=ep[2],
-            depth=ep[3],
-            duration_bars=ep[4],
-            duration_days=ep[5],
-            recovery_bars=ep[6],
-            recovered=ep[7],
-        )
-        for idx, ep in enumerate(raw)
-    ]
+    return episodes
 
 
 def _fmt_date(ts_ns: int | None) -> str:

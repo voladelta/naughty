@@ -1,6 +1,6 @@
 """Timothy Masters OHLCV log-return bar permutation (single-asset and multi-asset sync)."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Final, overload
 
@@ -16,6 +16,7 @@ lazy from naughty.runner.data import (
 lazy from naughty.validation.stats import SeedInput, _resolve_rng, _validate_int
 
 type _NdArray = np.ndarray
+type _SymbolPermutations = Callable[[str], tuple[_NdArray, _NdArray]]
 type _BarSeries = BarArraySeries
 type BarPermuteInput = (
     BarArraySeries | pl.DataFrame | Mapping[str, BarArraySeries] | Mapping[str, pl.DataFrame]
@@ -143,30 +144,61 @@ def _reconstruct_permuted_series(
     )
 
 
-def _build_staggered_equivalence_classes(
-    series_map: Mapping[str, BarArraySeries],
-    perm_syms: list[str],
-    perm_ts_parts: list[np.ndarray],
-    first_perm_by_sym: Mapping[str, int],
-) -> tuple[int, list[np.ndarray], dict[str, np.ndarray]]:
-    """Partition union timestamps into equivalence classes by active-symbol presence mask."""
-    ts_union = np.unique(np.concatenate(perm_ts_parts))
+@dataclass(frozen=True, slots=True)
+class _AlignedGrid:
+    size: int
+
+    def sample(self, rng: np.random.Generator) -> _SymbolPermutations:
+        indices = rng.permutation(self.size), rng.permutation(self.size)
+        return lambda _symbol: indices
+
+
+@dataclass(frozen=True, slots=True)
+class _StaggeredGrid:
+    size: int
+    groups: list[_NdArray]
+    positions: dict[str, _NdArray]
+
+    def sample(self, rng: np.random.Generator) -> _SymbolPermutations:
+        gaps = np.arange(self.size, dtype=np.intp)
+        bars = np.arange(self.size, dtype=np.intp)
+        for group in self.groups:
+            gaps[group] = rng.permutation(group)
+            bars[group] = rng.permutation(group)
+        # Scratch space belongs to this draw, so concurrent draws are independent.
+        local = np.empty(self.size, dtype=np.intp)
+
+        def for_symbol(symbol: str) -> tuple[np.ndarray, np.ndarray]:
+            pos = self.positions[symbol]
+            local[pos] = np.arange(pos.size, dtype=np.intp)
+            return local[gaps[pos]], local[bars[pos]]
+
+        return for_symbol
+
+
+def _permutation_grid(timestamps: dict[str, np.ndarray]) -> _AlignedGrid | _StaggeredGrid:
+    """Shuffle timestamps together only when the same symbols are present."""
+    if not timestamps:
+        return _AlignedGrid(0)
+    parts = iter(timestamps.values())
+    first = next(parts)
+    if all(np.array_equal(ts, first) for ts in parts):
+        return _AlignedGrid(int(first.size))
+
+    ts_union = np.unique(np.concatenate(tuple(timestamps.values())))
     u_len = int(ts_union.size)
-    n_perm_syms = len(perm_syms)
-    pos_by_sym = {
-        sym: np.searchsorted(ts_union, series_map[sym].ts_event[first_perm_by_sym[sym] :])
-        for sym in perm_syms
-    }
+    n_perm_syms = len(timestamps)
+    pos_by_sym = {sym: np.searchsorted(ts_union, ts) for sym, ts in timestamps.items()}
 
     if n_perm_syms <= 64:
         masks = np.zeros(u_len, dtype=np.uint64)
-        for bit_idx, sym in enumerate(perm_syms):
+        for bit_idx, sym in enumerate(timestamps):
             masks[pos_by_sym[sym]] |= np.uint64(1) << np.uint64(bit_idx)
         order = np.argsort(masks, kind="mergesort")
         sorted_keys = masks[order]
     else:
         present = np.zeros((u_len, n_perm_syms), dtype=np.bool_)
-        for bit_idx, sym in enumerate(perm_syms):
+        for bit_idx, sym in enumerate(timestamps):
             present[pos_by_sym[sym], bit_idx] = True
         packed = np.ascontiguousarray(np.packbits(present, axis=1))
         row_view = packed.view(np.dtype((np.void, packed.shape[1]))).ravel()
@@ -175,20 +207,7 @@ def _build_staggered_equivalence_classes(
 
     split_pts = np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1
     class_groups = [grp for grp in np.split(order, split_pts) if grp.size >= 2] if u_len > 0 else []
-    return u_len, class_groups, pos_by_sym
-
-
-def _sample_staggered_union_perms(
-    u_len: int,
-    class_groups: list[np.ndarray],
-    rng: np.random.Generator,
-) -> tuple[np.ndarray, np.ndarray]:
-    u_perm_gap = np.arange(u_len, dtype=np.intp)
-    u_perm_bar = np.arange(u_len, dtype=np.intp)
-    for cls_indices in class_groups:
-        u_perm_gap[cls_indices] = rng.permutation(cls_indices)
-        u_perm_bar[cls_indices] = rng.permutation(cls_indices)
-    return u_perm_gap, u_perm_bar
+    return _StaggeredGrid(u_len, class_groups, pos_by_sym)
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,7 +216,6 @@ class _SeriesPermPlan:
 
     series: _BarSeries
     first_perm: int
-    permutable: bool
     anchor_log_c: float
     r_gap: _NdArray
     r_close: _NdArray
@@ -209,16 +227,11 @@ class _BarMapPermuter:
     """Precomputed synchronized permuter over a mapping of base-timeframe ``BarArraySeries``."""
 
     __slots__ = (
-        "_aligned_len",
-        "_all_aligned",
-        "_class_groups",
         "_copy_unpermuted",
+        "_grid",
         "_permute_aux",
         "_permute_volume",
         "_plans",
-        "_pos_by_sym",
-        "_u_len",
-        "_u_to_local",
     )
 
     def __init__(
@@ -235,98 +248,32 @@ class _BarMapPermuter:
         self._permute_aux = permute_aux
         self._copy_unpermuted = copy_unpermuted
 
-        first_perm_by_sym: dict[str, int] = {}
-        perm_syms: list[str] = []
-        perm_ts_parts: list[np.ndarray] = []
-        plans: dict[str, _SeriesPermPlan] = {}
-
-        for sym, s in series_map.items():
-            _validate_ohlc_series(s, symbol=sym)
-            n = len(s)
-            fp = (
-                max(1, int(np.searchsorted(s.ts_event, start_ts_ns, side="left")))
+        timestamps: dict[str, np.ndarray] = {}
+        self._plans: dict[str, _SeriesPermPlan | BarArraySeries] = {}
+        for sym, series in series_map.items():
+            _validate_ohlc_series(series, symbol=sym)
+            start = (
+                int(np.searchsorted(series.ts_event, start_ts_ns, side="left"))
                 if start_ts_ns is not None
-                else (1 if start_index <= 0 else start_index)
+                else start_index
             )
-            first_perm_by_sym[sym] = fp
-            permutable = n - fp >= 2 and 1 <= fp < n
-            if permutable:
-                perm_syms.append(sym)
-                perm_ts_parts.append(s.ts_event[fp:])
-                anchor_log_c, r_gap, r_close, r_high, r_low = _extract_log_returns(s, fp)
-            else:
-                empty = np.empty(0, dtype=np.float64)
-                anchor_log_c, r_gap, r_close, r_high, r_low = 0.0, empty, empty, empty, empty
-            plans[sym] = _SeriesPermPlan(
-                series=s,
-                first_perm=fp,
-                permutable=permutable,
-                anchor_log_c=anchor_log_c,
-                r_gap=r_gap,
-                r_close=r_close,
-                r_high=r_high,
-                r_low=r_low,
-            )
+            first = max(1, start)
+            if len(series) - first < 2:
+                self._plans[sym] = series
+                continue
+            timestamps[sym] = series.ts_event[first:]
+            self._plans[sym] = _SeriesPermPlan(series, first, *_extract_log_returns(series, first))
 
-        self._plans = plans
-        self._class_groups: list[np.ndarray] = []
-        self._pos_by_sym: dict[str, np.ndarray] = {}
-        self._u_len = 0
-        self._aligned_len = 0
-        self._u_to_local = np.empty(0, dtype=np.intp)
-
-        if not perm_ts_parts:
-            self._all_aligned = True
-            return
-
-        ref_ts = perm_ts_parts[0]
-        self._all_aligned = all(
-            ts.shape == ref_ts.shape and bool(np.array_equal(ts, ref_ts))
-            for ts in perm_ts_parts[1:]
-        )
-        if self._all_aligned:
-            self._aligned_len = int(ref_ts.size)
-        else:
-            u_len, class_groups, pos_by_sym = _build_staggered_equivalence_classes(
-                series_map, perm_syms, perm_ts_parts, first_perm_by_sym
-            )
-            self._u_len = u_len
-            self._class_groups = class_groups
-            self._pos_by_sym = pos_by_sym
-            self._u_to_local = np.empty(u_len, dtype=np.intp)
+        self._grid = _permutation_grid(timestamps)
 
     def permute(self, rng: np.random.Generator) -> dict[str, BarArraySeries]:
-        if not self._plans:
-            return {}
-        empty_i = np.empty(0, dtype=np.intp)
-        if self._all_aligned:
-            perm_gap, perm_bar = (
-                (rng.permutation(self._aligned_len), rng.permutation(self._aligned_len))
-                if self._aligned_len >= 2
-                else (empty_i, empty_i)
-            )
-            u_perm_gap = u_perm_bar = empty_i
-        else:
-            u_perm_gap, u_perm_bar = _sample_staggered_union_perms(
-                self._u_len, self._class_groups, rng
-            )
-            perm_gap = perm_bar = empty_i
-
+        indices = self._grid.sample(rng)
         out: dict[str, BarArraySeries] = {}
-        u_to_local = self._u_to_local
         for sym, plan in self._plans.items():
-            if not plan.permutable:
-                out[sym] = _copy_series_passthrough(
-                    plan.series, copy_unpermuted=self._copy_unpermuted
-                )
+            if isinstance(plan, BarArraySeries):
+                out[sym] = _copy_series_passthrough(plan, copy_unpermuted=self._copy_unpermuted)
                 continue
-            if self._all_aligned:
-                sym_gap, sym_bar = perm_gap, perm_bar
-            else:
-                pos = self._pos_by_sym[sym]
-                u_to_local[pos] = np.arange(pos.size, dtype=np.intp)
-                sym_gap = u_to_local[u_perm_gap[pos]]
-                sym_bar = u_to_local[u_perm_bar[pos]]
+            sym_gap, sym_bar = indices(sym)
             out[sym] = _reconstruct_permuted_series(
                 plan.series,
                 first_perm=plan.first_perm,

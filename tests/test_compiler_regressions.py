@@ -1,6 +1,7 @@
-"""Regression checks for nanosecond session boundaries and rolling beta stability."""
+"""Regression checks for compiler behavior."""
 
 from datetime import UTC, datetime
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -8,6 +9,7 @@ import pytest
 import naughty as nt
 from naughty.compiler.precompute import _eval_streaming_batch
 from naughty.compiler.tape import _StreamingExec
+from naughty.compiler.valuation import _PortfolioValuation, _VenueEquityMeta
 from naughty.expr.clock import in_session
 from naughty.expr.session import _NO_SESSION, SessionRangeNode
 from naughty.ta.nodes import RollingBetaExpr
@@ -93,3 +95,27 @@ def test_beta_recovers_when_squared_spread_is_outside_float_range(scale):
     with np.errstate(all="raise"):
         outputs = [beta.update(-v, v) for v in (-scale, scale, 0.0, 1.0)]
     np.testing.assert_array_equal(outputs, [np.nan, -1.0, -1.0, -1.0])
+
+
+def test_flat_cash_reuses_second_balance_until_equity_changes():
+    valuation = _PortfolioValuation(
+        inst_map={}, tradable_symbols=(), tradable_inst_ids=(), venues=()
+    )
+    valuation.venue_meta_list = [_VenueEquityMeta(Mock(), Mock(), False)]
+    portfolio = Mock()
+    balance = portfolio.account.return_value.balance_total.return_value
+    balance.as_double.side_effect = [12, 0, 17, 21, 22]
+
+    def equity(*, live=False):
+        return valuation.compute_portfolio_equity(
+            portfolio=portfolio, cache=None, is_live=live, allow_flat_cache=True
+        )
+
+    assert equity() == 12
+    assert equity() == 0
+    assert equity() == 0
+    assert equity(live=True) == 17
+    valuation.record_capital_flow(21)
+    assert equity() == 21
+    assert equity() == 22
+    assert equity() == 22

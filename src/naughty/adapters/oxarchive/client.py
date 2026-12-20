@@ -239,17 +239,9 @@ def _rows_to_polars(
 
     unique_cols = tuple(dict.fromkeys(columns))
     series_list: list[pl.Series] = []
-    sanitize = _sanitize_scalar_cell
     for col in unique_cols:
-        has_value = False
-        vals: list[int | float | str | None] = []
-        append = vals.append
-        for row in valid_rows:
-            cell = sanitize(row.get(col))
-            if cell is not None:
-                has_value = True
-            append(cell)
-        if has_value:
+        vals = [_sanitize_scalar_cell(row.get(col)) for row in valid_rows]
+        if any(value is not None for value in vals):
             series_list.append(pl.Series(col, vals, strict=False))
     return pl.DataFrame(series_list) if series_list else pl.DataFrame()
 

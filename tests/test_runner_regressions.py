@@ -14,8 +14,12 @@ from naughty.runner.data import (
     _validate_or_normalize_bar_series,
     resample_closed_bars,
 )
-from naughty.runner.results import ReturnLedger, _compute_return_metrics
-from naughty.runner.tearsheet import _compute_benchmark_stats
+from naughty.runner.results import (
+    ReturnLedger,
+    _compute_return_metrics,
+    _summarize_drawdown_episodes,
+)
+from naughty.runner.tearsheet import _compute_benchmark_stats, detect_drawdown_episodes
 
 
 @pytest.mark.parametrize(("end", "expected"), [(101.0, math.expm1(700.0)), (0.0, -1.0)])
@@ -130,3 +134,28 @@ def test_resampling_drops_partial_edges_without_signed_wrap(at_start, target, mi
     expected = sorted(t for t in closes if start - minute + width <= t <= int(ts[-1]))
     assert result.ts_event.tolist() == expected
     assert result.volume.tolist() == [minutes] * len(expected)
+
+
+def test_drawdown_summary_and_tearsheet_share_episode_boundaries():
+    day = 86_400_000_000_000
+    ts = np.array([1, 2, 3, 5, 6, 8]) * day
+    depths = np.array([1e-12, 0.2, 0.2, 0, 0.1, 0.4])
+
+    assert _summarize_drawdown_episodes(ts, depths, day) == pytest.approx((0.3, 3, 4, 4 / 6))
+    ongoing, closed = detect_drawdown_episodes(ts, depths, day)
+    assert (ongoing.peak_ts, ongoing.trough_ts, ongoing.recovery_ts) == (5 * day, 8 * day, None)
+    assert (ongoing.duration_bars, ongoing.duration_days, ongoing.recovery_bars) == (2, 4, None)
+    assert (closed.peak_ts, closed.trough_ts, closed.recovery_ts) == (day, 2 * day, 5 * day)
+    assert (closed.duration_bars, closed.duration_days, closed.recovery_bars) == (3, 4, 2)
+
+
+def test_drawdowns_preserve_long_spans_and_ignore_gaps():
+    day = 86_400_000_000_000
+    ts = np.array([-6, -5, 5, 6]) * 10**18
+    depths = np.array([0.1, 0.1, np.nan, 0.2])
+    days = 11 * 10**18 / day
+    assert _summarize_drawdown_episodes(ts, depths, day) == pytest.approx((0.15, 2, days, 0.75))
+    ongoing, closed = detect_drawdown_episodes(ts, depths, day)
+    assert closed.duration_days == days
+    assert closed.trough_ts == ts[0]
+    assert ongoing.recovery_ts is None

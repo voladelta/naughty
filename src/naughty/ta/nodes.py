@@ -1069,14 +1069,13 @@ class UdfIndicator:
 
         inputs: list[Expr[float]] = []
         params_list: list[tuple[str, Any]] = []
-        seen_scalar_param = False
 
         for param_name, param_meta in sig.parameters.items():
             val = bound.arguments[param_name]
             if param_meta.kind is inspect.Parameter.VAR_POSITIONAL:
                 for idx, item in enumerate(val):
                     if isinstance(item, Expr):
-                        if seen_scalar_param:
+                        if params_list:
                             raise InvalidExprError(
                                 f"Indicator {fn_name!r}: Expr[float] series inputs must precede "
                                 "scalar parameters."
@@ -1088,7 +1087,6 @@ class UdfIndicator:
                             f"Expr[float], got {type(item).__name__}."
                         )
             elif param_meta.kind is inspect.Parameter.VAR_KEYWORD:
-                seen_scalar_param = True
                 for kw_name, kw_val in val.items():
                     if isinstance(kw_val, Expr):
                         raise InvalidExprError(
@@ -1097,14 +1095,13 @@ class UdfIndicator:
                         )
                     params_list.append((kw_name, kw_val))
             elif isinstance(val, Expr):
-                if seen_scalar_param:
+                if params_list:
                     raise InvalidExprError(
                         f"Indicator {fn_name!r}: Expr[float] series input {param_name!r} must "
                         "precede scalar parameters."
                     )
                 inputs.append(require_float_expr(val, f"{fn_name}.{param_name}"))
             else:
-                seen_scalar_param = True
                 params_list.append((param_name, val))
 
         if not inputs:

@@ -1,6 +1,7 @@
 """Portfolio mark-to-market valuation, runtime instrument/venue caches, and context building."""
 
 from dataclasses import dataclass
+from enum import Enum, auto
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any
@@ -41,11 +42,17 @@ class _VenueEquityMeta:
     is_cash_account: bool
 
 
+class _FlatCashWarmup(Enum):
+    AWAITING_FIRST_BALANCE = auto()
+    AWAITING_SECOND_BALANCE = auto()
+
+
 class _PortfolioValuation:
     """Manages cached instrument/venue metadata, open-position tracking, and MTM equity."""
 
     __slots__ = (
         "_allocated_capital",
+        "_flat_cash",
         "_inst_map",
         "_isolate_positions",
         "_strategy_id",
@@ -54,9 +61,6 @@ class _PortfolioValuation:
         "_tradable_symbols",
         "_universe_where_slot",
         "_venues",
-        "flat_bar_streak",
-        "flat_cash_total",
-        "flat_cash_valid",
         "inst_meta_by_idx",
         "net_capital_flows",
         "open_inst_ids",
@@ -93,9 +97,7 @@ class _PortfolioValuation:
         self.inst_meta_by_idx: list[_InstMeta | None] = [None] * len(tradable_symbols)
         self.venue_meta_list: list[_VenueEquityMeta] | None = None
         self.open_inst_ids: set[InstrumentId] = set()
-        self.flat_bar_streak: int = 0
-        self.flat_cash_valid: bool = False
-        self.flat_cash_total: float = 0.0
+        self._flat_cash: _FlatCashWarmup | float = _FlatCashWarmup.AWAITING_FIRST_BALANCE
         self.step_equity_ts: int = -1
         self.step_equity_val: float = _NAN
         self.strategy_realized_pnl: float = 0.0
@@ -115,7 +117,6 @@ class _PortfolioValuation:
         self.venue_meta_list = None
         self.open_inst_ids.clear()
         self.invalidate_equity()
-        self.flat_cash_total = 0.0
         self.step_equity_val = _NAN
         self.strategy_realized_pnl = 0.0
         self.strategy_funding_pnl = 0.0
@@ -156,8 +157,12 @@ class _PortfolioValuation:
 
     def invalidate_equity(self) -> None:
         self.step_equity_ts = -1
-        self.flat_bar_streak = 0
-        self.flat_cash_valid = False
+        self._flat_cash = _FlatCashWarmup.AWAITING_FIRST_BALANCE
+
+    @property
+    def cached_flat_cash(self) -> float | None:
+        """Reuse the second eligible flat balance until equity is invalidated."""
+        return self._flat_cash if isinstance(self._flat_cash, float) else None
 
     def init_runtime_caches(self, *, cache: Any, portfolio: Any) -> None:
         """Populate cached immutable instrument & venue equity metadata."""
@@ -416,8 +421,9 @@ class _PortfolioValuation:
         vmetas = self.venue_meta_list
         if vmetas is not None:
             has_open = bool(self.open_inst_ids)
-            if not has_open and allow_flat_cache and self.flat_cash_valid and not is_live:
-                total_eq = self.flat_cash_total
+            cache_flat = allow_flat_cache and not has_open and not is_live
+            if cache_flat and (cash := self.cached_flat_cash) is not None:
+                total_eq = cash
             else:
                 total_eq = 0.0
                 for vm in vmetas:
@@ -431,11 +437,12 @@ class _PortfolioValuation:
                         total_eq += self._venue_equity(
                             portfolio, vm.venue, vm.quote_ccy, None, is_cash=vm.is_cash_account
                         )
-                if not has_open and allow_flat_cache and not is_live:
-                    self.flat_bar_streak += 1
-                    self.flat_cash_total = total_eq
-                    if self.flat_bar_streak >= 2:
-                        self.flat_cash_valid = True
+                if cache_flat:
+                    self._flat_cash = (
+                        _FlatCashWarmup.AWAITING_SECOND_BALANCE
+                        if self._flat_cash is _FlatCashWarmup.AWAITING_FIRST_BALANCE
+                        else total_eq
+                    )
         else:
             total_eq = 0.0
             for venue in self._venues:

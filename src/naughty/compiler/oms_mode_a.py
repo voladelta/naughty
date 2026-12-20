@@ -1491,7 +1491,7 @@ class _ModeAExecutor:
         net_qty = float(net_abs_dec)
 
         # Leg 1 partial scale-out
-        if ctx.scale_out_phase is ScaleOutPhase.READY and risk.so_t1_rule is not None:
+        if ctx.can_start_automatic_scale_out and risk.so_t1_rule is not None:
             hit_t1, _, _ = self._eval_target_hit(
                 risk.so_t1_rule,
                 risk.so_t1_slot,
@@ -1517,7 +1517,9 @@ class _ModeAExecutor:
                     quantity=trim_obj,
                     reduce_only=True,
                 )
-                ctx.track_scale_out(trim_ord.client_order_id, rem_f)
+                self._lifecycles[idx].begin_scale_out(
+                    scale_out_order_id=trim_ord.client_order_id, protected_qty=rem_f
+                )
                 self._order_to_tradable_idx[trim_ord.client_order_id] = idx
                 self._diagnostics["scale_outs"] += 1
                 # Coalesce same-bar breakeven SL trigger update with quantity resize when SL is open

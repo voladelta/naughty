@@ -380,7 +380,6 @@ class _SlotBuilder:
         "_required_streams",
         "_slots",
         "_tf_set",
-        "has_any_cs",
     )
 
     def __init__(self, base_tf: str | None) -> None:
@@ -389,9 +388,12 @@ class _SlotBuilder:
         self._key_to_id: dict[tuple[ExprKey, str | None, str | None, int | None], int] = {}
         self._slots: list[SlotSpec] = []
         self._tf_set: set[str] = {base_tf} if base_tf is not None else set()
-        self.has_any_cs = False
         self._referenced_symbols: set[str] = set()
         self._required_streams: set[str] = set()
+
+    @property
+    def has_any_cs(self) -> bool:
+        return any(slot.is_cs for slot in self._slots)
 
     @property
     def slots(self) -> tuple[SlotSpec, ...]:
@@ -483,8 +485,6 @@ class _SlotBuilder:
             warmup_bars = child_max + expr.intrinsic_warmup()
 
         is_cs = expr.is_cs_node()
-        if is_cs:
-            self.has_any_cs = True
         if ref_syms:
             self._referenced_symbols.update(ref_syms)
         req_streams = expr.required_streams()

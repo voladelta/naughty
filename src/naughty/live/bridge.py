@@ -12,6 +12,7 @@ lazy import threading
 lazy from collections import deque
 lazy from collections.abc import Callable, Mapping, Sequence
 lazy from dataclasses import asdict, replace
+lazy from datetime import datetime
 lazy from pathlib import Path
 
 from nautilus_trader.adapters.hyperliquid import HyperliquidAllDexsAssetCtxs
@@ -64,9 +65,8 @@ lazy from naughty.live.ledger import (
 )
 lazy from naughty.live.sinks import EventBus
 lazy from naughty.live.state import (
+    _acknowledge_controls,
     _JsonlEventLogger,
-    clear_halt_request,
-    clear_resume_request,
     peek_halt_request,
     peek_resume_request,
     save_strategy_state,
@@ -271,14 +271,13 @@ class _PollQueueItem:
 class _CoalescingPollBuffer:
     """Thread-safe bounded poll buffer coalescing latest ``AUX`` updates per symbol."""
 
-    __slots__ = ("_aux_by_symbol", "_has_items", "_lock", "_ref_bars", "_universe_adds")
+    __slots__ = ("_aux_by_symbol", "_lock", "_ref_bars", "_universe_adds")
 
     def __init__(self, *, max_ref_bars: int = _MAX_REF_BAR_QUEUE) -> None:
         self._lock = threading.Lock()
         self._aux_by_symbol: dict[str, _PollQueueItem] = {}
         self._ref_bars: deque[_PollQueueItem] = deque(maxlen=max_ref_bars)
         self._universe_adds: list[_PollQueueItem] = []
-        self._has_items: bool = False
 
     def put(self, item: _PollQueueItem) -> None:
         with self._lock:
@@ -298,26 +297,20 @@ class _CoalescingPollBuffer:
                 self._universe_adds.append(item)
             else:
                 self._ref_bars.append(item)
-            self._has_items = True
 
     def has_pending(self) -> bool:
-        return self._has_items
-
-    __bool__ = has_pending
+        return len(self) > 0
 
     def __len__(self) -> int:
         with self._lock:
             return len(self._universe_adds) + len(self._aux_by_symbol) + len(self._ref_bars)
 
     def drain(self) -> list[_PollQueueItem]:
-        if not self._has_items:
-            return []
         with self._lock:
             items = [*self._universe_adds, *self._aux_by_symbol.values(), *self._ref_bars]
             self._universe_adds.clear()
             self._aux_by_symbol.clear()
             self._ref_bars.clear()
-            self._has_items = False
             return items
 
 
@@ -386,6 +379,16 @@ class _CapitalFlowTracker:
                 self._realized = realized_pnl
                 self._funding = funding_pnl
                 return (inferred_flow, prev_cash) if abs(inferred_flow) > tol else None
+
+
+def _halt_wins(halt: dict[str, Any], resume: dict[str, Any]) -> bool:
+    """A resume can override a halt only when it is demonstrably newer."""
+    try:
+        halt_at = datetime.fromisoformat(halt["requested_at_utc"])
+        resume_at = datetime.fromisoformat(resume["requested_at_utc"])
+    except KeyError, TypeError, ValueError:
+        return True
+    return halt_at.tzinfo is None or resume_at.tzinfo is None or halt_at >= resume_at
 
 
 class _BridgeState(StrEnum):
@@ -1014,15 +1017,17 @@ class _LiveAuxBridgeActor(DataActor):
             return
         self._record_equity_snapshot_and_risk(eff_ts, force_snapshot=force_snapshot)
 
-    def _checkpoint_state(self, *, reason: str) -> None:
+    def _checkpoint_state(self, *, reason: str) -> bool:
         if self._strategy_state_path is None or self._compiled is None:
-            return
+            return False
         try:
             save_strategy_state(self._strategy_state_path, self._compiled, self._funding_ledger)
             self.checkpoints_written += 1
             self._logger.log("state_checkpoint", reason=reason, seq=self.checkpoints_written)
         except Exception as exc:
             self._logger.log("checkpoint_warning", reason=reason, error=str(exc))
+            return False
+        return True
 
     def _resolve_dispatch_ts_ns(self, ts_event: int | None) -> int:
         if ts_event is not None:
@@ -1619,46 +1624,27 @@ class _LiveAuxBridgeActor(DataActor):
 
     def poll_control_files(self) -> None:
         """Apply ``.halt_request`` / ``.resume_request`` in order, checkpointing before unlink."""
-        if self._state_root is None or self._compiled is None:
+        root = self._state_root
+        strategy = self._compiled_live
+        if root is None or strategy is None:
             return
-        halt_req = peek_halt_request(self._state_root)
-        resume_req = peek_resume_request(self._state_root)
-        if halt_req is None and resume_req is None:
-            return
-
-        # Decide which action is newer; on tie or missing timestamp, halt wins for safety.
-        apply_halt = False
-        if halt_req is not None and resume_req is not None:
-            halt_ts = str(halt_req.get("requested_at_utc") or "")
-            resume_ts = str(resume_req.get("requested_at_utc") or "")
-            apply_halt = halt_ts >= resume_ts
-        elif halt_req is not None:
-            apply_halt = True
-
-        if apply_halt:
-            assert halt_req is not None
-            reason = str(halt_req.get("reason") or "remote_halt")
-            if self._compiled_live is not None:
-                self._compiled_live.naughty_halt(reason=reason)
-                self._checkpoint_state(reason="remote_halt")
+        halt = peek_halt_request(root)
+        resume = peek_resume_request(root)
+        if halt is not None and (resume is None or _halt_wins(halt, resume)):
+            action = "remote_halt"
+            strategy.naughty_halt(reason=str(halt.get("reason") or action))
+        elif resume is not None:
+            action = "remote_resume"
+            strategy.naughty_resume(reason=str(resume.get("reason") or action))
         else:
-            assert resume_req is not None
-            reason = str(resume_req.get("reason") or "remote_resume")
-            if self._compiled_live is not None:
-                self._compiled_live.naughty_resume(reason=reason)
-                self._checkpoint_state(reason="remote_resume")
+            return
 
-        # Unlink only after durable checkpointing and only if the file was not replaced mid-poll.
-        if halt_req is not None:
-            clear_halt_request(
-                self._state_root,
-                expected_requested_at_utc=str(halt_req.get("requested_at_utc") or ""),
-            )
-        if resume_req is not None:
-            clear_resume_request(
-                self._state_root,
-                expected_requested_at_utc=str(resume_req.get("requested_at_utc") or ""),
-            )
+        if not self._checkpoint_state(reason=action):
+            return
+        try:
+            _acknowledge_controls(root, halt, resume, halted=action == "remote_halt")
+        except OSError as exc:
+            self._logger.log("control_ack_warning", reason=action, error=str(exc))
 
     def _on_control_file_timer(self, _event: Any) -> None:
         if self._bridge_state is _BridgeState.RUNNING:

@@ -3,6 +3,7 @@
 import logging
 import os
 import sys
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Self, TextIO
@@ -10,7 +11,7 @@ lazy import base64
 lazy import contextlib
 lazy import json
 lazy import threading
-lazy from collections.abc import Mapping
+lazy from collections.abc import Generator, Mapping
 lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
@@ -119,15 +120,32 @@ def load_live_state(state_dir: str | Path) -> dict[str, Any] | None:
     return dict(json.loads(path.read_text()))
 
 
+@contextmanager
+def _control_lock(root: Path) -> Generator[None]:
+    """Serialize request replacement and acknowledgement across CLI and node processes."""
+    # The node holds .lock for its entire lifetime. Controls need a separate short lock.
+    with (root / ".control.lock").open("a+b") as lock:
+        if sys.platform == "win32":  # pragma: no cover - Windows fallback
+            assert _msvcrt is not None
+            lock.seek(0)
+            _msvcrt.locking(lock.fileno(), _msvcrt.LK_LOCK, 1)
+        elif _fcntl is not None:
+            _fcntl.flock(lock.fileno(), _fcntl.LOCK_EX)
+        yield  # Closing the handle releases the lock, including on failure.
+
+
 def _write_control_request(state_dir: str | Path, filename: str, *, reason: str) -> Path:
-    req_path = Path(state_dir) / filename
-    _atomic_write_json(
-        req_path,
-        {
-            "requested_at_utc": datetime.now(tz=UTC).isoformat(),
-            "reason": str(reason),
-        },
-    )
+    root = Path(state_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    req_path = root / filename
+    with _control_lock(root):
+        _atomic_write_json(
+            req_path,
+            {
+                "requested_at_utc": datetime.now(tz=UTC).isoformat(),
+                "reason": str(reason),
+            },
+        )
     return req_path
 
 
@@ -139,12 +157,17 @@ def _peek_control_request(
         return None
     try:
         raw = json.loads(req_path.read_text())
-        payload: dict[str, Any] = (
-            dict(raw) if isinstance(raw, Mapping) else {"reason": default_reason}
-        )
-    except OSError, json.JSONDecodeError:
-        payload = {"reason": default_reason}
-    return payload
+    except FileNotFoundError:
+        return None
+    except OSError, ValueError:
+        raw = None
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    # A corrupt or unreadable file cannot authorize taking new exposure.
+    if filename == RESUME_REQUEST_FILENAME:
+        logger.warning("Ignoring invalid resume request at %s", req_path)
+        return None
+    return {"reason": default_reason}
 
 
 def _clear_control_request(
@@ -154,25 +177,47 @@ def _clear_control_request(
     expected_requested_at_utc: str | None = None,
 ) -> None:
     req_path = Path(state_dir) / filename
-    if expected_requested_at_utc is not None:
-        current = _peek_control_request(state_dir, filename, default_reason="")
-        if (
-            current is None
-            or str(current.get("requested_at_utc") or "") != expected_requested_at_utc
-        ):
-            return
-    with contextlib.suppress(OSError):
-        req_path.unlink()
+    if not req_path.is_file():
+        return
+    with _control_lock(req_path.parent):
+        if expected_requested_at_utc is not None:
+            current = _peek_control_request(state_dir, filename, default_reason="")
+            if (
+                current is None
+                or str(current.get("requested_at_utc") or "") != expected_requested_at_utc
+            ):
+                return
+        req_path.unlink(missing_ok=True)
 
 
 def _consume_control_request(
     state_dir: str | Path, filename: str, *, default_reason: str
 ) -> dict[str, Any] | None:
-    payload = _peek_control_request(state_dir, filename, default_reason=default_reason)
-    if payload is None:
+    req_path = Path(state_dir) / filename
+    if not req_path.is_file():
         return None
-    _clear_control_request(state_dir, filename)
-    return payload
+    with _control_lock(req_path.parent):
+        payload = _peek_control_request(state_dir, filename, default_reason=default_reason)
+        if payload is not None:
+            req_path.unlink(missing_ok=True)
+        return payload
+
+
+def _acknowledge_controls(
+    root: Path,
+    halt: dict[str, Any] | None,
+    resume: dict[str, Any] | None,
+    *,
+    halted: bool,
+) -> None:
+    """Remove superseded intent first so interruption cannot replay it alone."""
+    with _control_lock(root):
+        if peek_halt_request(root) != halt or peek_resume_request(root) != resume:
+            return  # A writer changed the decision. Re-evaluate both on the next poll.
+        requests = ((HALT_REQUEST_FILENAME, halt), (RESUME_REQUEST_FILENAME, resume))
+        for filename, payload in reversed(requests) if halted else requests:
+            if payload is not None:
+                (root / filename).unlink(missing_ok=True)
 
 
 def write_flatten_request(state_dir: str | Path, *, reason: str = "cli_flatten") -> Path:
@@ -187,7 +232,14 @@ def has_flatten_request(state_dir: str | Path) -> bool:
 
 def consume_flatten_request(state_dir: str | Path) -> dict[str, Any] | None:
     """Atomically read and remove ``<state_dir>/.flatten_request`` if present."""
-    return _consume_control_request(state_dir, FLATTEN_REQUEST_FILENAME, default_reason="flatten")
+    try:
+        return _consume_control_request(
+            state_dir, FLATTEN_REQUEST_FILENAME, default_reason="flatten"
+        )
+    except OSError:
+        # Shutdown must still honor the flatten if the directory became read-only.
+        logger.warning("Could not acknowledge flatten request in %s", state_dir, exc_info=True)
+        return _peek_control_request(state_dir, FLATTEN_REQUEST_FILENAME, default_reason="flatten")
 
 
 def write_halt_request(state_dir: str | Path, *, reason: str = "cli_halt") -> Path:

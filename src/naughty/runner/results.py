@@ -1752,59 +1752,63 @@ def _annualization_periods(tf_ns: int, asset_class: AssetClass | None = None) ->
     return _NS_PER_YEAR / float(tf_ns)
 
 
+@dataclass(frozen=True, slots=True)
+class _DrawdownIntervals:
+    starts: np.ndarray
+    stops: np.ndarray
+    peaks: np.ndarray
+    depths: np.ndarray
+    duration_bars: np.ndarray
+    duration_days: np.ndarray
+
+
+def _drawdown_intervals(
+    eq_ts: np.ndarray, drawdowns: np.ndarray, tf_ns: int
+) -> _DrawdownIntervals | None:
+    """Locate contiguous underwater intervals and compute their depths and durations."""
+    edges = np.flatnonzero(np.diff(drawdowns > 1e-12, prepend=False, append=False))
+    if not edges.size:
+        return None
+
+    starts, stops = edges[::2], edges[1::2]
+    peaks = np.maximum(starts - 1, 0)
+    ends = np.minimum(stops, drawdowns.size - 1)
+    # Python integers preserve spans crossing the signed nanosecond limit.
+    elapsed = eq_ts[ends].astype(object) - eq_ts[peaks].astype(object)
+    # An open episode runs through the close of the last bar. Its exclusive
+    # stop is outside the array and reduceat already reduces through the end.
+    if stops[-1] == drawdowns.size:
+        elapsed[-1] += tf_ns
+        edges = edges[:-1]
+    # Even segments are underwater. Odd segments are gaps between episodes.
+    depths = np.maximum.reduceat(drawdowns, edges)[::2].astype(np.float64, copy=False)
+    return _DrawdownIntervals(
+        starts,
+        stops,
+        peaks,
+        depths,
+        np.maximum(1, ends - peaks),
+        np.maximum(tf_ns, elapsed.astype(np.float64)) / _DAY_NS_F,
+    )
+
+
 def _summarize_drawdown_episodes(
     eq_ts: np.ndarray,
     drawdowns: np.ndarray,
     tf_ns: int,
 ) -> tuple[float, int, float, float]:
     """Return ``(avg_dd_depth, max_dd_dur_bars, max_dd_dur_days, time_underwater_pct)``."""
-    n = int(drawdowns.size)
-    if n == 0:
+    intervals = _drawdown_intervals(eq_ts, drawdowns, tf_ns)
+    if intervals is None:
         return 0.0, 0, 0.0, 0.0
 
-    underwater_bars = 0
-    ep_depths: list[float] = []
-    max_dur_bars = 0
-    max_dur_days = 0.0
-    in_dd = False
-    peak_idx = 0
-    cur_depth = 0.0
-
-    for i in range(n):
-        dd = float(drawdowns[i])
-        if dd > 1e-12:
-            underwater_bars += 1
-            if not in_dd:
-                in_dd = True
-                peak_idx = i - 1 if i > 0 else 0
-                cur_depth = dd
-            elif dd > cur_depth:
-                cur_depth = dd
-        elif in_dd:
-            dur_bars = max(1, i - peak_idx)
-            dur_ns = max(tf_ns, int(eq_ts[i]) - int(eq_ts[peak_idx]))
-            dur_days = float(dur_ns) / _DAY_NS_F
-            ep_depths.append(cur_depth)
-            if dur_bars > max_dur_bars:
-                max_dur_bars = dur_bars
-            if dur_days > max_dur_days:
-                max_dur_days = dur_days
-            in_dd = False
-
-    if in_dd:
-        last_idx = n - 1
-        dur_bars = max(1, last_idx - peak_idx + (1 if peak_idx == last_idx else 0))
-        dur_ns = max(tf_ns, int(eq_ts[last_idx]) - int(eq_ts[peak_idx]) + tf_ns)
-        dur_days = float(dur_ns) / _DAY_NS_F
-        ep_depths.append(cur_depth)
-        if dur_bars > max_dur_bars:
-            max_dur_bars = dur_bars
-        if dur_days > max_dur_days:
-            max_dur_days = dur_days
-
-    avg_dd = (sum(ep_depths) / len(ep_depths)) if ep_depths else 0.0
-    time_uw = float(underwater_bars) / float(n)
-    return avg_dd, max_dur_bars, max_dur_days, time_uw
+    depths = intervals.depths.tolist()
+    return (
+        sum(depths) / len(depths),
+        int(intervals.duration_bars.max()),
+        float(intervals.duration_days.max()),
+        int((intervals.stops - intervals.starts).sum()) / int(drawdowns.size),
+    )
 
 
 def _compute_exposure_pct(

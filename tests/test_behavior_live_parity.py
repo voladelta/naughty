@@ -2695,6 +2695,14 @@ def test_bridge_monotonic_timestamps_across_midnight_and_out_of_order_guards(
     assert snaps[-1].equity == pytest.approx(9_300.0)
 
 
+def test_discarded_reference_bar_does_not_signal_pending_work() -> None:
+    buf = _CoalescingPollBuffer(max_ref_bars=0)
+    buf.put(_PollQueueItem(_PollPayloadKind.REF_BAR, "^VIX", 100))
+    assert not buf.has_pending()
+    assert not buf
+    assert buf.drain() == []
+
+
 @pytest.mark.usefixtures("_collect_pyo3_before_threads")
 def test_bridge_custom_aux_poller_tradfi_routing_coalescing_and_redaction(
     tmp_path: Path,
