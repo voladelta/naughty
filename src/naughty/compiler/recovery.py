@@ -18,11 +18,11 @@ from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderT
 
 from naughty.compiler._primitives import _QTY_EPS
 from naughty.compiler.lifecycle import LifecycleState, StopPhase
+lazy from naughty.compiler.rebalancer import RebalancePhase
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from naughty.compiler.rebalancer import RebalancePhase
     from naughty.strategy import SessionFlattenSpec
 
 
@@ -358,15 +358,15 @@ class ModeARecovery:
                 if exit_id is not None and exit_id in open_by_cid:
                     decisions.append(AdoptPosition(idx, side, abs(net_qty), avg_px))
                     decisions.append(RegisterOrder(idx, exit_id))
-                    for order in venue.open_orders:
-                        if order.client_order_id != exit_id:
-                            decisions.append(
-                                CancelOrder(
-                                    idx,
-                                    order.client_order_id,
-                                    track_oco=not order.reduce_only,
-                                )
-                            )
+                    decisions.extend(
+                        CancelOrder(
+                            idx,
+                            order.client_order_id,
+                            track_oco=not order.reduce_only,
+                        )
+                        for order in venue.open_orders
+                        if order.client_order_id != exit_id
+                    )
                     decisions.append(CheckLifecycleInvariant(idx))
                     return decisions
                 decisions.append(RecoverExitToProtected(idx))
@@ -453,15 +453,17 @@ class ModeARecovery:
                 if should_cancel:
                     decisions.append(CancelOrder(idx, entry_id))
             else:
-                for stale_cid in (sl_id, tp_id, trail_id):
-                    if stale_cid is not None and stale_cid in open_by_cid:
-                        decisions.append(CancelOrder(idx, stale_cid))
+                decisions.extend(
+                    CancelOrder(idx, stale_cid)
+                    for stale_cid in (sl_id, tp_id, trail_id)
+                    if stale_cid is not None and stale_cid in open_by_cid
+                )
                 decisions.append(ClearPositionToFlat(idx))
         else:
-            for order in venue.open_orders:
-                decisions.append(
-                    CancelOrder(idx, order.client_order_id, track_oco=not order.reduce_only)
-                )
+            decisions.extend(
+                CancelOrder(idx, order.client_order_id, track_oco=not order.reduce_only)
+                for order in venue.open_orders
+            )
             if state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
                 decisions.append(MarkFlat(idx, call_on_position_flat=True))
 
@@ -477,8 +479,6 @@ class ModeBRecovery:
     def plan(
         self, snapshot: VenueSnapshot, context: ModeBContext
     ) -> list[RecoveryDecision]:
-        from naughty.compiler.rebalancer import RebalancePhase
-
         open_ids = snapshot.open_order_ids
         decisions: list[RecoveryDecision] = []
 
