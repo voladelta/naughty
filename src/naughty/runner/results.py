@@ -823,42 +823,20 @@ class BacktestResult:
         seed: _vstats.SeedInput = 42,
     ) -> _vstats.ValidationReport:
         """Run the full Layer-1 validation bundle (PSR, DSR, Bootstrap, Trade MC, Stability)."""
-        step_rets = self._step_return_array()
-        ppy = self._periods_per_year()
         pnls, sides = self._closed_trade_arrays()
-        return _vstats.ValidationReport(
-            psr=_vstats.probabilistic_sharpe_ratio(
-                step_rets,
-                periods_per_year=ppy,
-                benchmark_sharpe=benchmark_sharpe,
-                confidence=confidence,
-            ),
-            dsr=_vstats.deflated_sharpe_ratio(
-                step_rets,
-                periods_per_year=ppy,
-                n_trials=n_trials,
-                confidence=confidence,
-            ),
-            bootstrap=_vstats.block_bootstrap(
-                step_rets,
-                periods_per_year=ppy,
-                n_boot=n_boot,
-                confidence=confidence,
-                seed=seed,
-            ),
-            trade_mc=_vstats.trade_monte_carlo(
-                pnls,
-                initial_capital=self.initial_capital,
-                n_sims=n_sims,
-                seed=seed,
-            ),
-            stability=_vstats.stability_report(
-                step_rets,
-                periods_per_year=ppy,
-                trade_pnls=pnls,
-                trade_sides=sides,
-                n_blocks=n_blocks,
-            ),
+        return _vstats.ValidationReport.from_returns(
+            self._step_return_array(),
+            ppy=self._periods_per_year(),
+            pnls=pnls,
+            sides=sides,
+            initial_capital=self.initial_capital,
+            n_trials=n_trials,
+            n_boot=n_boot,
+            n_sims=n_sims,
+            n_blocks=n_blocks,
+            confidence=confidence,
+            benchmark_sharpe=benchmark_sharpe,
+            seed=seed,
         )
 
 

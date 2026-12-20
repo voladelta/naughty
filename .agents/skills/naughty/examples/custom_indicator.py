@@ -9,6 +9,8 @@ import naughty as nt
 from naughty.streams import liq_buy_usd
 from naughty.ta import indicator
 
+TIMEFRAME = "1h"
+
 
 @indicator(window=96, min_periods=16)
 def exhaustion_score(liq_arr: np.ndarray) -> float:
@@ -24,5 +26,5 @@ squeeze = (
 )
 
 if __name__ == "__main__":
-    plan = squeeze.inspect(timeframe="1h", symbol="ETH")
+    plan = squeeze.inspect(timeframe=TIMEFRAME, symbol="ETH")
     print(plan)

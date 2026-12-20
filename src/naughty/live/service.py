@@ -236,7 +236,7 @@ class FlattenResult:
     unit_name: str | None
     cleaned: bool
     removed_unit_path: Path | None
-    ledger_open_positions: int = 0
+    ledger_open_positions: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1034,15 +1034,16 @@ def stop_run(
     )
 
 
-def _count_ledger_open_positions(state_dir: Path) -> int:
+def _count_ledger_open_positions(state_dir: Path) -> int | None:
+    """An unavailable ledger cannot confirm flat inventory."""
     db_path = state_dir / LEDGER_FILENAME
     if not db_path.is_file():
-        return 0
+        return None
     try:
         with LiveLedgerReader(db_path) as reader:
             return len(reader.positions())
     except Exception:
-        return 0
+        return None
 
 
 def _control_run(

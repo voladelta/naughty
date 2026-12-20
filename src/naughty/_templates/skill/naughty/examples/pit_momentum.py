@@ -6,6 +6,8 @@ Direct execution inspects offline.
 import naughty as nt
 from naughty.ta import close
 
+TIMEFRAME = "4h"
+
 dvol_7d = nt.stream("quote_vol").sma(7).tf("1d")  # .tf() BEFORE any .cs.*
 pit_universe = nt.Universe.top_k(
     20,
@@ -32,5 +34,5 @@ pit_strat = (
 )
 
 if __name__ == "__main__":
-    plan = pit_strat.inspect(timeframe="4h")  # Structural only until discovery.
+    plan = pit_strat.inspect(timeframe=TIMEFRAME)  # Structural only until discovery.
     print(plan)

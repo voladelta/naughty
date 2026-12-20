@@ -22,6 +22,7 @@ lazy from nautilus_trader.model import Currency, Money, Price
 lazy import naughty as nt
 lazy from naughty.runner.data import (
     _parse_time_bound_ns,
+    _validate_scored_spread,
     _validate_snapshot_costs,
     infer_price_precision,
 )
@@ -55,6 +56,8 @@ def reconcile(
     for row in rows:
         if None in row:
             raise ValueError("Unexpected extra CSV column(s)")
+        if None in row.values():
+            raise ValueError("Missing CSV field(s)")
         timestamp, event, price = int(row["ts_ns"]), row["event"], number(row["price"])
         if timestamp < previous or price <= 0:
             raise ValueError(f"Invalid event time or price at {timestamp}")
@@ -134,7 +137,6 @@ def check_trial(
     mark_col = (
         "mark_px" if "mark_px" in bars.columns and bars["mark_px"].dtype.is_numeric() else None
     )
-    spread_col = "spread" if "spread" in bars.columns else None
     if (
         settle_funding
         and funding_col
@@ -143,12 +145,10 @@ def check_trial(
     ):
         raise ValueError("Need explicit sparse funding_settlement rates")
     spread_by_ts: dict[int, Decimal] = {}
-    if fee_spec.include_spread and spread_col and bars[spread_col].dtype.is_numeric():
-        for ts_val, raw_sp in zip(
-            marks["ts_event"].to_list(), bars[spread_col].to_list(), strict=True
-        ):
-            if raw_sp is not None and math.isfinite(float(raw_sp)) and float(raw_sp) > 0.0:
-                spread_by_ts[int(ts_val)] = number(str(raw_sp))
+    if fee_spec.include_spread:
+        _validate_scored_spread(bars)
+        for ts_val, raw_sp in zip(marks["ts_event"], bars["spread"], strict=True):
+            spread_by_ts[int(ts_val)] = number(str(raw_sp))
     trades = pl.read_parquet(trial / "trades.parquet")
     fills: dict[int, list[tuple[Decimal, Decimal]]] = {}
     taker = number(str(fee_spec.taker))
@@ -209,7 +209,7 @@ def check_trial(
                 funding_px = (
                     str(mark_px)
                     if mark_px is not None and math.isfinite(mark_px) and mark_px > 0
-                    else price
+                    else str(bar[close_col])
                 )
                 yield dict(common, event="funding", price=funding_px, rate=str(rate))
             for signed, execution in fills.pop(ts, []):
@@ -319,11 +319,17 @@ if __name__ == "__main__":
         elif args.capital is not None and args.bars is None:
             if args.strict:
                 parser.error("--strict is only supported with --bars")
-            with args.events.open(newline="") as stream:
-                marks, terminal = reconcile(csv.DictReader(stream), args.capital, args.atol)
+            with args.events.open(newline="", encoding="utf-8-sig") as stream:
+                reader = csv.DictReader(stream, strict=True)
+                fields = reader.fieldnames or []
+                required = {"ts_ns", "event", "qty", "price", "fee", "rate", "equity"}
+                if len(fields) != len(set(fields)) or set(fields) != required:
+                    parser.error("Expected unique headers: ts_ns,event,qty,price,fee,rate,equity")
+                marks, terminal = reconcile(reader, args.capital, args.atol)
         else:
             parser.error("Use --bars with a trial directory or --capital with an events CSV")
     except (
+        csv.Error,
         nt.CompilationError,
         nt.InvalidExprError,
         ValueError,

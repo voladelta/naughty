@@ -241,3 +241,145 @@ def test_engine_caps(x):
     assert abs(w @ factor) <= 1e-10 * max(1.0, np.linalg.norm(w) * np.linalg.norm(factor))
     assert np.max(np.abs(w)) <= 0.5
     assert np.abs(w).sum() <= 1.0 + 1e-9
+
+
+@pytest.mark.parametrize("bad", [None, -1.0, float("inf")])
+def test_spread_must_cover_scored_bars(case, bad):
+    _, ev, raw = case
+    full = raw.with_columns(spread=10.0)
+    fees = {"include_spread": True, "taker": 0.0005}
+    freeze(full.head(240), fees=fees)
+    ho, s = Path("hold.parquet"), Path("ema10.py")
+    for start in (240, 359):
+        full.with_columns(
+            spread=pl.when(pl.int_range(pl.len()) >= start).then(bad).otherwise(10.0)
+        ).slice(220).write_parquet(ho)
+        with pytest.raises(ValueError, match="spread"):
+            ev.preflight_holdout(s, ho)
+    freeze(raw.head(240), fees=fees)
+    with pytest.raises(ValueError, match="spread"):
+        ev.evaluate(s, None)
+    freeze(raw.head(240).with_columns(spread=0.0), fees=fees)
+    ev.evaluate(s, None)
+
+
+@pytest.mark.parametrize("mark", [None, float("nan"), -1.0, 101.0])
+def test_funding_precision(case, mark):
+    _, ev, raw = case
+    data = raw.with_columns(
+        open=100.4,
+        high=101.0,
+        low=99.0,
+        close=100.4,
+        volume=100000.0,
+        funding_settlement=pl.when(pl.int_range(pl.len()) == 245).then(0.001).otherwise(None),
+    )
+    if mark is not None:
+        data = data.with_columns(mark_px=mark)
+    freeze(data.head(240), price_precision=0)
+    ho = Path("hold.parquet")
+    data.slice(220).write_parquet(ho)
+    s = Path("funding.py")
+    s.write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('test').long(enter=nt.close>0).size(qty=500)\n"
+    )
+    out = Path("trial")
+    ev.evaluate(s, out, holdout=ho)
+    d = json.loads((out / "result.json").read_text())["diagnostics"]
+    assert d["total_funding_pnl"] == pytest.approx(-50.5 if mark == 101.0 else -50.2)
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    assert check(out, ho, "0.01", strict=True) == (120, 500)
+
+
+@pytest.mark.parametrize("column", ["open", "volume"])
+def test_boolean_bars_and_zero_rounded_prices(case, column):
+    c, ev, raw = case
+    tiny = raw.with_columns(**{k: pl.col(k) / 1e9 for k in ("open", "high", "low", "close")})
+    freeze(tiny.head(240), price_precision=2)
+    ho = Path("hold.parquet")
+    tiny.slice(220).write_parquet(ho)
+    with pytest.raises(ValueError, match=r"rounds to zero.*price_precision=2"):
+        ev.preflight_holdout(Path("ema10.py"), ho)
+    data = raw.with_columns(**{column: True})
+    freeze(data.head(240))
+    data.slice(220).write_parquet(ho)
+    audit = runpy.run_path(str(SKILL / "scripts/audit_data.py"))["audit"]
+    with pytest.raises(c.nt.CompilationError, match="Boolean"):
+        audit(ho, "1h", "close")
+    with pytest.raises(c.nt.CompilationError, match="Boolean"):
+        ev.preflight_holdout(Path("ema10.py"), ho)
+
+
+def test_saved_validation_matches_engine(case, monkeypatch):
+    _c, ev, _ = case
+    cmp = importlib.import_module("compare")
+    execute = ev.execute_nautilus_backtest
+    runs = []
+
+    def capture(*args, **kwargs):
+        runs.append(execute(*args, **kwargs))
+        return runs[-1]
+
+    monkeypatch.setattr(ev, "execute_nautilus_backtest", capture)
+    s = Path("trend.py")
+    s.write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('test').long("
+        "enter=nt.close>nt.close.ema(10),exit=nt.close<nt.close.ema(10)).size(qty=1)\n"
+    )
+    out = Path("trial")
+    ev.evaluate(s, out)
+    assert (
+        cmp.validate_saved(out, n_trials=31, seed=17)
+        == runs[0].validate(n_trials=31, seed=17).to_dict()
+    )
+    assert len(runs) == 1
+
+
+def test_final_count_blocks_disqualified_candidate(case, monkeypatch):
+    c, _, raw = case
+    cmp = importlib.import_module("compare")
+    policy = json.loads(Path("gates.json").read_text())
+    raw.slice(220).write_parquet("hold.parquet")
+    manifest = json.loads(Path("manifest.json").read_text())
+
+    def series(x):
+        curve = np.r_[1.0, np.cumprod(1 + x)]
+        dd = float((1 - curve / np.maximum.accumulate(curve)).max())
+        meta = {
+            "manifest": manifest,
+            "evaluator_sha256": "same",
+            "naughty": "same",
+            "signal_check": {"status": "matched"},
+            "diagnostics": {"max_drawdown": dd, "trade_count": 5},
+        }
+        return meta, pl.DataFrame(
+            {
+                "ts_event": np.arange(len(x)),
+                "net_return": x,
+                "periods_per_year": np.full(len(x), 8760.0),
+            }
+        )
+
+    pair = np.random.default_rng(8).normal([0, 0.00015], 0.001, (600, 2))
+    base, trial = map(series, pair.T)
+    assert cmp.compare(base, trial, policy)["decision"] == "review"
+    records = [
+        {"trial_id": "T000", "decision": "baseline", "evidence": "base"},
+        {
+            "trial_id": "T001",
+            "decision": "review",
+            "evidence": "trial",
+            "revision": "test",
+            "parameters": "s.py",
+        },
+    ]
+    monkeypatch.setattr(c, "load_trial", lambda path: base if path.name == "base" else trial)
+    args = Namespace(trial="T001", holdout=Path("hold.parquet"), extra_trials=30)
+    with sqlite3.connect(":memory:") as db:
+        with pytest.raises(ValueError, match=r"Full-search comparison blocked.*inconclusive"):
+            c.reserve_holdout(db, records, [], args, manifest, policy)
+        assert c.holdout_rows(db) == []
+    small = np.random.default_rng(6).normal(0, 0.001, (49, 2))
+    report = cmp.compare(*map(series, small.T), policy)
+    assert report["blocks_per_draw"]["48"] == 2
+    assert report["warnings"]

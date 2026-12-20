@@ -37,7 +37,8 @@ uv run naughty backtest strategies/ema_cross.py \
   --symbol BTC \
   --tearsheet ema_cross_tearsheet.html
 
-# Dry-run: static AST validation + compilation check (no network, no orders)
+# Review module code and loaders first. Dry runs import Python and can trigger side effects.
+# The dry-run engine itself submits no orders.
 uv run naughty run dry strategies/ema_cross.py --symbol BTC --timeframe 1m
 
 # Paper trading: live Hyperliquid mainnet feeds + Nautilus Sandbox execution
@@ -62,7 +63,10 @@ Open this folder in your coding agent and try prompts like:
 - *"Create a Hyperliquid perp funding + OI mean-reversion strategy in `strategies/` and dry-run it."*
 - *"Run `nt.verify_parity` on my strategy before launching a 5-minute paper session."*
 
-After upgrading `naughty` to a newer version, refresh the bundled agent skill with:
+After upgrading `naughty`, save customizations and campaign work outside
+`.agents/skills/naughty/`. Refresh overwrites bundled files, including
+`assets/research/results.tsv`, without `--force`. Check the stale-file list before
+removing obsolete files. To refresh the skill, run
 
 ```bash
 uv run naughty init --skill-only

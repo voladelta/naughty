@@ -24,6 +24,7 @@ from naughty.runner.data import (
     _parse_time_bound_ns,
     _prepare_dataset,
     _quantize_fixed_f64,
+    _validate_scored_spread,
     _validate_snapshot_costs,
     _validate_snapshot_prices,
 )
@@ -464,6 +465,8 @@ def _prepare_inputs(
         funding=config["settle_funding"] and venue_spec.asset_class is AssetClass.CRYPTO_PERP,
         spread=venue_spec.fees.include_spread,
     )
+    if venue_spec.fees.include_spread:
+        _validate_scored_spread(bars.filter(available >= start_ns))
     dataset = _prepare_dataset(
         bars,
         symbol=symbol,
@@ -472,7 +475,10 @@ def _prepare_inputs(
         venue_spec=venue_spec,
         price_precisions={symbol: config.get("price_precision", 8)},
     )
-    _validate_snapshot_prices(dataset.bars_by_symbol_tf[symbol][timeframe])
+    _validate_snapshot_prices(
+        dataset.bars_by_symbol_tf[symbol][timeframe],
+        price_precision=dataset.price_precisions[symbol],
+    )
     scored = _slice_prepared_dataset(dataset, ts_min=start_ns)
     aux = scored.bars_by_symbol_tf[symbol][timeframe].aux
     coverage = {

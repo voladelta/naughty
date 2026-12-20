@@ -547,3 +547,32 @@ def test_reconcile_edge_cases_and_security_checks(tmp_path: Path) -> None:
     (escape_dir / "result.json").write_text(json.dumps(esc_meta))
     with pytest.raises(ValueError, match="escapes trial directory"):
         check_trial(escape_dir, snapshot, "0.01", strict=False)
+
+
+@pytest.mark.parametrize(
+    ("header", "row"),
+    [
+        ("ts_ns,event,qty,price,fee,rate,equity,fee", "1,fill,1,10,9,,,0"),
+        ("ts_ns,event,price,equity", "1,mark,10,100"),
+        ("ts_ns,event,qty,price,fee,rate,equity", "1,fill,1,10,0"),
+    ],
+)
+def test_reconcile_csv_shape(tmp_path, header, row):
+    events = tmp_path / "events.csv"
+    events.write_text(f"{header}\n{row}\n2,mark,,10,,,100\n")
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS / "reconcile_equity.py"),
+            str(events),
+            "--capital",
+            "100",
+            "--atol",
+            "0",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr

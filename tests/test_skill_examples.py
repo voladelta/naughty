@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import naughty as nt
+from naughty.cli._loader import _load_strategy_target
 
 EXAMPLES = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "naughty" / "examples"
 
@@ -26,7 +27,9 @@ EXAMPLES = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "naughty
     ],
 )
 def test_skill_strategy_plans(example: str, traded: set[str], references: set[str]) -> None:
-    plan = runpy.run_path(str(EXAMPLES / f"{example}.py"), run_name="__main__")["plan"]
+    target = str(EXAMPLES / f"{example}.py")
+    plan = runpy.run_path(target, run_name="__main__")["plan"]
+    assert _load_strategy_target(target, {}).default_timeframe == plan.base_timeframe
     assert set(plan.traded_symbols) == traded
     assert set(plan.reference_symbols) == references
     assert not plan.warnings

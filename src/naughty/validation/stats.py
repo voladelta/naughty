@@ -727,6 +727,59 @@ class ValidationReport(_JsonResult):
     trade_mc: TradeMonteCarloResult
     stability: StabilityResult
 
+    @classmethod
+    def from_returns(
+        cls,
+        step_rets: np.ndarray,
+        *,
+        ppy: float,
+        pnls: np.ndarray,
+        sides: Sequence[str],
+        initial_capital: float,
+        n_trials: int = 1,
+        n_boot: int = 1000,
+        n_sims: int = 1000,
+        n_blocks: int = 6,
+        confidence: float = 0.95,
+        benchmark_sharpe: float = 0.0,
+        seed: SeedInput = 42,
+    ) -> ValidationReport:
+        """Validate step returns and the matching closed trade PnLs and sides without replay."""
+        return cls(
+            psr=probabilistic_sharpe_ratio(
+                step_rets,
+                periods_per_year=ppy,
+                benchmark_sharpe=benchmark_sharpe,
+                confidence=confidence,
+            ),
+            dsr=deflated_sharpe_ratio(
+                step_rets,
+                periods_per_year=ppy,
+                n_trials=n_trials,
+                confidence=confidence,
+            ),
+            bootstrap=block_bootstrap(
+                step_rets,
+                periods_per_year=ppy,
+                n_boot=n_boot,
+                confidence=confidence,
+                seed=seed,
+            ),
+            trade_mc=trade_monte_carlo(
+                pnls,
+                initial_capital=initial_capital,
+                n_sims=n_sims,
+                seed=seed,
+            ),
+            stability=stability_report(
+                step_rets,
+                periods_per_year=ppy,
+                trade_pnls=pnls,
+                trade_sides=sides,
+                n_blocks=n_blocks,
+            ),
+        )
+
     def summary(self) -> str:
         return "\n\n".join(getattr(self, f.name).summary() for f in fields(self))
 

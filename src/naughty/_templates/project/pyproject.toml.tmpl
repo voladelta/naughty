@@ -26,5 +26,8 @@ extend-exclude = [".agents"]
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["naughty"]
+
 [tool.ty.environment]
 python-version = "3.15"

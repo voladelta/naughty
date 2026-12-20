@@ -24,7 +24,7 @@ lazy import naughty as nt
 
 def _sanitize_project_name(raw: str) -> str:
     slug = _SLUG_RE.sub("-", raw.strip().lower()).strip("-")
-    if not slug:
+    if not slug or slug == "naughty":
         return _DEFAULT_PROJECT_FOLDER
     return f"naughty-{slug}" if slug[0].isdigit() else slug
 
@@ -54,7 +54,9 @@ def _preflight_destinations(target_dir: Path, planned: list[tuple[Path, bytes]])
         cur = dest_path.parent
         while cur not in checked_dirs:
             checked_dirs.add(cur)
-            if (cur.exists() or cur.is_symlink()) and not cur.is_dir():
+            if cur.is_symlink():
+                raise CliError(f"Refusing to write through a directory symlink: {cur}")
+            if cur.exists() and not cur.is_dir():
                 raise CliError(
                     f"Target path exists and is not a directory: {cur}",
                     hint="Remove or rename the conflicting file, or choose another folder.",
@@ -62,11 +64,15 @@ def _preflight_destinations(target_dir: Path, planned: list[tuple[Path, bytes]])
             if cur == target_dir or cur.parent == cur:
                 break
             cur = cur.parent
+        if dest_path.is_symlink():
+            raise CliError(f"Refusing to overwrite a symlink: {dest_path}")
         if dest_path.exists() and dest_path.is_dir():
             raise CliError(
                 f"Target path exists and is a directory: {dest_path}",
                 hint="Remove or rename the conflicting directory, or choose another folder.",
             )
+        if dest_path.exists() and (not dest_path.is_file() or dest_path.stat().st_nlink > 1):
+            raise CliError(f"Refusing to overwrite a special or hardlinked file: {dest_path}")
 
 
 def _find_stale_skill_files(
@@ -127,7 +133,7 @@ def _scaffold_project(
             planned.append((target_dir / dest_rel, text.encode("utf-8")))
 
     skill_src = templates_root.joinpath("skill", "naughty")
-    if not skill_src.is_dir():
+    if not skill_src.is_dir() or not skill_src.joinpath("SKILL.md").is_file():
         raise CliError(
             "Bundled naughty agent skill assets are missing from this installation.",
             hint=reinstall_hint,

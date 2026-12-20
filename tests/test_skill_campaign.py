@@ -490,13 +490,25 @@ def test_journal_sealed_holdout(tmp_path: Path) -> None:
     cli("holdout", "T002", str(ho_no_warmup), failure="Insufficient warmup before holdout_start")
     assert cli("status")["holdout"] is None
 
+    root = camp / "holdout_eval"
+    root.touch()
+    cli("holdout", "T002", str(ho_path), "--extra-trials", "40", failure="real directory")
+    root.unlink()
+    root.mkdir()
+    (root / "T000").symlink_to("missing")
+    cli("holdout", "T002", str(ho_path), "--extra-trials", "40", failure="already exists")
+    (root / "T000").unlink()
+    assert cli("status")["holdout"] is None
+
     # Crash after writing holdout evidence preserves evidence and recovers via finish.
-    cli("holdout", "T002", str(ho_path), crash_after=True)
+    cli("holdout", "T002", str(ho_path), failure="Declare --extra-trials")
+    cli("holdout", "T002", str(ho_path), "--extra-trials", "40", crash_after=True)
     cli("error", "T002", "abort", failure="Recover completed")
     recovered = cli("finish", "T002")
     assert recovered["holdout"] is not None and len(recovered["holdout"]) == 1
     assert recovered["holdout"][0]["trial"] == "T002"
     assert recovered["holdout"][0]["decision"] == "evaluated"
+    assert recovered["holdout"][0]["final_comparison"] == recheck_json
 
     # Post-holdout tuning and second-candidate holdout retries are blocked.
     cli("run", "win1.py", "post-holdout", failure="Campaign closed after opening")
@@ -773,7 +785,7 @@ def test_campaign_holdout_tamper_min_bars_and_compare_hardening(
 
     # campaign.py error recovery on a pending holdout without result.json.
     crash_hook = "import os,campaign; campaign.evaluate=lambda *a,**k:os._exit(42); campaign.main()"
-    crashed = cli("holdout", "T001", str(ho_path), hook=crash_hook)
+    crashed = cli("holdout", "T001", str(ho_path), "--extra-trials", "0", hook=crash_hook)
     assert crashed.returncode == 42
     err_ho = cli("error", "T001", "holdout interrupted")
     assert err_ho.returncode == 0

@@ -7,6 +7,8 @@ import naughty as nt
 from naughty.streams import ask_sz, bid_sz, buy_vol, l1_depth_usd, oi, premium, sell_vol
 from naughty.ta import bbands, close, high, low
 
+TIMEFRAME = "3m"
+
 bb = bbands(close, 20, 3.0, ddof=0)
 mean, upper, lower = bb.mid, bb.upper, bb.lower
 sd = (upper - mean) / 3.0
@@ -76,5 +78,5 @@ strat = (
 )
 
 if __name__ == "__main__":
-    plan = strat.inspect(timeframe="3m", symbol="xyz:XYZ100")
+    plan = strat.inspect(timeframe=TIMEFRAME, symbol="xyz:XYZ100")
     print(plan)

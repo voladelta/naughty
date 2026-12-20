@@ -843,15 +843,17 @@ def _cmd_flatten(args: argparse.Namespace) -> int:
                 "ledger_open_positions": res.ledger_open_positions,
             }
         )
-        return 1 if res.ledger_open_positions > 0 else 0
+        return 0 if res.flattened else 1
     if not args.quiet:
+        if res.ledger_open_positions is None:
+            print("Ledger unavailable. Verify broker positions and orders.", file=sys.stderr)
         if res.stopped_via == "not_running":
             label = _style("Not running:", f"{_ANSI_BOLD}{_ANSI_YELLOW}")
             print(
                 f"{label} {res.name} "
                 f"(status={res.status.value}, ledger_open_positions={res.ledger_open_positions})"
             )
-            if res.ledger_open_positions > 0:
+            if res.ledger_open_positions:
                 print(
                     "  hint: Run is not active; close remaining exchange positions manually or "
                     "restart with `--flatten-on-stop`.",
@@ -869,7 +871,7 @@ def _cmd_flatten(args: argparse.Namespace) -> int:
         if res.removed_unit_path is not None:
             print(f"  removed unit: {res.removed_unit_path}")
         print(f"  state_dir:    {res.state_dir} (preserved for `naughty report`)")
-    return 1 if res.ledger_open_positions > 0 else 0
+    return 0 if res.flattened else 1
 
 
 def _cmd_report(args: argparse.Namespace) -> int:

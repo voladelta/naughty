@@ -177,7 +177,7 @@ def _add_live_session_flags(
     parser.add_argument(
         "--service",
         action="store_true",
-        help="Install, enable, and start a `systemd --user` unit (`naughty-<name>.service`).",
+        help="Enable and start a persistent systemd user unit with restart on failure.",
     )
     parser.add_argument(
         "--env-file",
@@ -428,7 +428,10 @@ def _build_parser() -> argparse.ArgumentParser:
     init_p.add_argument(
         "--skill-only",
         action="store_true",
-        help="Only copy/refresh `.agents/skills/naughty/` into the target folder (default: `.`).",
+        help=(
+            "Refresh only `.agents/skills/naughty/` (default folder: `.`). Overwrites bundled "
+            "files including results.tsv without --force. Back up local changes first."
+        ),
     )
     init_p.add_argument(
         "--no-input",
@@ -1169,7 +1172,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Write a flatten request and stop a running managed session so "
             "`NaughtyStrategy.on_stop()` cancels all open orders and submits `reduce_only` "
-            "market closes before disconnecting."
+            "market closes before disconnecting. Exits 1 if flattening is unconfirmed. "
+            "Verify broker orders and positions independently."
         ),
         epilog=(
             "Examples:\n"

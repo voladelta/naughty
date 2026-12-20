@@ -6,6 +6,8 @@ Direct execution inspects offline.
 import naughty as nt
 from naughty.ta import close
 
+TIMEFRAME = "1h"
+
 beta = close["ETHUSDT"].ret(1).rolling_beta(close["BTCUSDT"].ret(1), 60).clip(0.25, 4.0)
 # Center each log series before applying a time-varying hedge ratio.
 eth = close["ETHUSDT"].log()
@@ -23,6 +25,7 @@ pair_arb = nt.Strategy("eth_btc_statarb").weights(
 
 if __name__ == "__main__":
     plan = pair_arb.inspect(
-        timeframe="1h", instruments={"ETHUSDT": "ETHUSDT.BINANCE", "BTCUSDT": "BTCUSDT.BINANCE"}
+        timeframe=TIMEFRAME,
+        instruments={"ETHUSDT": "ETHUSDT.BINANCE", "BTCUSDT": "BTCUSDT.BINANCE"},
     )
     print(plan)

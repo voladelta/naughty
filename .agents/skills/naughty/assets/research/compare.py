@@ -9,6 +9,8 @@ import numpy as np
 import polars as pl
 from evaluate import SIDECARS, boundary_ns, digest, fingerprint, metadata_digest
 
+import naughty as nt
+
 MIN_TAIL_SAMPLES = 50
 
 
@@ -215,7 +217,14 @@ def compare(
     if not all(math.isfinite(x) for x in drawdowns):
         raise ValueError("Undefined drawdown")
     checks = [(m.get("signal_check") or {}).get("status", "manual") for m in (old, new)]
+    blocks = {str(b): math.ceil(len(pair) / b) for b in policy["block_bars"]}
     result = {
+        "blocks_per_draw": blocks,
+        "warnings": [
+            f"Only {count} blocks per draw at length {b}. Check dependence and sample size."
+            for b, count in blocks.items()
+            if count < 5
+        ],
         "signal_checks": checks,
         "sharpe": scores,
         "folds": splits,
@@ -304,6 +313,23 @@ def compare(
     return dict(out, reason=reason) if reason else out
 
 
+def validate_saved(path: Path, *, n_trials: int, seed: int) -> dict:
+    """Run the same Layer 1 bundle as BacktestResult.validate on verified evidence."""
+    meta, frame = load_trial(path)
+    if meta["naughty"] != nt.__version__:
+        raise ValueError("Restore the original engine version before validation")
+    closed = pl.read_parquet(path / "trades.parquet").filter(pl.col("is_closed"))
+    return nt.validation.ValidationReport.from_returns(
+        frame["net_return"].to_numpy(),
+        ppy=float(frame["periods_per_year"][0]),
+        pnls=closed["realized_pnl"].to_numpy(),
+        sides=closed["side"].to_list(),
+        initial_capital=meta["manifest"]["capital"],
+        n_trials=n_trials,
+        seed=seed,
+    ).to_dict()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
@@ -316,6 +342,12 @@ if __name__ == "__main__":
         help="Mid-campaign screens or sweep cells added to the Bonferroni denominator",
     )
     parser.add_argument("--draws", type=int, help="Override bootstrap draw count")
+    parser.add_argument(
+        "--validate",
+        type=int,
+        metavar="N_TRIALS",
+        help="Validate the saved candidate using the full nominal count including unpooled trials",
+    )
     args = parser.parse_args()
     policy = apply_cli_overrides(
         json.loads(args.policy.read_text()),
@@ -323,4 +355,11 @@ if __name__ == "__main__":
         draws=args.draws,
     )
     report = compare(load_trial(args.baseline), load_trial(args.candidate), policy)
+    if args.validate is not None:
+        if args.validate < policy["prior_trials_including_baseline"] + 1:
+            parser.error("Include prior and extra trials, the baseline and the candidate")
+        report["validation_trials"] = args.validate
+        report["validation"] = validate_saved(
+            args.candidate, n_trials=args.validate, seed=policy["seed"]
+        )
     print(json.dumps(report, indent=2, allow_nan=False))

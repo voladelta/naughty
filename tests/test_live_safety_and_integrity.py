@@ -459,6 +459,8 @@ class TestEmergencyFlattenAndCli:
                 return CommandResult(0)
             return CommandResult(0)
 
+        with LiveLedger(active_dir / LEDGER_FILENAME) as ledger:
+            start_ledger_session(ledger, "active-run", 10_000.0, _NS_PER_DAY, mode="live")
         res = flatten_run(
             active_dir,
             reason="operator_test",
@@ -485,6 +487,16 @@ class TestEmergencyFlattenAndCli:
                 state_dir=str(stopped_dir),
             ),
         )
+        for corrupt in (False, True):
+            if corrupt:
+                (stopped_dir / LEDGER_FILENAME).write_bytes(b"damaged")
+            assert cli_main(["flatten", str(stopped_dir), "--json"]) == 1
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["flattened"] is False
+            assert payload["ledger_open_positions"] is None
+            assert cli_main(["flatten", str(stopped_dir)]) == 1
+            assert "Ledger unavailable" in capsys.readouterr().err
+        (stopped_dir / LEDGER_FILENAME).unlink()
         with LiveLedger(stopped_dir / LEDGER_FILENAME) as ledger:
             start_ledger_session(ledger, "stopped-run", 10_000.0, _NS_PER_DAY, mode="live")
             upsert_open_position(

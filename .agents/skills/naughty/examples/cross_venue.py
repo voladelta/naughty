@@ -9,6 +9,8 @@ import naughty as nt
 from naughty.streams import oi, premium
 from naughty.ta import close, ema
 
+TIMEFRAME = "3m"
+
 
 @nt.strategy
 def cme_lead_hl(
@@ -33,5 +35,5 @@ def cme_lead_hl(
 
 
 if __name__ == "__main__":
-    plan = cme_lead_hl().inspect(timeframe="3m", symbol="xyz:XYZ100")
+    plan = cme_lead_hl().inspect(timeframe=TIMEFRAME, symbol="xyz:XYZ100")
     print(plan)

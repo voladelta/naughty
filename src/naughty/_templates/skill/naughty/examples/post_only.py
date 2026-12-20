@@ -6,6 +6,8 @@ Direct execution inspects offline.
 import naughty as nt
 from naughty.ta import atr, close, sma
 
+TIMEFRAME = "3m"
+
 limit_strat = (
     nt.Strategy("hl_post_only_pullback")
     .use(nt.Hyperliquid(hip3=True, fee_preset="conserv_tm"), nt.OxArchive(cache_dir="./data"))
@@ -19,6 +21,6 @@ limit_strat = (
 )
 
 if __name__ == "__main__":
-    plan = limit_strat.inspect(timeframe="3m", symbol="xyz:XYZ100")
+    plan = limit_strat.inspect(timeframe=TIMEFRAME, symbol="xyz:XYZ100")
     assert plan.min_resolution == "tick"
     print(plan)

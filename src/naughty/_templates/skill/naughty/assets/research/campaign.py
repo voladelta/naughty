@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
-from compare import compare, fold_cuts, load_trial, sharpe, validate
+from compare import apply_cli_overrides, compare, fold_cuts, load_trial, sharpe, validate
 from evaluate import boundary_ns, digest, evaluate, preflight_holdout
 
 import naughty as nt
@@ -100,6 +100,7 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
                 "holdout_sha256": h["holdout_sha256"],
                 "evidence": h["evidence"],
                 "scores": json.loads(h.get("scores", "{}")),
+                "final_comparison": h.get("final_comparison"),
                 "signal_check": h.get("signal_check"),
                 "error": h.get("error"),
             }
@@ -217,9 +218,16 @@ def _check_holdout_reservation(
         )
         if not allow_baseline:
             raise ValueError(f"Sealed holdout already opened for {first['trial_id']}")
-    out = Path("holdout_eval") / trial_id
-    if out.exists():
-        raise ValueError("Holdout output path already exists")
+    root = Path("holdout_eval")
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ValueError("Expected a real directory at holdout_eval")
+    targets = [trial_id]
+    if not ho_records and manifest.get("compare_baseline", True):
+        targets.append("T000")
+    for name in targets:
+        out = root / name
+        if out.exists() or out.is_symlink():
+            raise ValueError(f"Holdout output path already exists: {out}")
     return target, ho_sha
 
 
@@ -253,6 +261,7 @@ def reserve_holdout(
     ho_records: list[dict],
     args: argparse.Namespace,
     manifest: dict,
+    policy: dict,
     *,
     expected_holdout_sha256: str | None = None,
 ) -> dict:
@@ -273,6 +282,20 @@ def reserve_holdout(
         "decision": "pending",
         "evidence": out.as_posix(),
     }
+    if not ho_records:
+        if args.extra_trials is None:
+            raise ValueError("Declare --extra-trials for the finalist (use 0 if none)")
+        final = compare(
+            load_trial(Path(records[0]["evidence"])),
+            load_trial(Path(target["evidence"])),
+            apply_cli_overrides(policy, extra_trials=args.extra_trials),
+        )
+        if final["decision"] != "review":
+            raise ValueError(f"Full-search comparison blocked holdout: {json.dumps(final)}")
+        record["final_comparison"] = final
+    elif args.extra_trials is not None:
+        raise ValueError("T000 uses the finalist's frozen search count. Omit --extra-trials.")
+    out.parent.mkdir(exist_ok=True)
     ensure_holdout_table(db)
     db.execute(
         "INSERT INTO holdout(trial_id,holdout_sha256,record) VALUES(?,?,?)",
@@ -395,6 +418,7 @@ def update(
                 ho_records,
                 args,
                 manifest,
+                policy,
                 expected_holdout_sha256=expected_holdout_sha256,
             )
         if args.action == "status":
@@ -531,6 +555,11 @@ def main() -> None:
     )
     ho.add_argument("trial")
     ho.add_argument("holdout", type=Path)
+    ho.add_argument(
+        "--extra-trials",
+        type=int,
+        help="Required for the finalist. Count mid-campaign screens and sweep cells, even if zero.",
+    )
     sub.add_parser("status", help="Recover the export and display the remaining budget")
     sub.add_parser("finish", help="Recover completed evidence without scoring").add_argument(
         "trial"
@@ -562,7 +591,6 @@ def main() -> None:
             saved = Path(record["parameters"])
             if action == "holdout":
                 print(f"Reserved holdout {args.trial}", file=sys.stderr, flush=True)
-                Path(record["evidence"]).parent.mkdir(exist_ok=True)
             else:
                 print(f"Reserved {args.trial}", file=sys.stderr, flush=True)
                 # A concurrent status check may already have restored this revision.

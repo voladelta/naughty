@@ -6,6 +6,7 @@ import io
 import json
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import threading
@@ -382,7 +383,8 @@ def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
     assert cli.main(["init", str(conflict_file)]) == 1
     assert "not a directory" in capsys.readouterr().err
 
-    # Fresh scaffold passes its own `ruff check .` (bundled .agents excluded).
+    # Exercise copied campaign scripts as well as the starter strategy.
+    shutil.copytree(target / ".agents/skills/naughty/assets/research", target / "research/demo")
     ruff_proc = subprocess.run(
         ["ruff", "check", "."], cwd=target, capture_output=True, text=True, check=False
     )
@@ -1897,3 +1899,35 @@ def test_cli_venue_universe_refresh_and_multivenue_secret_guards(
                 exec_start=f"env {secret_key}=xyz naughty",
                 working_dir=tmp_path,
             )
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory"])
+def test_refresh_preserves_unrelated_file(tmp_path, kind):
+    skill = tmp_path / ".agents/skills/naughty"
+    skill.mkdir(parents=True)
+    journal = tmp_path / "journal"
+    journal.write_text("my journal")
+    dest = skill / "SKILL.md"
+    if kind == "symlink":
+        dest.symlink_to(journal)
+    elif kind == "hardlink":
+        dest.hardlink_to(journal)
+    else:
+        (skill / "assets").symlink_to(tmp_path)
+    assert cli.main(["init", "--skill-only", str(tmp_path)]) == 1
+    assert journal.read_text() == "my journal"
+    assert not (skill / "examples").exists()
+    assert not (tmp_path / "research").exists()
+
+
+def test_scaffold_name_and_missing_skill(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "naughty"
+    assert cli.main(["init", str(project)]) == 0
+    assert tomllib.loads((project / "pyproject.toml").read_text())["project"]["name"] != "naughty"
+    damaged = tmp_path / "templates/skill/naughty"
+    damaged.mkdir(parents=True)
+    (damaged / "other.md").touch()
+    monkeypatch.setattr(importlib.resources, "files", lambda package: tmp_path / "templates")
+    assert cli.main(["init", "--skill-only", str(project)]) == 1
+    assert "missing" in capsys.readouterr().err
+    assert not (project / ".agents/skills/naughty/other.md").exists()

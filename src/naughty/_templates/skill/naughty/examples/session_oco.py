@@ -5,6 +5,8 @@ Direct execution inspects offline.
 
 import naughty as nt
 
+TIMEFRAME = "1m"
+
 box = nt.session_range("UTC", "00:01", "06:00")
 trigger = nt.in_session("UTC", "06:00", "06:00", exclude_month_days=("12-25", "01-01"))
 wk_atr = nt.masked_mean(nt.high - nt.low, nt.weekday_mask(), 10).tf("1d")
@@ -27,5 +29,5 @@ orb = (
 )
 
 if __name__ == "__main__":
-    plan = orb.inspect(timeframe="1m", symbol="XAUUSDT")
+    plan = orb.inspect(timeframe=TIMEFRAME, symbol="XAUUSDT")
     print(plan)

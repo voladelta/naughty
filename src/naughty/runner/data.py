@@ -482,7 +482,19 @@ def _validate_snapshot_costs(frame: pl.DataFrame, *, funding: bool, spread: bool
             raise ValueError(f"Required streams for costs must be lowercase and numeric: {name}")
 
 
-def _validate_snapshot_prices(bars: BarArraySeries) -> None:
+def _validate_scored_spread(frame: pl.DataFrame) -> None:
+    """Require usable quote spreads on every scored row when spread costs are enabled."""
+    if "spread" not in frame.columns:
+        raise ValueError("include_spread requires a spread column on scored bars")
+    spread = frame["spread"].cast(pl.Float64)
+    invalid = (~spread.is_finite() | (spread < 0)).fill_null(True)
+    if invalid.any():
+        raise ValueError(
+            f"Missing, nonfinite or negative spread on {invalid.sum()} of {len(frame)} scored bars"
+        )
+
+
+def _validate_snapshot_prices(bars: BarArraySeries, *, price_precision: int | None = None) -> None:
     """Apply strict audit rules before any campaign scoring or sealing."""
     invalid = (bars.high < np.maximum(bars.open, bars.close)) | (
         bars.low > np.minimum(bars.open, bars.close)
@@ -491,6 +503,14 @@ def _validate_snapshot_prices(bars: BarArraySeries) -> None:
         raise ValueError(f"Inconsistent OHLC range on {invalid.sum()} bars.")
     if (bars.low <= 0).any():
         raise ValueError(f"Non-positive OHLC prices on {(bars.low <= 0).sum()} bars.")
+    if price_precision is not None:
+        # The low bounds all four prices and quantization is monotone.
+        zero = np.flatnonzero(_quantize_fixed_f64(bars.low, price_precision) <= 0)
+        if zero.size:
+            raise ValueError(
+                f"OHLC price rounds to zero at {bars.ts_event[zero[0]]} "
+                f"with price_precision={price_precision}"
+            )
 
 
 def _to_polars_frame(source: SingleDataSource) -> pl.DataFrame:
@@ -605,6 +625,10 @@ def normalize_ohlcv_frame(
         raise CompilationError(
             f"OHLCV DataFrame missing required column(s) {missing}; found {df.columns}."
         )
+
+    for name in _REQUIRED_OHLCV:
+        if df[lower_map[name]].dtype == pl.Boolean:
+            raise CompilationError(f"OHLCV column {name!r} cannot be Boolean.")
 
     skip_lower = set(_TIMESTAMP_CANDIDATES) | set(_REQUIRED_OHLCV) | {"symbol"}
     aux_col_names = [

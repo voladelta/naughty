@@ -11,7 +11,7 @@
 
 ## Development harness
 
-Set `price_precision` to the instrument’s fixed number of decimal places (0–8) before initialization. The default 8 is a template value. Use positive finite capital and a JSON boolean for `settle_funding`. Store enabled cost columns in lowercase numeric form. Supply holdout warmup covering the required history and matching the development tail wherever they overlap. By default both the finalist and T000 must pass preflight on identical bytes before sealing. Freeze `compare_baseline` as false only if the mandate excludes the holdout baseline. That also disables the subsequent T000 run.
+Set `price_precision` to the instrument’s fixed number of decimal places (0–8) before initialization. The default 8 is a template value. Use positive finite capital and a JSON boolean for `settle_funding`. Use numeric OHLCV values whose prices remain positive at the selected precision. Store enabled cost columns in lowercase numeric form. With `include_spread=true`, every scored bar needs a finite nonnegative spread. Resolve gaps causally under the frozen protocol before creating either snapshot. Supply holdout warmup covering the required history and matching the development tail wherever they overlap. By default both the finalist and T000 must pass preflight on identical bytes before sealing. Freeze `compare_baseline` as false only if the mandate excludes the holdout baseline. That also disables the subsequent T000 run.
 
 For a single symbol with complete UTC close-stamped bars, copy a trusted self-contained
 candidate exposing a concrete `nt.Strategy` as `strategy` into this directory (`evaluate.py`
@@ -26,7 +26,9 @@ optional `Fees` spread or stop-slip fields). On perp snapshots with `settle_fund
 include explicit sparse `funding_settlement` if `funding` is present so
 `reconcile_equity.py --bars` can verify settlements. You may also set optional `min_holdout_bars`
 (integer >= 2) to enforce a minimum scored holdout length in both `campaign.py holdout` and
-standalone `evaluate.py --holdout`. Use a bar strategy without attached adapters.
+standalone `evaluate.py --holdout`. Journaled campaigns require at least
+`max(min_holdout_bars, max(block_bars) + 1)` scored bars (49 by default), in addition
+to warmup. Plan for sufficient independent blocks beyond that minimum. Use a bar strategy without attached adapters.
 It rejects tick plans, `reference_symbols` and observations available at or after `holdout_start` (adapt the harness before `init` if single-asset discovery requires a market-leader `reference_symbol` to strip market beta). Pin `score_start` to the same first available bar for all
 candidates, accounting for delayed `ts_init`. Earlier rows initialize indicators
 without orders. The account starts flat at both `score_start` and `holdout_start` (check holding horizon against window length so dropped prior crossover positions or immediate bar-1 level fills do not dominate short windows). Reserve enough
@@ -100,22 +102,32 @@ The statistical screen requires Sharpe above `min_sharpe` (unless `null`) and `T
 maximum drawdown within `max_drawdown_increase` of baseline, at least `min_trades` trades,
 enough improved folds, positive paired lower bounds at every block length, and—whenever `min_sharpe` is not `null`—candidate standalone lower bounds above `min_sharpe` (set `min_sharpe` to `null` only for purely relative mandates such as defensive/loss-reduction rules or execution refinements of an already-vetted live incumbent). The circular
 bootstrap uses the same draws for each pair and divides alpha by prior trials plus budget.
-Increase draws for small tails. A failed `signal_check` always marks the comparison
+Increase draws for small tails. Inspect `blocks_per_draw` and `warnings` for every
+block length. Fewer than five blocks triggers a warning because draws may vary too
+little. Assess sample adequacy before freezing the protocol. A failed `signal_check` always marks the comparison
 `inconclusive` (never `reject`) and is recorded in `results.tsv`. A `review` result still
 needs the other mandate checks, including recent-fold (`folds[-1]`) decay, exposure-matched
 passive drift, payoff skewness and leave-one-block-out stability (as unstudentized percentile Sharpe bounds distort under strong skew),
 stress, OMS, signal timing, accounting, pre-registered tie-breaking and full-family validation. `campaign.py` never
-promotes a strategy automatically. For standalone inspection or mid-campaign screen rechecks use
-`uv run python compare.py evidence/T000 evidence/T001 --extra-trials 0`. For the one-time sealed holdout
-evaluation of the single selected `review` finalist in a journaled campaign without editing any
-frozen campaign files, run
-`uv run python campaign.py holdout Txxx /path/to/sealed_holdout.parquet`
-(which preflights holdout schema, UTC timestamps, warmup and streams before committing the seal,
+promotes a strategy automatically.
+
+At close, run `uv run python compare.py evidence/T000 evidence/Txxx --extra-trials M --validate N`.
+M is the number of mid-campaign screens and sweep cells. Use 0 if none.
+N counts all alternatives including prior trials, T000, attempts and unpooled checks.
+Save the JSON. Check its decision even if the command succeeds. The validation bundle
+uses the scored ledger and closed trades without another engine run. Use the pooled
+matrix separately for the selected revision's correlation-adjusted DSR.
+
+To evaluate the selected finalist once on the sealed holdout, run
+`uv run python campaign.py holdout Txxx /path/to/sealed_holdout.parquet --extra-trials M`
+using the same M. The journal rechecks the corrected decision, blocks any result other
+than `review`, and records `final_comparison` in holdout status. Omit `--extra-trials`
+for the subsequent T000 run. The command preflights holdout schema, UTC timestamps, warmup and streams before committing the seal,
 locks the campaign against further development `run`s or second-candidate retries,
 writes `holdout_eval/Txxx`, and permits at most `T000` on that exact holdout file for
-baseline comparison once the finalist's holdout run finishes with `decision="evaluated"`; use
+baseline comparison once the finalist's holdout run finishes with `decision="evaluated"`. Use
 `uv run python evaluate.py <frozen_candidate.py> <eval_dir> --holdout /path/to/sealed_holdout.parquet`
-only for unjournaled runs; the holdout file must include warmup bars before `holdout_start`).
+only for unjournaled runs. Include warmup bars before `holdout_start` in both workflows.
 
 For a single development window without journaling, run
 `uv run python evaluate.py strategy.py evidence/example`. Adapt the harness
