@@ -1,0 +1,234 @@
+{
+  "asset_class": "crypto_perp",
+  "benchmark": {
+    "alpha": 2.376029061001983e-16,
+    "beta": 0.9999999999999996,
+    "cagr": 0.6170909877507653,
+    "correlation": 0.9999999999999998,
+    "down_capture": 1.0,
+    "excess_return": 0.0,
+    "information_ratio": -0.009947361124071104,
+    "max_drawdown": 0.0418385978156852,
+    "sharpe": 3.2550658589866224,
+    "total_return": 0.12572819016185988,
+    "up_capture": 1.0,
+    "volatility": 0.15122477766063666
+  },
+  "capital": {
+    "commissions": 42.270084340000004,
+    "final_equity": 11257.281901618599,
+    "funding_pnl": 0.0,
+    "initial_capital": 10000.0,
+    "net_pnl": 1257.2819016185986,
+    "trading_pnl": 1299.5519859585986
+  },
+  "drawdowns": [
+    {
+      "depth": 0.0418385978156852,
+      "duration_bars": 7,
+      "duration_days": 7.0,
+      "peak": "2025-01-14 00:00",
+      "rank": 1,
+      "recovered": true,
+      "recovery": "2025-01-21 00:00",
+      "recovery_bars": 3,
+      "trough": "2025-01-18 00:00"
+    },
+    {
+      "depth": 0.03194049791226567,
+      "duration_bars": 8,
+      "duration_days": 8.0,
+      "peak": "2025-02-01 00:00",
+      "rank": 2,
+      "recovered": true,
+      "recovery": "2025-02-09 00:00",
+      "recovery_bars": 3,
+      "trough": "2025-02-06 00:00"
+    },
+    {
+      "depth": 0.030266904576009206,
+      "duration_bars": 8,
+      "duration_days": 8.0,
+      "peak": "2025-02-19 00:00",
+      "rank": 3,
+      "recovered": true,
+      "recovery": "2025-02-27 00:00",
+      "recovery_bars": 3,
+      "trough": "2025-02-24 00:00"
+    },
+    {
+      "depth": 0.028760960413557933,
+      "duration_bars": 8,
+      "duration_days": 8.0,
+      "peak": "2025-03-09 00:00",
+      "rank": 4,
+      "recovered": true,
+      "recovery": "2025-03-17 00:00",
+      "recovery_bars": 3,
+      "trough": "2025-03-14 00:00"
+    },
+    {
+      "depth": 0.027398675508286417,
+      "duration_bars": 4,
+      "duration_days": 5.0,
+      "peak": "2025-03-27 00:00",
+      "rank": 5,
+      "recovered": false,
+      "recovery": null,
+      "recovery_bars": null,
+      "trough": "2025-03-31 00:00"
+    },
+    {
+      "depth": 0.011030999627265102,
+      "duration_bars": 5,
+      "duration_days": 5.0,
+      "peak": "2025-01-24 00:00",
+      "rank": 6,
+      "recovered": true,
+      "recovery": "2025-01-29 00:00",
+      "recovery_bars": 2,
+      "trough": "2025-01-27 00:00"
+    },
+    {
+      "depth": 0.010965215917931549,
+      "duration_bars": 8,
+      "duration_days": 8.0,
+      "peak": "2025-01-06 00:00",
+      "rank": 7,
+      "recovered": true,
+      "recovery": "2025-01-14 00:00",
+      "recovery_bars": 5,
+      "trough": "2025-01-09 00:00"
+    },
+    {
+      "depth": 0.010291951962354341,
+      "duration_bars": 5,
+      "duration_days": 5.0,
+      "peak": "2025-02-11 00:00",
+      "rank": 8,
+      "recovered": true,
+      "recovery": "2025-02-16 00:00",
+      "recovery_bars": 2,
+      "trough": "2025-02-14 00:00"
+    },
+    {
+      "depth": 0.009780075067392579,
+      "duration_bars": 5,
+      "duration_days": 5.0,
+      "peak": "2025-03-01 00:00",
+      "rank": 9,
+      "recovered": true,
+      "recovery": "2025-03-06 00:00",
+      "recovery_bars": 2,
+      "trough": "2025-03-04 00:00"
+    },
+    {
+      "depth": 0.009317617950657286,
+      "duration_bars": 5,
+      "duration_days": 5.0,
+      "peak": "2025-03-19 00:00",
+      "rank": 10,
+      "recovered": true,
+      "recovery": "2025-03-24 00:00",
+      "recovery_bars": 2,
+      "trough": "2025-03-22 00:00"
+    }
+  ],
+  "exit_breakdown": {
+    "Signal Exit": 9,
+    "Stop Loss": 1
+  },
+  "monthly": [
+    {
+      "months": {
+        "Feb": 0.050324767978222607,
+        "Jan": 0.04536550205711154,
+        "Mar": 0.02527831260312352
+      },
+      "year": 2025,
+      "ytd": 0.12572819016185988
+    }
+  ],
+  "params": {},
+  "period": {
+    "bars": 90,
+    "calendar_days": 90.0,
+    "end": "2025-03-31",
+    "start": "2025-01-01"
+  },
+  "returns": {
+    "cagr": 0.6170909877507653,
+    "calmar": 14.749322873325818,
+    "downside_volatility": 0.09306411100928969,
+    "gain_to_pain": 0.5681810907952429,
+    "martin_ratio": 50.59870177257237,
+    "omega": 1.5681810907952431,
+    "recovery_factor": 3.005076573448756,
+    "sharpe": 3.255065858986623,
+    "sortino": 5.289328028361492,
+    "total_return": 0.12572819016185988,
+    "volatility": 0.15122477766063663
+  },
+  "risk": {
+    "avg_drawdown": 0.02115914967514053,
+    "cvar_95": -0.014522716932829907,
+    "cvar_99": -0.021485341823239818,
+    "kurtosis": -0.3067414213576338,
+    "max_drawdown": 0.0418385978156852,
+    "max_drawdown_duration_bars": 8,
+    "max_drawdown_duration_days": 8.0,
+    "skewness": -0.1424793821361796,
+    "tail_ratio": 1.1597749816654046,
+    "time_underwater_pct": 0.6,
+    "ulcer_index": 0.012195786969484401,
+    "var_95": -0.011976288167971378,
+    "var_99": -0.014608004260988133
+  },
+  "side_attribution": [
+    {
+      "avg_duration_hours": 153.6,
+      "avg_pnl": 305.0910081932524,
+      "count": 5,
+      "net_pnl": 1525.4550409662618,
+      "profit_factor": 16.901229025953434,
+      "side": "Long",
+      "win_rate": 0.8
+    },
+    {
+      "avg_duration_hours": 182.4,
+      "avg_pnl": -53.63462786953246,
+      "count": 5,
+      "net_pnl": -268.1731393476623,
+      "profit_factor": 0.10965825377072337,
+      "side": "Short",
+      "win_rate": 0.8
+    }
+  ],
+  "strategy_name": "wave_trend",
+  "timeframe": "1d",
+  "title": "Golden Wave Tearsheet",
+  "trades": {
+    "avg_loss": -198.56781512749453,
+    "avg_trade_duration_hours": 168.0,
+    "avg_win": 206.80219148419854,
+    "expectancy": 125.72819016185994,
+    "exposure_pct": 0.8777777777777778,
+    "fee_drag_pct": 0.004227008434,
+    "kelly_fraction": 0.6079635291073144,
+    "largest_loss": -301.2024770077484,
+    "largest_win": 540.3117549461051,
+    "max_consec_losses": 2,
+    "max_consec_wins": 8,
+    "payoff_ratio": 1.0414688369885974,
+    "profit_factor": 4.1658753479543895,
+    "stop_hit_rate": 0.1,
+    "t_stat": 1.5102818974738978,
+    "trade_count": 10,
+    "turnover": 9.961559456389619,
+    "win_rate": 0.8
+  },
+  "validation": {
+    "min_trl_years": 0.26741954065905815,
+    "psr": 0.9427414832370635
+  }
+}

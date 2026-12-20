@@ -8,11 +8,8 @@ lazy import numpy as np
 lazy import polars as pl
 
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
-lazy from naughty.runner.data import (
-    BarArraySeries,
-    _PreparedDataset,
-    resample_closed_bars,
-)
+lazy from naughty.runner._validation_api import PreparedDataset
+lazy from naughty.runner.data import BarArraySeries, resample_closed_bars
 lazy from naughty.validation.stats import SeedInput, _resolve_rng, _validate_int
 
 type _NdArray = np.ndarray
@@ -324,7 +321,7 @@ class _DatasetPermuter:
 
     def __init__(
         self,
-        dataset: _PreparedDataset,
+        dataset: PreparedDataset,
         *,
         start_index: int = 0,
         start_ts_ns: int | None = None,
@@ -362,7 +359,7 @@ class _DatasetPermuter:
             copy_unpermuted=copy_unpermuted,
         )
 
-    def permute(self, rng: np.random.Generator) -> _PreparedDataset:
+    def permute(self, rng: np.random.Generator) -> PreparedDataset:
         base_tf = self._base_tf
         perm_base = self._bar_permuter.permute(rng)
         new_bars: dict[str, dict[str, BarArraySeries]] = {}
@@ -383,14 +380,14 @@ class _DatasetPermuter:
 
 
 def _permute_prepared_dataset(
-    dataset: _PreparedDataset,
+    dataset: PreparedDataset,
     *,
     rng: np.random.Generator,
     start_index: int = 0,
     start_ts_ns: int | None = None,
     permute_volume: bool = True,
     permute_aux: bool = False,
-) -> _PreparedDataset:
+) -> PreparedDataset:
     """Permute base-timeframe bars synchronously and re-resample any higher timeframes."""
     return _DatasetPermuter(
         dataset,

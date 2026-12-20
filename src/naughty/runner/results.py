@@ -7,7 +7,7 @@ import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Final, Literal, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, overload, runtime_checkable
 lazy from pathlib import Path
 
 import numpy as np
@@ -18,8 +18,7 @@ lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner import tearsheet as _tearsheet
 lazy from naughty.runner.data import _DAY_NS
 lazy from naughty.runner.venues import AssetClass
-lazy from naughty.validation import stats as _vstats
-lazy from naughty.validation.runner import WalkForwardResult
+lazy import naughty.validation.stats as _vstats
 
 if TYPE_CHECKING:
     from naughty.runner.tearsheet import TearsheetFormat, TearsheetTheme
@@ -1216,6 +1215,42 @@ def _rollup_returns_to_coarse(
 
 
 @dataclass(frozen=True, slots=True)
+class LedgerRunSummary:
+    """Frozen snapshot of a run's stitched return series, consumed by ``ReturnLedger.from_runs``.
+
+    A source owns the extraction of its own state into this record; the ledger owns the
+    conversion into a :class:`CandidateRecord`. That keeps the dependency one-way: the
+    ledger never needs to know about a concrete result type.
+    """
+
+    name: str
+    timeframe: str
+    initial_capital: float
+    oos_metrics: Mapping[str, float]
+    anchored: bool
+    embargo_bars: int
+    metric: str
+    n_splits: int
+    warmup_bars: int
+    asset_class: AssetClass | None
+    ts_event: np.ndarray
+    equity: np.ndarray
+    total_commissions: float
+    total_funding_pnl: float
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+@runtime_checkable
+class LedgerSource(Protocol):
+    """Structural contract for a run that can be archived by :meth:`ReturnLedger.from_runs`."""
+
+    def ledger_summary(self) -> LedgerRunSummary:
+        """Return this run's stitched return series and provenance in one frozen record."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
 class ReturnLedger:
     """Immutable research ledger of candidate net-return series across sweeps and WFA runs."""
 
@@ -1254,7 +1289,7 @@ class ReturnLedger:
     @classmethod
     def from_runs(
         cls,
-        *runs: BacktestResult | SweepResult | WalkForwardResult | ReturnLedger,
+        *runs: BacktestResult | SweepResult | LedgerSource | ReturnLedger,
         code_version: str | None = None,
         recorded_at_utc: str | None = None,
     ) -> ReturnLedger:
@@ -1288,58 +1323,46 @@ class ReturnLedger:
                         recorded_utc=rec_utc,
                     )
                 )
-            elif (
-                hasattr(item, "_oos_eq_ts")
-                and hasattr(item, "_oos_eq_vals")
-                and hasattr(item, "oos_metrics")
-                and hasattr(item, "folds")
-            ):
-                # WalkForwardResult (duck-typed cleanly to avoid eager circular import).
-                wf: Any = item
-                eq_ts = np.ascontiguousarray(wf._oos_eq_ts, dtype=np.int64)
-                eq_vals = np.ascontiguousarray(wf._oos_eq_vals, dtype=np.float64)
+            elif isinstance(item, LedgerSource):
+                src = item.ledger_summary()
+                eq_ts = np.ascontiguousarray(src.ts_event, dtype=np.int64)
+                eq_vals = np.ascontiguousarray(src.equity, dtype=np.float64)
                 step_r = (
-                    _step_returns(eq_vals, float(wf.initial_capital))
+                    _step_returns(eq_vals, float(src.initial_capital))
                     if eq_vals.size > 0
                     else np.empty(0, dtype=np.float64)
                 )
                 ts, rets = _sort_ts_returns(eq_ts, step_r)
                 _check_ledger_samples(ts, rets)
-                asset_cls = wf.folds[0].test_result.asset_class() if wf.folds else None
-                ppy = _annualization_periods(parse_timeframe_ns(wf.timeframe), asset_cls)
+                ppy = _annualization_periods(parse_timeframe_ns(src.timeframe), src.asset_class)
                 wf_params: dict[str, Any] = {
-                    "anchored": bool(wf.anchored),
-                    "embargo_bars": int(wf.embargo_bars),
-                    "metric": str(wf.metric),
-                    "n_splits": int(wf.n_splits),
-                    "warmup_bars": int(wf.warmup_bars),
+                    "anchored": bool(src.anchored),
+                    "embargo_bars": int(src.embargo_bars),
+                    "metric": str(src.metric),
+                    "n_splits": int(src.n_splits),
+                    "warmup_bars": int(src.warmup_bars),
                 }
                 order = len(collected)
-                oos_m = wf.oos_metrics
-                total_comm = sum(
-                    float(f.test_result.metrics.get("total_commissions", 0.0)) for f in wf.folds
-                )
-                total_fund = sum(
-                    float(f.test_result.metrics.get("total_funding_pnl", 0.0)) for f in wf.folds
-                )
-                init_cap = float(wf.initial_capital)
+                init_cap = float(src.initial_capital)
                 collected.append(
                     CandidateRecord(
                         run_order=order,
-                        candidate_id=f"{wf.name}#wf_{order}",
+                        candidate_id=f"{src.name}#wf_{order}",
                         source_kind="walk_forward",
-                        strategy_name=str(wf.name),
+                        strategy_name=str(src.name),
                         params=wf_params,
                         params_json=_canonical_params_json(wf_params),
-                        timeframe=str(wf.timeframe),
+                        timeframe=str(src.timeframe),
                         periods_per_year=ppy,
                         initial_capital=init_cap,
-                        sharpe=float(oos_m.get("sharpe", 0.0)),
-                        total_return=float(oos_m.get("total_return", 0.0)),
-                        fee_drag_pct=(total_comm / init_cap) if init_cap > 0.0 else 0.0,
-                        total_commissions=total_comm,
-                        total_funding_pnl=total_fund,
-                        data_fingerprint=_compute_data_fingerprint(str(wf.timeframe), ts),
+                        sharpe=float(src.oos_metrics.get("sharpe", 0.0)),
+                        total_return=float(src.oos_metrics.get("total_return", 0.0)),
+                        fee_drag_pct=(
+                            (src.total_commissions / init_cap) if init_cap > 0.0 else 0.0
+                        ),
+                        total_commissions=src.total_commissions,
+                        total_funding_pnl=src.total_funding_pnl,
+                        data_fingerprint=_compute_data_fingerprint(str(src.timeframe), ts),
                         code_version=code_ver,
                         recorded_at_utc=rec_utc,
                         ts_event=_ledger_snapshot(ts),
@@ -1349,7 +1372,7 @@ class ReturnLedger:
             else:
                 raise InvalidExprError(
                     "ReturnLedger.from_runs() expects BacktestResult, SweepResult, "
-                    f"WalkForwardResult, or ReturnLedger instances, got {type(item).__name__!r}."
+                    f"LedgerSource, or ReturnLedger instances, got {type(item).__name__!r}."
                 )
         return cls(records=tuple(collected))
 
@@ -2279,6 +2302,8 @@ __all__ = [
     "BacktestResult",
     "CandidateRecord",
     "LedgerMetric",
+    "LedgerRunSummary",
+    "LedgerSource",
     "LedgerSourceKind",
     "ReturnLedger",
     "SweepResult",
