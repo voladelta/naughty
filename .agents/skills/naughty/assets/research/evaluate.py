@@ -18,7 +18,7 @@ import numpy as np
 import polars as pl
 
 import naughty as nt
-from naughty.live.parity import _required_checkpoint_warmup_bars, _slice_prepared_dataset
+from naughty.live.parity import _required_checkpoint_warmup_bars
 from naughty.runner.data import (
     _extract_timestamps_ns,
     _parse_time_bound_ns,
@@ -473,7 +473,7 @@ def _prepare_inputs(
         price_precisions={symbol: config.get("price_precision", 8)},
     )
     _validate_snapshot_prices(dataset.bars_by_symbol_tf[symbol][timeframe])
-    scored = _slice_prepared_dataset(dataset, ts_min=start_ns)
+    scored = dataset.slice(start_ns)
     aux = scored.bars_by_symbol_tf[symbol][timeframe].aux
     coverage = {
         name: int(pl.Series(aux[name]).is_finite().sum()) if name in aux else 0
