@@ -417,6 +417,16 @@ class LifecycleFSM:
     def occupies_slot(self) -> bool:
         return self.ctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT)
 
+    @property
+    def session_flatten(self) -> SessionFlattenSpec | None:
+        """The configured session-flatten window, if any."""
+        return self._session_flatten
+
+    def start_flatten_window(self, anchor_ts: int) -> None:
+        """Refresh the flatten deadline from a recovered position's open timestamp."""
+        if self._session_flatten is not None and anchor_ts > 0:
+            self.ctx.flatten_deadline_ns = _next_flatten_ts_ns(anchor_ts, self._session_flatten)
+
     def _rule_for_side(self, side: OrderSide | None) -> SideRule | None:
         if side is OrderSide.BUY:
             return self._long_rule

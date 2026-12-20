@@ -51,6 +51,7 @@ lazy from naughty.compiler._primitives import (
     _EMPTY_FLOAT_MAP,
     _QTY_EPS,
     _bar_ohlcv_tuple,
+    _parse_opt_int,
     _bar_snapshot_from_row,
     _extract_sym_aux_frozen,
     _is_timeframe_boundary,
@@ -90,6 +91,15 @@ lazy from naughty.compiler.precompute import (
     sync_precomp_final_state_to_tape,
 )
 lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
+lazy from naughty.compiler.recovery import (
+    LegStopView,
+    LifecycleView,
+    ModeAContext,
+    ModeBContext,
+    VenueInstrument,
+    VenueOrder,
+    VenueSnapshot,
+)
 lazy from naughty.compiler.risk import RiskGuard, RiskLimits, RiskOnTrip, RiskTripRecord
 lazy from naughty.compiler.tape import CompiledTape, _compile_tape
 lazy from naughty.compiler.valuation import _PortfolioValuation
@@ -204,6 +214,19 @@ class _RunPhase(StrEnum):
                 _RunPhase.STOPPED_FLATTENED_HALTED if self.halted else _RunPhase.STOPPED_FLATTENED
             )
         return _RunPhase.FLATTENED_HALTED if self.halted else _RunPhase.FLATTENED
+
+
+class _ModeARecoverySink:
+    """Apply Mode A recovery decisions through the executor with its step precompute."""
+
+    __slots__ = ("_executor", "_precomp")
+
+    def __init__(self, executor: Any, precomp: Any) -> None:
+        self._executor = executor
+        self._precomp = precomp
+
+    def apply_recovery(self, decisions: list[Any]) -> None:
+        self._executor.apply_recovery(decisions, precomp=self._precomp)
 
 
 class NaughtyStrategyConfig(StrategyConfig):
@@ -1732,21 +1755,93 @@ class NaughtyStrategy(NautilusStrategy):
             return True
         return False
 
+    def _venue_snapshot(self) -> VenueSnapshot:
+        instruments: list[VenueInstrument] = []
+        for iid in self._tradable_inst_ids:
+            positions = self.cache.positions_open(
+                instrument_id=iid, strategy_id=self.strategy_id
+            )
+            orders = self.cache.orders_open(
+                instrument_id=iid, strategy_id=self.strategy_id
+            )
+            position = positions[0] if positions else None
+            instruments.append(
+                VenueInstrument(
+                    instrument_id=iid,
+                    net_position=float(self.portfolio.net_position(iid)),
+                    average_entry_px=(
+                        float(position.avg_px_open) if position is not None else None
+                    ),
+                    position_opened_ts_ns=(
+                        _parse_opt_int(getattr(position, "ts_opened", None))
+                        if position is not None
+                        else None
+                    ),
+                    open_orders=tuple(
+                        VenueOrder(
+                            client_order_id=order.client_order_id,
+                            order_type=order.order_type,
+                            reduce_only=bool(order.is_reduce_only),
+                        )
+                        for order in orders
+                    ),
+                )
+            )
+        return VenueSnapshot(tuple(instruments))
+
+    def _mode_a_recovery_context(self) -> ModeAContext:
+        return ModeAContext(
+            lifecycles=tuple(
+                LifecycleView(
+                    state=lfsm.ctx.state,
+                    side=lfsm.ctx.side,
+                    oco_side=lfsm.ctx.oco_side,
+                    entry_order_id=lfsm.ctx.entry_order_id,
+                    oco_entry_order_id=lfsm.ctx.oco_entry_order_id,
+                    sl_order_id=lfsm.ctx.sl_order_id,
+                    tp_order_id=lfsm.ctx.tp_order_id,
+                    trail_order_id=lfsm.ctx.trail_order_id,
+                    exit_order_id=lfsm.ctx.exit_order_id,
+                    scale_out_order_id=lfsm.ctx.scale_out_order_id,
+                    stop_phase=lfsm.ctx.stop_phase,
+                    avg_entry_px=lfsm.ctx.avg_entry_px,
+                    session_flatten=lfsm.session_flatten,
+                )
+                for lfsm in self._lifecycles
+            ),
+            now_ns=int(self.clock.timestamp_ns()),
+        )
+
+    def _mode_b_recovery_context(self) -> ModeBContext:
+        ctx = self._rebalancer.ctx
+        return ModeBContext(
+            phase=ctx.phase,
+            pending_p1_ids=frozenset(ctx.pending_p1_ids),
+            pending_p2_ids=frozenset(ctx.pending_p2_ids),
+            legs=tuple(
+                LegStopView(
+                    stop_close_order_id=leg.stop_close_order_id,
+                    resting_stop_order_id=leg.resting_stop_order_id,
+                )
+                for leg in ctx.legs
+            ),
+        )
+
     def _reconcile_open_state(self) -> None:
+        snapshot = self._venue_snapshot()
+        if self._plan.mode is StrategyMode.MODE_B:
+            reconcile_open_state(
+                mode=self._plan.mode,
+                snapshot=snapshot,
+                mode_b_context=self._mode_b_recovery_context(),
+                sink=self._rebalancer,
+            )
+            return
         reconcile_open_state(
             mode=self._plan.mode,
-            tradable_inst_ids=self._tradable_inst_ids,
-            lifecycles=self._lifecycles,
-            order_to_tradable_idx=self._order_to_tradable_idx,
-            rebalancer=self._rebalancer,
-            cache=self.cache,
-            portfolio=self.portfolio,
-            clock=self.clock,
-            strategy_id=self.strategy_id,
-            cancel_order_cb=self._mode_a.safe_cancel_order,
-            protect_position_cb=lambda idx: self._mode_a.spawn_or_resize_fill_protection(
-                idx, precomp=self._precomp
-            ),
+            snapshot=snapshot,
+            mode_a_context=self._mode_a_recovery_context(),
+            sink=_ModeARecoverySink(self._mode_a, self._precomp),
         )
 
     def _resolve_live_now_ns(self) -> int:

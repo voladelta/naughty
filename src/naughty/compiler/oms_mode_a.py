@@ -8,7 +8,7 @@ from math import fmax as _fmax
 from math import fmin as _fmin
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from typing import Any, Final, Protocol, TypeGuard, assert_never
+from typing import Any, Final, Protocol, Sequence, TypeGuard, assert_never
 lazy from decimal import Decimal
 
 lazy from nautilus_trader.core import UUID4
@@ -67,6 +67,24 @@ lazy from naughty.compiler.invariants import (
     check_order_invariants,
 )
 lazy from naughty.compiler.precompute import PrecomputedTapeState
+lazy from naughty.compiler.recovery import (
+    AdoptPosition,
+    AdoptProtection,
+    ArmDeferredStop,
+    CancelOrder,
+    CheckLifecycleInvariant,
+    ClearOco,
+    ClearOrderRefs,
+    ClearPositionToFlat,
+    MarkFlat,
+    OpenProtectedPosition,
+    PromoteOco,
+    ProtectPosition,
+    ProtectionKind,
+    RecoverExitToProtected,
+    RegisterOrder,
+    SettleScaleOut,
+)
 lazy from naughty.compiler.tape import CompiledTape
 lazy from naughty.compiler.valuation import _PortfolioValuation
 lazy from naughty.strategy import (
@@ -1035,6 +1053,83 @@ class _ModeAExecutor:
     def resolve_tradable_idx(self, cid: ClientOrderId, inst_id: InstrumentId) -> int | None:
         idx = self._order_to_tradable_idx.get(cid)
         return idx if idx is not None else self._inst_id_to_tradable_idx.get(inst_id)
+
+    def apply_recovery(
+        self, decisions: Sequence[Any], *, precomp: PrecomputedTapeState
+    ) -> None:
+        """Apply pure recovery decisions to the lifecycle FSMs and order tracking."""
+        for decision in decisions:
+            match decision:
+                case CancelOrder(inst_idx=idx, client_order_id=cid, track_oco=track):
+                    if track:
+                        self.track_canceling_oco_sibling(cid, idx)
+                    self.safe_cancel_order(cid)
+                case RegisterOrder(inst_idx=idx, client_order_id=cid):
+                    self._order_to_tradable_idx[cid] = idx
+                case PromoteOco(inst_idx=idx):
+                    self._lifecycles[idx].promote_oco_entry()
+                case ClearOco(inst_idx=idx):
+                    self._lifecycles[idx].clear_oco_entry()
+                case AdoptPosition(inst_idx=idx, side=side, filled_qty=qty, avg_entry_px=px):
+                    ctx = self._lifecycles[idx].ctx
+                    ctx.side = side
+                    ctx.filled_qty = qty
+                    ctx.avg_entry_px = px
+                case OpenProtectedPosition(
+                    inst_idx=idx,
+                    opened_ts_event=opened_ts,
+                    reset_hold=reset_hold,
+                    clear_lockout=clear_lockout,
+                    refresh_flatten_deadline=refresh_flatten,
+                ):
+                    lfsm = self._lifecycles[idx]
+                    ctx = lfsm.ctx
+                    ctx.opened_ts_event = opened_ts
+                    if reset_hold:
+                        ctx.hold_bars_elapsed = 0
+                    if clear_lockout:
+                        ctx.lockout_side = None
+                    if refresh_flatten:
+                        lfsm.start_flatten_window(opened_ts)
+                    ctx.state = LifecycleState.OPEN_PROTECTED
+                case ClearOrderRefs(inst_idx=idx, fields=fields):
+                    ctx = self._lifecycles[idx].ctx
+                    for name in fields:
+                        setattr(ctx, name, None)
+                case SettleScaleOut(inst_idx=idx, client_order_id=cid):
+                    self._lifecycles[idx].ctx.finish_scale_out(cid, filled=True)
+                case AdoptProtection(inst_idx=idx, kind=kind, client_order_id=cid):
+                    ctx = self._lifecycles[idx].ctx
+                    match kind:
+                        case ProtectionKind.STOP_LOSS:
+                            ctx.sl_order_id = cid
+                        case ProtectionKind.TAKE_PROFIT:
+                            ctx.tp_order_id = cid
+                        case ProtectionKind.TRAILING_STOP:
+                            ctx.trail_order_id = cid
+                        case _:
+                            assert_never(kind)
+                case ArmDeferredStop(inst_idx=idx):
+                    self._lifecycles[idx].ctx.arm_deferred_stop()
+                case ProtectPosition(inst_idx=idx):
+                    self.spawn_or_resize_fill_protection(idx, precomp=precomp)
+                case RecoverExitToProtected(inst_idx=idx):
+                    ctx = self._lifecycles[idx].ctx
+                    ctx.exit_order_id = None
+                    ctx.pending_reverse_side = None
+                    ctx.state = LifecycleState.OPEN_PROTECTED
+                case MarkFlat(inst_idx=idx, call_on_position_flat=call_flat):
+                    if call_flat:
+                        self._lifecycles[idx].on_position_flat()
+                case ClearPositionToFlat(inst_idx=idx):
+                    ctx = self._lifecycles[idx].ctx
+                    ctx.clear_position_fields()
+                    ctx.state = LifecycleState.FLAT_READY
+                case CheckLifecycleInvariant(inst_idx=idx):
+                    lfsm = self._lifecycles[idx]
+                    check_mode_a_lifecycle_invariant(lfsm.ctx, symbol=lfsm.symbol)
+                case _:
+                    raise TypeError(f"Unsupported Mode A recovery decision: {decision!r}")
 
     def handle_position_flat(
         self, idx: int, ts_event: int, precomp: PrecomputedTapeState, is_live: bool
