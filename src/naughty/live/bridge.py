@@ -451,9 +451,9 @@ class BridgeRuntimeConfig:
 class LiveBridgeConfig:
     """Single validated configuration object accepted by ``_LiveAuxBridgeActor.configure``."""
 
-    compiled_strategy: Any = None
+    compiled_strategy: LiveStrategyProtocol | None
+    event_logger: _JsonlEventLogger | EventBus | None
     symbol_by_inst_id: Mapping[InstrumentId, str] = field(default_factory=dict)
-    event_logger: _JsonlEventLogger | EventBus | None = None
     market: BridgeMarketConfig = field(default_factory=BridgeMarketConfig)
     session: BridgeSessionConfig = field(default_factory=BridgeSessionConfig)
     state: BridgeStateConfig = field(default_factory=BridgeStateConfig)
