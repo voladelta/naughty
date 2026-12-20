@@ -39,6 +39,8 @@ lazy from nautilus_trader.model import (
     PositionChanged,
     PositionClosed,
     PositionOpened,
+    Price,
+    PriceType,
     Quantity,
     StrategyId,
     Venue,
@@ -53,6 +55,7 @@ lazy from naughty.compiler._primitives import (
     _extract_sym_aux_frozen,
     _is_timeframe_boundary,
     _make_external_bar_type,
+    _parse_opt_int,
     _require_nonneg_int,
     normalize_bar_close_ts_ns,
 )
@@ -88,8 +91,17 @@ lazy from naughty.compiler.precompute import (
     sync_precomp_final_state_to_tape,
 )
 lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
+lazy from naughty.compiler.recovery import (
+    LegStopView,
+    LifecycleView,
+    ModeAContext,
+    ModeBContext,
+    VenueInstrument,
+    VenueOrder,
+    VenueSnapshot,
+)
 lazy from naughty.compiler.risk import RiskGuard, RiskLimits, RiskOnTrip, RiskTripRecord
-lazy from naughty.compiler.tape import _compile_tape
+lazy from naughty.compiler.tape import CompiledTape, _compile_tape
 lazy from naughty.compiler.valuation import _PortfolioValuation
 lazy from naughty.expr import (
     CompilationError,
@@ -202,6 +214,19 @@ class _RunPhase(StrEnum):
                 _RunPhase.STOPPED_FLATTENED_HALTED if self.halted else _RunPhase.STOPPED_FLATTENED
             )
         return _RunPhase.FLATTENED_HALTED if self.halted else _RunPhase.FLATTENED
+
+
+class _ModeARecoverySink:
+    """Apply Mode A recovery decisions through the executor with its step precompute."""
+
+    __slots__ = ("_executor", "_precomp")
+
+    def __init__(self, executor: Any, precomp: Any) -> None:
+        self._executor = executor
+        self._precomp = precomp
+
+    def apply_recovery(self, decisions: Sequence[Any]) -> None:
+        self._executor.apply_recovery(decisions, precomp=self._precomp)
 
 
 class NaughtyStrategyConfig(StrategyConfig):
@@ -679,6 +704,36 @@ class NaughtyStrategy(NautilusStrategy):
                 self._risk_callback(event, fields)
             except Exception as exc:
                 log.warning("risk_callback failed for %s: %s", event, exc)
+
+    # --- OMS port implementations (delegated to Nautilus) ---
+
+    def get_order(self, client_order_id: ClientOrderId) -> Any | None:
+        """Return the cached order for ``client_order_id``, or ``None``."""
+        return self.cache.order(client_order_id)
+
+    def is_order_open(self, client_order_id: ClientOrderId) -> bool:
+        """Return ``True`` while the order is working at the venue."""
+        return bool(self.cache.is_order_open(client_order_id))
+
+    def is_order_pending_cancel_local(self, client_order_id: ClientOrderId) -> bool:
+        """Return ``True`` when a cancel is already in flight for the order."""
+        return bool(self.cache.is_order_pending_cancel_local(client_order_id))
+
+    def net_position(self, instrument_id: InstrumentId) -> Any:
+        """Return the signed net position for ``instrument_id`` from the portfolio."""
+        return self.portfolio.net_position(instrument_id)
+
+    def instrument(self, instrument_id: InstrumentId) -> Any | None:
+        """Return the cached instrument for ``instrument_id``, or ``None``."""
+        return self.cache.instrument(instrument_id)
+
+    def mark_price(self, instrument_id: InstrumentId) -> Price | None:
+        """Return the latest cached trade price for ``instrument_id``, or ``None``."""
+        return self.cache.price(instrument_id, PriceType.LAST)
+
+    def timestamp_ns(self) -> int:
+        """Return the current wall-clock timestamp in nanoseconds."""
+        return int(self.clock.timestamp_ns())
 
     def naughty_can_open_positions(self) -> bool:
         """Return ``True`` when neither halt, flatten, nor a tripped risk breaker blocks entry."""
@@ -1335,22 +1390,14 @@ class NaughtyStrategy(NautilusStrategy):
             base_timeframe=new_plan.base_timeframe,
         )
 
-        self.on_load(saved_state)
+        # Explicit remap/transfer mode: restore by symbol and carry shared market data.
+        self.on_load(saved_state, transfer_from=old_tape)
         if self._plan.mode is StrategyMode.MODE_B:
             old_mode_b.transfer_inflight_tasks_to(
                 self._mode_b,
                 old_tradable_symbols=old_tradable_symbols,
                 new_tradable_sym_to_idx={s: i for i, s in enumerate(self._tradable_symbols)},
             )
-        for tf_i, old_ohlcv in enumerate(old_tape.ohlcv):
-            if tf_i >= len(self._tape.ohlcv):
-                break
-            new_ohlcv = self._tape.ohlcv[tf_i]
-            n_cols = min(old_ohlcv.shape[1], new_ohlcv.shape[1])
-            for old_sym_i, sym in enumerate(old_tape.all_symbols):
-                new_sym_i = self._tape.sym_to_idx.get(sym)
-                if new_sym_i is not None:
-                    new_ohlcv[new_sym_i, :n_cols] = old_ohlcv[old_sym_i, :n_cols]
 
         if self._runtime_phase.started and subscribe:
             for bt in added_bar_types:
@@ -1708,22 +1755,93 @@ class NaughtyStrategy(NautilusStrategy):
             return True
         return False
 
+    def _venue_snapshot(self) -> VenueSnapshot:
+        instruments: list[VenueInstrument] = []
+        for iid in self._tradable_inst_ids:
+            positions = self.cache.positions_open(
+                instrument_id=iid, strategy_id=self.strategy_id
+            )
+            orders = self.cache.orders_open(
+                instrument_id=iid, strategy_id=self.strategy_id
+            )
+            position = positions[0] if positions else None
+            instruments.append(
+                VenueInstrument(
+                    instrument_id=iid,
+                    net_position=float(self.portfolio.net_position(iid)),
+                    average_entry_px=(
+                        float(position.avg_px_open) if position is not None else None
+                    ),
+                    position_opened_ts_ns=(
+                        _parse_opt_int(getattr(position, "ts_opened", None))
+                        if position is not None
+                        else None
+                    ),
+                    open_orders=tuple(
+                        VenueOrder(
+                            client_order_id=order.client_order_id,
+                            order_type=order.order_type,
+                            reduce_only=bool(order.is_reduce_only),
+                        )
+                        for order in orders
+                    ),
+                )
+            )
+        return VenueSnapshot(tuple(instruments))
+
+    def _mode_a_recovery_context(self) -> ModeAContext:
+        return ModeAContext(
+            lifecycles=tuple(
+                LifecycleView(
+                    state=lfsm.ctx.state,
+                    side=lfsm.ctx.side,
+                    oco_side=lfsm.ctx.oco_side,
+                    entry_order_id=lfsm.ctx.entry_order_id,
+                    oco_entry_order_id=lfsm.ctx.oco_entry_order_id,
+                    sl_order_id=lfsm.ctx.sl_order_id,
+                    tp_order_id=lfsm.ctx.tp_order_id,
+                    trail_order_id=lfsm.ctx.trail_order_id,
+                    exit_order_id=lfsm.ctx.exit_order_id,
+                    scale_out_order_id=lfsm.ctx.scale_out_order_id,
+                    stop_phase=lfsm.ctx.stop_phase,
+                    avg_entry_px=lfsm.ctx.avg_entry_px,
+                    session_flatten=lfsm.session_flatten,
+                )
+                for lfsm in self._lifecycles
+            ),
+            now_ns=int(self.clock.timestamp_ns()),
+        )
+
+    def _mode_b_recovery_context(self) -> ModeBContext:
+        ctx = self._rebalancer.ctx
+        return ModeBContext(
+            phase=ctx.phase,
+            pending_p1_ids=frozenset(ctx.pending_p1_ids),
+            pending_p2_ids=frozenset(ctx.pending_p2_ids),
+            legs=tuple(
+                LegStopView(
+                    stop_close_order_id=leg.stop_close_order_id,
+                    resting_stop_order_id=leg.resting_stop_order_id,
+                )
+                for leg in ctx.legs
+            ),
+        )
+
     def _reconcile_open_state(self) -> None:
+        snapshot = self._venue_snapshot()
+        if self._plan.mode is StrategyMode.MODE_B:
+            reconcile_open_state(
+                mode=self._plan.mode,
+                snapshot=snapshot,
+                mode_b_context=self._mode_b_recovery_context(),
+                sink=self._rebalancer,
+            )
+            return
         reconcile_open_state(
             mode=self._plan.mode,
-            tradable_inst_ids=self._tradable_inst_ids,
-            lifecycles=self._lifecycles,
-            order_to_tradable_idx=self._order_to_tradable_idx,
-            rebalancer=self._rebalancer,
-            loaded_from_state=self._warmup_source is _WarmupSource.CHECKPOINT,
-            cache=self.cache,
-            portfolio=self.portfolio,
-            clock=self.clock,
-            strategy_id=self.strategy_id,
-            cancel_order_cb=self._mode_a.safe_cancel_order,
-            protect_position_cb=lambda idx: self._mode_a.spawn_or_resize_fill_protection(
-                idx, precomp=self._precomp
-            ),
+            snapshot=snapshot,
+            mode_a_context=self._mode_a_recovery_context(),
+            sink=_ModeARecoverySink(self._mode_a, self._precomp),
         )
 
     def _resolve_live_now_ns(self) -> int:
@@ -1880,7 +1998,9 @@ class NaughtyStrategy(NautilusStrategy):
             halt_reason=self._halt_reason,
         )
 
-    def on_load(self, state: dict[str, bytes]) -> None:
+    def on_load(
+        self, state: dict[str, bytes], *, transfer_from: CompiledTape | None = None
+    ) -> None:
         loaded_ok, last_ts, mb_flat_ns, halted, halt_reason = load_strategy_state(
             state,
             plan=self._plan,
@@ -1895,6 +2015,7 @@ class NaughtyStrategy(NautilusStrategy):
             risk_guard=self._risk_guard,
             valuation=self._valuation,
             spec=self._spec,
+            transfer_from=transfer_from,
         )
         if not loaded_ok:
             return

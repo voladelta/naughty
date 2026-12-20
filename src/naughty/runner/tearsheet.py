@@ -12,11 +12,11 @@ lazy from collections.abc import Sequence
 import numpy as np
 import polars as pl
 
+lazy import naughty.validation.stats as _vstats
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner.data import _DAY_NS
 lazy from naughty.runner.results import _compute_cagr, _drawdown_intervals
 lazy from naughty.runner.venues import AssetClass
-lazy from naughty.validation import stats as _vstats
 
 if TYPE_CHECKING:
     from naughty.runner.results import BacktestResult
@@ -122,49 +122,311 @@ class BenchmarkStats:
 
 
 @dataclass(frozen=True, slots=True)
-class TearsheetData:
-    """Precomputed metrics, tables, and chart series backing all tearsheet renderers."""
+class PeriodSummary:
+    """Identity and observation window of the backtest behind a tearsheet."""
 
     title: str
     strategy_name: str
     timeframe: str
     params: dict[str, Any]
     asset_class: str
+    start_ts: int
+    end_ts: int
+    bar_count: int
+    calendar_days: float
+
+    @property
+    def has_window(self) -> bool:
+        """Whether the result carries a timestamped observation window."""
+        return self.bar_count > 0 and self.start_ts > 0
+
+    def terminal_label(self) -> str:
+        """Period line used by the terminal renderer."""
+        if not self.has_window:
+            return f"{self.bar_count:,} bars"
+        return (
+            f"{_fmt_date(self.start_ts)} -> {_fmt_date(self.end_ts)} "
+            f"({self.bar_count:,} bars, {self.calendar_days:.1f}d)"
+        )
+
+    def markdown_label(self) -> str:
+        """Period line used by the markdown renderer."""
+        if not self.has_window:
+            return f"{self.bar_count:,} bars"
+        return (
+            f"`{_fmt_date(self.start_ts)}` to `{_fmt_date(self.end_ts)}` "
+            f"({self.bar_count:,} bars, {self.calendar_days:.1f} days)"
+        )
+
+    def html_label(self) -> str:
+        """Period line used by the HTML renderer."""
+        if not self.has_window:
+            return f"{self.bar_count:,} bars"
+        return (
+            f"{_fmt_date(self.start_ts)} → {_fmt_date(self.end_ts)} · "
+            f"{self.bar_count:,} bars · {self.calendar_days:.1f}d"
+        )
+
+    def html_meta_line(self) -> str:
+        """Header meta line (period, asset class, parameters) for the HTML renderer."""
+        params_badge = " · ".join(f"{k}={v}" for k, v in self.params.items()) if self.params else ""
+        meta = f"{self.html_label()} · {self.asset_class}"
+        return f"{meta} · {params_badge}" if params_badge else meta
+
+
+@dataclass(frozen=True, slots=True)
+class CapitalSummary:
+    """Capital decomposition: starting/ending equity and the PnL bridge between them."""
+
     initial_capital: float
     final_equity: float
     net_pnl: float
     trading_pnl: float
     funding_pnl: float
     commissions: float
-    start_ts: int
-    end_ts: int
-    bar_count: int
-    calendar_days: float
+
+    def equity_span(self) -> str:
+        """Compact ``initial -> final`` money span shared by the renderers."""
+        return f"{_fmt_money(self.initial_capital)} -> {_fmt_money(self.final_equity)}"
+
+    def capital_rows(self) -> list[tuple[str, str]]:
+        """Formatted capital bridge rows for the KV tables."""
+        return [
+            ("Initial Capital", _fmt_money(self.initial_capital)),
+            ("Final Equity", _fmt_money(self.final_equity)),
+            ("Net PnL", _fmt_money(self.net_pnl, signed=True)),
+            ("Trading PnL (Gross)", _fmt_money(self.trading_pnl, signed=True)),
+            ("Funding PnL", _fmt_money(self.funding_pnl, signed=True)),
+            ("Commissions", _fmt_money(-abs(self.commissions))),
+        ]
+
+
+@dataclass(frozen=True, slots=True)
+class PerformanceSummary:
+    """Scalar metrics plus the derived tables that summarize risk and return."""
+
     metrics: dict[str, float | int]
     psr_value: float
     min_trl_years: float
     drawdowns: tuple[DrawdownEpisode, ...]
     monthly_matrix: tuple[tuple[int, tuple[float | None, ...], float], ...]
-    side_attribution: tuple[SideAttribution, ...]
-    exit_breakdown: tuple[tuple[str, int], ...]
+
+    def returns_rows(self) -> list[tuple[str, str]]:
+        """Return/ratio rows shared by every renderer."""
+        m = self.metrics
+        return [
+            ("Total Return", _fmt_pct(float(m["total_return"]), signed=True)),
+            ("CAGR", _fmt_pct(float(m["cagr"]), signed=True)),
+            ("Ann. Volatility", _fmt_pct(float(m["volatility"]))),
+            ("Sharpe Ratio", _fmt_num(float(m["sharpe"]), decimals=3)),
+            ("Sortino Ratio", _fmt_num(float(m["sortino"]), decimals=3)),
+            ("Calmar Ratio", _fmt_num(float(m["calmar"]), decimals=3)),
+            ("Omega Ratio", _fmt_num(float(m["omega"]), decimals=3)),
+            ("Martin Ratio", _fmt_num(float(m["martin_ratio"]), decimals=3)),
+            ("Recovery Factor", _fmt_num(float(m["recovery_factor"]), decimals=3)),
+            ("Gain-to-Pain", _fmt_num(float(m["gain_to_pain"]), decimals=3)),
+        ]
+
+    def risk_rows(self) -> list[tuple[str, str]]:
+        """Risk/tail rows shared by every renderer."""
+        m = self.metrics
+        return [
+            ("Max Drawdown", _fmt_pct(-abs(float(m["max_drawdown"])))),
+            ("Avg Drawdown", _fmt_pct(-abs(float(m["avg_drawdown"])))),
+            ("Ulcer Index", _fmt_pct(float(m["ulcer_index"]))),
+            (
+                "Max DD Duration",
+                f"{float(m['max_drawdown_duration_days']):.1f}d "
+                f"({int(m['max_drawdown_duration_bars'])}b)",
+            ),
+            ("Time Underwater", _fmt_pct(float(m["time_underwater_pct"]), decimals=1)),
+            (
+                "VaR (95% / 99%)",
+                f"{_fmt_pct(float(m['var_95']))} / {_fmt_pct(float(m['var_99']))}",
+            ),
+            (
+                "CVaR (95% / 99%)",
+                f"{_fmt_pct(float(m['cvar_95']))} / {_fmt_pct(float(m['cvar_99']))}",
+            ),
+            ("Tail Ratio (95/5)", _fmt_num(float(m["tail_ratio"]), decimals=2)),
+            ("Skew / Excess Kurt", f"{float(m['skewness']):+.2f} / {float(m['kurtosis']):+.2f}"),
+            ("PSR (SR > 0)", _fmt_pct(self.psr_value, decimals=1)),
+        ]
+
+    def trade_rows(self) -> list[tuple[str, str]]:
+        """Trade-statistic rows shared by every renderer."""
+        m = self.metrics
+        return [
+            ("Trades", f"{int(m['trade_count']):,}"),
+            ("Win Rate", _fmt_pct(float(m["win_rate"]), decimals=1)),
+            ("Profit Factor", _fmt_num(float(m["profit_factor"]), decimals=3)),
+            ("Payoff Ratio", _fmt_num(float(m["payoff_ratio"]), decimals=2)),
+            ("Expectancy", _fmt_money(float(m["expectancy"]), signed=True)),
+            ("Trade t-stat", _fmt_num(float(m["t_stat"]), decimals=2, signed=True)),
+            (
+                "Avg Win / Loss",
+                f"{_fmt_money(float(m['avg_win']))} / {_fmt_money(float(m['avg_loss']))}",
+            ),
+            (
+                "Best / Worst",
+                f"{_fmt_money(float(m['largest_win']))} / {_fmt_money(float(m['largest_loss']))}",
+            ),
+            (
+                "Max Win/Loss Streak",
+                f"{int(m['max_consec_wins'])} / {int(m['max_consec_losses'])}",
+            ),
+            ("Avg Hold Time", f"{float(m['avg_trade_duration_hours']):.1f}h"),
+        ]
+
+    def execution_rows(self, capital: CapitalSummary) -> list[tuple[str, str]]:
+        """Capital/execution rows, combining the capital bridge with cost metrics."""
+        m = self.metrics
+        return [
+            *capital.capital_rows(),
+            ("Fee Drag", _fmt_pct(float(m["fee_drag_pct"]), decimals=3)),
+            ("Turnover", f"{float(m['turnover']):.2f}x"),
+            ("Exposure", _fmt_pct(float(m["exposure_pct"]), decimals=1)),
+            (
+                "Kelly / Stop Rate",
+                f"{_fmt_pct(float(m['kelly_fraction']), decimals=1)} / "
+                f"{_fmt_pct(float(m['stop_hit_rate']), decimals=1)}",
+            ),
+        ]
+
+    def metric_sections(
+        self, capital: CapitalSummary
+    ) -> tuple[
+        list[tuple[str, str]],
+        list[tuple[str, str]],
+        list[tuple[str, str]],
+        list[tuple[str, str]],
+    ]:
+        """The four ``(label, formatted value)`` tables every renderer shares."""
+        return (
+            self.returns_rows(),
+            self.risk_rows(),
+            self.trade_rows(),
+            self.execution_rows(capital),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SeriesBlock:
+    """Equity/drawdown/rolling chart series and their downsampling behaviour."""
+
     eq_ts: np.ndarray
     eq_vals: np.ndarray
     hwm_vals: np.ndarray
     dd_vals: np.ndarray
-    bench_vals: np.ndarray | None
-    benchmark_stats: BenchmarkStats | None
     ret_freq_label: str
     rolling_window: int
     rolling_ts: np.ndarray
     rolling_sharpe: np.ndarray
     rolling_vol: np.ndarray
-    hist_edges: np.ndarray
-    hist_counts: np.ndarray
-    hist_mean: float
-    hist_var95: float
+
+    def has_equity(self) -> bool:
+        """Whether an equity series was recorded."""
+        return self.eq_ts.size > 0
+
+    def equity_chart(
+        self, max_points: int, overlay: np.ndarray | None = None
+    ) -> dict[str, list[float] | None]:
+        """Downsample the equity/HWM/drawdown series and an optional aligned overlay."""
+        if not self.has_equity():
+            return {"ts": [], "equity": [], "hwm": [], "drawdown": [], "benchmark": None}
+        dd_peak_idx = int(np.argmax(self.dd_vals)) if self.dd_vals.size > 0 else 0
+        idx = _lttb_downsample_indices(
+            self.eq_ts, self.eq_vals, max_points, must_keep=(dd_peak_idx,)
+        )
+        return {
+            "ts": (self.eq_ts[idx] / 1e9).tolist(),
+            "equity": np.round(self.eq_vals[idx], 4).tolist(),
+            "hwm": np.round(self.hwm_vals[idx], 4).tolist(),
+            "drawdown": np.round(-self.dd_vals[idx] * 100.0, 4).tolist(),
+            "benchmark": np.round(overlay[idx], 4).tolist() if overlay is not None else None,
+        }
+
+    def rolling_chart(self, max_points: int) -> dict[str, list]:
+        """Downsample the rolling Sharpe/vol series for the interactive chart."""
+        if self.rolling_ts.size == 0:
+            return {"ts": [], "sharpe": [], "vol": []}
+        idx = _lttb_downsample_indices(self.rolling_ts, self.rolling_sharpe, max_points)
+        return {
+            "ts": (self.rolling_ts[idx] / 1e9).tolist(),
+            "sharpe": np.round(self.rolling_sharpe[idx], 4).tolist(),
+            "vol": np.round(self.rolling_vol[idx] * 100.0, 4).tolist(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TradeSummary:
+    """Per-side attribution, exit reasons, and the closed-trade PnL series."""
+
+    side_attribution: tuple[SideAttribution, ...]
+    exit_breakdown: tuple[tuple[str, int], ...]
     trade_ts: np.ndarray
     trade_pnls: np.ndarray
     trade_cum_pnls: np.ndarray
+
+    def chart_series(self) -> dict[str, list]:
+        """Signed and cumulative PnL series for the closed-trade chart."""
+        if self.trade_pnls.size == 0:
+            return {"x": [], "pos": [], "neg": [], "cum": []}
+        pnls = self.trade_pnls.tolist()
+        return {
+            "x": list(range(1, int(self.trade_pnls.size) + 1)),
+            "pos": [round(v, 4) if v >= 0.0 else None for v in pnls],
+            "neg": [round(v, 4) if v < 0.0 else None for v in pnls],
+            "cum": np.round(self.trade_cum_pnls, 4).tolist(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BenchmarkBlock:
+    """Optional aligned benchmark series and its relative statistics."""
+
+    bench_vals: np.ndarray | None
+    stats: BenchmarkStats | None
+
+    def has_series(self) -> bool:
+        """Whether a benchmark series is available for chart overlays."""
+        return self.bench_vals is not None
+
+    def legend(self) -> str | None:
+        """Legend suffix used when the benchmark is overlaid on the equity chart."""
+        return "strategy + benchmark(dotted)" if self.has_series() else None
+
+
+@dataclass(frozen=True, slots=True)
+class HistogramBlock:
+    """Return-distribution bins and marker values."""
+
+    edges: np.ndarray
+    counts: np.ndarray
+    mean: float
+    var95: float
+
+    def chart_data(self) -> dict[str, list]:
+        """Bin centers (percent) and counts for the distribution chart."""
+        if self.counts.size == 0:
+            return {"x": [], "y": []}
+        return {
+            "x": np.round(0.5 * (self.edges[:-1] + self.edges[1:]) * 100.0, 4).tolist(),
+            "y": self.counts.astype(int).tolist(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TearsheetData:
+    """Precomputed tearsheet groups backing all renderers from one computation pass."""
+
+    period: PeriodSummary
+    capital: CapitalSummary
+    performance: PerformanceSummary
+    series: SeriesBlock
+    trades: TradeSummary
+    benchmark: BenchmarkBlock
+    histogram: HistogramBlock
 
 
 def resolve_format(
@@ -695,71 +957,85 @@ def build_tearsheet_data(
     asset_label = asset_cls.value if asset_cls is not None else "crypto"
 
     return TearsheetData(
-        title=title or f"{result.strategy_name} ({result.timeframe})",
-        strategy_name=result.strategy_name,
-        timeframe=result.timeframe,
-        params=dict(result.params),
-        asset_class=asset_label,
-        initial_capital=result.initial_capital,
-        final_equity=result.final_equity,
-        net_pnl=net_pnl,
-        trading_pnl=trading_pnl,
-        funding_pnl=funding_pnl,
-        commissions=commissions,
-        start_ts=start_ts,
-        end_ts=end_ts,
-        bar_count=int(eq_ts.size),
-        calendar_days=cal_days,
-        metrics=dict(result.metrics),
-        psr_value=psr_res.psr,
-        min_trl_years=psr_res.min_trl_years,
-        drawdowns=tuple(episodes),
-        monthly_matrix=monthly_matrix,
-        side_attribution=side_attr,
-        exit_breakdown=exit_breakdown,
-        eq_ts=eq_ts,
-        eq_vals=eq_vals,
-        hwm_vals=hwm_vals,
-        dd_vals=dd_vals,
-        bench_vals=bench_vals,
-        benchmark_stats=bench_stats,
-        ret_freq_label=ret_label,
-        rolling_window=roll_win,
-        rolling_ts=roll_ts,
-        rolling_sharpe=roll_sharpe,
-        rolling_vol=roll_vol,
-        hist_edges=hist_edges,
-        hist_counts=hist_counts,
-        hist_mean=hist_mean,
-        hist_var95=hist_var95,
-        trade_ts=trade_ts,
-        trade_pnls=trade_pnls,
-        trade_cum_pnls=trade_cum_pnls,
+        period=PeriodSummary(
+            title=title or f"{result.strategy_name} ({result.timeframe})",
+            strategy_name=result.strategy_name,
+            timeframe=result.timeframe,
+            params=dict(result.params),
+            asset_class=asset_label,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            bar_count=int(eq_ts.size),
+            calendar_days=cal_days,
+        ),
+        capital=CapitalSummary(
+            initial_capital=result.initial_capital,
+            final_equity=result.final_equity,
+            net_pnl=net_pnl,
+            trading_pnl=trading_pnl,
+            funding_pnl=funding_pnl,
+            commissions=commissions,
+        ),
+        performance=PerformanceSummary(
+            metrics=dict(result.metrics),
+            psr_value=psr_res.psr,
+            min_trl_years=psr_res.min_trl_years,
+            drawdowns=tuple(episodes),
+            monthly_matrix=monthly_matrix,
+        ),
+        series=SeriesBlock(
+            eq_ts=eq_ts,
+            eq_vals=eq_vals,
+            hwm_vals=hwm_vals,
+            dd_vals=dd_vals,
+            ret_freq_label=ret_label,
+            rolling_window=roll_win,
+            rolling_ts=roll_ts,
+            rolling_sharpe=roll_sharpe,
+            rolling_vol=roll_vol,
+        ),
+        trades=TradeSummary(
+            side_attribution=side_attr,
+            exit_breakdown=exit_breakdown,
+            trade_ts=trade_ts,
+            trade_pnls=trade_pnls,
+            trade_cum_pnls=trade_cum_pnls,
+        ),
+        benchmark=BenchmarkBlock(bench_vals=bench_vals, stats=bench_stats),
+        histogram=HistogramBlock(
+            edges=hist_edges,
+            counts=hist_counts,
+            mean=hist_mean,
+            var95=hist_var95,
+        ),
     )
 
 
 def tearsheet_to_dict(data: TearsheetData) -> dict[str, Any]:
     """Serialize ``TearsheetData`` into a strict JSON-safe structured dictionary."""
-    m = data.metrics
+    period = data.period
+    capital = data.capital
+    performance = data.performance
+    m = performance.metrics
     payload: dict[str, Any] = {
-        "title": data.title,
-        "strategy_name": data.strategy_name,
-        "timeframe": data.timeframe,
-        "params": dict(data.params),
-        "asset_class": data.asset_class,
+        "title": period.title,
+        "strategy_name": period.strategy_name,
+        "timeframe": period.timeframe,
+        "params": dict(period.params),
+        "asset_class": period.asset_class,
         "period": {
-            "start": _fmt_date(data.start_ts),
-            "end": _fmt_date(data.end_ts),
-            "bars": data.bar_count,
-            "calendar_days": round(data.calendar_days, 2),
+            "start": _fmt_date(period.start_ts),
+            "end": _fmt_date(period.end_ts),
+            "bars": period.bar_count,
+            "calendar_days": round(period.calendar_days, 2),
         },
         "capital": {
-            "initial_capital": data.initial_capital,
-            "final_equity": data.final_equity,
-            "net_pnl": data.net_pnl,
-            "trading_pnl": data.trading_pnl,
-            "funding_pnl": data.funding_pnl,
-            "commissions": data.commissions,
+            "initial_capital": capital.initial_capital,
+            "final_equity": capital.final_equity,
+            "net_pnl": capital.net_pnl,
+            "trading_pnl": capital.trading_pnl,
+            "funding_pnl": capital.funding_pnl,
+            "commissions": capital.commissions,
         },
         "returns": {
             "total_return": m.get("total_return", 0.0),
@@ -810,8 +1086,8 @@ def tearsheet_to_dict(data: TearsheetData) -> dict[str, Any]:
             "stop_hit_rate": m.get("stop_hit_rate", 0.0),
         },
         "validation": {
-            "psr": data.psr_value,
-            "min_trl_years": data.min_trl_years,
+            "psr": performance.psr_value,
+            "min_trl_years": performance.min_trl_years,
         },
         "drawdowns": [
             {
@@ -825,7 +1101,7 @@ def tearsheet_to_dict(data: TearsheetData) -> dict[str, Any]:
                 "recovery_bars": ep.recovery_bars,
                 "recovered": ep.recovered,
             }
-            for ep in data.drawdowns[:10]
+            for ep in performance.drawdowns[:10]
         ],
         "side_attribution": [
             {
@@ -837,33 +1113,33 @@ def tearsheet_to_dict(data: TearsheetData) -> dict[str, Any]:
                 "profit_factor": s.profit_factor,
                 "avg_duration_hours": s.avg_duration_hours,
             }
-            for s in data.side_attribution
+            for s in data.trades.side_attribution
         ],
-        "exit_breakdown": dict(data.exit_breakdown),
+        "exit_breakdown": dict(data.trades.exit_breakdown),
         "monthly": [
             {
                 "year": yr,
                 "months": {_MONTH_NAMES[i]: vals[i] for i in range(12) if vals[i] is not None},
                 "ytd": ytd,
             }
-            for yr, vals, ytd in data.monthly_matrix
+            for yr, vals, ytd in performance.monthly_matrix
         ],
         "benchmark": (
             {
-                "total_return": data.benchmark_stats.total_return,
-                "cagr": data.benchmark_stats.cagr,
-                "volatility": data.benchmark_stats.volatility,
-                "sharpe": data.benchmark_stats.sharpe,
-                "max_drawdown": data.benchmark_stats.max_drawdown,
-                "excess_return": data.benchmark_stats.excess_return,
-                "alpha": data.benchmark_stats.alpha,
-                "beta": data.benchmark_stats.beta,
-                "correlation": data.benchmark_stats.correlation,
-                "information_ratio": data.benchmark_stats.information_ratio,
-                "up_capture": data.benchmark_stats.up_capture,
-                "down_capture": data.benchmark_stats.down_capture,
+                "total_return": data.benchmark.stats.total_return,
+                "cagr": data.benchmark.stats.cagr,
+                "volatility": data.benchmark.stats.volatility,
+                "sharpe": data.benchmark.stats.sharpe,
+                "max_drawdown": data.benchmark.stats.max_drawdown,
+                "excess_return": data.benchmark.stats.excess_return,
+                "alpha": data.benchmark.stats.alpha,
+                "beta": data.benchmark.stats.beta,
+                "correlation": data.benchmark.stats.correlation,
+                "information_ratio": data.benchmark.stats.information_ratio,
+                "up_capture": data.benchmark.stats.up_capture,
+                "down_capture": data.benchmark.stats.down_capture,
             }
-            if data.benchmark_stats is not None
+            if data.benchmark.stats is not None
             else None
         ),
     }
@@ -1043,127 +1319,44 @@ def _format_two_col_kv(
     return "\n".join(lines)
 
 
-def _metric_sections(
-    data: TearsheetData,
-) -> tuple[
-    list[tuple[str, str]],
-    list[tuple[str, str]],
-    list[tuple[str, str]],
-    list[tuple[str, str]],
-]:
-    m = data.metrics
-    returns_rows = [
-        ("Total Return", _fmt_pct(float(m["total_return"]), signed=True)),
-        ("CAGR", _fmt_pct(float(m["cagr"]), signed=True)),
-        ("Ann. Volatility", _fmt_pct(float(m["volatility"]))),
-        ("Sharpe Ratio", _fmt_num(float(m["sharpe"]), decimals=3)),
-        ("Sortino Ratio", _fmt_num(float(m["sortino"]), decimals=3)),
-        ("Calmar Ratio", _fmt_num(float(m["calmar"]), decimals=3)),
-        ("Omega Ratio", _fmt_num(float(m["omega"]), decimals=3)),
-        ("Martin Ratio", _fmt_num(float(m["martin_ratio"]), decimals=3)),
-        ("Recovery Factor", _fmt_num(float(m["recovery_factor"]), decimals=3)),
-        ("Gain-to-Pain", _fmt_num(float(m["gain_to_pain"]), decimals=3)),
-    ]
-    risk_rows = [
-        ("Max Drawdown", _fmt_pct(-abs(float(m["max_drawdown"])))),
-        ("Avg Drawdown", _fmt_pct(-abs(float(m["avg_drawdown"])))),
-        ("Ulcer Index", _fmt_pct(float(m["ulcer_index"]))),
-        (
-            "Max DD Duration",
-            f"{float(m['max_drawdown_duration_days']):.1f}d "
-            f"({int(m['max_drawdown_duration_bars'])}b)",
-        ),
-        ("Time Underwater", _fmt_pct(float(m["time_underwater_pct"]), decimals=1)),
-        ("VaR (95% / 99%)", f"{_fmt_pct(float(m['var_95']))} / {_fmt_pct(float(m['var_99']))}"),
-        ("CVaR (95% / 99%)", f"{_fmt_pct(float(m['cvar_95']))} / {_fmt_pct(float(m['cvar_99']))}"),
-        ("Tail Ratio (95/5)", _fmt_num(float(m["tail_ratio"]), decimals=2)),
-        ("Skew / Excess Kurt", f"{float(m['skewness']):+.2f} / {float(m['kurtosis']):+.2f}"),
-        ("PSR (SR > 0)", _fmt_pct(data.psr_value, decimals=1)),
-    ]
-    trade_rows = [
-        ("Trades", f"{int(m['trade_count']):,}"),
-        ("Win Rate", _fmt_pct(float(m["win_rate"]), decimals=1)),
-        ("Profit Factor", _fmt_num(float(m["profit_factor"]), decimals=3)),
-        ("Payoff Ratio", _fmt_num(float(m["payoff_ratio"]), decimals=2)),
-        ("Expectancy", _fmt_money(float(m["expectancy"]), signed=True)),
-        ("Trade t-stat", _fmt_num(float(m["t_stat"]), decimals=2, signed=True)),
-        (
-            "Avg Win / Loss",
-            f"{_fmt_money(float(m['avg_win']))} / {_fmt_money(float(m['avg_loss']))}",
-        ),
-        (
-            "Best / Worst",
-            f"{_fmt_money(float(m['largest_win']))} / {_fmt_money(float(m['largest_loss']))}",
-        ),
-        (
-            "Max Win/Loss Streak",
-            f"{int(m['max_consec_wins'])} / {int(m['max_consec_losses'])}",
-        ),
-        ("Avg Hold Time", f"{float(m['avg_trade_duration_hours']):.1f}h"),
-    ]
-    exec_rows = [
-        ("Initial Capital", _fmt_money(data.initial_capital)),
-        ("Final Equity", _fmt_money(data.final_equity)),
-        ("Net PnL", _fmt_money(data.net_pnl, signed=True)),
-        ("Trading PnL (Gross)", _fmt_money(data.trading_pnl, signed=True)),
-        ("Funding PnL", _fmt_money(data.funding_pnl, signed=True)),
-        ("Commissions", _fmt_money(-abs(data.commissions))),
-        ("Fee Drag", _fmt_pct(float(m["fee_drag_pct"]), decimals=3)),
-        ("Turnover", f"{float(m['turnover']):.2f}x"),
-        ("Exposure", _fmt_pct(float(m["exposure_pct"]), decimals=1)),
-        (
-            "Kelly / Stop Rate",
-            f"{_fmt_pct(float(m['kelly_fraction']), decimals=1)} / "
-            f"{_fmt_pct(float(m['stop_hit_rate']), decimals=1)}",
-        ),
-    ]
-    return returns_rows, risk_rows, trade_rows, exec_rows
-
-
 def render_terminal(data: TearsheetData, *, width: int = 80) -> str:
     """Render a compact, agent- and terminal-friendly tearsheet with Braille charts."""
     w = max(68, width)
     col_w = max(32, (w - 2) // 2)
+    period, capital, performance = data.period, data.capital, data.performance
+    series, benchmark, trades = data.series, data.benchmark, data.trades
     sections: list[str] = []
 
-    period = (
-        f"{_fmt_date(data.start_ts)} -> {_fmt_date(data.end_ts)} "
-        f"({data.bar_count:,} bars, {data.calendar_days:.1f}d)"
-        if data.bar_count > 0 and data.start_ts > 0
-        else f"{data.bar_count:,} bars"
-    )
     rule = "═" * w
-    eq_span = f"{_fmt_money(data.initial_capital)} -> {_fmt_money(data.final_equity)}"
     sections.append(
         "\n".join(
             [
                 rule,
-                f"  {data.title}  [{data.asset_class}]",
-                f"  {period}  |  {eq_span} "
-                f"({_fmt_pct(float(data.metrics['total_return']), signed=True)})",
+                f"  {period.title}  [{period.asset_class}]",
+                f"  {period.terminal_label()}  |  {capital.equity_span()} "
+                f"({_fmt_pct(float(performance.metrics['total_return']), signed=True)})",
                 rule,
             ]
         )
     )
 
-    eq_legend = "strategy + benchmark(dotted)" if data.bench_vals is not None else None
     sections.append(
         _render_braille_chart(
-            data.eq_ts,
-            data.eq_vals,
+            series.eq_ts,
+            series.eq_vals,
             title="Equity Curve",
             width=w,
             height=10,
             y_formatter=_fmt_compact_money,
-            ref_value=data.initial_capital,
-            overlay=data.bench_vals,
-            legend=eq_legend,
+            ref_value=capital.initial_capital,
+            overlay=benchmark.bench_vals,
+            legend=benchmark.legend(),
         )
     )
     sections.append(
         _render_braille_chart(
-            data.eq_ts,
-            -data.dd_vals * 100.0,
+            series.eq_ts,
+            -series.dd_vals * 100.0,
             title="Underwater Drawdown (%)",
             width=w,
             height=6,
@@ -1173,7 +1366,7 @@ def render_terminal(data: TearsheetData, *, width: int = 80) -> str:
         )
     )
 
-    ret_rows, risk_rows, trade_rows, exec_rows = _metric_sections(data)
+    ret_rows, risk_rows, trade_rows, exec_rows = performance.metric_sections(capital)
     sections.append(
         _format_two_col_kv("Returns & Ratios", ret_rows, "Risk & Tail", risk_rows, col_width=col_w)
     )
@@ -1181,8 +1374,8 @@ def render_terminal(data: TearsheetData, *, width: int = 80) -> str:
         _format_two_col_kv("Trades", trade_rows, "Capital & Execution", exec_rows, col_width=col_w)
     )
 
-    if data.benchmark_stats is not None:
-        b = data.benchmark_stats
+    if benchmark.stats is not None:
+        b = benchmark.stats
         b_left = [
             ("Bench Return", _fmt_pct(b.total_return, signed=True)),
             ("Bench CAGR", _fmt_pct(b.cagr, signed=True)),
@@ -1201,13 +1394,13 @@ def render_terminal(data: TearsheetData, *, width: int = 80) -> str:
             _format_two_col_kv("Benchmark", b_left, "Relative", b_right, col_width=col_w)
         )
 
-    if data.drawdowns:
+    if performance.drawdowns:
         dd_lines = [
             "Top Drawdown Episodes",
             f"  {'#':>2}  {'Peak':<10}  {'Trough':<10}  {'Recovery':<10}  {'Depth':>8}  {'Dur':>7}",
             f"  {'─' * 57}",
         ]
-        for ep in data.drawdowns[:5]:
+        for ep in performance.drawdowns[:5]:
             rec = _fmt_date(ep.recovery_ts) if ep.recovered else "ongoing"
             dd_lines.append(
                 f"  {ep.rank:>2}  {_fmt_date(ep.peak_ts):<10}  {_fmt_date(ep.trough_ts):<10}  "
@@ -1215,27 +1408,27 @@ def render_terminal(data: TearsheetData, *, width: int = 80) -> str:
             )
         sections.append("\n".join(dd_lines))
 
-    if data.monthly_matrix:
+    if performance.monthly_matrix:
         hdr = "  Year  " + " ".join(f"{m:>5}" for m in _MONTH_NAMES) + "    YTD"
         m_lines = ["Monthly Returns (%)", hdr, "  " + "─" * (len(hdr) - 2)]
-        for yr, vals, ytd in data.monthly_matrix:
+        for yr, vals, ytd in performance.monthly_matrix:
             cells = " ".join(f"{val * 100.0:+5.1f}" if val is not None else "    ·" for val in vals)
             m_lines.append(f"  {yr:<4}  {cells}  {ytd * 100.0:+5.1f}%")
         sections.append("\n".join(m_lines))
 
-    if data.side_attribution or data.exit_breakdown:
+    if trades.side_attribution or trades.exit_breakdown:
         attr_lines: list[str] = []
-        if data.side_attribution:
+        if trades.side_attribution:
             attr_lines.append("Long vs Short Attribution")
             attr_lines.extend(
                 f"  {s.side:<5}  n={s.count:<5}  WR={_fmt_pct(s.win_rate, decimals=1):>6}  "
                 f"PF={_fmt_num(s.profit_factor, decimals=2):>6}  "
                 f"PnL={_fmt_money(s.net_pnl, signed=True):>12}  "
                 f"AvgHold={s.avg_duration_hours:.1f}h"
-                for s in data.side_attribution
+                for s in trades.side_attribution
             )
-        if data.exit_breakdown:
-            exits_str = ", ".join(f"{lbl}={cnt}" for lbl, cnt in data.exit_breakdown)
+        if trades.exit_breakdown:
+            exits_str = ", ".join(f"{lbl}={cnt}" for lbl, cnt in trades.exit_breakdown)
             attr_lines.append(f"Exits: {exits_str}")
         sections.append("\n".join(attr_lines))
 
@@ -1250,25 +1443,21 @@ def render_terminal(data: TearsheetData, *, width: int = 80) -> str:
 def render_markdown(data: TearsheetData, *, width: int = 76) -> str:
     """Render a clean GitHub-Flavored Markdown tearsheet with fenced Braille charts."""
     parts: list[str] = []
-    period = (
-        f"`{_fmt_date(data.start_ts)}` to `{_fmt_date(data.end_ts)}` "
-        f"({data.bar_count:,} bars, {data.calendar_days:.1f} days)"
-        if data.bar_count > 0 and data.start_ts > 0
-        else f"{data.bar_count:,} bars"
-    )
+    period, capital, performance = data.period, data.capital, data.performance
+    series, benchmark, trades = data.series, data.benchmark, data.trades
     param_str = (
-        " | **Params:** " + ", ".join(f"`{k}={v}`" for k, v in data.params.items())
-        if data.params
+        " | **Params:** " + ", ".join(f"`{k}={v}`" for k, v in period.params.items())
+        if period.params
         else ""
     )
     parts.append(
-        f"# Tearsheet: {data.title}\n\n"
-        f"**Period:** {period} | **Asset Class:** `{data.asset_class}` | "
-        f"**Equity:** {_fmt_money(data.initial_capital)} -> {_fmt_money(data.final_equity)} "
-        f"({_fmt_pct(float(data.metrics['total_return']), signed=True)}){param_str}"
+        f"# Tearsheet: {period.title}\n\n"
+        f"**Period:** {period.markdown_label()} | **Asset Class:** `{period.asset_class}` | "
+        f"**Equity:** {capital.equity_span()} "
+        f"({_fmt_pct(float(performance.metrics['total_return']), signed=True)}){param_str}"
     )
 
-    ret_rows, risk_rows, trade_rows, exec_rows = _metric_sections(data)
+    ret_rows, risk_rows, trade_rows, exec_rows = performance.metric_sections(capital)
     kpi_lines = [
         "## Performance Summary",
         "",
@@ -1293,19 +1482,19 @@ def render_markdown(data: TearsheetData, *, width: int = 76) -> str:
     parts.append("\n".join(kpi_lines))
 
     eq_chart = _render_braille_chart(
-        data.eq_ts,
-        data.eq_vals,
+        series.eq_ts,
+        series.eq_vals,
         title="Equity Curve",
         width=width,
         height=10,
         y_formatter=_fmt_compact_money,
-        ref_value=data.initial_capital,
-        overlay=data.bench_vals,
-        legend="strategy + benchmark(dotted)" if data.bench_vals is not None else None,
+        ref_value=capital.initial_capital,
+        overlay=benchmark.bench_vals,
+        legend=benchmark.legend(),
     )
     dd_chart = _render_braille_chart(
-        data.eq_ts,
-        -data.dd_vals * 100.0,
+        series.eq_ts,
+        -series.dd_vals * 100.0,
         title="Underwater Drawdown (%)",
         width=width,
         height=6,
@@ -1315,8 +1504,8 @@ def render_markdown(data: TearsheetData, *, width: int = 76) -> str:
     )
     parts.append(f"## Equity & Drawdown\n\n```text\n{eq_chart}\n\n{dd_chart}\n```")
 
-    if data.benchmark_stats is not None:
-        b = data.benchmark_stats
+    if benchmark.stats is not None:
+        b = benchmark.stats
         cap_str = f"{b.up_capture * 100:.0f}% / {b.down_capture * 100:.0f}%"
         b_rows = [
             (
@@ -1354,26 +1543,26 @@ def render_markdown(data: TearsheetData, *, width: int = 76) -> str:
         ]
         parts.append("\n".join(bm_lines))
 
-    if data.monthly_matrix:
+    if performance.monthly_matrix:
         m_lines = [
             "## Monthly Returns",
             "",
             "| Year | " + " | ".join(_MONTH_NAMES) + " | YTD |",
             "| :--- | " + " | ".join("---:" for _ in _MONTH_NAMES) + " | ---: |",
         ]
-        for yr, vals, ytd in data.monthly_matrix:
+        for yr, vals, ytd in performance.monthly_matrix:
             cells = " | ".join(f"{val * 100.0:+.1f}%" if val is not None else "—" for val in vals)
             m_lines.append(f"| **{yr}** | {cells} | **{ytd * 100.0:+.1f}%** |")
         parts.append("\n".join(m_lines))
 
-    if data.drawdowns:
+    if performance.drawdowns:
         dd_lines = [
             "## Top Drawdown Episodes",
             "",
             "| # | Peak | Trough | Recovery | Depth | Duration | Status |",
             "| ---: | :--- | :--- | :--- | ---: | ---: | :--- |",
         ]
-        for ep in data.drawdowns[:5]:
+        for ep in performance.drawdowns[:5]:
             rec = _fmt_date(ep.recovery_ts) if ep.recovered else "—"
             status = "Recovered" if ep.recovered else "Ongoing"
             dd_lines.append(
@@ -1383,7 +1572,7 @@ def render_markdown(data: TearsheetData, *, width: int = 76) -> str:
             )
         parts.append("\n".join(dd_lines))
 
-    if data.side_attribution:
+    if trades.side_attribution:
         s_lines = [
             "## Long vs Short Attribution",
             "",
@@ -1394,18 +1583,18 @@ def render_markdown(data: TearsheetData, *, width: int = 76) -> str:
             f"| {s.side} | {s.count} | {_fmt_pct(s.win_rate, decimals=1)} | "
             f"{_fmt_num(s.profit_factor, decimals=2)} | {_fmt_money(s.net_pnl, signed=True)} | "
             f"{_fmt_money(s.avg_pnl, signed=True)} | {s.avg_duration_hours:.1f}h |"
-            for s in data.side_attribution
+            for s in trades.side_attribution
         )
         parts.append("\n".join(s_lines))
 
-    if data.exit_breakdown:
+    if trades.exit_breakdown:
         e_lines = [
             "## Execution & Exit Diagnostics",
             "",
             "| Reason | Count |",
             "| :--- | ---: |",
         ]
-        for lbl, cnt in data.exit_breakdown:
+        for lbl, cnt in trades.exit_breakdown:
             e_lines.append(f"| {lbl} | {cnt:,} |")
         parts.append("\n".join(e_lines))
 
@@ -1430,8 +1619,20 @@ def _heatmap_cell_attrs(val: float) -> str:
     return f"class='{cls}' style='--hm-a:{alpha:.2f}'"
 
 
-def _build_html_tables(data: TearsheetData) -> dict[str, str]:
-    m = data.metrics
+def _html_kv_table(idx: str, title: str, rows: Sequence[tuple[str, str]]) -> str:
+    body = "".join(
+        f"<tr><td>{html.escape(k)}</td><td class='num'>{html.escape(v)}</td></tr>" for k, v in rows
+    )
+    return (
+        f'<div class="card"><div class="sec-head">'
+        f'<span class="sec-idx">{idx}</span><h3>{html.escape(title)}</h3></div>'
+        f'<table class="kv"><tbody>{body}</tbody></table></div>'
+    )
+
+
+def _html_kpis(performance: PerformanceSummary, capital: CapitalSummary) -> str:
+    """Eight headline KPI cards derived from the performance and capital groups."""
+    m = performance.metrics
     cards_spec = [
         (
             "Total Return",
@@ -1475,73 +1676,69 @@ def _build_html_tables(data: TearsheetData) -> dict[str, str]:
         ),
         (
             "PSR (SR > 0)",
-            _fmt_pct(data.psr_value, decimals=1),
+            _fmt_pct(performance.psr_value, decimals=1),
             f"t-stat {_fmt_num(float(m['t_stat']), decimals=2, signed=True)} · "
             f"Skew {float(m['skewness']):+.2f}",
-            "pos" if data.psr_value >= 0.95 else "neu",
+            "pos" if performance.psr_value >= 0.95 else "neu",
         ),
         (
             "Trades & Costs",
             f"{int(m['trade_count']):,}",
             f"Fee {_fmt_pct(float(m['fee_drag_pct']), decimals=2)} · "
-            f"Fund {_fmt_money(data.funding_pnl, signed=True)}",
+            f"Fund {_fmt_money(capital.funding_pnl, signed=True)}",
             "neu",
         ),
     ]
-    kpi_html = "".join(
+    return "".join(
         f'<div class="kpi"><div class="kpi-label">{html.escape(lbl)}</div>'
         f'<div class="kpi-val {cls}">{html.escape(val)}</div>'
         f'<div class="kpi-sub">{html.escape(sub)}</div></div>'
         for lbl, val, sub, cls in cards_spec
     )
 
-    ret_rows, risk_rows, trade_rows, exec_rows = _metric_sections(data)
 
-    def _kv_table(idx: str, title: str, rows: Sequence[tuple[str, str]]) -> str:
-        body = "".join(
-            f"<tr><td>{html.escape(k)}</td><td class='num'>{html.escape(v)}</td></tr>"
-            for k, v in rows
-        )
-        return (
-            f'<div class="card"><div class="sec-head">'
-            f'<span class="sec-idx">{idx}</span><h3>{html.escape(title)}</h3></div>'
-            f'<table class="kv"><tbody>{body}</tbody></table></div>'
-        )
-
-    metrics_grid = "".join(
+def _html_metric_grid(performance: PerformanceSummary, capital: CapitalSummary) -> str:
+    """The four KV metric cards reused by the HTML layout."""
+    ret_rows, risk_rows, trade_rows, exec_rows = performance.metric_sections(capital)
+    return "".join(
         [
-            _kv_table("A1", "Returns & Ratios", ret_rows),
-            _kv_table("A2", "Risk & Tail", risk_rows),
-            _kv_table("A3", "Trades", trade_rows),
-            _kv_table("A4", "Capital & Execution", exec_rows),
+            _html_kv_table("A1", "Returns & Ratios", ret_rows),
+            _html_kv_table("A2", "Risk & Tail", risk_rows),
+            _html_kv_table("A3", "Trades", trade_rows),
+            _html_kv_table("A4", "Capital & Execution", exec_rows),
         ]
     )
 
-    if data.monthly_matrix:
-        hdr = "".join(f"<th>{mn}</th>" for mn in _MONTH_NAMES)
-        m_rows: list[str] = []
-        for yr, vals, ytd in data.monthly_matrix:
-            tds: list[str] = [f"<td class='yr'>{yr}</td>"]
-            for val in vals:
-                if val is None:
-                    tds.append("<td class='hm empty'>·</td>")
-                else:
-                    tds.append(f"<td {_heatmap_cell_attrs(val)}>{val * 100.0:+.1f}%</td>")
-            ytd_cls = "hm ytd hm-pos" if ytd >= 0.0 else "hm ytd hm-neg"
-            ytd_a = 0.14 + 0.36 * min(1.0, abs(ytd) / 0.25)
-            tds.append(f"<td class='{ytd_cls}' style='--hm-a:{ytd_a:.2f}'>{ytd * 100.0:+.1f}%</td>")
-            m_rows.append(f"<tr>{''.join(tds)}</tr>")
-        monthly_html = (
-            '<div class="card"><div class="sec-head"><span class="sec-idx">05</span>'
-            "<h3>Monthly Returns Matrix</h3></div>"
-            '<div class="table-wrap"><table class="heatmap">'
-            f"<thead><tr><th>Year</th>{hdr}<th>YTD</th></tr></thead>"
-            f"<tbody>{''.join(m_rows)}</tbody></table></div></div>"
-        )
-    else:
-        monthly_html = ""
 
-    if data.drawdowns:
+def _html_monthly(performance: PerformanceSummary) -> str:
+    """Monthly heatmap card, or an empty string when no months were recorded."""
+    if not performance.monthly_matrix:
+        return ""
+    hdr = "".join(f"<th>{mn}</th>" for mn in _MONTH_NAMES)
+    m_rows: list[str] = []
+    for yr, vals, ytd in performance.monthly_matrix:
+        tds: list[str] = [f"<td class='yr'>{yr}</td>"]
+        for val in vals:
+            if val is None:
+                tds.append("<td class='hm empty'>·</td>")
+            else:
+                tds.append(f"<td {_heatmap_cell_attrs(val)}>{val * 100.0:+.1f}%</td>")
+        ytd_cls = "hm ytd hm-pos" if ytd >= 0.0 else "hm ytd hm-neg"
+        ytd_a = 0.14 + 0.36 * min(1.0, abs(ytd) / 0.25)
+        tds.append(f"<td class='{ytd_cls}' style='--hm-a:{ytd_a:.2f}'>{ytd * 100.0:+.1f}%</td>")
+        m_rows.append(f"<tr>{''.join(tds)}</tr>")
+    return (
+        '<div class="card"><div class="sec-head"><span class="sec-idx">05</span>'
+        "<h3>Monthly Returns Matrix</h3></div>"
+        '<div class="table-wrap"><table class="heatmap">'
+        f"<thead><tr><th>Year</th>{hdr}<th>YTD</th></tr></thead>"
+        f"<tbody>{''.join(m_rows)}</tbody></table></div></div>"
+    )
+
+
+def _html_drawdowns(performance: PerformanceSummary) -> str:
+    """Top drawdown episodes card, with an explicit empty state."""
+    if performance.drawdowns:
         dd_rows = "".join(
             "<tr>"
             f"<td class='num muted'>{ep.rank}</td>"
@@ -1552,9 +1749,9 @@ def _build_html_tables(data: TearsheetData) -> dict[str, str]:
             f"<td class='num neg'>{html.escape(_fmt_pct(-ep.depth))}</td>"
             f"<td class='num'>{ep.duration_days:.1f}d ({ep.duration_bars}b)</td>"
             "</tr>"
-            for ep in data.drawdowns[:5]
+            for ep in performance.drawdowns[:5]
         )
-        dd_html = (
+        return (
             '<div class="card"><div class="sec-head"><span class="sec-idx">B1</span>'
             "<h3>Top Drawdown Episodes</h3></div>"
             '<div class="table-wrap"><table class="data">'
@@ -1562,15 +1759,17 @@ def _build_html_tables(data: TearsheetData) -> dict[str, str]:
             "<th class='num'>Depth</th><th class='num'>Duration</th></tr></thead>"
             f"<tbody>{dd_rows}</tbody></table></div></div>"
         )
-    else:
-        dd_html = (
-            '<div class="card"><div class="sec-head"><span class="sec-idx">B1</span>'
-            "<h3>Top Drawdown Episodes</h3></div>"
-            '<p class="muted">No underwater drawdown episodes recorded.</p></div>'
-        )
+    return (
+        '<div class="card"><div class="sec-head"><span class="sec-idx">B1</span>'
+        "<h3>Top Drawdown Episodes</h3></div>"
+        '<p class="muted">No underwater drawdown episodes recorded.</p></div>'
+    )
 
-    extra_cards: list[str] = []
-    if data.side_attribution:
+
+def _html_attribution(trades: TradeSummary) -> str:
+    """Side-attribution and exit-diagnostics cards from the trade group."""
+    cards: list[str] = []
+    if trades.side_attribution:
         s_rows = "".join(
             "<tr>"
             f"<td>{html.escape(s.side)}</td>"
@@ -1581,9 +1780,9 @@ def _build_html_tables(data: TearsheetData) -> dict[str, str]:
             f"{html.escape(_fmt_money(s.net_pnl, signed=True))}</td>"
             f"<td class='num'>{s.avg_duration_hours:.1f}h</td>"
             "</tr>"
-            for s in data.side_attribution
+            for s in trades.side_attribution
         )
-        extra_cards.append(
+        cards.append(
             '<div class="card"><div class="sec-head"><span class="sec-idx">B2</span>'
             "<h3>Long vs Short Attribution</h3></div>"
             '<div class="table-wrap"><table class="data">'
@@ -1592,136 +1791,87 @@ def _build_html_tables(data: TearsheetData) -> dict[str, str]:
             "<th class='num'>Avg Hold</th></tr></thead>"
             f"<tbody>{s_rows}</tbody></table></div></div>"
         )
-    if data.exit_breakdown:
+    if trades.exit_breakdown:
         e_rows = "".join(
             f"<tr><td>{html.escape(lbl)}</td><td class='num'>{cnt:,}</td></tr>"
-            for lbl, cnt in data.exit_breakdown
+            for lbl, cnt in trades.exit_breakdown
         )
-        extra_cards.append(
+        cards.append(
             '<div class="card"><div class="sec-head"><span class="sec-idx">B3</span>'
             "<h3>Execution &amp; Exit Diagnostics</h3></div>"
             f'<table class="kv"><tbody>{e_rows}</tbody></table></div>'
         )
-    if data.benchmark_stats is not None:
-        b = data.benchmark_stats
-        b_rows = [
-            ("Benchmark Return", _fmt_pct(b.total_return, signed=True)),
-            ("Benchmark CAGR", _fmt_pct(b.cagr, signed=True)),
-            ("Benchmark Sharpe", _fmt_num(b.sharpe, decimals=3)),
-            ("Benchmark Max DD", _fmt_pct(-abs(b.max_drawdown))),
-            ("Excess Return", _fmt_pct(b.excess_return, signed=True)),
-            ("Alpha (Ann.)", _fmt_pct(b.alpha, signed=True)),
-            ("Beta / Corr", f"{b.beta:.3f} / {b.correlation:.3f}"),
-            ("Information Ratio", _fmt_num(b.information_ratio, decimals=3)),
-            ("Up / Down Capture", f"{b.up_capture * 100:.0f}% / {b.down_capture * 100:.0f}%"),
-        ]
-        extra_cards.append(_kv_table("B4", "Benchmark Comparison", b_rows))
-
-    return {
-        "kpi_html": kpi_html,
-        "metrics_grid": metrics_grid,
-        "monthly_html": monthly_html,
-        "dd_html": dd_html,
-        "extra_html": "".join(extra_cards),
-    }
+    return "".join(cards)
 
 
-def render_html(data: TearsheetData, *, theme: TearsheetTheme = "auto") -> str:
-    """Render an interactive Quant Paper/Blueprint HTML tearsheet via CDN uPlot & IBM Plex Mono."""
-    resolved_theme = resolve_theme(theme)
-    parts = _build_html_tables(data)
+def _html_benchmark(benchmark: BenchmarkBlock) -> str:
+    """Benchmark comparison card, or an empty string when no benchmark was supplied."""
+    if benchmark.stats is None:
+        return ""
+    b = benchmark.stats
+    b_rows = [
+        ("Benchmark Return", _fmt_pct(b.total_return, signed=True)),
+        ("Benchmark CAGR", _fmt_pct(b.cagr, signed=True)),
+        ("Benchmark Sharpe", _fmt_num(b.sharpe, decimals=3)),
+        ("Benchmark Max DD", _fmt_pct(-abs(b.max_drawdown))),
+        ("Excess Return", _fmt_pct(b.excess_return, signed=True)),
+        ("Alpha (Ann.)", _fmt_pct(b.alpha, signed=True)),
+        ("Beta / Corr", f"{b.beta:.3f} / {b.correlation:.3f}"),
+        ("Information Ratio", _fmt_num(b.information_ratio, decimals=3)),
+        ("Up / Down Capture", f"{b.up_capture * 100:.0f}% / {b.down_capture * 100:.0f}%"),
+    ]
+    return _html_kv_table("B4", "Benchmark Comparison", b_rows)
 
-    if data.eq_ts.size > 0:
-        dd_peak_idx = int(np.argmax(data.dd_vals)) if data.dd_vals.size > 0 else 0
-        idx = _lttb_downsample_indices(
-            data.eq_ts, data.eq_vals, _MAX_HTML_POINTS, must_keep=(dd_peak_idx,)
-        )
-        ts_sec = (data.eq_ts[idx] / 1e9).tolist()
-        eq_s = np.round(data.eq_vals[idx], 4).tolist()
-        hwm_s = np.round(data.hwm_vals[idx], 4).tolist()
-        dd_s = np.round(-data.dd_vals[idx] * 100.0, 4).tolist()
-        bench_s = (
-            np.round(data.bench_vals[idx], 4).tolist() if data.bench_vals is not None else None
-        )
-    else:
-        ts_sec, eq_s, hwm_s, dd_s, bench_s = [], [], [], [], None
 
-    if data.rolling_ts.size > 0:
-        r_idx = _lttb_downsample_indices(data.rolling_ts, data.rolling_sharpe, _MAX_HTML_POINTS)
-        roll_sec = (data.rolling_ts[r_idx] / 1e9).tolist()
-        roll_sh = np.round(data.rolling_sharpe[r_idx], 4).tolist()
-        roll_vo = np.round(data.rolling_vol[r_idx] * 100.0, 4).tolist()
-    else:
-        roll_sec, roll_sh, roll_vo = [], [], []
-
-    if data.hist_counts.size > 0:
-        hist_centers = np.round(
-            0.5 * (data.hist_edges[:-1] + data.hist_edges[1:]) * 100.0, 4
-        ).tolist()
-        hist_counts = data.hist_counts.astype(int).tolist()
-    else:
-        hist_centers, hist_counts = [], []
-
-    if data.trade_pnls.size > 0:
-        t_x = list(range(1, int(data.trade_pnls.size) + 1))
-        t_pos = [round(v, 4) if v >= 0.0 else None for v in data.trade_pnls.tolist()]
-        t_neg = [round(v, 4) if v < 0.0 else None for v in data.trade_pnls.tolist()]
-        t_cum = np.round(data.trade_cum_pnls, 4).tolist()
-    else:
-        t_x, t_pos, t_neg, t_cum = [], [], [], []
-
-    chart_payload = _safe_json_for_script(
+def _chart_payload(
+    *,
+    series: SeriesBlock,
+    benchmark: BenchmarkBlock,
+    histogram: HistogramBlock,
+    trades: TradeSummary,
+    capital: CapitalSummary,
+    theme: str,
+) -> str:
+    """Serialize downsampled chart series into the JSON payload embedded in the HTML."""
+    equity = series.equity_chart(_MAX_HTML_POINTS, benchmark.bench_vals)
+    rolling = series.rolling_chart(_MAX_HTML_POINTS)
+    hist = histogram.chart_data()
+    trade_series = trades.chart_series()
+    return _safe_json_for_script(
         {
-            "theme": resolved_theme,
-            "initialCapital": data.initial_capital,
-            "ts": ts_sec,
-            "equity": eq_s,
-            "hwm": hwm_s,
-            "drawdown": dd_s,
-            "benchmark": bench_s,
-            "rollingTs": roll_sec,
-            "rollingSharpe": roll_sh,
-            "rollingVol": roll_vo,
-            "rollingWindow": data.rolling_window,
-            "retFreqLabel": data.ret_freq_label,
-            "histX": hist_centers,
-            "histY": hist_counts,
-            "histMean": round(data.hist_mean * 100.0, 4),
-            "histVar95": round(data.hist_var95 * 100.0, 4),
-            "tradeX": t_x,
-            "tradePos": t_pos,
-            "tradeNeg": t_neg,
-            "tradeCum": t_cum,
+            "theme": theme,
+            "initialCapital": capital.initial_capital,
+            "ts": equity["ts"],
+            "equity": equity["equity"],
+            "hwm": equity["hwm"],
+            "drawdown": equity["drawdown"],
+            "benchmark": equity["benchmark"],
+            "rollingTs": rolling["ts"],
+            "rollingSharpe": rolling["sharpe"],
+            "rollingVol": rolling["vol"],
+            "rollingWindow": series.rolling_window,
+            "retFreqLabel": series.ret_freq_label,
+            "histX": hist["x"],
+            "histY": hist["y"],
+            "histMean": round(histogram.mean * 100.0, 4),
+            "histVar95": round(histogram.var95 * 100.0, 4),
+            "tradeX": trade_series["x"],
+            "tradePos": trade_series["pos"],
+            "tradeNeg": trade_series["neg"],
+            "tradeCum": trade_series["cum"],
         }
     )
 
-    period = (
-        f"{_fmt_date(data.start_ts)} → {_fmt_date(data.end_ts)} · "
-        f"{data.bar_count:,} bars · {data.calendar_days:.1f}d"
-        if data.bar_count > 0 and data.start_ts > 0
-        else f"{data.bar_count:,} bars"
-    )
-    params_badge = " · ".join(f"{k}={v}" for k, v in data.params.items()) if data.params else ""
-    meta_line = f"{period} · {data.asset_class}" + (f" · {params_badge}" if params_badge else "")
-    html_theme_attr = "" if resolved_theme == "auto" else f' data-theme="{resolved_theme}"'
 
-    roll_sub = f"({data.rolling_window}-period {html.escape(data.ret_freq_label)})"
-    rolling_section = (
-        '<div class="card"><div class="chart-head">'
-        '<div class="sec-head"><span class="sec-idx">03</span>'
-        f'<h3>Rolling Sharpe &amp; Volatility <span class="muted">{roll_sub}</span>'
-        '</h3></div></div><div id="chart-rolling" class="chart-box"></div></div>'
-        if roll_sec
-        else ""
-    )
-
+def _html_head(period: PeriodSummary, theme_attr: str) -> str:
+    """Document head with the full Quant Paper/Blueprint style sheet."""
     return f"""<!DOCTYPE html>
-<html lang="en"{html_theme_attr}>
+<html lang="en"{theme_attr}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>{html.escape(data.title)} — naughty Tearsheet</title>
+<title>{html.escape(period.title)} — naughty Tearsheet</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="{_PLEX_FONTS_CSS}">
@@ -1927,15 +2077,22 @@ table.heatmap td.hm-neg {{ background: rgba(var(--hm-neg-rgb), var(--hm-a)); }}
 }}
 </style>
 </head>
-<body>
+"""
+
+
+def _html_body(
+    period: PeriodSummary, series: SeriesBlock, parts: dict[str, str], rolling_section: str
+) -> str:
+    """Page body: header, KPI cards, chart shells, tables, and footer."""
+    return f"""<body>
 <div class="wrap">
   <div class="header">
     <div class="title-block">
       <div class="eyebrow">NAUGHTY // QUANT PERFORMANCE TEARSHEET</div>
-      <h1>{html.escape(data.title)}</h1>
+      <h1>{html.escape(period.title)}</h1>
     </div>
     <div class="header-right">
-      <div class="meta">{html.escape(meta_line)}</div>
+      <div class="meta">{html.escape(period.html_meta_line())}</div>
       <button id="btn-theme" class="btn" type="button" title="Toggle theme">Theme</button>
     </div>
   </div>
@@ -1967,7 +2124,7 @@ table.heatmap td.hm-neg {{ background: rgba(var(--hm-neg-rgb), var(--hm-a)); }}
         <div class="sec-head">
           <span class="sec-idx">04A</span>
           <h3>Return Distribution
-            <span class="muted">({html.escape(data.ret_freq_label)} %)</span>
+            <span class="muted">({html.escape(series.ret_freq_label)} %)</span>
           </h3>
         </div>
       </div>
@@ -1988,10 +2145,15 @@ table.heatmap td.hm-neg {{ background: rgba(var(--hm-neg-rgb), var(--hm-a)); }}
   <div class="grid-2">{parts["dd_html"]}{parts["extra_html"]}</div>
   <div class="footer">
     <span>naughty quant tearsheet · IBM Plex Mono · uPlot v1.6.32</span>
-    <span>{html.escape(data.strategy_name)} · {html.escape(data.timeframe)}</span>
+    <span>{html.escape(period.strategy_name)} · {html.escape(period.timeframe)}</span>
   </div>
 </div>
-<script src="{_UPLOT_CDN_JS}"></script>
+"""
+
+
+def _html_script(chart_payload: str) -> str:
+    """CDN bootstrap and the client-side uPlot wiring for every chart."""
+    return f"""<script src="{_UPLOT_CDN_JS}"></script>
 <script>
 (function() {{
   const D = {chart_payload};
@@ -2568,6 +2730,42 @@ table.heatmap td.hm-neg {{ background: rgba(var(--hm-neg-rgb), var(--hm-a)); }}
 """
 
 
+def render_html(data: TearsheetData, *, theme: TearsheetTheme = "auto") -> str:
+    """Render an interactive Quant Paper/Blueprint HTML tearsheet via CDN uPlot & IBM Plex Mono."""
+    resolved_theme = resolve_theme(theme)
+    theme_attr = "" if resolved_theme == "auto" else f' data-theme="{resolved_theme}"'
+    parts = {
+        "kpi_html": _html_kpis(data.performance, data.capital),
+        "metrics_grid": _html_metric_grid(data.performance, data.capital),
+        "monthly_html": _html_monthly(data.performance),
+        "dd_html": _html_drawdowns(data.performance),
+        "extra_html": _html_attribution(data.trades) + _html_benchmark(data.benchmark),
+    }
+    series = data.series
+    roll_sub = f"({series.rolling_window}-period {html.escape(series.ret_freq_label)})"
+    rolling_section = (
+        '<div class="card"><div class="chart-head">'
+        '<div class="sec-head"><span class="sec-idx">03</span>'
+        f'<h3>Rolling Sharpe &amp; Volatility <span class="muted">{roll_sub}</span>'
+        '</h3></div></div><div id="chart-rolling" class="chart-box"></div></div>'
+        if series.rolling_ts.size > 0
+        else ""
+    )
+    chart_payload = _chart_payload(
+        series=series,
+        benchmark=data.benchmark,
+        histogram=data.histogram,
+        trades=data.trades,
+        capital=data.capital,
+        theme=resolved_theme,
+    )
+    return (
+        _html_head(data.period, theme_attr)
+        + _html_body(data.period, series, parts, rolling_section)
+        + _html_script(chart_payload)
+    )
+
+
 def render_tearsheet(
     result: BacktestResult,
     path: str | Path | None = None,
@@ -2600,12 +2798,19 @@ def render_tearsheet(
 
 
 __all__ = [
+    "BenchmarkBlock",
     "BenchmarkStats",
+    "CapitalSummary",
     "DrawdownEpisode",
+    "HistogramBlock",
+    "PerformanceSummary",
+    "PeriodSummary",
+    "SeriesBlock",
     "SideAttribution",
     "TearsheetData",
     "TearsheetFormat",
     "TearsheetTheme",
+    "TradeSummary",
     "build_tearsheet_data",
     "detect_drawdown_episodes",
     "render_html",

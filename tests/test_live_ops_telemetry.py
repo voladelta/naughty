@@ -579,10 +579,10 @@ def test_halt_resume_persistence_and_service_controls(tmp_path: Path) -> None:
             halt_reason="ops_test",
             lock_stack=locks,
         )
-        halted, risk_tripped, reason = read_strategy_halt_status(state_dir)
-        assert halted is True
-        assert risk_tripped is False
-        assert reason == "ops_test"
+        halt = read_strategy_halt_status(state_dir)
+        assert halt.halted is True
+        assert halt.risk_tripped is False
+        assert halt.halt_reason == "ops_test"
 
         ins = inspect_run_status(state_dir)
         assert ins.halted is True

@@ -3,7 +3,8 @@
 import math
 from dataclasses import dataclass, field
 from enum import StrEnum
-lazy from collections.abc import Mapping
+from typing import Any
+lazy from collections.abc import Mapping, Sequence
 
 lazy from nautilus_trader.model import ClientOrderId
 
@@ -15,6 +16,15 @@ lazy from naughty.compiler._primitives import (
     _parse_cid,
     _parse_int,
     _parse_opt_int,
+)
+lazy from naughty.compiler.invariants import check_mode_b_rebalancer_invariant
+lazy from naughty.compiler.recovery import (
+    CheckRebalancerInvariant,
+    ForgetLegStop,
+    LegStopKind,
+    PrunePendingOrders,
+    RebuildStopIndex,
+    ResetRebalancePhase,
 )
 lazy from naughty.strategy import StopCooldown
 
@@ -376,3 +386,29 @@ class RebalancerFSM:
         self._stop_cid_to_leg.clear()
         self._resting_stop_cid_to_leg.clear()
         self.ctx = RebalancerContext(legs=[LegStopContext() for _ in range(num_legs)])
+
+    def apply_recovery(self, decisions: Sequence[Any]) -> None:
+        """Apply pure Mode B recovery decisions to the rebalancer context."""
+        for decision in decisions:
+            match decision:
+                case PrunePendingOrders(phase=phase, kept_ids=kept):
+                    pending = self.ctx.pending_for(phase)
+                    pending.clear()
+                    pending.update(kept)
+                case ResetRebalancePhase():
+                    self.reset_to_idle()
+                case ForgetLegStop(leg_idx=leg_idx, kind=kind):
+                    leg = self.ctx.legs[leg_idx]
+                    if kind is LegStopKind.STOP_CLOSE:
+                        leg.stop_close_order_id = None
+                    else:
+                        leg.resting_stop_order_id = None
+                        leg.resting_stop_px = math.nan
+                        leg.resting_stop_qty = 0.0
+                        leg.resting_stop_side = 0
+                case RebuildStopIndex():
+                    self.rebuild_stop_index()
+                case CheckRebalancerInvariant():
+                    check_mode_b_rebalancer_invariant(self.ctx)
+                case _:
+                    raise TypeError(f"Unsupported Mode B recovery decision: {decision!r}")
