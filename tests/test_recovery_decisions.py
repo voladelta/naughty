@@ -1,6 +1,7 @@
 """Table-driven recovery planning: snapshot in, tagged decisions out."""
 
 from dataclasses import replace
+lazy from collections.abc import Sequence
 
 import pytest
 from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType
@@ -29,11 +30,12 @@ from naughty.compiler.recovery import (
     ModeBRecovery,
     OpenProtectedPosition,
     PromoteOco,
-    ProtectPosition,
     ProtectionKind,
+    ProtectPosition,
     PrunePendingOrders,
     RebuildStopIndex,
     RecoverExitToProtected,
+    RecoveryDecision,
     RegisterOrder,
     ResetRebalancePhase,
     SettleScaleOut,
@@ -41,6 +43,7 @@ from naughty.compiler.recovery import (
     VenueOrder,
     VenueSnapshot,
 )
+from naughty.strategy import StrategyMode
 
 IID = InstrumentId.from_str("BTCUSDT.BINANCE")
 INV = CheckLifecycleInvariant(0)
@@ -82,7 +85,9 @@ def view(**overrides: object) -> LifecycleView:
     return replace(base, **overrides)
 
 
-def plan_a(v: VenueInstrument, lc: LifecycleView, *, now: int = 1_000) -> list[object]:
+def plan_a(
+    v: VenueInstrument, lc: LifecycleView, *, now: int = 1_000
+) -> list[RecoveryDecision]:
     return ModeARecovery().plan(VenueSnapshot((v,)), ModeAContext((lc,), now))
 
 
@@ -258,7 +263,11 @@ def test_mode_a_open_position_without_venue_position_falls_back_to_context_avg()
     [
         (venue(), view()),
         (
-            venue(net=2.0, avg=101.0, orders=(order("O-SL", OrderType.STOP_MARKET, reduce_only=True),)),
+            venue(
+                net=2.0,
+                avg=101.0,
+                orders=(order("O-SL", OrderType.STOP_MARKET, reduce_only=True),),
+            ),
             view(state=LifecycleState.OPEN_PROTECTED, sl_order_id=cid("O-SL")),
         ),
         (
@@ -282,13 +291,11 @@ def test_mode_a_plan_rejects_misaligned_snapshot_and_context() -> None:
 
 
 def test_dispatcher_plans_then_applies_through_the_sink() -> None:
-    from naughty.strategy import StrategyMode
-
     class RecordingSink:
         def __init__(self) -> None:
-            self.seen: list[object] = []
+            self.seen: list[RecoveryDecision] = []
 
-        def apply_recovery(self, decisions: list[object]) -> None:
+        def apply_recovery(self, decisions: Sequence[RecoveryDecision]) -> None:
             self.seen.extend(decisions)
 
     sink = RecordingSink()
@@ -312,7 +319,7 @@ def plan_b(
     p1: tuple[str, ...] = (),
     p2: tuple[str, ...] = (),
     legs: tuple[LegStopView, ...] = (),
-) -> list[object]:
+) -> list[RecoveryDecision]:
     snapshot = VenueSnapshot(
         (
             venue(

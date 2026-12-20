@@ -17,6 +17,15 @@ lazy from naughty.compiler._primitives import (
     _parse_int,
     _parse_opt_int,
 )
+lazy from naughty.compiler.invariants import check_mode_b_rebalancer_invariant
+lazy from naughty.compiler.recovery import (
+    CheckRebalancerInvariant,
+    ForgetLegStop,
+    LegStopKind,
+    PrunePendingOrders,
+    RebuildStopIndex,
+    ResetRebalancePhase,
+)
 lazy from naughty.strategy import StopCooldown
 
 
@@ -380,16 +389,6 @@ class RebalancerFSM:
 
     def apply_recovery(self, decisions: Sequence[Any]) -> None:
         """Apply pure Mode B recovery decisions to the rebalancer context."""
-        from naughty.compiler.invariants import check_mode_b_rebalancer_invariant
-        from naughty.compiler.recovery import (
-            CheckRebalancerInvariant,
-            ForgetLegStop,
-            LegStopKind,
-            PrunePendingOrders,
-            RebuildStopIndex,
-            ResetRebalancePhase,
-        )
-
         for decision in decisions:
             match decision:
                 case PrunePendingOrders(phase=phase, kept_ids=kept):

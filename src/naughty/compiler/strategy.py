@@ -51,11 +51,11 @@ lazy from naughty.compiler._primitives import (
     _EMPTY_FLOAT_MAP,
     _QTY_EPS,
     _bar_ohlcv_tuple,
-    _parse_opt_int,
     _bar_snapshot_from_row,
     _extract_sym_aux_frozen,
     _is_timeframe_boundary,
     _make_external_bar_type,
+    _parse_opt_int,
     _require_nonneg_int,
     normalize_bar_close_ts_ns,
 )
@@ -225,7 +225,7 @@ class _ModeARecoverySink:
         self._executor = executor
         self._precomp = precomp
 
-    def apply_recovery(self, decisions: list[Any]) -> None:
+    def apply_recovery(self, decisions: Sequence[Any]) -> None:
         self._executor.apply_recovery(decisions, precomp=self._precomp)
 
 

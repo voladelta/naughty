@@ -8,7 +8,8 @@ from math import fmax as _fmax
 from math import fmin as _fmin
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from typing import Any, Final, Protocol, Sequence, TypeGuard, assert_never
+from typing import Any, Final, Protocol, TypeGuard, assert_never
+lazy from collections.abc import Sequence
 lazy from decimal import Decimal
 
 lazy from nautilus_trader.core import UUID4
@@ -79,8 +80,8 @@ lazy from naughty.compiler.recovery import (
     MarkFlat,
     OpenProtectedPosition,
     PromoteOco,
-    ProtectPosition,
     ProtectionKind,
+    ProtectPosition,
     RecoverExitToProtected,
     RegisterOrder,
     SettleScaleOut,
