@@ -36,11 +36,11 @@ Sources: [src/naughty/strategy/plan.py#L151-L430](../src/naughty/strategy/plan.p
 
 ### Getting Started and the CLI
 
-The project requires Python `>= 3.15` and `uv` ([README.md#L21-L38](../README.md#L21-L38)). A `naughty` console entrypoint scaffolds projects (`naughty init`, `--skill-only`) and drives the whole lifecycle: `backtest`, `sweep`, `validate`, `run dry|paper|signal-feed|live`, `ps`/`list`, `logs`, `report`, `halt`, `resume`, `flatten`, `stop`, `ops` ([README.md#L40-L67](../README.md#L40-L67), [src/naughty/cli.py](../src/naughty/cli.py)).
+The project requires Python `>= 3.15` and `uv` ([README.md#L21-L38](../README.md#L21-L38)). A `naughty` console entrypoint scaffolds projects (`naughty init`, `--skill-only`) and drives the whole lifecycle: `backtest`, `sweep`, `validate`, `run dry|paper|signal-feed|live`, `ps`/`list`, `logs`, `report`, `halt`, `resume`, `flatten`, `stop`, `ops` ([README.md#L40-L67](../README.md#L40-L67), [src/naughty/cli/](../src/naughty/cli/)).
 
 For details, see [Getting Started and the CLI](./1.1-getting-started-and-cli.md).
 
-Sources: [README.md#L21-L67](../README.md#L21-L67), [src/naughty/cli.py](../src/naughty/cli.py)
+Sources: [README.md#L21-L67](../README.md#L21-L67), [src/naughty/cli/](../src/naughty/cli/)
 
 ### Package Layout and Public API
 

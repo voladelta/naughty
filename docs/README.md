@@ -15,7 +15,7 @@
 - [`src/naughty/runner/`](../src/naughty/runner/) — backtest data preparation, sessions, metrics, tearsheets, and parallel parameter sweeps
 - [`src/naughty/validation/`](../src/naughty/validation/) — Layer-1 statistical tests (PSR, DSR, block bootstrap, CSCV/PBO) and Layer-2 engine validators (MCPT, WFA, stress, LOBO)
 - [`src/naughty/live/`](../src/naughty/live/) — live/paper node orchestration, auxiliary feed bridge, SQLite WAL ledger, funding attribution, systemd supervision, ops server, signal feed, and backtest-live parity
-- [`src/naughty/cli.py`](../src/naughty/cli.py) — `naughty` CLI entrypoint
+- [`src/naughty/cli/`](../src/naughty/cli/) — `naughty` CLI package (`__init__`, `_parser`, `_common`, `_init_cmd`, `_loader`, `_backtest_cmd`, `_live_cmd`)
 
 ## Contents
 

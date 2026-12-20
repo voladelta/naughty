@@ -178,6 +178,8 @@ def _check_holdout_reservation(
     trial_id: str,
     holdout_path: Path,
     manifest: dict,
+    *,
+    expected_holdout_sha256: str | None = None,
 ) -> tuple[dict, str]:
     if not records or records[-1]["decision"] == "pending" or records[0]["decision"] != "baseline":
         raise ValueError("Resolve the pending trial or failed baseline before holdout")
@@ -186,6 +188,8 @@ def _check_holdout_reservation(
     if not holdout_path.is_file():
         raise ValueError(f"Holdout snapshot not found: {holdout_path}")
     ho_sha = digest(holdout_path)
+    if expected_holdout_sha256 is not None and ho_sha != expected_holdout_sha256:
+        raise ValueError("Holdout snapshot changed since preflight")
     if ho_sha == manifest["sha256"]:
         raise ValueError("Holdout snapshot matches development snapshot")
     target = next((r for r in records if r["trial_id"] == trial_id), None)
@@ -240,9 +244,16 @@ def reserve_holdout(
     ho_records: list[dict],
     args: argparse.Namespace,
     manifest: dict,
+    *,
+    expected_holdout_sha256: str | None = None,
 ) -> dict:
     target, ho_sha = _check_holdout_reservation(
-        records, ho_records, args.trial, args.holdout, manifest
+        records,
+        ho_records,
+        args.trial,
+        args.holdout,
+        manifest,
+        expected_holdout_sha256=expected_holdout_sha256,
     )
     out = Path("holdout_eval") / args.trial
     record = {
@@ -327,7 +338,13 @@ def complete_holdout(record: dict, frozen: dict) -> None:
     record["decision"] = "evaluated"
 
 
-def update(db: sqlite3.Connection, args: argparse.Namespace, policy: dict) -> dict | None:
+def update(
+    db: sqlite3.Connection,
+    args: argparse.Namespace,
+    policy: dict,
+    *,
+    expected_holdout_sha256: str | None = None,
+) -> dict | None:
     with db:
         db.execute("BEGIN IMMEDIATE")
         frozen = {name: digest(Path(name)) for name in FROZEN}
@@ -337,7 +354,9 @@ def update(db: sqlite3.Connection, args: argparse.Namespace, policy: dict) -> di
         else:
             original = json.loads(db.execute("SELECT config FROM protocol").fetchone()[0])
             if "engine" not in original:
-                raise ValueError("Use the original frozen scripts for a pre-0.16.1 journal")
+                raise ValueError(
+                    "Use the original frozen scripts for a legacy journal without an engine version"
+                )
             frozen["engine"] = original["engine"]
             if original != frozen:
                 raise ValueError("Frozen campaign files changed")
@@ -361,7 +380,14 @@ def update(db: sqlite3.Connection, args: argparse.Namespace, policy: dict) -> di
                 raise ValueError("Campaign closed after opening the sealed holdout")
             return reserve(db, records, args, policy["budget"])
         if args.action == "holdout":
-            return reserve_holdout(db, records, ho_records, args, manifest)
+            return reserve_holdout(
+                db,
+                records,
+                ho_records,
+                args,
+                manifest,
+                expected_holdout_sha256=expected_holdout_sha256,
+            )
         if args.action == "status":
             if records and records[-1]["decision"] == "pending":
                 _ensure_pending_revision(db, records[-1])
@@ -441,13 +467,16 @@ def preflight_init(source: Path, policy: dict) -> None:
     fold_cuts(scored_ts, policy)
 
 
-def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: dict) -> None:
+def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: dict) -> str:
     """Run holdout validation outside the SQLite BEGIN IMMEDIATE write lock."""
     frozen = {name: digest(Path(name)) for name in FROZEN}
-    with closing(sqlite3.connect(f"file:{journal}?mode=ro", uri=True, timeout=60)) as db:
+    ro_uri = f"{journal.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(ro_uri, uri=True, timeout=60)) as db:
         original = json.loads(db.execute("SELECT config FROM protocol").fetchone()[0])
         if "engine" not in original:
-            raise ValueError("Use the original frozen scripts for a pre-0.16.1 journal")
+            raise ValueError(
+                "Use the original frozen scripts for a legacy journal without an engine version"
+            )
         frozen["engine"] = original["engine"]
         if original != frozen:
             raise ValueError("Frozen campaign files changed")
@@ -467,7 +496,7 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
     target, _ = _check_holdout_reservation(records, ho_records, args.trial, args.holdout, manifest)
     verify(target)
     saved = Path(target["parameters"])
-    preflight_holdout(saved, args.holdout, policy=policy)
+    return preflight_holdout(saved, args.holdout, policy=policy)
 
 
 def main() -> None:
@@ -500,6 +529,7 @@ def main() -> None:
     policy = json.loads(Path("gates.json").read_text())
     validate(policy)
     journal = Path("campaign.sqlite3")
+    expected_ho_sha: str | None = None
     if args.action == "init":
         if journal.exists():
             parser.error("Campaign journal already exists")
@@ -507,10 +537,10 @@ def main() -> None:
     elif not journal.is_file():
         parser.error("Initialize a new campaign or restore the missing journal")
     elif args.action == "holdout":
-        preflight_holdout_action(journal, args, policy)
+        expected_ho_sha = preflight_holdout_action(journal, args, policy)
     with closing(sqlite3.connect(journal, timeout=60)) as db:
         action = args.action
-        record = update(db, args, policy)
+        record = update(db, args, policy, expected_holdout_sha256=expected_ho_sha)
         status = export(db, policy["budget"])
         if record:
             args.trial = record["trial_id"]
@@ -531,7 +561,12 @@ def main() -> None:
             try:
                 out = Path(record["evidence"])
                 if action == "holdout":
-                    evaluate(saved, out, holdout=args.holdout)
+                    evaluate(
+                        saved,
+                        out,
+                        holdout=args.holdout,
+                        expected_holdout_sha256=record["holdout_sha256"],
+                    )
                 else:
                     evaluate(saved, out)
                 phase = "Finish"

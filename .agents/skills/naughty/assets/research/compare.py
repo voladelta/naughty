@@ -92,7 +92,7 @@ def load_trial(path: Path) -> tuple[dict, pl.DataFrame]:
 
 
 def sharpe(x: np.ndarray, annual: float) -> float | None:
-    if np.ptp(x) == 0:
+    if len(x) == 0 or np.ptp(x) == 0:
         return None
     sd = x.std(ddof=1)
     return float(x.mean() * math.sqrt(annual) / sd) if sd > 0 else None
@@ -164,6 +164,7 @@ def apply_cli_overrides(policy: dict, *, extra_trials: int = 0, draws: int | Non
         updated["prior_trials_including_baseline"] = (
             updated["prior_trials_including_baseline"] + extra_trials
         )
+        updated["extra_trials"] = int(updated.get("extra_trials", 0)) + extra_trials
     if draws is not None:
         updated["draws"] = draws
     elif extra_trials:
@@ -213,27 +214,19 @@ def compare(
     drawdowns = [float(m["diagnostics"]["max_drawdown"]) for m in (old, new)]
     if not all(math.isfinite(x) for x in drawdowns):
         raise ValueError("Undefined drawdown")
-    checks = [m.get("signal_check", {}).get("status", "manual") for m in (old, new)]
+    checks = [(m.get("signal_check") or {}).get("status", "manual") for m in (old, new)]
     result = {
         "signal_checks": checks,
         "sharpe": scores,
         "folds": splits,
         "drawdown": drawdowns,
         "tail": tail(policy),
+        "total_trials": policy["prior_trials_including_baseline"] + policy["budget"],
+        "extra_trials": int(policy.get("extra_trials", 0)),
+        "draws": policy["draws"],
     }
     if "failed" in checks:
         return dict(result, decision="inconclusive", reason="Signal replay mismatch")
-    base_sharpe, cand_sharpe = scores
-    if base_sharpe is None or cand_sharpe is None:
-        return dict(result, decision="inconclusive", reason="Undefined Sharpe")
-    defined_folds = sum(left is not None and right is not None for left, right in splits)
-    wins = sum(right is not None and left is not None and right > left for left, right in splits)
-    sampled = {str(b): bootstrap_bounds(pair, b, annual, policy) for b in policy["block_bars"]}
-    bounds = {k: v[0] for k, v in sampled.items()}
-    cand_bounds = {k: v[1] for k, v in sampled.items()}
-    dd_slack = float(policy.get("max_drawdown_increase", 0.0))
-    min_sr = policy.get("min_sharpe", 0.0)
-    floor_sr = None if min_sr is None else float(min_sr)
     min_trades = policy.get("min_trades", 0)
     trades_ok = True
     if min_trades > 0:
@@ -247,6 +240,24 @@ def compare(
         ):
             raise ValueError("Undefined trade_count")
         trades_ok = int(raw_trades) >= min_trades
+    base_sharpe, cand_sharpe = scores
+    if cand_sharpe is None and not trades_ok:
+        return dict(
+            result,
+            gates={"trades": False},
+            decision="reject",
+            reason="Insufficient trades",
+        )
+    if base_sharpe is None or cand_sharpe is None:
+        return dict(result, decision="inconclusive", reason="Undefined Sharpe")
+    defined_folds = sum(left is not None for left, _ in splits)
+    wins = sum(right is not None and left is not None and right > left for left, right in splits)
+    sampled = {str(b): bootstrap_bounds(pair, b, annual, policy) for b in policy["block_bars"]}
+    bounds = {k: v[0] for k, v in sampled.items()}
+    cand_bounds = {k: v[1] for k, v in sampled.items()}
+    dd_slack = float(policy.get("max_drawdown_increase", 0.0))
+    min_sr = policy.get("min_sharpe", 0.0)
+    floor_sr = None if min_sr is None else float(min_sr)
     gates = {
         "floor": True if floor_sr is None else cand_sharpe > floor_sr,
         "margin": cand_sharpe > base_sharpe + policy["min_sharpe_gain"],

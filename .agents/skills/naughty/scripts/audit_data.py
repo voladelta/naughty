@@ -14,8 +14,9 @@ from naughty.expr.validation import parse_timeframe_ns, parse_timeframe_spec
 from naughty.runner.data import (
     _MONDAY_EPOCH_OFFSET_NS,
     _TIMESTAMP_CANDIDATES,
+    _check_timestamp_range,
+    _extract_col_timestamps_ns,
     _format_ns_utc_iso,
-    _to_polars_frame,
     normalize_ohlcv_frame,
 )
 
@@ -29,21 +30,53 @@ def audit(
     bar_timestamps: BarTimestampAlignment,
     required: tuple[str, ...] = (),
 ) -> dict[str, object]:
-    frame = _to_polars_frame(path)
+    is_csv = path.suffix.lower() == ".csv"
+    with path.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+        source.seek(0)
+        frame = (
+            pl.read_csv(source, try_parse_dates=True, infer_schema_length=10_000)
+            if is_csv
+            else pl.read_parquet(source)
+        )
     lower_map = {c.lower(): c for c in frame.columns}
     if len(lower_map) != frame.width:
         raise ValueError("Duplicate case-insensitive column names.")
     ts_col = next((lower_map[c] for c in _TIMESTAMP_CANDIDATES if c in lower_map), None)
     ts_dtype = frame[ts_col].dtype if ts_col is not None else None
+    ts_init_col = lower_map.get("ts_init")
+    ts_init_present = ts_init_col is not None
+    ts_init_dtype = str(frame[ts_init_col].dtype) if ts_init_col is not None else None
     for name in frame.columns:
         if name.lower() == "symbol":
             symbols = frame[name]
             if symbols.null_count() or symbols.n_unique() != 1:
                 raise ValueError("Expected one non-null symbol per file.")
-    bars = normalize_ohlcv_frame(frame, timeframe=timeframe, bar_timestamps=bar_timestamps)
-    ts = bars.ts_event
+            sym_val = symbols[0]
+            if isinstance(sym_val, str) and not sym_val.strip():
+                raise ValueError("Symbol column cannot be blank or whitespace.")
     _, unit = parse_timeframe_spec(timeframe)
     step = parse_timeframe_ns(timeframe)
+    shift_open_ns = step if bar_timestamps == "open" else 0
+    delayed_bars = 0
+    input_sorted = True
+    if frame.height > 0 and ts_col is not None:
+        raw_ts = _extract_col_timestamps_ns(frame[ts_col], ts_col)
+        if shift_open_ns and raw_ts.size:
+            _check_timestamp_range(
+                int(raw_ts.min()) + shift_open_ns,
+                int(raw_ts.max()) + shift_open_ns,
+                "Bar close timestamp",
+            )
+            raw_ts = raw_ts + shift_open_ns
+        avail_ts = raw_ts
+        if ts_init_col is not None and ts_init_col != ts_col:
+            raw_ts_init = _extract_col_timestamps_ns(frame[ts_init_col], ts_init_col)
+            delayed_bars = int((raw_ts_init > raw_ts).sum())
+            avail_ts = np.maximum(raw_ts, raw_ts_init)
+        input_sorted = bool(avail_ts.size <= 1 or np.all(avail_ts[1:] >= avail_ts[:-1]))
+    bars = normalize_ohlcv_frame(frame, timeframe=timeframe, bar_timestamps=bar_timestamps)
+    ts = bars.ts_event
     origin_ns = _MONDAY_EPOCH_OFFSET_NS if unit == "w" else 0
     spacing = np.diff(ts)
     invalid_range = (bars.high < np.maximum(bars.open, bars.close)) | (
@@ -55,11 +88,30 @@ def audit(
     if non_positive.any():
         raise ValueError(f"Non-positive OHLC prices on {non_positive.sum()} bars.")
     finite = {key: int(np.isfinite(values).sum()) for key, values in bars.aux.items()}
+    non_finite = {
+        key: {
+            "null": int(frame[key].null_count()),
+            "nan_or_inf": int(len(bars) - finite[key] - frame[key].null_count()),
+        }
+        for key in bars.aux
+    }
     missing = [key for key in required if not finite.get(key)]
     if missing:
         raise ValueError(f"Required streams missing or entirely non-finite: {missing}")
-    with path.open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    warnings: list[str] = []
+    if not input_sorted:
+        warnings.append("Input rows are not sorted by availability timestamp.")
+    if delayed_bars:
+        warnings.append(f"{delayed_bars} bars delayed by ts_init after base timestamp.")
+    has_num_funding = "funding" in frame.columns and frame["funding"].dtype.is_numeric()
+    has_num_settlement = (
+        "funding_settlement" in frame.columns and frame["funding_settlement"].dtype.is_numeric()
+    )
+    if has_num_funding and not has_num_settlement:
+        warnings.append(
+            "Numeric funding column present without numeric funding_settlement; "
+            "reconcile_equity.py --bars requires sparse funding_settlement."
+        )
     return {
         "file": str(path),
         "sha256": digest,
@@ -67,6 +119,10 @@ def audit(
         "bar_timestamps": bar_timestamps,
         "timestamp_dtype": str(ts_dtype) if ts_dtype is not None else None,
         "timestamp_tz": getattr(ts_dtype, "time_zone", None) if ts_dtype is not None else None,
+        "ts_init_present": ts_init_present,
+        "ts_init_dtype": ts_init_dtype,
+        "delayed_bars": delayed_bars,
+        "input_sorted": input_sorted,
         "rows": len(bars),
         "first_available_utc": _format_ns_utc_iso(int(ts[0])),
         "last_available_utc": _format_ns_utc_iso(int(ts[-1])),
@@ -76,6 +132,8 @@ def audit(
         "largest_interval_ns": int(spacing.max()) if spacing.size else None,
         "zero_volume_bars": int((bars.volume == 0).sum()),
         "finite_aux_rows": finite,
+        "non_finite_aux_rows": non_finite,
+        "warnings": warnings,
     }
 
 

@@ -11,6 +11,7 @@ from naughty.cli._common import (
     _ANSI_BOLD,
     _ANSI_CYAN,
     _ANSI_GREEN,
+    _ANSI_YELLOW,
     _DEFAULT_PROJECT_FOLDER,
     _PROJECT_TEMPLATES,
     _SLUG_RE,
@@ -28,10 +29,14 @@ def _sanitize_project_name(raw: str) -> str:
     return f"naughty-{slug}" if slug[0].isdigit() else slug
 
 
+def _is_ignored_skill_name(name: str) -> bool:
+    return name in {"__pycache__", ".DS_Store"} or name.endswith((".pyc", ".pyo"))
+
+
 def _walk_traversable(src: Traversable, dest: Path) -> list[tuple[Path, bytes]]:
     files: list[tuple[Path, bytes]] = []
     for child in sorted(src.iterdir(), key=lambda p: p.name):
-        if child.name in {"__pycache__", ".DS_Store"} or child.name.endswith((".pyc", ".pyo")):
+        if _is_ignored_skill_name(child.name):
             continue
         if child.is_dir():
             files.extend(_walk_traversable(child, dest / child.name))
@@ -40,13 +45,54 @@ def _walk_traversable(src: Traversable, dest: Path) -> list[tuple[Path, bytes]]:
     return files
 
 
+def _preflight_destinations(target_dir: Path, planned: list[tuple[Path, bytes]]) -> None:
+    checked_dirs: set[Path] = set()
+    for dest_path, _ in planned:
+        cur = dest_path.parent
+        while cur not in checked_dirs:
+            checked_dirs.add(cur)
+            if (cur.exists() or cur.is_symlink()) and not cur.is_dir():
+                raise CliError(
+                    f"Target path exists and is not a directory: {cur}",
+                    hint="Remove or rename the conflicting file, or choose another folder.",
+                )
+            if cur == target_dir or cur.parent == cur:
+                break
+            cur = cur.parent
+        if dest_path.exists() and dest_path.is_dir():
+            raise CliError(
+                f"Target path exists and is a directory: {dest_path}",
+                hint="Remove or rename the conflicting directory, or choose another folder.",
+            )
+
+
+def _find_stale_skill_files(
+    skill_dest: Path,
+    target_dir: Path,
+    written: list[Path],
+) -> list[str]:
+    if not skill_dest.is_dir():
+        return []
+    written_set = set(written)
+    stale: list[str] = []
+    for path in skill_dest.rglob("*"):
+        if not path.is_file():
+            continue
+        rel_parts = path.relative_to(skill_dest).parts
+        if any(_is_ignored_skill_name(part) for part in rel_parts):
+            continue
+        if path not in written_set:
+            stale.append(path.relative_to(target_dir).as_posix())
+    return sorted(stale)
+
+
 def _scaffold_project(
     target_dir: Path,
     *,
     force: bool = False,
     skill_only: bool = False,
 ) -> list[Path]:
-    if target_dir.exists() and not target_dir.is_dir():
+    if (target_dir.exists() or target_dir.is_symlink()) and not target_dir.is_dir():
         raise CliError(
             f"Target path exists and is not a directory: {target_dir}",
             hint="Choose a new folder name or remove the conflicting file.",
@@ -88,6 +134,8 @@ def _scaffold_project(
         raise CliError("Bundled naughty agent skill directory is empty.", hint=reinstall_hint)
     planned.extend(skill_files)
 
+    _preflight_destinations(target_dir, planned)
+
     for dest_path, data in planned:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         dest_path.write_bytes(data)
@@ -121,11 +169,24 @@ def _cmd_init(args: argparse.Namespace) -> int:
     target_dir = Path(raw_folder).expanduser().resolve()
     written = _scaffold_project(target_dir, force=bool(args.force), skill_only=skill_only)
     rel_files = [p.relative_to(target_dir).as_posix() for p in written]
+    skill_dest = target_dir / ".agents" / "skills" / "naughty"
+    stale_files = _find_stale_skill_files(skill_dest, target_dir, written) if skill_only else []
 
     if args.json:
+        if skill_only:
+            _print_json(
+                {
+                    "action": "skill_only",
+                    "directory": str(target_dir),
+                    "naughty_version": nt.__version__,
+                    "files": rel_files,
+                    "stale_files": stale_files,
+                }
+            )
+            return 0
         _print_json(
             {
-                "action": "skill_only" if skill_only else "init",
+                "action": "init",
                 "directory": str(target_dir),
                 "project_name": _sanitize_project_name(target_dir.name),
                 "naughty_version": nt.__version__,
@@ -137,10 +198,25 @@ def _cmd_init(args: argparse.Namespace) -> int:
         return 0
 
     if skill_only:
+        note_prefix = _style("note:", f"{_ANSI_BOLD}{_ANSI_YELLOW}", stream=sys.stderr)
+        if args.force:
+            print(
+                f"{note_prefix} --force has no effect with --skill-only; "
+                "matching bundled skill files are always overwritten.",
+                file=sys.stderr,
+            )
         header = _style("Updated", f"{_ANSI_BOLD}{_ANSI_GREEN}")
-        print(f"{header} naughty agent skill in {target_dir / '.agents' / 'skills' / 'naughty'}")
+        print(f"{header} naughty agent skill in {skill_dest}")
         for rel in rel_files:
             print(f"  {_style('~', _ANSI_CYAN)} {rel}")
+        if stale_files:
+            print(
+                f"{note_prefix} Left {len(stale_files)} stale/unbundled file(s) in place "
+                "(remove manually if obsolete):",
+                file=sys.stderr,
+            )
+            for rel in stale_files:
+                print(f"  ? {rel}", file=sys.stderr)
         return 0
 
     print(f"{_style('Initialized', f'{_ANSI_BOLD}{_ANSI_GREEN}')} naughty project in {target_dir}")

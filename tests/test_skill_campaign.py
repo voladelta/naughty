@@ -767,3 +767,127 @@ def test_campaign_holdout_tamper_min_bars_and_compare_hardening(
     err_ho = cli("error", "T001", "holdout interrupted")
     assert err_ho.returncode == 0
     assert json.loads(err_ho.stdout)["holdout"][0]["decision"] == "error"
+
+
+def test_compare_and_campaign_audit_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(TEMPLATE))
+    cmp_mod = runpy.run_path(str(TEMPLATE / "compare.py"))
+    compare = cmp_mod["compare"]
+    sharpe = cmp_mod["sharpe"]
+    apply_cli_overrides = cmp_mod["apply_cli_overrides"]
+    policy: dict = dict(json.loads((TEMPLATE / "gates.json").read_text()), block_bars=[7])
+
+    # Empty array returns None instead of raising ValueError.
+    assert sharpe(np.array([]), 8766.0) is None
+
+    # Dormant candidate (flat in 3 of 4 active baseline folds) gets reject, not inconclusive.
+    rng = np.random.default_rng(1)
+    n = 80
+    base_ret = rng.normal(-0.01, 0.005, n)
+    dormant_ret = np.zeros(n)
+    dormant_ret[60:] = rng.normal(0.01, 0.005, 20)
+
+    def trial(rets: np.ndarray, **diag: object) -> tuple[dict, pl.DataFrame]:
+        return (
+            {
+                "manifest": {},
+                "evaluator_sha256": "x",
+                "naughty": "x",
+                "diagnostics": {"max_drawdown": 0.1, **diag},
+            },
+            pl.DataFrame({"net_return": rets, "ts_event": np.arange(n), "periods_per_year": 8766}),
+        )
+
+    dormant = compare(trial(base_ret), trial(dormant_ret), policy)
+    assert dormant["wins"] == 1
+    assert dormant["decision"] == "reject"
+
+    # signal_check: None does not raise AttributeError.
+    a_none = (dict(trial(base_ret)[0], signal_check=None), trial(base_ret)[1])
+    b_none = (dict(trial(dormant_ret)[0], signal_check=None), trial(dormant_ret)[1])
+    none_res = compare(a_none, b_none, policy)
+    assert none_res["signal_checks"] == ["manual", "manual"]
+
+    # Zero-trade candidate with min_trades > 0 is rejected (not inconclusive Undefined Sharpe).
+    zero_res = compare(
+        trial(base_ret), trial(np.zeros(n), trade_count=0), dict(policy, min_trades=5)
+    )
+    assert zero_res["decision"] == "reject"
+    assert zero_res["reason"] == "Insufficient trades"
+    assert zero_res["gates"] == {"trades": False}
+
+    # Output JSON reports total_trials, extra_trials, and draws.
+    expanded = apply_cli_overrides(policy, extra_trials=40)
+    audit_res = compare(trial(base_ret), trial(dormant_ret), expanded)
+    expected_total = policy["prior_trials_including_baseline"] + policy["budget"] + 40
+    assert audit_res["total_trials"] == expected_total
+    assert audit_res["extra_trials"] == 40
+    assert audit_res["draws"] == expanded["draws"]
+
+    # Special chars in campaign path (# and %) work with read-only SQLite URI, and holdout TOCTOU
+    # between preflight and reservation rejects without sealing the campaign.
+    camp = tmp_path / "camp#1%test"
+    shutil.copytree(TEMPLATE, camp)
+    raw = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    trend_px = 50000.0 + 30.0 * np.arange(raw.height) + 40.0 * np.sin(np.arange(raw.height) * 0.5)
+    full = raw.with_columns(
+        open=trend_px, high=trend_px + 10.0, low=trend_px - 10.0, close=trend_px
+    )
+    dev_path = camp / "development.parquet"
+    ho_path = tmp_path / "ho.parquet"
+    full.slice(0, 240).write_parquet(dev_path)
+    full.write_parquet(ho_path)
+    manifest = camp / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                **json.loads(manifest.read_text()),
+                "sha256": hashlib.sha256(dev_path.read_bytes()).hexdigest(),
+                "holdout_start": full["timestamp"][240].isoformat().replace("+00:00", "Z"),
+            }
+        )
+    )
+    gates = camp / "gates.json"
+    gates.write_text(
+        json.dumps(
+            dict(
+                json.loads(gates.read_text()),
+                budget=3,
+                min_sharpe_gain=0.0,
+                max_drawdown_increase=1.0,
+                min_fold_wins=1,
+                block_bars=[6],
+            )
+        )
+    )
+    (camp / "base.py").write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('b').short(enter=nt.close>0).size(qty=1)\n"
+    )
+    (camp / "win.py").write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('w').long(enter=nt.close>0).size(qty=1)\n"
+    )
+
+    def cli(*args: str, hook: str = "") -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, "-c", hook] if hook else [sys.executable, "campaign.py"]
+        return subprocess.run(
+            [*cmd, *args], cwd=camp, capture_output=True, text=True, timeout=60, check=False
+        )
+
+    assert cli("init", "base.py").returncode == 0
+    win = cli("run", "win.py", "flip long")
+    assert win.returncode == 0 and json.loads(win.stdout)["decision"] == "review"
+
+    swap_hook = (
+        "import campaign, polars as pl\n"
+        "orig = campaign.preflight_holdout_action\n"
+        "def wrapped(j, a, p):\n"
+        "    sha = orig(j, a, p)\n"
+        "    df = pl.read_parquet(a.holdout).with_columns(volume=pl.col('volume') + 1.0)\n"
+        "    df.write_parquet(a.holdout)\n"
+        "    return sha\n"
+        "campaign.preflight_holdout_action = wrapped\n"
+        "campaign.main()\n"
+    )
+    swapped = cli("holdout", "T001", str(ho_path), hook=swap_hook)
+    assert swapped.returncode != 0 and "changed since preflight" in swapped.stderr
+    assert json.loads(cli("status").stdout)["holdout"] is None

@@ -111,7 +111,7 @@ frozen campaign files, run
 (which preflights holdout schema, UTC timestamps, warmup and streams before committing the seal,
 locks the campaign against further development `run`s or second-candidate retries,
 writes `holdout_eval/Txxx`, and permits at most `T000` on that exact holdout file for
-baseline comparison; use
+baseline comparison once the finalist's holdout run finishes with `decision="evaluated"`; use
 `uv run python evaluate.py <frozen_candidate.py> <eval_dir> --holdout /path/to/sealed_holdout.parquet`
 only for unjournaled runs; the holdout file must include warmup bars before `holdout_start`).
 

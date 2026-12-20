@@ -49,12 +49,16 @@ def reconcile(
     position = Decimal(0)
     previous, count, event = -1, 0, ""
     for row in rows:
+        if None in row:
+            raise ValueError("Unexpected extra CSV column(s)")
         timestamp, event, price = int(row["ts_ns"]), row["event"], number(row["price"])
         if timestamp < previous or price <= 0:
             raise ValueError(f"Invalid event time or price at {timestamp}")
         previous = timestamp
         if event == "fill":
             quantity = number(row["qty"])
+            if quantity == 0:
+                raise ValueError(f"Zero-quantity fill at {timestamp}")
             cash -= quantity * price + number(row["fee"])
             position += quantity
         elif event == "funding":
@@ -237,19 +241,28 @@ def check_trial(
         raise ValueError("Return timestamps do not match equity marks")
     reconstructed = (ledger["net_return"] + 1).cum_prod() * config["capital"]
     errors = (reconstructed - marks["equity"]).abs()
-    if errors.null_count() or not errors.is_finite().all() or (errors > float(tolerance)).any():
+    raw_scale = marks["equity"].abs().max()
+    scale = (
+        float(raw_scale)
+        if isinstance(raw_scale, int | float | Decimal) and math.isfinite(float(raw_scale))
+        else 1.0
+    )
+    ledger_tol = max(float(tolerance), 64.0 * math.ulp(max(1.0, scale)))
+    if errors.null_count() or not errors.is_finite().all() or (errors > ledger_tol).any():
         raise ValueError("Return ledger does not reproduce equity")
     if fills or abs(terminal - number(str(evidence["terminal_qty"]))) > Decimal("1e-9"):
         raise ValueError("Unmatched fills or terminal quantity")
     diagnostics = evidence["diagnostics"]
     if abs(fees - number(str(diagnostics["total_commissions"]))) > tolerance:
         raise ValueError("Total commissions mismatch")
+    raw_funding = diagnostics.get("total_funding_pnl")
     if (
-        "total_funding_pnl" in diagnostics
-        and diagnostics["total_funding_pnl"] is not None
-        and math.isfinite(float(diagnostics["total_funding_pnl"]))
-        and abs(funding_total - number(str(diagnostics["total_funding_pnl"]))) > tolerance
+        raw_funding is None
+        or isinstance(raw_funding, bool)
+        or not math.isfinite(float(raw_funding))
     ):
+        raise ValueError("Missing or invalid total_funding_pnl")
+    if abs(funding_total - number(str(raw_funding))) > tolerance:
         raise ValueError("Total funding PnL mismatch")
     if abs(number(str(marks["equity"][-1])) - number(str(diagnostics["final_equity"]))) > tolerance:
         raise ValueError("Final equity mismatch")
@@ -266,8 +279,14 @@ def check_trial(
     if strict and set(SIDECARS) - set(artifacts):
         missing = sorted(set(SIDECARS) - set(artifacts))
         raise ValueError(f"Missing artifact checksums in {trial}: {missing}")
+    trial_root = trial.resolve()
     for name, expected in artifacts.items():
-        with (trial / name).open("rb") as stream:
+        if not isinstance(name, str) or not name or Path(name).is_absolute():
+            raise ValueError(f"Invalid artifact path in {trial}: {name!r}")
+        artifact_path = (trial_root / name).resolve()
+        if not artifact_path.is_relative_to(trial_root) or artifact_path == trial_root:
+            raise ValueError(f"Artifact path escapes trial directory in {trial}: {name!r}")
+        with artifact_path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
                 raise ValueError(f"Invalid evidence files in {trial}: {name}")
     return count, terminal
@@ -297,6 +316,14 @@ if __name__ == "__main__":
                 marks, terminal = reconcile(csv.DictReader(stream), args.capital, args.atol)
         else:
             parser.error("Use --bars with a trial directory or --capital with an events CSV")
-    except (ValueError, KeyError, TypeError, OSError, pl.exceptions.PolarsError) as e:
+    except (
+        nt.CompilationError,
+        nt.InvalidExprError,
+        ValueError,
+        KeyError,
+        TypeError,
+        OSError,
+        pl.exceptions.PolarsError,
+    ) as e:
         parser.error(str(e))
     print(f"Matched {marks} marks, terminal quantity {terminal}")

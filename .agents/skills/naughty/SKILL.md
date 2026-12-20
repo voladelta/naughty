@@ -1,9 +1,10 @@
 ---
 name: naughty
 description: >-
-  Use for naughty (Python 3.15 trading DSL on NautilusTrader v2) strategy design,
-  authoring, review, debugging, market data audits, backtests, sweeps, validation,
-  autonomous research, parity, paper trading, signal feeds and live operations.
+  Use for naughty (`import naughty as nt`, `naughty` CLI; Python 3.15 trading DSL on
+  NautilusTrader v2) strategy design, authoring, review, debugging, market data audits,
+  backtests, sweeps, validation, autonomous research, parity, paper trading, signal
+  feeds and live operations.
 ---
 
 # Naughty

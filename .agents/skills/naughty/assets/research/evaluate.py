@@ -154,20 +154,43 @@ def verify_signals(
 def _collect_import_aliases(tree: ast.AST) -> tuple[dict[str, str], dict[str, str]]:
     mod_aliases: dict[str, str] = {}
     func_aliases: dict[str, str] = {}
+    watched_mods = {
+        "importlib",
+        "importlib.util",
+        "importlib.machinery",
+        "runpy",
+        "builtins",
+    }
     watched_funcs = {
         ("importlib", "import_module"),
+        ("importlib.util", "spec_from_file_location"),
+        ("importlib.util", "module_from_spec"),
+        ("importlib.machinery", "SourceFileLoader"),
+        ("importlib.machinery", "SourcelessFileLoader"),
+        ("importlib.machinery", "ExtensionFileLoader"),
         ("runpy", "run_path"),
         ("runpy", "run_module"),
         ("builtins", "__import__"),
+        ("builtins", "exec"),
+        ("builtins", "eval"),
+        ("builtins", "compile"),
     }
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 name = alias.asname or alias.name
-                if alias.name in {"importlib", "runpy", "builtins"}:
+                if alias.name in watched_mods:
                     mod_aliases[name] = alias.name
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             for alias in node.names:
+                if alias.name == "*" and (
+                    node.module in watched_mods or node.module.startswith("importlib.")
+                ):
+                    raise ValueError(
+                        "Candidate strategy must use static imports "
+                        f"(disallowed 'from {node.module} import *') "
+                        "so candidate_sha256 hashes all logic"
+                    )
                 if (node.module, alias.name) in watched_funcs:
                     func_aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
     return mod_aliases, func_aliases
@@ -176,22 +199,37 @@ def _collect_import_aliases(tree: ast.AST) -> tuple[dict[str, str], dict[str, st
 def _dynamic_import_name(
     node: ast.Call, mod_aliases: dict[str, str], func_aliases: dict[str, str]
 ) -> str | None:
+    watched_pairs = {
+        ("importlib", "import_module"),
+        ("importlib.util", "spec_from_file_location"),
+        ("importlib.util", "module_from_spec"),
+        ("importlib.machinery", "SourceFileLoader"),
+        ("importlib.machinery", "SourcelessFileLoader"),
+        ("importlib.machinery", "ExtensionFileLoader"),
+        ("runpy", "run_path"),
+        ("runpy", "run_module"),
+        ("builtins", "__import__"),
+        ("builtins", "exec"),
+        ("builtins", "eval"),
+        ("builtins", "compile"),
+    }
     func = node.func
     if isinstance(func, ast.Name):
-        if func.id == "__import__":
-            return "__import__"
+        if func.id in {"__import__", "exec", "eval", "compile"}:
+            return func.id
         if func.id in func_aliases:
             return func_aliases[func.id]
-    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-        mod = mod_aliases.get(func.value.id, func.value.id)
-        pair = (mod, func.attr)
-        if pair in {
-            ("importlib", "import_module"),
-            ("runpy", "run_path"),
-            ("runpy", "run_module"),
-            ("builtins", "__import__"),
-        }:
-            return f"{pair[0]}.{pair[1]}"
+    if isinstance(func, ast.Attribute):
+        if isinstance(func.value, ast.Name):
+            mod = mod_aliases.get(func.value.id, func.value.id)
+            pair = (mod, func.attr)
+            if pair in watched_pairs:
+                return f"{pair[0]}.{pair[1]}"
+        elif isinstance(func.value, ast.Attribute) and isinstance(func.value.value, ast.Name):
+            root_mod = mod_aliases.get(func.value.value.id, func.value.value.id)
+            pair = (f"{root_mod}.{func.value.attr}", func.attr)
+            if pair in watched_pairs:
+                return f"{pair[0]}.{pair[1]}"
     return None
 
 
@@ -245,6 +283,8 @@ def load_candidate(candidate: Path, root: Path) -> tuple[str, nt.Strategy]:
             else []
         )
         for top in names:
+            if top in sys.builtin_module_names:
+                continue
             if any((d / f"{top}.py").exists() or (d / top).is_dir() for d in local_dirs):
                 raise ValueError(
                     f"Inline local module {top!r} so candidate_sha256 hashes all logic"
@@ -272,7 +312,9 @@ class _PreparedInputs(NamedTuple):
     coverage: dict[str, int]
 
 
-def _prepare_inputs(candidate: Path, *, holdout: Path | None = None) -> _PreparedInputs:
+def _prepare_inputs(
+    candidate: Path, *, holdout: Path | None = None, expected_holdout_sha256: str | None = None
+) -> _PreparedInputs:
     root = Path(__file__).parent
     config = json.loads((root / "manifest.json").read_text())
     if "score_start" not in config:
@@ -296,8 +338,11 @@ def _prepare_inputs(candidate: Path, *, holdout: Path | None = None) -> _Prepare
         source_sha = hashlib.file_digest(stream, "sha256").hexdigest()
         if holdout is None and source_sha != config["sha256"]:
             raise ValueError("Development snapshot changed")
-        if holdout is not None and source_sha == config["sha256"]:
-            raise ValueError("Holdout snapshot matches development snapshot")
+        if holdout is not None:
+            if source_sha == config["sha256"]:
+                raise ValueError("Holdout snapshot matches development snapshot")
+            if expected_holdout_sha256 is not None and source_sha != expected_holdout_sha256:
+                raise ValueError("Holdout snapshot changed since preflight")
         stream.seek(0)
         bars = pl.read_parquet(stream)
     lower = {col.lower(): col for col in bars.columns}
@@ -445,7 +490,7 @@ def _prepare_inputs(candidate: Path, *, holdout: Path | None = None) -> _Prepare
     )
 
 
-def preflight_holdout(candidate: Path, holdout: Path, *, policy: dict | None = None) -> None:
+def preflight_holdout(candidate: Path, holdout: Path, *, policy: dict | None = None) -> str:
     """Validate holdout schema, warmup, length, and bindings before committing a one-time seal."""
     prepared = _prepare_inputs(candidate, holdout=holdout)
     scored_bars = prepared.bars.height - prepared.history.height
@@ -454,10 +499,16 @@ def preflight_holdout(candidate: Path, holdout: Path, *, policy: dict | None = N
             f"Holdout requires more than {max(policy['block_bars'])} scored bars "
             f"(got {scored_bars})"
         )
+    return prepared.source_sha
 
 
 def evaluate(
-    candidate: Path, output: Path | None, *, holdout: Path | None = None, quiet: bool = False
+    candidate: Path,
+    output: Path | None,
+    *,
+    holdout: Path | None = None,
+    expected_holdout_sha256: str | None = None,
+    quiet: bool = False,
 ) -> dict[str, object] | None:
     if output is None and holdout is not None:
         raise ValueError("Do not inspect a sealed holdout with check-only")
@@ -476,14 +527,20 @@ def evaluate(
         dataset,
         scored,
         coverage,
-    ) = _prepare_inputs(candidate, holdout=holdout)
+    ) = _prepare_inputs(
+        candidate, holdout=holdout, expected_holdout_sha256=expected_holdout_sha256
+    )
     if output is None:
         check_warnings: list[str] = []
+        has_numeric_funding = "funding" in bars.columns and bars["funding"].dtype.is_numeric()
+        has_numeric_settlement = (
+            "funding_settlement" in bars.columns and bars["funding_settlement"].dtype.is_numeric()
+        )
         if (
             config["settle_funding"]
             and venue_spec.asset_class is AssetClass.CRYPTO_PERP
-            and "funding" in bars.columns
-            and "funding_settlement" not in bars.columns
+            and has_numeric_funding
+            and not has_numeric_settlement
         ):
             check_warnings.append(
                 "funding column present without sparse funding_settlement; "

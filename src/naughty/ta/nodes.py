@@ -441,8 +441,8 @@ class BBandsOutput(NamedTuple):
     """Named multi-output struct ``(upper, mid, lower, width)`` for Bollinger Bands.
 
     ``width`` is normalized decimal Bollinger BandWidth ``(upper - lower) / mid``
-    (evaluating to ``NaN`` if ``mid == 0``). Also exposes ``.middle`` (alias for ``.mid``)
-    and ``.pct_b`` (``(source - lower) / (upper - lower)``).
+    (evaluating to ``NaN`` if ``mid == 0``). Also exposes ``.pct_b``
+    (``(source - lower) / (upper - lower)``).
     """
 
     upper: Expr[float]

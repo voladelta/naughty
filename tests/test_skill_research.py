@@ -856,3 +856,127 @@ def test_evaluate_holdout_overlap_min_bars_and_import_guards(
     )
     res = verify(both, sig, trades, clock)
     assert res["status"] == "matched" and res["locked_bars"] == 1 and res["expected_legs"] == 3
+
+
+def test_evaluate_hardening_guards_and_holdout_pin(tmp_path: Path) -> None:
+    shutil.copytree(SKILL / "assets/research", tmp_path, dirs_exist_ok=True)
+    ev_mod = runpy.run_path(str(tmp_path / "evaluate.py"))
+    evaluate = ev_mod["evaluate"]
+    load_candidate = ev_mod["load_candidate"]
+    preflight_holdout = ev_mod["preflight_holdout"]
+
+    # Dynamic loaders, star-imports, and exec/eval/compile must be rejected.
+    blocked_cases = [
+        (
+            "util_direct.py",
+            "import importlib.util, naughty as nt\n"
+            "importlib.util.spec_from_file_location('s', 'x.py')\n"
+            "strategy = nt.Strategy('a').long(enter=nt.close > 0).size(qty=1)\n",
+            r"importlib\.util\.spec_from_file_location",
+        ),
+        (
+            "util_alias.py",
+            "import importlib.util as u, naughty as nt\n"
+            "u.spec_from_file_location('s', 'x.py')\n"
+            "strategy = nt.Strategy('a').long(enter=nt.close > 0).size(qty=1)\n",
+            r"importlib\.util\.spec_from_file_location",
+        ),
+        (
+            "importlib_nested.py",
+            "import importlib, naughty as nt\n"
+            "importlib.util.spec_from_file_location('s', 'x.py')\n"
+            "strategy = nt.Strategy('a').long(enter=nt.close > 0).size(qty=1)\n",
+            r"importlib\.util\.spec_from_file_location",
+        ),
+        (
+            "machinery_from.py",
+            "from importlib.machinery import SourceFileLoader as SFL\nimport naughty as nt\n"
+            "SFL('s', 'x.py')\n"
+            "strategy = nt.Strategy('a').long(enter=nt.close > 0).size(qty=1)\n",
+            r"importlib\.machinery\.SourceFileLoader",
+        ),
+        (
+            "star_importlib.py",
+            "from importlib import *\nimport naughty as nt\n"
+            "strategy = nt.Strategy('a').long(enter=nt.close > 0).size(qty=1)\n",
+            r"from importlib import \*",
+        ),
+        (
+            "exec_call.py",
+            "import naughty as nt\nexec('x = 1')\n"
+            "strategy = nt.Strategy('a').long(enter=nt.close > 0).size(qty=1)\n",
+            r"disallowed exec",
+        ),
+        (
+            "eval_call.py",
+            "import builtins as b, naughty as nt\nb.eval('1 + 1')\n"
+            "strategy = nt.Strategy('a').long(enter=nt.close > 0).size(qty=1)\n",
+            r"disallowed builtins\.eval",
+        ),
+        (
+            "compile_call.py",
+            "import naughty as nt\ncompile('1', '<x>', 'eval')\n"
+            "strategy = nt.Strategy('a').long(enter=nt.close > 0).size(qty=1)\n",
+            r"disallowed compile",
+        ),
+    ]
+    for name, src, pattern in blocked_cases:
+        cand = tmp_path / name
+        cand.write_text(src)
+        with pytest.raises(ValueError, match=pattern):
+            load_candidate(cand, tmp_path)
+
+    # Empty dir matching a builtin stdlib module name must not false-positive.
+    (tmp_path / "math").mkdir()
+    builtin_cand = tmp_path / "builtin_ok.py"
+    builtin_cand.write_text(
+        "import math, naughty as nt\n"
+        "strategy = nt.Strategy('b').long(enter=nt.close > math.pi).size(qty=1)\n"
+    )
+    _, loaded = load_candidate(builtin_cand, tmp_path)
+    assert loaded.name == "b"
+
+    # --check-only warning matches reconcile_equity dtype checks for funding & funding_settlement.
+    data = runpy.run_path(str(SKILL / "examples/minimal_offline.py"))["load_data"]()
+    manifest = tmp_path / "manifest.json"
+    base_cfg = json.loads(manifest.read_text())
+    snap = tmp_path / "development.parquet"
+    simple_cand = tmp_path / "simple.py"
+    simple_cand.write_text(
+        "import naughty as nt\nstrategy = nt.Strategy('s').long(enter=nt.close > 0).size(qty=1)\n"
+    )
+
+    data.with_columns(funding=0.0001, funding_settlement=pl.lit("bad")).write_parquet(snap)
+    manifest.write_text(
+        json.dumps({**base_cfg, "sha256": hashlib.sha256(snap.read_bytes()).hexdigest()})
+    )
+    bad_settle_summary = evaluate(simple_cand, None, quiet=True)
+    assert bad_settle_summary is not None and bad_settle_summary.get("warnings")
+
+    data.with_columns(funding=pl.lit("not_numeric")).write_parquet(snap)
+    manifest.write_text(
+        json.dumps({**base_cfg, "sha256": hashlib.sha256(snap.read_bytes()).hexdigest()})
+    )
+    nonnum_fund_summary = evaluate(simple_cand, None, quiet=True)
+    assert nonnum_fund_summary is not None and "warnings" not in nonnum_fund_summary
+
+    # preflight_holdout returns ho_sha and evaluate rejects a mismatched expected_holdout_sha256.
+    dev_path = tmp_path / "development.parquet"
+    ho_path = tmp_path / "ho.parquet"
+    data.slice(0, 240).write_parquet(dev_path)
+    data.write_parquet(ho_path)
+    manifest.write_text(
+        json.dumps(
+            {
+                **base_cfg,
+                "sha256": hashlib.sha256(dev_path.read_bytes()).hexdigest(),
+                "holdout_start": data["timestamp"][240].isoformat().replace("+00:00", "Z"),
+            }
+        )
+    )
+    ho_sha = preflight_holdout(simple_cand, ho_path)
+    assert ho_sha == hashlib.sha256(ho_path.read_bytes()).hexdigest()
+    ho_out = tmp_path / "ho_mismatch"
+    with pytest.raises(ValueError, match="changed since preflight"):
+        evaluate(simple_cand, ho_out, holdout=ho_path, expected_holdout_sha256="0" * 64)
+    assert not ho_out.exists()

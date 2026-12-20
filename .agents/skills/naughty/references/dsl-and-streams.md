@@ -24,11 +24,11 @@ Read canonical docs for full AST specs, error types, and complete function signa
 - **`expr.cooldown(bars)`:** requires `Expr[bool]` and `bars >= 1`; greedy non-retriggering lockout (`t` fires, `t+1..t+bars-1` suppressed, re-arms at `t+bars`).
 - **`expr.value_when(cond, *, reset=None)`:** starts at `NaN`; on same-bar conflict, `reset` clears first and finite `source[t]` latches immediately.
 - **`nt.session_range(...)`:** resets on each new session (handles overnight wraps and DST) and holds the completed range until the next session.
-- **`bbands(...)`:** prefer attributes `bb.mid` (alias `bb.middle`), `bb.upper`, `bb.lower`, `bb.pct_b`, and normalized decimal `bb.width` (4-tuple order is `(upper, mid, lower, width)`). `keltner` and `donchian` return `(mid, upper, lower)`.
+- **`nt.ta.bbands(...)` / `expr.bbands(...)`:** prefer attributes `bb.mid`, `bb.upper`, `bb.lower`, `bb.pct_b`, and normalized decimal `bb.width` (4-tuple order is `(upper, mid, lower, width)`). `nt.ta.keltner(...)` and `nt.ta.donchian(...)` return `(mid, upper, lower)`.
 - **`masked_*` stats:** ring buffer defaults to `lookback = max(period * 2, period + 14)`. Pass a larger `lookback=` for sparse `<50%` masks; `plan.warmup_by_tf` reports `period` bars, so live hydration may need `lookback` bars.
 - **`weekday_mask(tz="UTC", *, closed_bar=True)`:** `closed_bar=True` requires `tz="UTC"` for `00:00Z`-closing `.tf("1d")` bars; pass `closed_bar=False` for intraday or non-UTC bars.
 - **`@nt.indicator(window=W, *, min_periods=None)`:** `1 <= min_periods <= window` (default `None` requires `valid_count >= window`) emits causal prefix slices once `valid_count >= min_periods`; also accepts string parameter-name refs (e.g. `window="lookback", min_periods="period"`).
-- **`@nt.stateful_indicator`:** `Expr[float]` inputs bind to `update(*args) -> float`; scalar config goes in named `__init__()` kwargs with no name overlap with `update()`.
+- **`@nt.stateful_indicator`:** class must declare a `value` float attribute/field and `reset()`. `Expr[float]` inputs bind to `update(*args) -> float`; scalar config goes in named `__init__()` kwargs with no name overlap with `update()`.
 
 ## Binding
 

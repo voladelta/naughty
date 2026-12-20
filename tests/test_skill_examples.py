@@ -1,6 +1,8 @@
 """Exercise the skill as shipped, using only offline fixtures."""
 
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -41,6 +43,17 @@ def test_skill_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     demo = runpy.run_path(str(EXAMPLES / "validation.py"), run_name="__main__")
     assert len(demo["restored"].records) == len(demo["grid"].results) == 3
     assert demo["parity"].passed and demo["parity"].trade_parity_checked
+
+
+def test_skill_validation_direct_subprocess(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        [sys.executable, str(EXAMPLES / "validation.py")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_skill_unbound_plan_requires_resolution() -> None:

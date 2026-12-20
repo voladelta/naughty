@@ -1,6 +1,7 @@
 """Black-box CLI behavioral tests for ``naughty.cli.main([...])``."""
 
 import importlib
+import importlib.resources
 import io
 import json
 import re
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 import tomllib
+import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -175,7 +177,10 @@ def test_bundled_skill_matches_repo_agents_skill() -> None:
         return {
             path.relative_to(root): path.read_bytes()
             for path in root.rglob("*")
-            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+            if path.is_file()
+            and "__pycache__" not in path.parts
+            and path.name != ".DS_Store"
+            and path.suffix not in {".pyc", ".pyo"}
         }
 
     repo_files = assets(repo_dir)
@@ -215,15 +220,20 @@ def test_skill_local_links_and_doc_paths(starter_project: tuple[Path, Path]) -> 
 def test_skill_incoming_documentation_links() -> None:
     skill = _REPO_ROOT / ".agents/skills/naughty"
     for page in [_REPO_ROOT / "README.md", *(_REPO_ROOT / "docs").rglob("*.md")]:
-        for href in re.findall(
-            r"\]\(([^)]*\.agents/skills/naughty/[^)]*)\)", page.read_text(encoding="utf-8")
-        ):
-            path, _, fragment = href.partition("#")
-            target = (page.parent / path).resolve()
-            assert target.is_relative_to(skill) and target.exists(), (page, href)
-            if fragment.startswith("L"):
-                last = int(fragment.split("-")[-1].removeprefix("L"))
-                assert last <= len(target.read_text(encoding="utf-8").splitlines()), (page, href)
+        for href in re.findall(r"\]\(([^)]+)\)", page.read_text(encoding="utf-8")):
+            if href.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            path_part, _, fragment = href.partition("#")
+            target = (page.parent / path_part).resolve()
+            assert target.is_relative_to(_REPO_ROOT) and target.exists(), (page, href)
+            if ".agents/skills/naughty/" in href:
+                assert target.is_relative_to(skill), (page, href)
+                if fragment.startswith("L"):
+                    last = int(fragment.split("-")[-1].removeprefix("L"))
+                    assert last <= len(target.read_text(encoding="utf-8").splitlines()), (
+                        page,
+                        href,
+                    )
 
 
 def test_cli_version_and_help_examples(capsys: CaptureFixture[str]) -> None:
@@ -389,6 +399,75 @@ def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
     (fake_src / "SKILL.md").write_text("# ok\n", encoding="utf-8")
     walked = [p.name for p, _ in _walk_traversable(fake_src, tmp_path / "dest")]
     assert walked == ["SKILL.md"]
+
+
+def test_cli_init_skill_only_conflicts_stale_json_and_zip_walk(
+    tmp_path: Path,
+    capsys: CaptureFixture[str],
+) -> None:
+    # File where .agents/skills/naughty directory belongs raises CliError (no traceback).
+    file_conflict = tmp_path / "file_conflict"
+    (file_conflict / ".agents" / "skills").mkdir(parents=True)
+    (file_conflict / ".agents" / "skills" / "naughty").write_text("not a dir", encoding="utf-8")
+    assert cli.main(["init", "--skill-only", str(file_conflict)]) == 1
+    err = capsys.readouterr().err
+    assert "not a directory" in err
+    assert "FileExistsError" not in err
+
+    # Directory where a bundled skill file belongs raises CliError (no traceback).
+    dir_conflict = tmp_path / "dir_conflict"
+    (dir_conflict / ".agents" / "skills" / "naughty" / "SKILL.md").mkdir(parents=True)
+    assert cli.main(["init", "--skill-only", str(dir_conflict)]) == 1
+    err = capsys.readouterr().err
+    assert "is a directory" in err
+    assert "IsADirectoryError" not in err
+
+    # Refresh overwrites local edits, reports stale/unbundled files, and omits project_name in JSON.
+    repo_dir = tmp_path / "refresh_repo"
+    assert cli.main(["init", "--skill-only", str(repo_dir), "--quiet"]) == 0
+    results_tsv = (
+        repo_dir / ".agents" / "skills" / "naughty" / "assets" / "research" / "results.tsv"
+    )
+    results_tsv.write_text("LOCAL_CAMPAIGN_DATA\n", encoding="utf-8")
+    stale_file = repo_dir / ".agents" / "skills" / "naughty" / "references" / "old-removed.md"
+    stale_file.write_text("obsolete\n", encoding="utf-8")
+
+    payload = _run_json(capsys, ["init", "--skill-only", str(repo_dir), "--json"])
+    assert payload["action"] == "skill_only"
+    assert "project_name" not in payload
+    assert payload["stale_files"] == [".agents/skills/naughty/references/old-removed.md"]
+    assert "LOCAL_CAMPAIGN_DATA" not in results_tsv.read_text(encoding="utf-8")
+    assert stale_file.is_file()
+
+    # Human mode prints stale-file notice and --force no-op note on stderr.
+    assert cli.main(["init", "--skill-only", str(repo_dir), "--force"]) == 0
+    captured = capsys.readouterr()
+    assert "Updated" in captured.out
+    assert "--force has no effect" in captured.err
+    assert "stale/unbundled file(s)" in captured.err
+    assert ".agents/skills/naughty/references/old-removed.md" in captured.err
+
+    # Bundled skill loaded via zipfile.Path matches importlib.resources / repo files byte-for-byte.
+    bundled_root = _REPO_ROOT / "src" / "naughty" / "_templates" / "skill" / "naughty"
+    archive_path = tmp_path / "bundled_skill.whl"
+    with zipfile.ZipFile(archive_path, "w") as zf:
+        for file_path in sorted(bundled_root.rglob("*")):
+            if file_path.is_file() and "__pycache__" not in file_path.parts:
+                rel = file_path.relative_to(bundled_root).as_posix()
+                zf.writestr(f"naughty/_templates/skill/naughty/{rel}", file_path.read_bytes())
+
+    zroot = zipfile.Path(archive_path, "naughty/_templates/skill/naughty/")
+    zip_files = {
+        p.relative_to(tmp_path / "dest").as_posix(): data
+        for p, data in _walk_traversable(zroot, tmp_path / "dest")
+    }
+    res_root = importlib.resources.files("naughty._templates").joinpath("skill", "naughty")
+    res_files = {
+        p.relative_to(tmp_path / "dest").as_posix(): data
+        for p, data in _walk_traversable(res_root, tmp_path / "dest")
+    }
+    assert zip_files
+    assert zip_files == res_files
 
 
 def test_cli_backtest_data_formats_params_duration_and_direct_script(

@@ -38,4 +38,4 @@ uv run ruff check . && uv run ty check
 
 ## Skill maintenance
 
-After upgrading Naughty, preserve local customizations before refreshing the bundled files with `uv run naughty init --skill-only`. Keep campaign work outside the skill directory.
+After upgrading Naughty, preserve local customizations before refreshing the bundled files with `uv run naughty init --skill-only`. Refresh overwrites every bundled file under `.agents/skills/naughty/` (including `assets/research/` templates) and leaves unrelated or obsolete files in place with a notice. Keep campaign work outside the skill directory.
