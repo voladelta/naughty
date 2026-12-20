@@ -389,6 +389,114 @@ def _halt_wins(halt: dict[str, Any], resume: dict[str, Any]) -> bool:
     return halt_at.tzinfo is None or resume_at.tzinfo is None or halt_at >= resume_at
 
 
+@dataclass(frozen=True, slots=True)
+class BridgeMarketConfig:
+    """Venue, data sources and subscription inputs owned by the bridge."""
+
+    live_venue: LiveVenueAdapter | None = None
+    tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = ()
+    ox_adapter: OxArchive | None = None
+    custom_aux_pollers: tuple[LiveAuxPollerProtocol, ...] = ()
+    required_streams: frozenset[str] | None = None
+    subscription_plan: LiveSubscriptionPlan | None = None
+    sub_minute_bar_types: Mapping[str, BarType] | None = None
+    trade_bar_stream_factory: Callable[..., Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeSessionConfig:
+    """Identity of the live session the bridge reports under."""
+
+    mode: str = "paper"
+    strategy_name: str = ""
+    trader_id: str = ""
+    timeframe: str = "1m"
+    traded_symbols: tuple[str, ...] = ()
+    reference_symbols: tuple[str, ...] = ()
+    on_disconnect: Literal["restart", "flatten_and_halt"] = "restart"
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeStateConfig:
+    """Persistence inputs the bridge restores from and checkpoints to."""
+
+    funding_ledger: FundingLedgerFSM | None = None
+    ledger: LiveLedger | None = None
+    expected_paper_cash: float | None = None
+    strategy_state_path: Path | None = None
+    state_root: Path | None = None
+    bars_timestamp_on_close: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeRuntimeConfig:
+    """Timing, liveness and universe-refresh knobs for a running bridge."""
+
+    on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None
+    max_seconds: float | None = None
+    stop_callback: Callable[[], None] | None = None
+    equity_snapshot_interval_secs: float | None = DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS
+    equity_raw_retention_secs: float | None = float(DEFAULT_EQUITY_RAW_RETENTION_SECS)
+    equity_downsample_bucket_secs: float = float(DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS)
+    equity_compaction_interval_secs: float = DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS
+    stale_feed_timeout_secs: float | None = None
+    systemd_notifier: SystemdNotifier | None = None
+    universe_refresh_secs: float | None = None
+    universe_exclude: frozenset[str] = frozenset()
+    account_address: str | None = None
+    vault_address: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LiveBridgeConfig:
+    """Single validated configuration object accepted by ``_LiveAuxBridgeActor.configure``."""
+
+    compiled_strategy: Any = None
+    symbol_by_inst_id: Mapping[InstrumentId, str] = field(default_factory=dict)
+    event_logger: _JsonlEventLogger | EventBus | None = None
+    market: BridgeMarketConfig = field(default_factory=BridgeMarketConfig)
+    session: BridgeSessionConfig = field(default_factory=BridgeSessionConfig)
+    state: BridgeStateConfig = field(default_factory=BridgeStateConfig)
+    runtime: BridgeRuntimeConfig = field(default_factory=BridgeRuntimeConfig)
+
+    def __post_init__(self) -> None:
+        if self.session.on_disconnect not in ("restart", "flatten_and_halt"):
+            raise ValueError(
+                "on_disconnect must be 'restart' or 'flatten_and_halt', "
+                f"got {self.session.on_disconnect!r}"
+            )
+        rt = self.runtime
+        require_finite_secs(
+            rt.equity_snapshot_interval_secs,
+            "equity_snapshot_interval_secs",
+            allow_zero=True,
+            allow_none=True,
+        )
+        require_finite_secs(
+            rt.equity_raw_retention_secs,
+            "equity_raw_retention_secs",
+            allow_zero=True,
+            allow_none=True,
+        )
+        require_finite_secs(rt.equity_downsample_bucket_secs, "equity_downsample_bucket_secs")
+        require_finite_secs(rt.equity_compaction_interval_secs, "equity_compaction_interval_secs")
+        if rt.universe_refresh_secs is not None:
+            require_finite_secs(rt.universe_refresh_secs, "universe_refresh_secs", allow_zero=False)
+        require_finite_secs(rt.max_seconds, "max_seconds", allow_none=True)
+
+
+class _ActorBridgeRuntime:
+    """Default Nautilus actor boundary: forwards to the owning ``DataActor``."""
+
+    __slots__ = ("_actor",)
+
+    def __init__(self, actor: DataActor) -> None:
+        self._actor = actor
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._actor, name)
+
+
 class _BridgeState(StrEnum):
     UNCONFIGURED = "unconfigured"
     CONFIGURED = "configured"
@@ -415,6 +523,7 @@ class _LiveAuxBridgeActor(DataActor):
         config: DataActorConfig | NautilusStrategyConfig | None = None,
     ) -> None:
         super().__init__(config if config is not None else DataActorConfig())
+        self._runtime: Any = _ActorBridgeRuntime(self)
         self._compiled: Any = None
         self._compiled_live: LiveStrategyProtocol | None = None
         self._set_aux_fn: Callable[..., Any] | None = None
@@ -519,47 +628,59 @@ class _LiveAuxBridgeActor(DataActor):
     def stale_feed_timeout_secs(self) -> float | None:
         return self._liveness.timeout_secs
 
-    def configure(
-        self,
-        *,
-        compiled_strategy: Any,
-        symbol_by_inst_id: dict[InstrumentId, str],
-        live_venue: LiveVenueAdapter | None = None,
-        tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = (),
-        event_logger: _JsonlEventLogger | EventBus,
-        mode: str,
-        strategy_name: str,
-        trader_id: str,
-        timeframe: str,
-        traded_symbols: tuple[str, ...],
-        reference_symbols: tuple[str, ...],
-        subscription_plan: LiveSubscriptionPlan | None = None,
-        funding_ledger: FundingLedgerFSM | None = None,
-        ledger: LiveLedger | None = None,
-        expected_paper_cash: float | None = None,
-        strategy_state_path: Path | None = None,
-        ox_adapter: OxArchive | None = None,
-        custom_aux_pollers: Sequence[LiveAuxPollerProtocol] = (),
-        required_streams: frozenset[str] | None = None,
-        on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
-        max_seconds: float | None = None,
-        stop_callback: Callable[[], None] | None = None,
-        sub_minute_bar_types: Mapping[str, BarType] | None = None,
-        trade_bar_stream_factory: Callable[..., Any] | None = None,
-        equity_snapshot_interval_secs: float | None = DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
-        equity_raw_retention_secs: float | None = float(DEFAULT_EQUITY_RAW_RETENTION_SECS),
-        equity_downsample_bucket_secs: float = float(DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS),
-        equity_compaction_interval_secs: float = DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS,
-        stale_feed_timeout_secs: float | None = None,
-        systemd_notifier: SystemdNotifier | None = None,
-        universe_refresh_secs: float | None = None,
-        universe_exclude: frozenset[str] = frozenset(),
-        account_address: str | None = None,
-        vault_address: str | None = None,
-        on_disconnect: Literal["restart", "flatten_and_halt"] = "restart",
-        state_root: Path | None = None,
-        bars_timestamp_on_close: bool | None = None,
-    ) -> None:
+    @classmethod
+    def with_runtime(cls, runtime: Any, config: Any = None) -> _LiveAuxBridgeActor:
+        """Build an actor whose Nautilus boundary is delegated to ``runtime``.
+
+        Used by tests to drive cache, clock and subscriptions with a fake instead of
+        subclassing the actor.
+        """
+        actor = cls(config)
+        actor._runtime = runtime
+        return actor
+
+    def configure(self, config: LiveBridgeConfig) -> None:
+        market = config.market
+        session = config.session
+        state = config.state
+        runtime = config.runtime
+        compiled_strategy = config.compiled_strategy
+        symbol_by_inst_id = config.symbol_by_inst_id
+        event_logger = config.event_logger or _JsonlEventLogger(None)
+        live_venue = market.live_venue
+        tradfi_adapters = market.tradfi_adapters
+        ox_adapter = market.ox_adapter
+        custom_aux_pollers = market.custom_aux_pollers
+        required_streams = market.required_streams
+        subscription_plan = market.subscription_plan
+        sub_minute_bar_types = market.sub_minute_bar_types
+        trade_bar_stream_factory = market.trade_bar_stream_factory
+        mode = session.mode
+        strategy_name = session.strategy_name
+        trader_id = session.trader_id
+        timeframe = session.timeframe
+        traded_symbols = session.traded_symbols
+        reference_symbols = session.reference_symbols
+        on_disconnect = session.on_disconnect
+        funding_ledger = state.funding_ledger
+        ledger = state.ledger
+        expected_paper_cash = state.expected_paper_cash
+        strategy_state_path = state.strategy_state_path
+        state_root = state.state_root
+        bars_timestamp_on_close = state.bars_timestamp_on_close
+        on_bar_step = runtime.on_bar_step
+        max_seconds = runtime.max_seconds
+        stop_callback = runtime.stop_callback
+        equity_snapshot_interval_secs = runtime.equity_snapshot_interval_secs
+        equity_raw_retention_secs = runtime.equity_raw_retention_secs
+        equity_downsample_bucket_secs = runtime.equity_downsample_bucket_secs
+        equity_compaction_interval_secs = runtime.equity_compaction_interval_secs
+        stale_feed_timeout_secs = runtime.stale_feed_timeout_secs
+        systemd_notifier = runtime.systemd_notifier
+        universe_refresh_secs = runtime.universe_refresh_secs
+        universe_exclude = runtime.universe_exclude
+        account_address = runtime.account_address
+        vault_address = runtime.vault_address
         if self._bridge_state not in (
             _BridgeState.UNCONFIGURED,
             _BridgeState.CONFIGURED,
@@ -749,7 +870,7 @@ class _LiveAuxBridgeActor(DataActor):
         """Read current strategy-owned open positions from cache; return ``None`` on failure."""
         strat_id = getattr(self._compiled, "strategy_id", None)
         try:
-            open_positions = self.cache.positions_open(strategy_id=strat_id)
+            open_positions = self._runtime.cache.positions_open(strategy_id=strat_id)
         except Exception as exc:
             self._logger.log("positions_cache_warning", error=str(exc))
             return None
@@ -1031,7 +1152,7 @@ class _LiveAuxBridgeActor(DataActor):
         if ts_event is not None:
             return int(ts_event)
         with contextlib.suppress(RuntimeError):
-            if (clock_ts := int(self.clock.timestamp_ns())) > 0:
+            if (clock_ts := int(self._runtime.clock.timestamp_ns())) > 0:
                 return clock_ts
         return time.time_ns()
 
@@ -1058,13 +1179,15 @@ class _LiveAuxBridgeActor(DataActor):
                 self._set_aux_fn(symbol, values, timeframe=timeframe, ts_event=ts_event)
             else:
                 self._set_aux_fn(symbol, values, ts_event=ts_event)
-        if self.is_running():
+        if self._runtime.is_running():
             eff_ts = self._resolve_dispatch_ts_ns(ts_event)
             update = AuxStreamUpdate(
                 symbol=symbol, ts_event=eff_ts, values=dict(values), timeframe=timeframe
             )
             with contextlib.suppress(RuntimeError):
-                self.publish_data(AUX_STREAM_DATA_TYPE, CustomData(AUX_STREAM_DATA_TYPE, update))
+                self._runtime.publish_data(
+                    AUX_STREAM_DATA_TYPE, CustomData(AUX_STREAM_DATA_TYPE, update)
+                )
         self.aux_updates += 1
 
     def _emit_aux(
@@ -1191,11 +1314,11 @@ class _LiveAuxBridgeActor(DataActor):
         inst_subs = [
             fn
             for enabled, fn in (
-                (self._sub_plan.quotes, self.subscribe_quotes),
-                (self._sub_plan.trades, self.subscribe_trades),
-                (self._sub_plan.mark_prices, self.subscribe_mark_prices),
-                (self._sub_plan.index_prices, self.subscribe_index_prices),
-                (self._sub_plan.funding_rates, self.subscribe_funding_rates),
+                (self._sub_plan.quotes, self._runtime.subscribe_quotes),
+                (self._sub_plan.trades, self._runtime.subscribe_trades),
+                (self._sub_plan.mark_prices, self._runtime.subscribe_mark_prices),
+                (self._sub_plan.index_prices, self._runtime.subscribe_index_prices),
+                (self._sub_plan.funding_rates, self._runtime.subscribe_funding_rates),
             )
             if enabled
         ]
@@ -1210,7 +1333,7 @@ class _LiveAuxBridgeActor(DataActor):
             self._coin_to_symbol[canon_fn(sym)] = sym
             self._sym_started_ts_ns[sym] = added_ts
             with contextlib.suppress(RuntimeError, AttributeError):
-                if self.cache.instrument(iid) is None:
+                if self._runtime.cache.instrument(iid) is None:
                     self.request_instrument(iid)
                 for subscribe_fn in inst_subs:
                     subscribe_fn(iid)
@@ -1226,7 +1349,7 @@ class _LiveAuxBridgeActor(DataActor):
             self._sync_bar_type_to_tf()
             for bt in new_bts:
                 with contextlib.suppress(RuntimeError, AttributeError):
-                    self.subscribe_bars(bt)
+                    self._runtime.subscribe_bars(bt)
 
         self._logger.log(
             "universe_symbols_added",
@@ -1416,7 +1539,7 @@ class _LiveAuxBridgeActor(DataActor):
         if self._expected_paper_cash is not None:
             assert self._ledger is not None
             self._ledger.validate_paper_cache(
-                self.cache,
+                self._runtime.cache,
                 strategy_id=self._compiled.strategy_id,
                 instruments=self._symbol_by_inst_id,
                 expected_cash=self._expected_paper_cash,
@@ -1442,24 +1565,26 @@ class _LiveAuxBridgeActor(DataActor):
         inst_subs = [
             fn
             for enabled, fn in (
-                (self._sub_plan.quotes, self.subscribe_quotes),
-                (self._sub_plan.trades, self.subscribe_trades),
-                (self._sub_plan.mark_prices, self.subscribe_mark_prices),
-                (self._sub_plan.index_prices, self.subscribe_index_prices),
-                (self._sub_plan.funding_rates, self.subscribe_funding_rates),
+                (self._sub_plan.quotes, self._runtime.subscribe_quotes),
+                (self._sub_plan.trades, self._runtime.subscribe_trades),
+                (self._sub_plan.mark_prices, self._runtime.subscribe_mark_prices),
+                (self._sub_plan.index_prices, self._runtime.subscribe_index_prices),
+                (self._sub_plan.funding_rates, self._runtime.subscribe_funding_rates),
             )
             if enabled
         ]
         for inst_id in self._symbol_by_inst_id:
-            if self.cache.instrument(inst_id) is None:
+            if self._runtime.cache.instrument(inst_id) is None:
                 self._logger.log("instrument_missing", instrument_id=str(inst_id))
                 continue
             for subscribe_fn in inst_subs:
                 subscribe_fn(inst_id)
         if self._sub_plan.asset_ctxs_ws and getattr(self._live_venue, "supports_asset_ctxs", False):
-            self.subscribe_data(_ALL_DEXS_ASSET_CTXS_DATA_TYPE, client_id=HYPERLIQUID_CLIENT_ID)
+            self._runtime.subscribe_data(
+                _ALL_DEXS_ASSET_CTXS_DATA_TYPE, client_id=HYPERLIQUID_CLIENT_ID
+            )
         for bt in self._subscribe_bar_types:
-            self.subscribe_bars(bt)
+            self._runtime.subscribe_bars(bt)
 
     def on_start(self) -> None:
         if self._bridge_state is not _BridgeState.CONFIGURED:
@@ -1472,9 +1597,9 @@ class _LiveAuxBridgeActor(DataActor):
             if self._max_seconds is not None and self._stop_callback is not None:
                 alert_name = f"naughty-max-seconds-{self._trader_id}"
                 with contextlib.suppress(RuntimeError):
-                    self.clock.set_time_alert_ns(
+                    self._runtime.clock.set_time_alert_ns(
                         name=alert_name,
-                        alert_time_ns=int(self.clock.timestamp_ns())
+                        alert_time_ns=int(self._runtime.clock.timestamp_ns())
                         + max(1, round(self._max_seconds * 1_000_000_000)),
                         callback=self._on_max_seconds_alert,
                     )
@@ -1483,7 +1608,7 @@ class _LiveAuxBridgeActor(DataActor):
             if (liveness_iv := self._liveness.timer_interval_secs) is not None:
                 liveness_timer = f"naughty-liveness-{self._trader_id}"
                 with contextlib.suppress(RuntimeError):
-                    self.clock.set_timer_ns(
+                    self._runtime.clock.set_timer_ns(
                         name=liveness_timer,
                         interval_ns=max(50_000_000, round(liveness_iv * 1_000_000_000)),
                         callback=self._on_liveness_timer,
@@ -1493,7 +1618,7 @@ class _LiveAuxBridgeActor(DataActor):
             if self._state_root is not None:
                 control_timer = f"naughty-control-{self._trader_id}"
                 with contextlib.suppress(RuntimeError):
-                    self.clock.set_timer_ns(
+                    self._runtime.clock.set_timer_ns(
                         name=control_timer,
                         interval_ns=1_500_000_000,
                         callback=self._on_control_file_timer,
@@ -1538,7 +1663,7 @@ class _LiveAuxBridgeActor(DataActor):
                     timer_name = f"naughty-synth-bars-{self._trader_id}"
                     poll_ns = max(50_000_000, min(250_000_000, self._tf_ns // 4))
                     with contextlib.suppress(RuntimeError):
-                        self.clock.set_timer_ns(
+                        self._runtime.clock.set_timer_ns(
                             name=timer_name,
                             interval_ns=poll_ns,
                             callback=self._on_synth_bar_timer,
@@ -1656,7 +1781,7 @@ class _LiveAuxBridgeActor(DataActor):
     def _build_nautilus_bar(self, bar_type: BarType, sbar: SynthesizedBar) -> Bar:
         inst: Any = None
         with contextlib.suppress(Exception):
-            inst = self.cache.instrument(bar_type.instrument_id)
+            inst = self._runtime.cache.instrument(bar_type.instrument_id)
         make_price = inst.make_price if inst is not None else lambda v: Price(v, 8)
         make_qty = inst.make_qty if inst is not None else lambda v: Quantity(v, 8)
         return Bar(
@@ -1915,7 +2040,7 @@ class _LiveAuxBridgeActor(DataActor):
         if spec is None and iid is not None:
             inst = None
             with contextlib.suppress(RuntimeError, AttributeError):
-                inst = self.cache.instrument(iid)
+                inst = self._runtime.cache.instrument(iid)
             if inst is not None:
                 mult = 1.0
                 if (raw_mult := getattr(inst, "multiplier", None)) is not None:
@@ -2216,7 +2341,7 @@ class _LiveAuxBridgeActor(DataActor):
             if (timer_name := getattr(self, attr)) is not None:
                 setattr(self, attr, None)
                 with contextlib.suppress(Exception):
-                    self.clock.cancel_timer(timer_name)
+                    self._runtime.clock.cancel_timer(timer_name)
         for stream, warn_event in (
             (self._trade_bar_stream, "trade_bar_stream_stop_warning"),
             (self._liq_stream, "liq_stream_stop_warning"),

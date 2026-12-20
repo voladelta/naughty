@@ -5,7 +5,6 @@ NautilusTrader v2 ``LiveNode``.
 """
 
 import logging
-import sys
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, TypedDict
 lazy import contextlib
@@ -24,7 +23,6 @@ lazy from nautilus_trader.common import (
     DataActorConfig,
     Environment,
     LoggerConfig,
-    LogLevel,
 )
 lazy from nautilus_trader.execution import FeeModel
 lazy from nautilus_trader.infrastructure import PostgresCacheConfig, RedisCacheConfig
@@ -60,6 +58,11 @@ lazy from naughty.compiler.strategy import StrategyLifecycleObserver
 lazy from naughty.expr import CompilationError, FfillLimitInput, parse_timeframe_ns
 lazy from naughty.funding import FundingLedgerFSM, floor_hour_ns
 lazy from naughty.live.bridge import (
+    BridgeMarketConfig,
+    BridgeRuntimeConfig,
+    BridgeSessionConfig,
+    BridgeStateConfig,
+    LiveBridgeConfig,
     _LiveAuxBridgeActor,
     build_live_subscription_plan,
     venue_supports_live_mark_prices,
@@ -79,6 +82,7 @@ lazy from naughty.live.run_dir import (
     mark_manifest_started,
     mark_manifest_stopped,
 )
+lazy from naughty.live.runtime_config import LiveRuntimeConfig
 lazy from naughty.live.sinks import EventBus, EventSinkProtocol
 lazy from naughty.live.state import (
     DEFAULT_EVENTS_BACKUP_COUNT,
@@ -93,8 +97,6 @@ lazy from naughty.live.watchdog import (
     StaleFeedError,
     StaleFeedTimeoutInput,
     SystemdNotifier,
-    require_finite_secs,
-    resolve_equity_snapshot_interval_secs,
     resolve_stale_feed_timeout_secs,
 )
 lazy from naughty.portfolio import model_exclude_symbols
@@ -650,139 +652,70 @@ def _wire_signal_feed(
     return _step
 
 
-def _resolve_log_level(log_level: str | None) -> LogLevel | None:
-    if log_level is None:
-        return None
-    if not isinstance(log_level, str) or not log_level.strip():
-        raise ValueError(f"log_level must be a non-empty level string or None, got {log_level!r}")
-    try:
-        return LogLevel(log_level.strip().upper())
-    except ValueError as exc:
-        valid = ", ".join(str(v) for v in LogLevel.variants())
-        raise ValueError(f"Invalid log_level {log_level!r}; expected one of: {valid}") from exc
+@dataclass(slots=True)
+class _MarketPlan:
+    """Everything resolved from the venue, instruments and subscription inputs."""
+
+    live_venue: LiveVenueAdapter
+    venue_name: str
+    venue_suffix: str
+    supports_sub_min: bool
+    inst_map: Any
+    traded_syms: tuple[str, ...]
+    ref_syms: tuple[str, ...]
+    plan: StrategyPlan
+    active_aux_pollers: tuple[LiveAuxPollerProtocol, ...]
+    sub_plan: Any
+    eff_settle_funding: bool
+    eff_stale_feed_timeout_secs: float
+    eff_account_address: str | None
+    eff_vault_address: str | None
+    notifier: SystemdNotifier
+    ox_adapter: Any
+    tradfi_adapters: tuple[Any, ...]
+    warmup_adapters: tuple[WarmupAdapterProtocol, ...]
 
 
-def _run_node(
-    strategy: Strategy,
-    *,
-    mode: LiveModeLiteral,
-    timeframe: str = "1m",
-    venue: str | LiveVenueAdapter | None = None,
-    instruments: InstrumentsInput | None = None,
-    symbol: str | None = None,
-    symbols: Sequence[str] | None = None,
-    capital: float = 100_000.0,
-    fees: Fees | None = None,
-    fee_model: FeeModel | None = None,
-    settle_funding: bool = True,
-    ffill_limit: FfillLimitInput = None,
-    stale_position: StalePositionPolicy = "flatten",
-    state_dir: str | Path | None = None,
-    run_name: str | None = None,
-    max_seconds: float | None = None,
-    hydrate_warmup: bool = False,
-    warmup_minutes: int = 90,
-    warmup_bars: int | None = None,
-    trader_id: str = "NAUGHTY-001",
-    private_key: str | None = None,
-    account_address: str | None = None,
-    vault_address: str | None = None,
-    api_key: str | None = None,
-    api_secret: str | None = None,
-    api_passphrase: str | None = None,
-    universe_refresh_secs: float | None = None,
-    timeout_connection_secs: int = 12,
-    stop_event: threading.Event | None = None,
-    on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
-    stale_stream_recovery: bool | None = None,
-    stale_feed_timeout: StaleFeedTimeoutInput = "auto",
-    equity_snapshot_interval_secs: EquitySnapshotIntervalInput = (
-        DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS
-    ),
-    equity_raw_retention_secs: float | None = float(DEFAULT_EQUITY_RAW_RETENTION_SECS),
-    equity_downsample_bucket_secs: float = float(DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS),
-    events_max_bytes: int | None = DEFAULT_EVENTS_MAX_BYTES,
-    events_backup_count: int = DEFAULT_EVENTS_BACKUP_COUNT,
-    max_retries: int | None = None,
-    reconciliation: bool | None = None,
-    reconciliation_lookback_mins: int | None = None,
-    cache_database_config: CacheDatabaseConfig | None = None,
-    data_engine_config: LiveDataEngineConfig | None = None,
-    exec_engine_config: LiveExecutionEngineConfig | None = None,
-    risk_limits: RiskLimits | None = None,
-    flatten_on_stop: bool = False,
-    on_disconnect: OnDisconnectLiteral = "restart",
-    event_sink: EventSinkProtocol | None = None,
-    allocated_capital: float | None = None,
-    isolate_positions: bool = False,
-    log_level: str | None = None,
-    _manifest_target: str | None = None,
-    signal_feed: SignalFeedProtocol | None = None,
-) -> LiveResult:
-    if not isinstance(on_disconnect, str) or on_disconnect not in _ON_DISCONNECT_POLICIES:
-        raise ValueError(
-            f"on_disconnect must be 'restart' or 'flatten_and_halt', got {on_disconnect!r}."
-        )
-    if on_disconnect == "flatten_and_halt" and state_dir is None:
-        raise ValueError(
-            "on_disconnect='flatten_and_halt' requires state_dir so halted state persists "
-            "across process restarts."
-        )
-    if signal_feed is not None:
-        if mode != "paper":
-            raise ValueError(
-                "signal_feed is only supported in paper mode; nt.live() would double-execute "
-                "orders on Hyperliquid in addition to trade-gw."
-            )
-        target_mode = getattr(signal_feed, "target_mode", "qty")
-        if target_mode != "qty":
-            raise ValueError(
-                f"signal_feed.target_mode must be 'qty' for paper-position publishing, "
-                f"got {target_mode!r}. Paper publishing emits base-asset contract quantities "
-                "from portfolio.net_position()."
-            )
-    if max_seconds is not None and (
-        isinstance(max_seconds, bool)
-        or not math.isfinite(float(max_seconds))
-        or float(max_seconds) <= 0.0
-    ):
-        raise ValueError(f"max_seconds must be a positive finite float, got {max_seconds!r}")
-    if warmup_bars is not None and (isinstance(warmup_bars, bool) or int(warmup_bars) <= 0):
-        raise ValueError(f"warmup_bars must be a positive integer or None, got {warmup_bars!r}")
-    if reconciliation_lookback_mins is not None and (
-        isinstance(reconciliation_lookback_mins, bool) or int(reconciliation_lookback_mins) < 0
-    ):
-        raise ValueError(
-            "reconciliation_lookback_mins must be a non-negative integer or None, "
-            f"got {reconciliation_lookback_mins!r}"
-        )
-    if isinstance(timeout_connection_secs, bool) or int(timeout_connection_secs) <= 0:
-        raise ValueError(
-            f"timeout_connection_secs must be a positive integer, got {timeout_connection_secs!r}"
-        )
-    eff_equity_snapshot_interval_secs = resolve_equity_snapshot_interval_secs(
-        equity_snapshot_interval_secs
-    )
-    require_finite_secs(
-        equity_raw_retention_secs, "equity_raw_retention_secs", allow_zero=True, allow_none=True
-    )
-    require_finite_secs(equity_downsample_bucket_secs, "equity_downsample_bucket_secs")
-    if events_max_bytes is not None and (
-        isinstance(events_max_bytes, bool) or int(events_max_bytes) < 0
-    ):
-        raise ValueError(
-            f"events_max_bytes must be a non-negative integer or None, got {events_max_bytes!r}"
-        )
-    if isinstance(events_backup_count, bool) or int(events_backup_count) < 0:
-        raise ValueError(
-            f"events_backup_count must be a non-negative integer, got {events_backup_count!r}"
-        )
-    eff_log_level = _resolve_log_level(log_level)
-    # Eagerly validate non-'auto' stale_feed_timeout syntax before acquiring locks or adapters.
-    if not (isinstance(stale_feed_timeout, str) and stale_feed_timeout.strip().lower() == "auto"):
-        resolve_stale_feed_timeout_secs(
-            stale_feed_timeout, timeframe=timeframe, has_continuous_feed=False
-        )
+@dataclass(slots=True)
+class _RunState:
+    """Mutable state opened by the run-directory phase and filled by later phases."""
+
+    stack: contextlib.ExitStack
+    run: RunDirectory | None
+    ledger: LiveLedger | None
+    ledger_path: Path | None
+    event_logger: EventBus
+    manifest_cleanup: contextlib.ExitStack
+    state_path: Path | None
+    strategy_state_path: Path | None
+    events_path: Path | None
+    eff_run_name: str
+    eff_manifest_mode: str
+    cached_paper: bool = False
+    sandbox_balance: float = 0.0
+    compiled: NaughtyStrategy | None = None
+    funding_ledger: FundingLedgerFSM | None = None
+    symbol_by_inst_id: dict[InstrumentId, str] = field(default_factory=dict)
+    sub_minute_bar_types: dict[str, BarType] = field(default_factory=dict)
+    warmup_bars_loaded: int = 0
+    seeded_aux: dict[str, dict[str, float]] = field(default_factory=dict)
+    seeded_prices: dict[str, float] = field(default_factory=dict)
+
+
+def _resolve_market_plan(config: LiveRuntimeConfig) -> _MarketPlan:
+    """Resolve venue, instruments and subscription plan before any side effect."""
+    strat = config.strategy
+    strategy = strat.strategy
+    mode = strat.mode
+    timeframe = strat.timeframe
+    venue = strat.venue
+    instruments = strat.instruments
+    symbol = strat.symbol
+    symbols = strat.symbols
+    settle_funding = config.execution.settle_funding
+    account_address = config.execution.account_address
+    vault_address = config.execution.vault_address
+    stale_feed_timeout = config.feed.stale_feed_timeout
 
     (
         attached_venue,
@@ -898,508 +831,670 @@ def _run_node(
     notifier = SystemdNotifier()
     if notifier.enabled:
         notifier.notify_status(f"Starting {strategy.name} ({timeframe})...")
+    return _MarketPlan(
+        live_venue=live_venue,
+        venue_name=venue_name,
+        venue_suffix=venue_suffix,
+        supports_sub_min=supports_sub_min,
+        inst_map=inst_map,
+        traded_syms=traded_syms,
+        ref_syms=ref_syms,
+        plan=plan,
+        active_aux_pollers=active_aux_pollers,
+        sub_plan=sub_plan,
+        eff_settle_funding=eff_settle_funding,
+        eff_stale_feed_timeout_secs=eff_stale_feed_timeout_secs,
+        eff_account_address=eff_account_address,
+        eff_vault_address=eff_vault_address,
+        notifier=notifier,
+        ox_adapter=ox_adapter,
+        tradfi_adapters=tradfi_adapters,
+        warmup_adapters=warmup_adapters,
+    )
 
-    state_root = Path(state_dir) if state_dir is not None else None
+
+def _open_run_state(
+    config: LiveRuntimeConfig,
+    market: _MarketPlan,
+    stack: contextlib.ExitStack,
+) -> _RunState:
+    """Open the run directory lock, ledger and event logger that later phases share."""
+    strategy = config.strategy.strategy
+    mode = config.strategy.mode
+    state_root = Path(config.state.state_dir) if config.state.state_dir is not None else None
     run = RunDirectory(state_root) if state_root is not None else None
     state_path = run.state_path if run is not None else None
     strategy_state_path = run.strategy_state_path if run is not None else None
     events_path = run.events_path if run is not None else None
     ledger_path: Path | None = None
+    ledger: LiveLedger | None = None
+    eff_run_name = config.state.run_name or (
+        state_root.name if state_root is not None else strategy.name
+    )
+    eff_manifest_mode = "signal-feed" if config.feed.signal_feed is not None else mode
+    manifest_cleanup = contextlib.ExitStack()
 
-    with contextlib.ExitStack() as stack:
-        ledger: LiveLedger | None = None
-        eff_run_name = run_name or (state_root.name if state_root is not None else strategy.name)
-        eff_manifest_mode = "signal-feed" if signal_feed is not None else mode
-        manifest_cleanup = contextlib.ExitStack()
+    if run is not None:
+        stack.enter_context(run.lock())
+        ledger = LiveLedger.for_state_dir(run.root)
+        stack.callback(ledger.close)
+        ledger_path = ledger.path
 
-        if run is not None:
-            stack.enter_context(run.lock())
-            ledger = LiveLedger.for_state_dir(run.root)
-            stack.callback(ledger.close)
-            ledger_path = ledger.path
+    jsonl_logger = _JsonlEventLogger(
+        events_path,
+        max_bytes=config.state.events_max_bytes,
+        backup_count=config.state.events_backup_count,
+    )
+    stack.callback(jsonl_logger.close)
+    event_bus = EventBus(
+        jsonl_logger=jsonl_logger,
+        ledger=ledger,
+        sink=config.feed.event_sink,
+        run_name=eff_run_name,
+    )
+    stack.callback(event_bus.close)
+    close_fn = getattr(market.live_venue, "close", None)
+    if callable(close_fn):
+        stack.callback(close_fn)
+    return _RunState(
+        stack=stack,
+        run=run,
+        ledger=ledger,
+        ledger_path=ledger_path,
+        event_logger=event_bus,
+        manifest_cleanup=manifest_cleanup,
+        state_path=state_path,
+        strategy_state_path=strategy_state_path,
+        events_path=events_path,
+        eff_run_name=eff_run_name,
+        eff_manifest_mode=eff_manifest_mode,
+    )
 
-        jsonl_logger = _JsonlEventLogger(
-            events_path,
-            max_bytes=events_max_bytes,
-            backup_count=events_backup_count,
+
+def _prepare_strategy(
+    config: LiveRuntimeConfig,
+    market: _MarketPlan,
+    state: _RunState,
+) -> None:
+    """Compile the strategy, restore its checkpoint and register ledger/bar wiring."""
+    strat = config.strategy
+    strategy = strat.strategy
+    mode = strat.mode
+    timeframe = strat.timeframe
+    trader_id = config.execution.trader_id
+    capital = config.execution.capital
+    cache_database_config = config.execution.cache_database_config
+    warmup = config.warmup
+    event_logger = state.event_logger
+    run = state.run
+    ledger = state.ledger
+
+    compiled: NaughtyStrategy = strategy.compile(
+        instruments=market.inst_map,
+        timeframe=timeframe,
+        ffill_limit=strat.ffill_limit,
+        stale_position=strat.stale_position,
+        reference_only=market.ref_syms,
+        risk_limits=strat.risk_limits,
+        flatten_on_stop=strat.flatten_on_stop,
+        allocated_capital=strat.allocated_capital,
+        isolate_positions=strat.isolate_positions,
+    )
+    state.compiled = compiled
+
+    funding_ledger: FundingLedgerFSM | None = None
+    saved_strat_bytes = None
+    strategy_state_path = state.strategy_state_path
+    if strategy_state_path is not None and strategy_state_path.is_file():
+        saved_strat_bytes, saved_ledger = load_strategy_state(
+            strategy_state_path,
+            expected_strategy_name=strategy.name,
+            expected_timeframe=timeframe,
+            expected_plan_hash=compiled.naughty_plan_fingerprint(),
         )
-        stack.callback(jsonl_logger.close)
-        event_bus = EventBus(
-            jsonl_logger=jsonl_logger,
-            ledger=ledger,
-            sink=event_sink,
-            run_name=eff_run_name,
-        )
-        stack.callback(event_bus.close)
-        event_logger = event_bus
-        close_fn = getattr(live_venue, "close", None)
-        if callable(close_fn):
-            stack.callback(close_fn)
-
-        compiled: NaughtyStrategy = strategy.compile(
-            instruments=inst_map,
-            timeframe=timeframe,
-            ffill_limit=ffill_limit,
-            stale_position=stale_position,
-            reference_only=ref_syms,
-            risk_limits=risk_limits,
-            flatten_on_stop=flatten_on_stop,
-            allocated_capital=allocated_capital,
-            isolate_positions=isolate_positions,
-        )
-
-        funding_ledger: FundingLedgerFSM | None = None
-        saved_strat_bytes = None
-        if strategy_state_path is not None and strategy_state_path.is_file():
-            saved_strat_bytes, saved_ledger = load_strategy_state(
-                strategy_state_path,
-                expected_strategy_name=strategy.name,
-                expected_timeframe=timeframe,
-                expected_plan_hash=compiled.naughty_plan_fingerprint(),
-            )
-            if saved_strat_bytes is not None:
-                compiled.on_load(saved_strat_bytes)
-            if saved_ledger is not None:
-                funding_ledger = saved_ledger
-
-        if funding_ledger is None and eff_settle_funding:
-            funding_ledger = FundingLedgerFSM(initial_watermark_ns=floor_hour_ns(time.time_ns()))
-        if funding_ledger is not None:
-            compiled.naughty_set_funding_pnl(funding_ledger.cumulative_funding)
-
-        cached_paper = mode == "paper" and cache_database_config is not None
-        sandbox_balance = capital
-        quote_currency = str(getattr(live_venue, "quote_currency", "USDT"))
-        if mode == "paper" and ledger is not None:
-            sandbox_balance = ledger.paper_starting_balance(
-                mode=eff_manifest_mode,
-                capital=capital,
-                quote_currency=quote_currency,
-                funding_ledger=funding_ledger,
-                cache_trader_id=trader_id if cached_paper else None,
-            )
         if saved_strat_bytes is not None:
-            event_logger.log("state_restored", path=str(strategy_state_path))
-        if state_root is not None and (
-            _manifest_target is not None
-            or run_name is not None
-            or run.manifest_path.is_file()
-        ):
-            existing_manifest = load_run_manifest(run.root)
-            eff_target = (
-                _manifest_target
-                if _manifest_target is not None
-                else (
-                    existing_manifest.target
-                    if existing_manifest is not None and existing_manifest.target
-                    else strategy.name
-                )
-            )
-            mark_manifest_started(
-                state_dir=run.root,
-                name=eff_run_name,
-                mode=eff_manifest_mode,
-                strategy_name=strategy.name,
-                target=eff_target,
-                timeframe=timeframe,
-                symbols=traded_syms,
-            )
-            manifest_cleanup.callback(mark_manifest_stopped, run.root)
-            stack.enter_context(manifest_cleanup)
+            compiled.on_load(saved_strat_bytes)
+        if saved_ledger is not None:
+            funding_ledger = saved_ledger
 
-        symbol_by_inst_id = {InstrumentId.from_str(inst_map[sym]): sym for sym in traded_syms}
-        if ledger is not None:
-            init_cap = (
-                float(capital)
-                if mode == "paper"
-                else (float(allocated_capital) if allocated_capital is not None else 0.0)
-            )
-            ledger.record_session_start(
-                run_name=eff_run_name,
-                mode=eff_manifest_mode,
-                strategy_name=strategy.name,
-                trader_id=trader_id,
-                timeframe=timeframe,
-                environment=live_venue.environment_label,
-                symbols=traded_syms,
-                reference_symbols=ref_syms,
-                initial_capital=init_cap,
-                quote_currency=quote_currency,
-            )
-            compiled.naughty_set_observer(
-                LiveLedgerObserver(
-                    ledger,
-                    symbol_by_inst_id=symbol_by_inst_id,
-                    funding_ledger=funding_ledger,
-                    add_funding_to_equity=(mode == "paper"),
-                )
-            )
+    if funding_ledger is None and market.eff_settle_funding:
+        funding_ledger = FundingLedgerFSM(initial_watermark_ns=floor_hour_ns(time.time_ns()))
+    if funding_ledger is not None:
+        compiled.naughty_set_funding_pnl(funding_ledger.cumulative_funding)
+    state.funding_ledger = funding_ledger
 
-        venue_bar_types = tuple(
-            bt
-            for bt in compiled._subscribe_bar_types
-            if str(bt.instrument_id).endswith(venue_suffix)
+    cached_paper = mode == "paper" and cache_database_config is not None
+    state.cached_paper = cached_paper
+    sandbox_balance = capital
+    quote_currency = str(getattr(market.live_venue, "quote_currency", "USDT"))
+    if mode == "paper" and ledger is not None:
+        sandbox_balance = ledger.paper_starting_balance(
+            mode=state.eff_manifest_mode,
+            capital=capital,
+            quote_currency=quote_currency,
+            funding_ledger=funding_ledger,
+            cache_trader_id=trader_id if cached_paper else None,
         )
-        sub_minute_bar_types: dict[str, BarType] = {}
-        native_bar_types: list[BarType] = []
-        sub_tapes = compiled._tape.sub_tapes
-        bt_to_feed = compiled._bar_type_to_feed
-        for bt in venue_bar_types:
-            feed = bt_to_feed.get(bt)
-            if supports_sub_min and feed is not None:
-                sub_tf = sub_tapes[feed[0]]
-                if sub_tf.tf_ns < SUB_MINUTE_THRESHOLD_NS:
-                    if sub_tf.tf_ns != base_tf_ns:
-                        raise CompilationError(
-                            f"Unsupported auxiliary sub-minute Hyperliquid timeframe "
-                            f"{sub_tf.timeframe!r} with base timeframe {timeframe!r}; Hyperliquid "
-                            "trades-WS synthesis supports only the base sub-minute timeframe "
-                            "(use CausalBarRollup or >= 1m higher timeframes)."
-                        )
-                    sym = symbol_by_inst_id.get(bt.instrument_id)
-                    if sym is not None:
-                        sub_minute_bar_types[sym] = bt
-                    continue
-            native_bar_types.append(bt)
-        compiled.naughty_set_subscribed_bar_types(tuple(native_bar_types))
-
-        if hydrate_warmup and notifier.enabled:
-            notifier.notify_status(f"Hydrating warmup for {strategy.name}...")
-        warmup_bars_loaded, seeded_aux, seeded_prices = _hydrate_live_warmup(
-            compiled,
-            plan=plan,
+    state.sandbox_balance = sandbox_balance
+    if saved_strat_bytes is not None:
+        event_logger.log("state_restored", path=str(strategy_state_path))
+    manifest_target = config.state.manifest_target
+    if run is not None and (
+        manifest_target is not None
+        or config.state.run_name is not None
+        or run.manifest_path.is_file()
+    ):
+        existing_manifest = load_run_manifest(run.root)
+        eff_target = (
+            manifest_target
+            if manifest_target is not None
+            else (
+                existing_manifest.target
+                if existing_manifest is not None and existing_manifest.target
+                else strategy.name
+            )
+        )
+        mark_manifest_started(
+            state_dir=run.root,
+            name=state.eff_run_name,
+            mode=state.eff_manifest_mode,
+            strategy_name=strategy.name,
+            target=eff_target,
             timeframe=timeframe,
-            traded_syms=traded_syms,
-            ref_syms=ref_syms,
-            hydrate_warmup=hydrate_warmup,
-            warmup_minutes=warmup_minutes,
-            warmup_bars=warmup_bars,
-            warmup_adapters=warmup_adapters,
-            ox_adapter=ox_adapter,
-            tradfi_adapters=tradfi_adapters,
-            event_logger=event_logger,
+            symbols=market.traded_syms,
+        )
+        state.manifest_cleanup.callback(mark_manifest_stopped, run.root)
+        state.stack.enter_context(state.manifest_cleanup)
+
+    symbol_by_inst_id = {
+        InstrumentId.from_str(market.inst_map[sym]): sym for sym in market.traded_syms
+    }
+    state.symbol_by_inst_id = symbol_by_inst_id
+    if ledger is not None:
+        init_cap = (
+            float(capital)
+            if mode == "paper"
+            else (float(strat.allocated_capital) if strat.allocated_capital is not None else 0.0)
+        )
+        ledger.record_session_start(
+            run_name=state.eff_run_name,
+            mode=state.eff_manifest_mode,
+            strategy_name=strategy.name,
+            trader_id=trader_id,
+            timeframe=timeframe,
+            environment=market.live_venue.environment_label,
+            symbols=market.traded_syms,
+            reference_symbols=market.ref_syms,
+            initial_capital=init_cap,
+            quote_currency=quote_currency,
+        )
+        compiled.naughty_set_observer(
+            LiveLedgerObserver(
+                ledger,
+                symbol_by_inst_id=symbol_by_inst_id,
+                funding_ledger=funding_ledger,
+                add_funding_to_equity=(mode == "paper"),
+            )
         )
 
-        live_node_cls = getattr(sys.modules.get("naughty.live"), "LiveNode", LiveNode)
-        builder = live_node_cls.builder(
+    base_tf_ns = parse_timeframe_ns(timeframe)
+    venue_bar_types = tuple(
+        bt
+        for bt in compiled._subscribe_bar_types
+        if str(bt.instrument_id).endswith(market.venue_suffix)
+    )
+    sub_minute_bar_types: dict[str, BarType] = {}
+    native_bar_types: list[BarType] = []
+    sub_tapes = compiled._tape.sub_tapes
+    bt_to_feed = compiled._bar_type_to_feed
+    for bt in venue_bar_types:
+        feed = bt_to_feed.get(bt)
+        if market.supports_sub_min and feed is not None:
+            sub_tf = sub_tapes[feed[0]]
+            if sub_tf.tf_ns < SUB_MINUTE_THRESHOLD_NS:
+                if sub_tf.tf_ns != base_tf_ns:
+                    raise CompilationError(
+                        f"Unsupported auxiliary sub-minute Hyperliquid timeframe "
+                        f"{sub_tf.timeframe!r} with base timeframe {timeframe!r}; Hyperliquid "
+                        "trades-WS synthesis supports only the base sub-minute timeframe "
+                        "(use CausalBarRollup or >= 1m higher timeframes)."
+                    )
+                sym = symbol_by_inst_id.get(bt.instrument_id)
+                if sym is not None:
+                    sub_minute_bar_types[sym] = bt
+                continue
+        native_bar_types.append(bt)
+    compiled.naughty_set_subscribed_bar_types(tuple(native_bar_types))
+    state.sub_minute_bar_types = sub_minute_bar_types
+
+    if warmup.hydrate_warmup and market.notifier.enabled:
+        market.notifier.notify_status(f"Hydrating warmup for {strategy.name}...")
+    warmup_bars_loaded, seeded_aux, seeded_prices = _hydrate_live_warmup(
+        compiled,
+        plan=market.plan,
+        timeframe=timeframe,
+        traded_syms=market.traded_syms,
+        ref_syms=market.ref_syms,
+        hydrate_warmup=warmup.hydrate_warmup,
+        warmup_minutes=warmup.warmup_minutes,
+        warmup_bars=warmup.warmup_bars,
+        warmup_adapters=market.warmup_adapters,
+        ox_adapter=market.ox_adapter,
+        tradfi_adapters=market.tradfi_adapters,
+        event_logger=event_logger,
+    )
+    state.warmup_bars_loaded = warmup_bars_loaded
+    state.seeded_aux = seeded_aux
+    state.seeded_prices = seeded_prices
+
+
+def _build_node(
+    config: LiveRuntimeConfig,
+    market: _MarketPlan,
+    state: _RunState,
+) -> tuple[Any, _LiveAuxBridgeActor, Callable[[], None]]:
+    """Assemble the Nautilus node and configure the auxiliary bridge from one config tree."""
+    strat = config.strategy
+    strategy = strat.strategy
+    mode = strat.mode
+    timeframe = strat.timeframe
+    trader_id = config.execution.trader_id
+    compiled = state.compiled
+    assert compiled is not None
+    event_logger = state.event_logger
+    live_venue = market.live_venue
+    venue_name = market.venue_name
+    sandbox_balance = state.sandbox_balance
+
+    builder_factory = config.builder_factory
+    if builder_factory is None:
+        builder = LiveNode.builder(
             trader_id,
             TraderId(trader_id),
             Environment.SANDBOX if mode == "paper" else Environment.LIVE,
         )
-        eff_stale_recovery = True if stale_stream_recovery is None else bool(stale_stream_recovery)
-        data_cfg_kwargs: dict[str, Any] = {
-            "stale_stream_recovery_enabled": eff_stale_recovery,
-        }
-        if api_key is not None:
-            data_cfg_kwargs["api_key"] = api_key
-        if api_secret is not None:
-            data_cfg_kwargs["api_secret"] = api_secret
-        if api_passphrase is not None:
-            data_cfg_kwargs["api_passphrase"] = api_passphrase
-        if max_retries is not None:
-            data_cfg_kwargs["max_retries"] = max_retries
-        data_cfg = live_venue.build_data_client_config(**data_cfg_kwargs)
-        builder.add_data_client(
+    else:
+        builder = builder_factory(
+            trader_id,
+            TraderId(trader_id),
+            Environment.SANDBOX if mode == "paper" else Environment.LIVE,
+        )
+
+    data_cfg_kwargs: dict[str, Any] = {
+        "stale_stream_recovery_enabled": (
+            True
+            if config.feed.stale_stream_recovery is None
+            else bool(config.feed.stale_stream_recovery)
+        ),
+        **{
+            name: value
+            for name, value in (
+                ("api_key", config.execution.api_key),
+                ("api_secret", config.execution.api_secret),
+                ("api_passphrase", config.execution.api_passphrase),
+                ("max_retries", config.execution.max_retries),
+            )
+            if value is not None
+        },
+    }
+    data_cfg = live_venue.build_data_client_config(**data_cfg_kwargs)
+    builder.add_data_client(
+        venue_name,
+        live_venue.build_data_client_factory(),
+        data_cfg,
+    )
+    if mode == "paper":
+        builder.add_simulated_exec_client(
             venue_name,
-            live_venue.build_data_client_factory(),
-            data_cfg,
-        )
-        if mode == "paper":
-            builder.add_simulated_exec_client(
-                venue_name,
-                SandboxExecutionClientFactory(),
-                live_venue.build_sandbox_exec_config(
-                    capital=sandbox_balance, fees=fees, fee_model=fee_model
-                ),
-            )
-        else:
-            exec_cfg_kwargs: dict[str, Any] = {
-                "symbols": tuple(inst_map[s] for s in traded_syms),
-            }
-            if private_key is not None:
-                exec_cfg_kwargs["private_key"] = private_key
-            if eff_account_address is not None:
-                exec_cfg_kwargs["account_address"] = eff_account_address
-            if eff_vault_address is not None:
-                exec_cfg_kwargs["vault_address"] = eff_vault_address
-            if max_retries is not None:
-                exec_cfg_kwargs["max_retries"] = max_retries
-            if api_key is not None:
-                exec_cfg_kwargs["api_key"] = api_key
-            if api_secret is not None:
-                exec_cfg_kwargs["api_secret"] = api_secret
-            if api_passphrase is not None:
-                exec_cfg_kwargs["api_passphrase"] = api_passphrase
-            builder.add_exec_client(
-                venue_name,
-                live_venue.build_exec_client_factory(),
-                live_venue.build_live_exec_config(**exec_cfg_kwargs),
-            )
-        if cache_database_config is not None:
-            builder.with_cache_database_factory(cache_database_config)
-            # Local checkpoint already restores the strategy and funding together.
-            # Redis/Postgres restores the native execution cache independently.
-            if not cached_paper or state_root is None:
-                builder.with_load_state(True)
-                builder.with_save_state(True)
-            if cached_paper:
-                # The sandbox returns empty venue reports. Its cache is authoritative.
-                builder.with_reconciliation(False)
-                builder.with_cache_config(
-                    CacheConfig(
-                        use_trader_prefix=True,
-                        use_instance_id=False,
-                        flush_on_start=False,
-                        save_market_data=False,
-                        persist_account_events=True,
-                    )
-                )
-        if data_engine_config is not None:
-            builder.with_data_engine_config(data_engine_config)
-        if exec_engine_config is not None:
-            builder.with_exec_engine_config(exec_engine_config)
-        if reconciliation is not None:
-            builder.with_reconciliation(bool(reconciliation))
-        if reconciliation_lookback_mins is not None:
-            builder.with_reconciliation_lookback_mins(int(reconciliation_lookback_mins))
-        builder.with_timeout_connection_secs(int(timeout_connection_secs))
-        builder.with_timeout_disconnection_secs(2)
-        builder.with_delay_post_stop_secs(
-            2 if (mode == "live" or flatten_on_stop or on_disconnect == "flatten_and_halt") else 1
-        )
-        if eff_log_level is not None:
-            builder.with_logging(LoggerConfig(stdout_level=eff_log_level, print_config=False))
-        node = builder.build()
-
-        handle = node.handle()
-
-        def _safe_stop() -> None:
-            with contextlib.suppress(Exception):
-                handle.stop()
-
-        compiled.naughty_set_risk_callback(lambda ev, fields: event_logger.log(ev, **fields))
-        compiled.naughty_set_stop_callback(_safe_stop)
-        if run is not None:
-            flatten_control = run.control(ControlKind.FLATTEN)
-            compiled.naughty_set_flatten_request_checker(flatten_control.consume)
-        if isinstance(signal_feed, TradeGwSignalFeed):
-            prev_disconnect_cb = signal_feed._on_disconnect_timeout
-
-            def _chained_disconnect_cb(info: dict[str, Any]) -> None:
-                event_logger.log(
-                    "signal_feed_disconnect_timeout",
-                    severity="critical",
-                    **info,
-                )
-                if prev_disconnect_cb is not None:
-                    prev_disconnect_cb(info)
-
-            signal_feed.set_disconnect_timeout_callback(_chained_disconnect_cb)
-            stack.callback(signal_feed.set_disconnect_timeout_callback, prev_disconnect_cb)
-
-        bridge = _LiveAuxBridgeActor(DataActorConfig())
-        effective_on_bar_step = on_bar_step
-        if signal_feed is not None:
-            effective_on_bar_step = _wire_signal_feed(
-                signal_feed,
-                compiled=compiled,
-                symbol_by_inst_id=symbol_by_inst_id,
-                last_prices=bridge.last_prices,
-                on_bar_step=on_bar_step,
-            )
-        used_dynamic_discovery = (
-            instruments is None
-            and symbol is None
-            and not symbols
-            and _strategy_uses_dynamic_universe(strategy, plan_probe=plan, timeframe=timeframe)
-        )
-        eff_universe_refresh_secs: float | None
-        if universe_refresh_secs is None:
-            eff_universe_refresh_secs = 300.0 if used_dynamic_discovery else None
-        elif isinstance(universe_refresh_secs, bool) or not math.isfinite(
-            float(universe_refresh_secs)
-        ):
-            raise ValueError(
-                f"universe_refresh_secs must be a non-negative finite float or None, "
-                f"got {universe_refresh_secs!r}"
-            )
-        elif float(universe_refresh_secs) < 0.0:
-            raise ValueError(f"universe_refresh_secs must be >= 0, got {universe_refresh_secs!r}")
-        elif float(universe_refresh_secs) == 0.0:
-            eff_universe_refresh_secs = None
-        else:
-            eff_universe_refresh_secs = float(universe_refresh_secs)
-
-        raw_cfg_ts_close = getattr(data_cfg, "bars_timestamp_on_close", None)
-        bars_ts_on_close = (
-            raw_cfg_ts_close
-            if isinstance(raw_cfg_ts_close, bool)
-            else (
-                raw_venue_ts_close
-                if isinstance(
-                    raw_venue_ts_close := getattr(live_venue, "bars_timestamp_on_close", None),
-                    bool,
-                )
-                else None
-            )
-        )
-        compiled.naughty_set_live_bar_timestamp_normalization(
-            bars_timestamp_on_close=bars_ts_on_close,
-            exempt_bar_types=sub_minute_bar_types.values(),
-        )
-        bridge.configure(
-            compiled_strategy=compiled,
-            symbol_by_inst_id=symbol_by_inst_id,
-            live_venue=live_venue,
-            tradfi_adapters=tradfi_adapters,
-            event_logger=event_logger,
-            mode=mode,
-            strategy_name=strategy.name,
-            trader_id=trader_id,
-            timeframe=timeframe,
-            traded_symbols=traded_syms,
-            reference_symbols=ref_syms,
-            subscription_plan=sub_plan,
-            funding_ledger=funding_ledger,
-            expected_paper_cash=sandbox_balance if cached_paper and ledger is not None else None,
-            ledger=ledger,
-            strategy_state_path=strategy_state_path,
-            ox_adapter=ox_adapter,
-            custom_aux_pollers=active_aux_pollers,
-            required_streams=plan.required_streams,
-            on_bar_step=effective_on_bar_step,
-            max_seconds=max_seconds,
-            stop_callback=_safe_stop,
-            sub_minute_bar_types=sub_minute_bar_types,
-            equity_snapshot_interval_secs=eff_equity_snapshot_interval_secs,
-            equity_raw_retention_secs=equity_raw_retention_secs,
-            equity_downsample_bucket_secs=equity_downsample_bucket_secs,
-            stale_feed_timeout_secs=eff_stale_feed_timeout_secs,
-            systemd_notifier=notifier if notifier.enabled else None,
-            universe_refresh_secs=eff_universe_refresh_secs,
-            universe_exclude=_strategy_excluded_symbols(strategy),
-            account_address=eff_account_address,
-            vault_address=eff_vault_address,
-            on_disconnect=on_disconnect,
-            state_root=state_root,
-            bars_timestamp_on_close=bars_ts_on_close,
-        )
-        bridge.last_aux.update(seeded_aux)
-        bridge.last_prices.update(seeded_prices)
-
-        node.add_actor(bridge)
-        node.add_strategy(compiled)
-
-        if signal_feed is not None and not signal_feed.is_running:
-            stack.callback(signal_feed.stop)
-            signal_feed.start()
-
-        stop_watcher: threading.Thread | None = None
-        watcher_done = threading.Event()
-        t0 = time.monotonic()
-
-        if stop_event is not None:
-
-            def _watch_stop_event() -> None:
-                while not watcher_done.is_set():
-                    if stop_event.wait(timeout=_STOP_WATCHER_POLL_SECS):
-                        _safe_stop()
-                        return
-
-            stop_watcher = threading.Thread(
-                target=_watch_stop_event,
-                name=f"naughty-stop-watcher-{trader_id}",
-                daemon=True,
-            )
-            stop_watcher.start()
-
-        try:
-            node.run()
-        except Exception as exc:
-            # Leave a crashed run detectable as STALE once the directory lock is released.
-            manifest_cleanup.pop_all()
-            event_logger.log(
-                "session_error",
-                severity="critical",
-                error_type=type(exc).__name__,
-                error=str(exc),
-            )
-            raise
-        finally:
-            watcher_done.set()
-            if stop_watcher is not None and stop_watcher.is_alive():
-                stop_watcher.join(timeout=1.0)
-            bridge.shutdown(reason="stale_feed" if bridge.stale_feed_tripped else "shutdown")
-            if ledger is not None:
-                try:
-                    ledger.record_session_stop(stopped_at_ns=time.time_ns())
-                except Exception as exc:
-                    event_logger.log("ledger_stop_warning", error=str(exc))
-            if strategy_state_path is not None and bridge.paper_cache_verified:
-                try:
-                    save_strategy_state(strategy_state_path, compiled, funding_ledger)
-                except Exception as exc:
-                    event_logger.log("checkpoint_warning", reason="shutdown", error=str(exc))
-            node.dispose()
-
-        final_traded_syms = bridge.traded_symbols
-        rg = compiled.risk_guard
-        result = LiveResult(
-            mode=mode,
-            strategy_name=strategy.name,
-            trader_id=trader_id,
-            timeframe=timeframe,
-            environment=live_venue.environment_label,
-            traded_symbols=final_traded_syms,
-            reference_symbols=ref_syms,
-            elapsed_seconds=time.monotonic() - t0,
-            quotes_received=bridge.quotes_received,
-            trades_received=bridge.trades_received,
-            bars_received=bridge.bars_received,
-            mark_updates=bridge.mark_updates,
-            index_updates=bridge.index_updates,
-            funding_updates=bridge.funding_updates,
-            aux_updates=bridge.aux_updates,
-            warmup_bars_loaded=warmup_bars_loaded,
-            last_prices=dict(bridge.last_prices),
-            last_aux={k: dict(v) for k, v in bridge.last_aux.items()},
-            state_path=state_path,
-            events_path=events_path,
-            funding_pnl=funding_ledger.cumulative_funding if funding_ledger is not None else 0.0,
-            funding_settlements=funding_ledger.settlement_seq if funding_ledger is not None else 0,
-            strategy_state_path=strategy_state_path,
-            ledger_path=ledger_path,
-            signal_feed_url=(signal_feed.url if signal_feed is not None else None),
-            risk_tripped=bool(rg is not None and rg.is_tripped),
-            risk_trip_reason=(
-                rg.trip_record.reason if rg is not None and rg.trip_record is not None else None
+            SandboxExecutionClientFactory(),
+            live_venue.build_sandbox_exec_config(
+                capital=sandbox_balance,
+                fees=config.execution.fees,
+                fee_model=config.execution.fee_model,
             ),
-            risk_blocks=int(compiled.naughty_diagnostics().get("risk_blocks", 0)),
-            flattened_on_stop=bool(compiled.flattened_on_stop),
+        )
+    else:
+        exec_cfg_kwargs: dict[str, Any] = {
+            "symbols": tuple(market.inst_map[s] for s in market.traded_syms),
+            **{
+                name: value
+                for name, value in (
+                    ("private_key", config.execution.private_key),
+                    ("account_address", market.eff_account_address),
+                    ("vault_address", market.eff_vault_address),
+                    ("max_retries", config.execution.max_retries),
+                    ("api_key", config.execution.api_key),
+                    ("api_secret", config.execution.api_secret),
+                    ("api_passphrase", config.execution.api_passphrase),
+                )
+                if value is not None
+            },
+        }
+        builder.add_exec_client(
+            venue_name,
+            live_venue.build_exec_client_factory(),
+            live_venue.build_live_exec_config(**exec_cfg_kwargs),
+        )
+    cache_database_config = config.execution.cache_database_config
+    if cache_database_config is not None:
+        builder.with_cache_database_factory(cache_database_config)
+        # Local checkpoint already restores the strategy and funding together.
+        # Redis/Postgres restores the native execution cache independently.
+        if not state.cached_paper or state.run is None:
+            builder.with_load_state(True)
+            builder.with_save_state(True)
+        if state.cached_paper:
+            # The sandbox returns empty venue reports. Its cache is authoritative.
+            builder.with_reconciliation(False)
+            builder.with_cache_config(
+                CacheConfig(
+                    use_trader_prefix=True,
+                    use_instance_id=False,
+                    flush_on_start=False,
+                    save_market_data=False,
+                    persist_account_events=True,
+                )
+            )
+    if config.execution.data_engine_config is not None:
+        builder.with_data_engine_config(config.execution.data_engine_config)
+    if config.execution.exec_engine_config is not None:
+        builder.with_exec_engine_config(config.execution.exec_engine_config)
+    if config.execution.reconciliation is not None:
+        builder.with_reconciliation(bool(config.execution.reconciliation))
+    if config.execution.reconciliation_lookback_mins is not None:
+        builder.with_reconciliation_lookback_mins(
+            int(config.execution.reconciliation_lookback_mins)
+        )
+    builder.with_timeout_connection_secs(int(config.execution.timeout_connection_secs))
+    builder.with_timeout_disconnection_secs(2)
+    builder.with_delay_post_stop_secs(
+        2
+        if (
+            mode == "live"
+            or strat.flatten_on_stop
+            or config.execution.on_disconnect == "flatten_and_halt"
+        )
+        else 1
+    )
+    if config.eff_log_level is not None:
+        builder.with_logging(LoggerConfig(stdout_level=config.eff_log_level, print_config=False))
+    node = builder.build()
+
+    handle = node.handle()
+
+    def _safe_stop() -> None:
+        with contextlib.suppress(Exception):
+            handle.stop()
+
+    compiled.naughty_set_risk_callback(lambda ev, fields: event_logger.log(ev, **fields))
+    compiled.naughty_set_stop_callback(_safe_stop)
+    if state.run is not None:
+        flatten_control = state.run.control(ControlKind.FLATTEN)
+        compiled.naughty_set_flatten_request_checker(flatten_control.consume)
+    signal_feed_obj = config.feed.signal_feed
+    if isinstance(signal_feed_obj, TradeGwSignalFeed):
+        prev_disconnect_cb = signal_feed_obj._on_disconnect_timeout
+
+        def _chained_disconnect_cb(info: dict[str, Any]) -> None:
+            event_logger.log(
+                "signal_feed_disconnect_timeout",
+                severity="critical",
+                **info,
+            )
+            if prev_disconnect_cb is not None:
+                prev_disconnect_cb(info)
+
+        signal_feed_obj.set_disconnect_timeout_callback(_chained_disconnect_cb)
+        state.stack.callback(signal_feed_obj.set_disconnect_timeout_callback, prev_disconnect_cb)
+
+    bridge = _LiveAuxBridgeActor(DataActorConfig())
+    effective_on_bar_step = config.feed.on_bar_step
+    if signal_feed_obj is not None:
+        effective_on_bar_step = _wire_signal_feed(
+            signal_feed_obj,
+            compiled=compiled,
+            symbol_by_inst_id=state.symbol_by_inst_id,
+            last_prices=bridge.last_prices,
+            on_bar_step=config.feed.on_bar_step,
+        )
+    used_dynamic_discovery = (
+        strat.instruments is None
+        and strat.symbol is None
+        and not strat.symbols
+        and _strategy_uses_dynamic_universe(strategy, plan_probe=market.plan, timeframe=timeframe)
+    )
+    eff_universe_refresh_secs: float | None
+    universe_refresh_secs = config.execution.universe_refresh_secs
+    if universe_refresh_secs is None:
+        eff_universe_refresh_secs = 300.0 if used_dynamic_discovery else None
+    elif isinstance(universe_refresh_secs, bool) or not math.isfinite(float(universe_refresh_secs)):
+        raise ValueError(
+            f"universe_refresh_secs must be a non-negative finite float or None, "
+            f"got {universe_refresh_secs!r}"
+        )
+    elif float(universe_refresh_secs) < 0.0:
+        raise ValueError(f"universe_refresh_secs must be >= 0, got {universe_refresh_secs!r}")
+    elif float(universe_refresh_secs) == 0.0:
+        eff_universe_refresh_secs = None
+    else:
+        eff_universe_refresh_secs = float(universe_refresh_secs)
+
+    raw_cfg_ts_close = getattr(data_cfg, "bars_timestamp_on_close", None)
+    bars_ts_on_close = (
+        raw_cfg_ts_close
+        if isinstance(raw_cfg_ts_close, bool)
+        else (
+            raw_venue_ts_close
+            if isinstance(
+                raw_venue_ts_close := getattr(live_venue, "bars_timestamp_on_close", None),
+                bool,
+            )
+            else None
+        )
+    )
+    compiled.naughty_set_live_bar_timestamp_normalization(
+        bars_timestamp_on_close=bars_ts_on_close,
+        exempt_bar_types=state.sub_minute_bar_types.values(),
+    )
+    bridge.configure(
+        LiveBridgeConfig(
+            compiled_strategy=compiled,
+            symbol_by_inst_id=state.symbol_by_inst_id,
+            event_logger=event_logger,
+            market=BridgeMarketConfig(
+                live_venue=live_venue,
+                tradfi_adapters=market.tradfi_adapters,
+                ox_adapter=market.ox_adapter,
+                custom_aux_pollers=market.active_aux_pollers,
+                required_streams=market.plan.required_streams,
+                subscription_plan=market.sub_plan,
+                sub_minute_bar_types=state.sub_minute_bar_types,
+            ),
+            session=BridgeSessionConfig(
+                mode=mode,
+                strategy_name=strategy.name,
+                trader_id=trader_id,
+                timeframe=timeframe,
+                traded_symbols=market.traded_syms,
+                reference_symbols=market.ref_syms,
+                on_disconnect=config.execution.on_disconnect,
+            ),
+            state=BridgeStateConfig(
+                funding_ledger=state.funding_ledger,
+                ledger=state.ledger,
+                expected_paper_cash=(
+                    sandbox_balance if state.cached_paper and state.ledger is not None else None
+                ),
+                strategy_state_path=state.strategy_state_path,
+                state_root=(
+                    Path(config.state.state_dir) if config.state.state_dir is not None else None
+                ),
+                bars_timestamp_on_close=bars_ts_on_close,
+            ),
+            runtime=BridgeRuntimeConfig(
+                on_bar_step=effective_on_bar_step,
+                max_seconds=config.state.max_seconds,
+                stop_callback=_safe_stop,
+                equity_snapshot_interval_secs=config.eff_equity_snapshot_interval_secs,
+                equity_raw_retention_secs=config.state.equity_raw_retention_secs,
+                equity_downsample_bucket_secs=config.state.equity_downsample_bucket_secs,
+                stale_feed_timeout_secs=market.eff_stale_feed_timeout_secs,
+                systemd_notifier=market.notifier if market.notifier.enabled else None,
+                universe_refresh_secs=eff_universe_refresh_secs,
+                universe_exclude=_strategy_excluded_symbols(strategy),
+                account_address=market.eff_account_address,
+                vault_address=market.eff_vault_address,
+            ),
+        )
+    )
+    bridge.last_aux.update(state.seeded_aux)
+    bridge.last_prices.update(state.seeded_prices)
+    node.add_actor(bridge)
+    node.add_strategy(compiled)
+    if signal_feed_obj is not None and not signal_feed_obj.is_running:
+        state.stack.callback(signal_feed_obj.stop)
+        signal_feed_obj.start()
+    return node, bridge, _safe_stop
+
+
+def _run_and_shutdown(
+    config: LiveRuntimeConfig,
+    market: _MarketPlan,
+    state: _RunState,
+    node: Any,
+    bridge: _LiveAuxBridgeActor,
+    safe_stop: Callable[[], None],
+) -> LiveResult:
+    """Run the node, always tear the runtime down, then assemble the result."""
+    strat = config.strategy
+    strategy = strat.strategy
+    mode = strat.mode
+    timeframe = strat.timeframe
+    trader_id = config.execution.trader_id
+    compiled = state.compiled
+    assert compiled is not None
+    event_logger = state.event_logger
+    ledger = state.ledger
+    funding_ledger = state.funding_ledger
+    strategy_state_path = state.strategy_state_path
+
+    stop_watcher: threading.Thread | None = None
+    watcher_done = threading.Event()
+    t0 = time.monotonic()
+    stop_event = config.feed.stop_event
+    if stop_event is not None:
+
+        def _watch_stop_event() -> None:
+            while not watcher_done.is_set():
+                if stop_event.wait(timeout=_STOP_WATCHER_POLL_SECS):
+                    safe_stop()
+                    return
+
+        stop_watcher = threading.Thread(
+            target=_watch_stop_event,
+            name=f"naughty-stop-watcher-{trader_id}",
+            daemon=True,
+        )
+        stop_watcher.start()
+
+    try:
+        node.run()
+    except Exception as exc:
+        # Leave a crashed run detectable as STALE once the directory lock is released.
+        state.manifest_cleanup.pop_all()
+        event_logger.log(
+            "session_error",
+            severity="critical",
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+        raise
+    finally:
+        watcher_done.set()
+        if stop_watcher is not None and stop_watcher.is_alive():
+            stop_watcher.join(timeout=1.0)
+        bridge.shutdown(reason="stale_feed" if bridge.stale_feed_tripped else "shutdown")
+        if ledger is not None:
+            try:
+                ledger.record_session_stop(stopped_at_ns=time.time_ns())
+            except Exception as exc:
+                event_logger.log("ledger_stop_warning", error=str(exc))
+        if strategy_state_path is not None and bridge.paper_cache_verified:
+            try:
+                save_strategy_state(strategy_state_path, compiled, funding_ledger)
+            except Exception as exc:
+                event_logger.log("checkpoint_warning", reason="shutdown", error=str(exc))
+        node.dispose()
+
+    final_traded_syms = bridge.traded_symbols
+    rg = compiled.risk_guard
+    result = LiveResult(
+        mode=mode,
+        strategy_name=strategy.name,
+        trader_id=trader_id,
+        timeframe=timeframe,
+        environment=market.live_venue.environment_label,
+        traded_symbols=final_traded_syms,
+        reference_symbols=market.ref_syms,
+        elapsed_seconds=time.monotonic() - t0,
+        quotes_received=bridge.quotes_received,
+        trades_received=bridge.trades_received,
+        bars_received=bridge.bars_received,
+        mark_updates=bridge.mark_updates,
+        index_updates=bridge.index_updates,
+        funding_updates=bridge.funding_updates,
+        aux_updates=bridge.aux_updates,
+        warmup_bars_loaded=state.warmup_bars_loaded,
+        last_prices=dict(bridge.last_prices),
+        last_aux={k: dict(v) for k, v in bridge.last_aux.items()},
+        state_path=state.state_path,
+        events_path=state.events_path,
+        funding_pnl=funding_ledger.cumulative_funding if funding_ledger is not None else 0.0,
+        funding_settlements=funding_ledger.settlement_seq if funding_ledger is not None else 0,
+        strategy_state_path=strategy_state_path,
+        ledger_path=state.ledger_path,
+        signal_feed_url=(
+            config.feed.signal_feed.url if config.feed.signal_feed is not None else None
+        ),
+        risk_tripped=bool(rg is not None and rg.is_tripped),
+        risk_trip_reason=(
+            rg.trip_record.reason if rg is not None and rg.trip_record is not None else None
+        ),
+        risk_blocks=int(compiled.naughty_diagnostics().get("risk_blocks", 0)),
+        flattened_on_stop=bool(compiled.flattened_on_stop),
+    )
+
+    if state.state_path is not None:
+        _atomic_write_json(
+            state.state_path,
+            {
+                "saved_at_utc": datetime.now(tz=UTC).isoformat(),
+                **asdict(result),
+                "coin_ids": [market.live_venue.canonical_symbol(s) for s in final_traded_syms],
+            },
         )
 
-        if state_path is not None:
-            _atomic_write_json(
-                state_path,
-                {
-                    "saved_at_utc": datetime.now(tz=UTC).isoformat(),
-                    **asdict(result),
-                    "coin_ids": [live_venue.canonical_symbol(s) for s in final_traded_syms],
-                },
-            )
+    if bridge.stale_feed_tripped:
+        timeout_val = market.eff_stale_feed_timeout_secs or 0.0
+        raise StaleFeedError(
+            f"Stale market-data feed detected for {strategy.name!r} ({timeframe}): "
+            f"no live market events received for {bridge.stale_feed_elapsed_secs:.1f}s "
+            f"(timeout={timeout_val:.1f}s).",
+            elapsed_secs=bridge.stale_feed_elapsed_secs,
+            timeout_secs=timeout_val,
+            result=result,
+        )
+    return result
 
-        if bridge.stale_feed_tripped:
-            timeout_val = eff_stale_feed_timeout_secs or 0.0
-            raise StaleFeedError(
-                f"Stale market-data feed detected for {strategy.name!r} ({timeframe}): "
-                f"no live market events received for {bridge.stale_feed_elapsed_secs:.1f}s "
-                f"(timeout={timeout_val:.1f}s).",
-                elapsed_secs=bridge.stale_feed_elapsed_secs,
-                timeout_secs=timeout_val,
-                result=result,
-            )
 
-        return result
+def _run_node(config: LiveRuntimeConfig) -> LiveResult:
+    """Run one live/paper session as an ordered sequence of phases over one config."""
+    market = _resolve_market_plan(config)
+    with contextlib.ExitStack() as stack:
+        state = _open_run_state(config, market, stack)
+        _prepare_strategy(config, market, state)
+        node, bridge, safe_stop = _build_node(config, market, state)
+        return _run_and_shutdown(config, market, state, node, bridge, safe_stop)
 
 
 def paper(
@@ -1473,52 +1568,54 @@ def paper(
     start/stop ownership.
     """
     return _run_node(
-        strategy,
-        mode="paper",
-        timeframe=timeframe,
-        venue=venue,
-        instruments=instruments,
-        symbol=symbol,
-        symbols=symbols,
-        capital=capital,
-        fees=fees,
-        fee_model=fee_model,
-        settle_funding=settle_funding,
-        ffill_limit=ffill_limit,
-        stale_position=stale_position,
-        state_dir=state_dir,
-        run_name=run_name,
-        max_seconds=max_seconds,
-        hydrate_warmup=hydrate_warmup,
-        warmup_minutes=warmup_minutes,
-        warmup_bars=warmup_bars,
-        trader_id=trader_id,
-        api_key=api_key,
-        api_secret=api_secret,
-        api_passphrase=api_passphrase,
-        universe_refresh_secs=universe_refresh_secs,
-        timeout_connection_secs=timeout_connection_secs,
-        stop_event=stop_event,
-        on_bar_step=on_bar_step,
-        stale_stream_recovery=stale_stream_recovery,
-        stale_feed_timeout=stale_feed_timeout,
-        equity_snapshot_interval_secs=equity_snapshot_interval_secs,
-        equity_raw_retention_secs=equity_raw_retention_secs,
-        equity_downsample_bucket_secs=equity_downsample_bucket_secs,
-        events_max_bytes=events_max_bytes,
-        events_backup_count=events_backup_count,
-        cache_database_config=cache_database_config,
-        data_engine_config=data_engine_config,
-        exec_engine_config=exec_engine_config,
-        risk_limits=risk_limits,
-        flatten_on_stop=flatten_on_stop,
-        on_disconnect=on_disconnect,
-        event_sink=event_sink,
-        allocated_capital=allocated_capital,
-        isolate_positions=isolate_positions,
-        log_level=log_level,
-        _manifest_target=_manifest_target,
-        signal_feed=signal_feed,
+        LiveRuntimeConfig.from_kwargs(
+            strategy,
+            mode="paper",
+            timeframe=timeframe,
+            venue=venue,
+            instruments=instruments,
+            symbol=symbol,
+            symbols=symbols,
+            capital=capital,
+            fees=fees,
+            fee_model=fee_model,
+            settle_funding=settle_funding,
+            ffill_limit=ffill_limit,
+            stale_position=stale_position,
+            state_dir=state_dir,
+            run_name=run_name,
+            max_seconds=max_seconds,
+            hydrate_warmup=hydrate_warmup,
+            warmup_minutes=warmup_minutes,
+            warmup_bars=warmup_bars,
+            trader_id=trader_id,
+            api_key=api_key,
+            api_secret=api_secret,
+            api_passphrase=api_passphrase,
+            universe_refresh_secs=universe_refresh_secs,
+            timeout_connection_secs=timeout_connection_secs,
+            stop_event=stop_event,
+            on_bar_step=on_bar_step,
+            stale_stream_recovery=stale_stream_recovery,
+            stale_feed_timeout=stale_feed_timeout,
+            equity_snapshot_interval_secs=equity_snapshot_interval_secs,
+            equity_raw_retention_secs=equity_raw_retention_secs,
+            equity_downsample_bucket_secs=equity_downsample_bucket_secs,
+            events_max_bytes=events_max_bytes,
+            events_backup_count=events_backup_count,
+            cache_database_config=cache_database_config,
+            data_engine_config=data_engine_config,
+            exec_engine_config=exec_engine_config,
+            risk_limits=risk_limits,
+            flatten_on_stop=flatten_on_stop,
+            on_disconnect=on_disconnect,
+            event_sink=event_sink,
+            allocated_capital=allocated_capital,
+            isolate_positions=isolate_positions,
+            log_level=log_level,
+            _manifest_target=_manifest_target,
+            signal_feed=signal_feed,
+        )
     )
 
 
@@ -1631,54 +1728,56 @@ def live(
             "Pass confirm_live=True explicitly (or use nt.paper() for simulated execution)."
         )
     return _run_node(
-        strategy,
-        mode="live",
-        timeframe=timeframe,
-        venue=venue,
-        instruments=instruments,
-        symbol=symbol,
-        symbols=symbols,
-        settle_funding=settle_funding,
-        ffill_limit=ffill_limit,
-        stale_position=stale_position,
-        state_dir=state_dir,
-        run_name=run_name,
-        max_seconds=max_seconds,
-        hydrate_warmup=hydrate_warmup,
-        warmup_minutes=warmup_minutes,
-        warmup_bars=warmup_bars,
-        trader_id=trader_id,
-        private_key=private_key,
-        account_address=account_address,
-        vault_address=vault_address,
-        api_key=api_key,
-        api_secret=api_secret,
-        api_passphrase=api_passphrase,
-        universe_refresh_secs=universe_refresh_secs,
-        timeout_connection_secs=timeout_connection_secs,
-        stop_event=stop_event,
-        on_bar_step=on_bar_step,
-        stale_stream_recovery=stale_stream_recovery,
-        stale_feed_timeout=stale_feed_timeout,
-        equity_snapshot_interval_secs=equity_snapshot_interval_secs,
-        equity_raw_retention_secs=equity_raw_retention_secs,
-        equity_downsample_bucket_secs=equity_downsample_bucket_secs,
-        events_max_bytes=events_max_bytes,
-        events_backup_count=events_backup_count,
-        max_retries=max_retries,
-        reconciliation=reconciliation,
-        reconciliation_lookback_mins=reconciliation_lookback_mins,
-        cache_database_config=cache_database_config,
-        data_engine_config=data_engine_config,
-        exec_engine_config=exec_engine_config,
-        risk_limits=risk_limits,
-        flatten_on_stop=flatten_on_stop,
-        on_disconnect=on_disconnect,
-        event_sink=event_sink,
-        allocated_capital=allocated_capital,
-        isolate_positions=isolate_positions,
-        log_level=log_level,
-        _manifest_target=_manifest_target,
+        LiveRuntimeConfig.from_kwargs(
+            strategy,
+            mode="live",
+            timeframe=timeframe,
+            venue=venue,
+            instruments=instruments,
+            symbol=symbol,
+            symbols=symbols,
+            settle_funding=settle_funding,
+            ffill_limit=ffill_limit,
+            stale_position=stale_position,
+            state_dir=state_dir,
+            run_name=run_name,
+            max_seconds=max_seconds,
+            hydrate_warmup=hydrate_warmup,
+            warmup_minutes=warmup_minutes,
+            warmup_bars=warmup_bars,
+            trader_id=trader_id,
+            private_key=private_key,
+            account_address=account_address,
+            vault_address=vault_address,
+            api_key=api_key,
+            api_secret=api_secret,
+            api_passphrase=api_passphrase,
+            universe_refresh_secs=universe_refresh_secs,
+            timeout_connection_secs=timeout_connection_secs,
+            stop_event=stop_event,
+            on_bar_step=on_bar_step,
+            stale_stream_recovery=stale_stream_recovery,
+            stale_feed_timeout=stale_feed_timeout,
+            equity_snapshot_interval_secs=equity_snapshot_interval_secs,
+            equity_raw_retention_secs=equity_raw_retention_secs,
+            equity_downsample_bucket_secs=equity_downsample_bucket_secs,
+            events_max_bytes=events_max_bytes,
+            events_backup_count=events_backup_count,
+            max_retries=max_retries,
+            reconciliation=reconciliation,
+            reconciliation_lookback_mins=reconciliation_lookback_mins,
+            cache_database_config=cache_database_config,
+            data_engine_config=data_engine_config,
+            exec_engine_config=exec_engine_config,
+            risk_limits=risk_limits,
+            flatten_on_stop=flatten_on_stop,
+            on_disconnect=on_disconnect,
+            event_sink=event_sink,
+            allocated_capital=allocated_capital,
+            isolate_positions=isolate_positions,
+            log_level=log_level,
+            _manifest_target=_manifest_target,
+        )
     )
 
 
