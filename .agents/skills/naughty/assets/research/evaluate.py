@@ -8,6 +8,7 @@ import runpy
 from datetime import datetime
 from itertools import zip_longest
 from pathlib import Path
+from typing import Any, NamedTuple
 
 import numpy as np
 import polars as pl
@@ -176,11 +177,24 @@ def load_candidate(candidate: Path, root: Path) -> tuple[str, nt.Strategy]:
     return revision, strategy
 
 
-def evaluate(
-    candidate: Path, output: Path | None, *, holdout: Path | None = None, quiet: bool = False
-) -> dict[str, object] | None:
-    if output is None and holdout is not None:
-        raise ValueError("Do not inspect a sealed holdout with check-only")
+class _PreparedInputs(NamedTuple):
+    config: dict[str, Any]
+    revision: str
+    strategy: nt.Strategy
+    symbol: str
+    timeframe: str
+    fields: list[str]
+    source_sha: str
+    bars: pl.DataFrame
+    lower: dict[str, str]
+    history: pl.DataFrame
+    venue_spec: Any
+    dataset: Any
+    scored: Any
+    coverage: dict[str, int]
+
+
+def _prepare_inputs(candidate: Path, *, holdout: Path | None = None) -> _PreparedInputs:
     root = Path(__file__).parent
     config = json.loads((root / "manifest.json").read_text())
     if "score_start" not in config:
@@ -213,11 +227,12 @@ def evaluate(
         raise ValueError("Ambiguous column names")
     if "timestamp" not in lower:
         raise ValueError("Missing timestamp column")
+    data_label = "holdout" if holdout is not None else "development"
     for col in bars.columns:
         if col.lower() == "ts_event":
             raise ValueError("Use timestamp as the sole event clock")
         if col.lower() == "symbol" and (bars[col].null_count() or not (bars[col] == symbol).all()):
-            raise ValueError("Unexpected symbol in development data")
+            raise ValueError(f"Unexpected symbol in {data_label} data")
     times = bars[lower["timestamp"]]
     if getattr(times.dtype, "time_zone", None) != "UTC":
         raise ValueError("Expected UTC datetimes")
@@ -268,6 +283,50 @@ def evaluate(
     warnings = plan.warnings_for_streams(frozenset(coverage))
     if warnings:
         raise ValueError(f"Review warnings before scoring: {warnings}")
+    return _PreparedInputs(
+        config=config,
+        revision=revision,
+        strategy=strategy,
+        symbol=symbol,
+        timeframe=timeframe,
+        fields=fields,
+        source_sha=source_sha,
+        bars=bars,
+        lower=lower,
+        history=history,
+        venue_spec=venue_spec,
+        dataset=dataset,
+        scored=scored,
+        coverage=coverage,
+    )
+
+
+def preflight_holdout(candidate: Path, holdout: Path) -> None:
+    """Validate holdout schema, warmup, and bindings before committing a one-time seal."""
+    _prepare_inputs(candidate, holdout=holdout)
+
+
+def evaluate(
+    candidate: Path, output: Path | None, *, holdout: Path | None = None, quiet: bool = False
+) -> dict[str, object] | None:
+    if output is None and holdout is not None:
+        raise ValueError("Do not inspect a sealed holdout with check-only")
+    (
+        config,
+        revision,
+        strategy,
+        symbol,
+        timeframe,
+        fields,
+        source_sha,
+        bars,
+        lower,
+        history,
+        venue_spec,
+        dataset,
+        scored,
+        coverage,
+    ) = _prepare_inputs(candidate, holdout=holdout)
     if output is None:
         check_warnings: list[str] = []
         if (

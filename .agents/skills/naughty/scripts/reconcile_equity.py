@@ -15,7 +15,7 @@ import math
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-lazy from collections.abc import Iterable
+lazy from collections.abc import Callable, Iterable
 
 lazy import polars as pl
 lazy from nautilus_trader.model import Currency, Money, Price
@@ -32,7 +32,13 @@ def number(value: str) -> Decimal:
     return parsed
 
 
-def reconcile(rows: Iterable[dict[str, str]], capital: str, atol: str) -> tuple[int, Decimal]:
+def reconcile(
+    rows: Iterable[dict[str, str]],
+    capital: str,
+    atol: str,
+    *,
+    quantize_funding: Callable[[Decimal], Decimal] | None = None,
+) -> tuple[int, Decimal]:
     cash, tolerance = number(capital), number(atol)
     if cash <= 0 or tolerance < 0:
         raise ValueError("Invalid capital or absolute tolerance")
@@ -48,7 +54,8 @@ def reconcile(rows: Iterable[dict[str, str]], capital: str, atol: str) -> tuple[
             cash -= quantity * price + number(row["fee"])
             position += quantity
         elif event == "funding":
-            cash -= position * price * number(row["rate"])
+            cashflow = -position * price * number(row["rate"])
+            cash += quantize_funding(cashflow) if quantize_funding is not None else cashflow
         elif event == "mark":
             difference = cash + position * price - number(row["equity"])
             if abs(difference) > tolerance:
@@ -171,9 +178,12 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
             rate = bar.get(settlement_col) if settlement_col else None
             if settle_funding and rate is not None and math.isfinite(rate) and rate:
                 mark_px = bar.get(mark_col) if mark_col else None
-                if mark_px is None or not math.isfinite(mark_px) or mark_px <= 0:
-                    mark_px = bar[close_col]
-                yield dict(common, event="funding", price=str(mark_px), rate=str(rate))
+                funding_px = (
+                    str(mark_px)
+                    if mark_px is not None and math.isfinite(mark_px) and mark_px > 0
+                    else price
+                )
+                yield dict(common, event="funding", price=funding_px, rate=str(rate))
             for signed, execution in fills.pop(ts, []):
                 if number(str(bar[vol_col])) <= 0:
                     raise ValueError(f"Zero-volume fill at {ts}")
@@ -191,7 +201,12 @@ def check_trial(trial: Path, snapshot: Path, atol: str) -> tuple[int, Decimal]:
             if final:
                 yield sample
 
-    count, terminal = reconcile(events(), str(config["capital"]), atol)
+    count, terminal = reconcile(
+        events(),
+        str(config["capital"]),
+        atol,
+        quantize_funding=lambda raw: Money(float(raw), quote_ccy).as_decimal(),
+    )
     ledger = pl.read_parquet(trial / "returns.parquet", columns=["ts_event", "net_return"])
     if not ledger["ts_event"].equals(marks["ts_event"]):
         raise ValueError("Return timestamps do not match equity marks")

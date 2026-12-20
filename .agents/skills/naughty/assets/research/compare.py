@@ -204,7 +204,6 @@ def compare(
     dd_slack = float(policy.get("max_drawdown_increase", 0.0))
     min_sr = policy.get("min_sharpe", 0.0)
     floor_sr = None if min_sr is None else float(min_sr)
-    need_standalone = floor_sr is not None and base_sharpe < floor_sr
     min_trades = policy.get("min_trades", 0)
     trades_ok = True
     if min_trades > 0:
@@ -224,7 +223,7 @@ def compare(
         "folds": wins >= policy["min_fold_wins"],
     }
     gates["paired"] = all(v is not None and v > 0 for v in bounds.values())
-    if floor_sr is not None and base_sharpe < floor_sr:
+    if floor_sr is not None:
         gates["standalone"] = all(v is not None and v > floor_sr for v in cand_bounds.values())
     reason: str | None = None
     if not (gates["floor"] and gates["margin"] and gates["drawdown"] and gates["trades"]):
@@ -242,7 +241,7 @@ def compare(
             if any(v is None for v in bounds.values())
             else "Paired uncertainty overlaps zero"
         )
-    elif need_standalone and not gates["standalone"]:
+    elif floor_sr is not None and not gates["standalone"]:
         decision = "inconclusive"
         reason = (
             "Zero-variance bootstrap draw"

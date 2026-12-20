@@ -261,7 +261,7 @@ def test_paired_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="minimum Sharpe"):
         compare(a, b, dict(policy, min_sharpe=float("nan")))
 
-    # Underwater baselines (< min_sharpe) also require standalone candidate bounds > min_sharpe.
+    # Standalone candidate bounds > min_sharpe apply whenever min_sharpe is active (no cliff at 0).
     noisy_pos = old - old.mean() + 0.0002
     strawman = compare(trial(old_neg), trial(noisy_pos), policy)
     assert strawman["sharpe"][0] < 0 < strawman["sharpe"][1]
@@ -269,6 +269,17 @@ def test_paired_comparison(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not strawman["gates"]["standalone"]
     assert strawman["decision"] == "inconclusive"
     assert strawman["reason"] == "Standalone uncertainty overlaps min_sharpe"
+    weak_pos = old - old.mean() + 0.00005
+    correlated_pos = weak_pos + 0.0002
+    near_zero = compare(trial(weak_pos), trial(correlated_pos), policy)
+    assert 0 < near_zero["sharpe"][0] < near_zero["sharpe"][1]
+    assert near_zero["gates"]["floor"] and near_zero["gates"]["paired"]
+    assert not near_zero["gates"]["standalone"]
+    assert near_zero["decision"] == "inconclusive"
+    assert near_zero["reason"] == "Standalone uncertainty overlaps min_sharpe"
+    assert compare(trial(weak_pos), trial(correlated_pos), dict(policy, min_sharpe=None))[
+        "decision"
+    ] == ("review")
     strong_vs_neg = compare(trial(old_neg), b, policy)
     assert strong_vs_neg["gates"]["standalone"] and strong_vs_neg["decision"] == "review"
     assert compare(trial(old_neg), trial(noisy_pos), dict(policy, min_sharpe=None))["decision"] == (
@@ -454,6 +465,14 @@ def test_journal_sealed_holdout(tmp_path: Path) -> None:
     cli("holdout", "T000", str(ho_path), failure="Only a 'review' candidate")
     cli("holdout", "T001", str(ho_path), failure="Only a 'review' candidate")
     cli("holdout", "T002", str(dev_path), failure="matches development snapshot")
+
+    # Malformed or warmup-short holdout fails preflight without sealing/bricking the campaign.
+    ho_bad_sym = tmp_path / "bad_sym_holdout.parquet"
+    full.with_columns(symbol=pl.lit("ETH")).write_parquet(ho_bad_sym)
+    cli("holdout", "T002", str(ho_bad_sym), failure="Unexpected symbol in holdout data")
+    ho_no_warmup = tmp_path / "no_warmup_holdout.parquet"
+    full.slice(240).write_parquet(ho_no_warmup)
+    cli("holdout", "T002", str(ho_no_warmup), failure="Insufficient warmup before holdout_start")
     assert cli("status")["holdout"] is None
 
     # Crash after writing holdout evidence preserves evidence and recovers via finish.

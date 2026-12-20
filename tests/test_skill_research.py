@@ -552,3 +552,20 @@ def test_reconcile_venues_fees_and_evaluate_determinism(tmp_path: Path) -> None:
     )
     evaluate(cand_hold, dir_sp / "out")
     assert check(dir_sp / "out", snap_sp, "0.01") == (288, 1)
+
+    # Funding fallback uses quantized close and quote-currency rounding matching PerpFundingModule.
+    snap_fund, dir_fund = setup_case(
+        "perp_funding_precision",
+        data.with_columns(
+            open=50000.123456789,
+            high=50001.123456789,
+            low=49999.123456789,
+            close=50000.123456789,
+            funding=0.000333333,
+            funding_settlement=pl.when(pl.int_range(pl.len()) % 8 == 0).then(0.000333333),
+        ),
+        venue="BINANCE_PERP",
+        settle_funding=True,
+    )
+    evaluate(cand_hold, dir_fund / "out")
+    assert check(dir_fund / "out", snap_fund, "0.00000001") == (288, 1)

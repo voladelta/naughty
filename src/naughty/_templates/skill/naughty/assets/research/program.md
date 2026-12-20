@@ -94,7 +94,7 @@ copies. If the baseline failed, keep the record and start a separate campaign.
 
 The statistical screen requires Sharpe above `min_sharpe` (unless `null`) and `T000 + min_sharpe_gain`,
 maximum drawdown within `max_drawdown_increase` of baseline, at least `min_trades` trades,
-enough improved folds, positive paired lower bounds at every block length, and—whenever `min_sharpe` is active and `T000` sits below `min_sharpe`—candidate standalone lower bounds above `min_sharpe`. The circular
+enough improved folds, positive paired lower bounds at every block length, and—whenever `min_sharpe` is not `null`—candidate standalone lower bounds above `min_sharpe` (set `min_sharpe` to `null` only for purely relative mandates such as defensive/loss-reduction rules or execution refinements of an already-vetted live incumbent). The circular
 bootstrap uses the same draws for each pair and divides alpha by prior trials plus budget.
 Increase draws for small tails. A failed `signal_check` always marks the comparison
 `inconclusive` (never `reject`) and is recorded in `results.tsv`. A `review` result still
@@ -106,7 +106,8 @@ promotes a strategy automatically. For standalone inspection or mid-campaign scr
 evaluation of the single selected `review` finalist in a journaled campaign without editing any
 frozen campaign files, run
 `uv run python campaign.py holdout Txxx /path/to/sealed_holdout.parquet`
-(which locks the campaign against further development `run`s or second-candidate retries,
+(which preflights holdout schema, UTC timestamps, warmup and streams before committing the seal,
+locks the campaign against further development `run`s or second-candidate retries,
 writes `holdout_eval/Txxx`, and permits at most `T000` on that exact holdout file for
 baseline comparison; use
 `uv run python evaluate.py revisions/Txxx.py holdout_eval/Txxx --holdout /path/to/sealed_holdout.parquet`

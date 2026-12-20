@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 from compare import compare, fold_cuts, load_trial, sharpe, validate
-from evaluate import boundary_ns, digest, evaluate
+from evaluate import boundary_ns, digest, evaluate, preflight_holdout
 
 import naughty as nt
 from naughty.runner.data import _extract_timestamps_ns
@@ -200,6 +200,7 @@ def reserve_holdout(
     out = Path("holdout_eval") / args.trial
     if out.exists():
         raise ValueError("Holdout output path already exists")
+    preflight_holdout(Path(target["parameters"]), args.holdout)
     record = {
         "trial_id": args.trial,
         "revision": target["revision"],
