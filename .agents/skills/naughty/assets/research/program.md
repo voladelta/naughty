@@ -178,8 +178,23 @@ the first bar. Each paired draw spans the original duration. A loss of
 100% or more invalidates log compounding. The active Sharpe check on
 T000 still applies when recording the baseline.
 
+Unknown top-level keys in `gates.json` fail validation. Every comparison
+includes the effective policy, normal and stress limits and minimum trades.
 Optional constraints are inclusive point limits on candidate diagnostics.
 In paired mode both absolute and relative drawdown limits apply.
+
+### Falsification against a control
+
+Each journaled candidate tests a directional prediction against its
+`--parent` on the same development snapshot. Choose a parent that omits
+the proposed mechanism. Set `--prediction minimize_max_drawdown`, for
+example, if the change should reduce drawdown. Other choices are
+`maximize_cagr`, `maximize_sharpe`, `minimize_volatility` and
+`minimize_ulcer_index`. The default is the frozen statistical objective.
+The comparison records both observations in `falsification`. A tie or
+worse result falsifies the prediction. An undefined result leaves it
+unresolved. This is a descriptive control experiment, separate from the
+selection gates. Explain any disagreement before claiming an edge.
 
 ### Constrained selection
 
@@ -224,12 +239,28 @@ Use primary score units, e.g. 0.005 for 50 basis points of CAGR or 0.05
 for 0.05 Sharpe.
 
 Candidates within the tolerance of the best eligible score, including
-the boundary, rank first (`in_top_band`). Within that band, lower secondary
-metrics win in declared order, followed by higher primary score. Outside
-the band, higher primary score comes first, followed by lower secondary
-metrics. Remaining ties go to the earliest trial. Other tie-breakers include `minimize_max_drawdown`
+the boundary, rank first (`in_top_band`). Within that band, secondary metrics win in declared order,
+then the primary score. Outside the band, the primary score comes first,
+then the secondary metrics. Each metric follows its named direction. Remaining ties go to the earliest trial. Other tie-breakers include `minimize_max_drawdown`
 and `minimize_volatility`. Only the first eligible trial can open holdout.
 If none qualify or a manual check fails, leave it sealed.
+
+Set `ranking_objective` to rank constrained survivors by a path metric.
+Without it, ranking follows `objective`. The statistical tests still use
+Sharpe or CAGR. Tolerance uses the ranking metric's units. All secondary
+metrics also work as primary ranking choices. Additional choices include
+
+- `minimize_time_underwater` for the fraction of submerged bars
+- `minimize_worst_6m_loss` for the largest rolling six-month loss, floored at zero
+- `minimize_return_concentration` for the best ten days' share of net profit
+- `maximize_positive_12m_frequency` for the fraction of trailing calendar years with positive returns, sampled on observed UTC days
+- `minimize_start_cagr_std` for population standard deviation across starts
+- `maximize_start_cagr_p10` for the linearly interpolated tenth percentile across starts
+
+Start metrics require the original run and at least one later start at
+1× cost. Fee shocks never add observations. Overlapping windows share
+data. These statistics describe sensitivity and give no independent
+replication. Missing or undefined ranking values stop ranking.
 
 ### Stress runs and P&L quality
 
@@ -257,9 +288,27 @@ Multipliers scale commissions and stop-slip offsets and divide maker
 rebates. Observed spreads and funding remain unchanged. Audit liquidity
 and market impact separately.
 
-All additional cells must meet absolute constraints and minimum trades.
-Failed signal replay makes the result inconclusive. Inspect manual checks
-and the checksummed scenario summaries in `result.json`. Only the primary
+Additional cells inherit explicit `constraints` by default. To replace
+them with survival limits, merge this example into `gates.json` before
+initialization and configure at least one additional development cell.
+
+```json
+{
+  "stress_constraints": {
+    "min_cagr": 0.10,
+    "max_drawdown": 0.20,
+    "max_cagr_degradation": 0.30
+  }
+}
+```
+
+The last limit requires each stressed CAGR to retain at least 70% of
+the candidate's positive original CAGR. A nonpositive reference makes
+relative degradation undefined. Set `min_trades` for both paths.
+Without explicit limits, or with an empty `stress_constraints`, stress
+is `diagnostic_only`. Manual signal verification is `pending`. Neither
+can pass stress or qualify a finalist. Failed replay makes comparison
+inconclusive. Inspect the checksummed summaries in `result.json`. Only the primary
 path has full sidecars, fold and bootstrap tests. Count the grid as one
 fixed conjunction per revision only when all cells must pass. Count any
 separately selected variants as additional trials. Holdout runs never

@@ -44,16 +44,43 @@ def index_campaign(db: sqlite3.Connection, root: Path, journal: Path) -> None:
     if not records:
         raise ValueError(f"Missing baseline in {name}")
     # Refuse to overwrite prior history when a folder is recycled or a journal rolled back.
-    known = db.execute("SELECT trial,revision FROM trials WHERE campaign=?", (name,)).fetchall()
-    revisions = {r["trial_id"]: r["revision"] for r in records}
-    if any(revisions.get(t) != rev for t, rev in known):
-        raise ValueError(f"Campaign history changed: {name}")
-    previous = db.execute("SELECT snapshot FROM campaigns WHERE name=?", (name,)).fetchone()
-    if previous and previous[0] != manifest["sha256"]:
-        raise ValueError(f"Development data changed for {name}")
-    extra = max(
-        (h.get("final_comparison", {}).get("extra_trials", 0) for h in holds), default=ranked_extra
+    known = db.execute(
+        "SELECT trial,revision,decision,signals,returns_hash FROM trials WHERE campaign=?", (name,)
     )
+    indexed = {r["trial_id"]: r for r in records}
+    if len(indexed) != len(records):
+        raise ValueError(f"Duplicate trial in {name}")
+    for trial, revision, decision, signals, returns in known:
+        current = indexed.get(trial)
+        if not current or current["revision"] != revision:
+            raise ValueError(f"Campaign history changed: {name}")
+        if decision != "pending" and (
+            current["decision"],
+            current.get("signals_sha256"),
+            current.get("returns_sha256"),
+        ) != (decision, signals, returns):
+            raise ValueError(f"Completed trial evidence changed: {name}/{trial}")
+    previous = db.execute(
+        "SELECT snapshot,extra,prior_including_baseline FROM campaigns WHERE name=?", (name,)
+    ).fetchone()
+    counts = [ranked_extra, *(h.get("final_comparison", {}).get("extra_trials", 0) for h in holds)]
+    if any(type(n) is not int or n < 0 for n in counts):
+        raise ValueError(f"Invalid extra trial count in {name}")
+    extra = max(counts)
+    if previous:
+        if previous[0] != manifest["sha256"]:
+            raise ValueError(f"Development data changed for {name}")
+        if extra < previous[1] or gates["prior_trials_including_baseline"] < previous[2]:
+            raise ValueError(f"Declared trial counts cannot decrease: {name}")
+    for r in records:
+        if r["decision"] == "pending":
+            continue
+        fingerprint = hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest()
+        key = (name, r["trial_id"])
+        db.execute("INSERT OR IGNORE INTO completed VALUES(?,?,?)", (*key, fingerprint))
+        saved = db.execute("SELECT digest FROM completed WHERE campaign=? AND trial=?", key)
+        if saved.fetchone()[0] != fingerprint:
+            raise ValueError(f"Completed trial evidence changed: {name}/{r['trial_id']}")
     db.execute(
         """INSERT OR REPLACE INTO campaigns VALUES(?,?,?,?,?,?,?,?)""",
         (
@@ -159,6 +186,8 @@ def refresh(root: Path, exhausted: list[str] | None = None) -> dict:
             extra INTEGER,snapshot TEXT);
         CREATE TABLE IF NOT EXISTS trials(campaign TEXT,trial TEXT,revision TEXT,parent TEXT,
             hypothesis TEXT,decision TEXT,signals TEXT,returns_hash TEXT,clock TEXT,vector BLOB,
+            PRIMARY KEY(campaign,trial));
+        CREATE TABLE IF NOT EXISTS completed(campaign TEXT,trial TEXT,digest TEXT,
             PRIMARY KEY(campaign,trial));
         CREATE TABLE IF NOT EXISTS openings(campaign TEXT,snapshot TEXT,start TEXT,
             trial TEXT,last_scored_ns INTEGER,

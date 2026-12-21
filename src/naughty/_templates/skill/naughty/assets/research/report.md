@@ -2,6 +2,8 @@
 
 - Decision, finalist tie-break rule and stopping reason, including whether any improvement was verified
 - Selection mode and objective, absolute limits, standalone bounds, ranked finalists and any underperformance relative to the benchmark
+- Falsification experiment per edge, control revision, prediction, result and unresolved alternative explanations
+- Effective normal and stress constraints, diagnostic-only cells and pending signal checks
 - Development stress grid, failed cells and assumptions for idle cash, reserve assets, fees, spreads and impact
 - Ulcer Index, time underwater, completed and ongoing recoveries, worst rolling returns, profitable days and dependence on the best ten days
 - Baseline and selected revisions, fold scores (including recent-fold check), exposure-matched drift or beta attribution, skewness/leave-one-block-out stability, uncertainty and failed gates

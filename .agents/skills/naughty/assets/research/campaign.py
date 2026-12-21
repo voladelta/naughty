@@ -13,8 +13,16 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import polars as pl
-from compare import SECONDARY, apply_cli_overrides, compare, fold_cuts, load_trial, sharpe, validate
-from evaluate import boundary_ns, digest, evaluate, preflight_holdout
+from compare import (
+    apply_cli_overrides,
+    compare,
+    fold_cuts,
+    load_trial,
+    ranking_value,
+    sharpe,
+    validate,
+)
+from evaluate import boundary_ns, digest, evaluate, preflight_holdout, scenarios
 
 import naughty as nt
 from naughty.runner.data import _extract_timestamps_ns
@@ -184,6 +192,7 @@ def reserve(
     record = {
         "trial_id": trial,
         "parent_id": parent,
+        "prediction": args.prediction if records else None,
         "hypothesis": args.hypothesis,
         "revision": hashlib.sha256(source).hexdigest(),
         "parameters": saved.as_posix(),
@@ -213,6 +222,11 @@ def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
     corrected = apply_cli_overrides(policy, extra_trials=extra_trials)
     base = load_trial(Path(records[0]["evidence"]))
     metric = policy.get("objective", "maximize_sharpe").removeprefix("maximize_")
+    objective = policy.get("ranking_objective", f"maximize_{metric}")
+
+    def direction(key: str) -> int:
+        return -1 if key.startswith("maximize_") else 1
+
     ranked: list[dict] = []
     excluded = {}
     for r in records[1:]:
@@ -225,32 +239,32 @@ def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
         if report["decision"] != "review":
             excluded[trial] = report["decision"]
             continue
-        secondary = {}
-        for key in policy.get("secondary_objectives", []):
-            value = candidate[0]["diagnostics"].get(SECONDARY[key])
-            if (
-                not isinstance(value, int | float)
-                or isinstance(value, bool)
-                or not math.isfinite(value)
-            ):
-                raise ValueError(f"Missing tie-breaker {key} for {trial}")
-            secondary[key] = value
-        ranked.append({"trial": trial, "score": report[metric][1], "secondary": secondary})
+        secondary = {
+            k: ranking_value(candidate[0], k) for k in policy.get("secondary_objectives", [])
+        }
+        score = (
+            report[metric][1]
+            if objective == f"maximize_{metric}"
+            else ranking_value(candidate[0], objective)
+        )
+        ranked.append({"trial": trial, "score": score, "secondary": secondary})
     tol = float(policy.get("objective_tie_tolerance", 0.0))
     if ranked:
-        cutoff = max(row["score"] for row in ranked) - tol
+        sign = direction(objective)
+        cutoff = min(sign * row["score"] for row in ranked) + tol
         for row in ranked:
-            row["in_top_band"] = row["score"] >= cutoff
+            row["in_top_band"] = sign * row["score"] <= cutoff
 
         def rank_key(row: dict) -> tuple:
-            secondary = tuple(row["secondary"].values())
-            primary = -row["score"]
+            secondary = tuple(direction(k) * v for k, v in row["secondary"].items())
+            primary = sign * row["score"]
             order = (secondary, primary) if row["in_top_band"] else (primary, secondary)
             return (not row["in_top_band"], order, int(row["trial"][1:]))
 
         ranked.sort(key=rank_key)
     return {
-        "metric": metric,
+        "metric": objective.split("_", 1)[1],
+        "ranking_objective": objective,
         "objective_tie_tolerance": tol,
         "extra_trials": extra_trials,
         "ranked": ranked,
@@ -317,7 +331,7 @@ def _check_holdout_reservation(
             load_trial(Path(target["evidence"])),
             corrected,
         )
-        if final["decision"] != "review":
+        if final["decision"] != "review" or final.get("signal_verification") == "pending":
             raise ValueError(f"Full-search comparison blocked holdout: {json.dumps(final)}")
     elif extra_trials is not None:
         raise ValueError("T000 uses the finalist's frozen search count. Omit --extra-trials.")
@@ -444,6 +458,22 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
     record["duplicate_of"] = json.dumps(duplicates) if duplicates else ""
     if len(records) > 1:
         report = compare(load_trial(Path(records[0]["evidence"])), trial, policy)
+        control = next(r for r in records if r["trial_id"] == record["parent_id"])
+        parent = load_trial(Path(control["evidence"]))[0]
+        prediction = record.get("prediction") or policy.get("objective", "maximize_sharpe")
+        direction, field = prediction.split("_", 1)
+        left, right = (m["diagnostics"].get(field) for m in (parent, meta))
+        outcome = "undefined"
+        if all(type(v) in (int, float) and math.isfinite(v) for v in (left, right)):
+            improved = right > left if direction == "maximize" else right < left
+            outcome = "supported" if improved else "falsified"
+        report["falsification"] = {
+            "control": control["trial_id"],
+            "prediction": prediction,
+            "control_value": left,
+            "candidate_value": right,
+            "outcome": outcome,
+        }
         record["decision"] = report["decision"]
         record["gates"] = json.dumps(report, allow_nan=False)
 
@@ -623,6 +653,12 @@ def preflight_init(source: Path, policy: dict) -> None:
             for warning in warnings:
                 print(f"warning: {warning}", file=sys.stderr)
     manifest = json.loads(Path("manifest.json").read_text())
+    grid = scenarios(manifest)
+    ranking = [policy.get("ranking_objective", ""), *policy.get("secondary_objectives", [])]
+    if any("_start_cagr_" in key for key in ranking) and not any(c == 1 for _, c in grid):
+        raise ValueError("Start CAGR ranking requires additional start dates")
+    if policy.get("stress_constraints") and not grid:
+        raise ValueError("Stress constraints require development scenarios")
     score_start = boundary_ns(manifest["score_start"])
     available = _extract_timestamps_ns(pl.read_parquet(Path(manifest["development"])))
     scored_ts = np.unique(available[available >= score_start])
@@ -683,6 +719,17 @@ def main() -> None:
     run.add_argument("source", type=Path)
     run.add_argument("hypothesis")
     run.add_argument("--parent", default="T000")
+    run.add_argument(
+        "--prediction",
+        choices=[
+            "maximize_cagr",
+            "maximize_sharpe",
+            "minimize_max_drawdown",
+            "minimize_volatility",
+            "minimize_ulcer_index",
+        ],
+        help="Prediction to test against the parent, defaults to the frozen objective",
+    )
     ho = sub.add_parser(
         "holdout", help="Evaluate one qualified review finalist once on the sealed holdout"
     )

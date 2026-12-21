@@ -71,6 +71,23 @@ For a **single asset**, compare historical states matched on relevant conditions
 
 If rival explanations remain observationally equivalent, describe the empirical regularity and leave the mechanism unresolved.
 
+## What would falsify this edge?
+
+For every proposed edge, run at least one controlled development experiment.
+Before scoring, record the mechanism, competing explanation, matched
+control, directional prediction and rejection criterion. Freeze costs,
+data, exposure matching and any random seeds. Use the [campaign parent
+comparison](../assets/research/program.md#falsification-against-a-control)
+and retain the control revision, observed effect and uncertainty. Count
+all variants and seeds. If the prediction fails, withdraw the mechanism
+claim. If evidence is incomplete, label the edge unverified.
+
+For an ATR dip grid, randomize entry timing at matched exposure to test
+timing skill, or replace asymmetric exits with symmetric ATR exits to
+isolate exit design. A volatility-matched passive position, the reserve
+alone and a simple SPY trend filter without the grid test different
+explanations. Match risk using only information available at each decision.
+
 ## How much edge survives execution?
 
 Measure **signal decay** from information availability through the first realistic fill. A weaker, slower signal may retain more value after latency and turnover. Compare expected gross profit per unit of traded notional with fees, spread and market impact on the same basis. Include funding and borrow over the holding period where applicable.

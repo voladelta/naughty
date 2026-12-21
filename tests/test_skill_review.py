@@ -1079,6 +1079,9 @@ def test_constrained_campaign_and_registry(case, monkeypatch, capsys, tmp_path):
     for i in (1, 2, 2):
         out = cli("run", f"s{i}.py", "adjust size")
         assert out["decision"] == "review"
+        experiment = out["comparison"]["falsification"]
+        assert experiment["prediction"] == "maximize_cagr"
+        assert experiment["control"] == "T000" and experiment["outcome"] == "falsified"
         assert out["comparison"]["lower"]["4"] < 0
         assert "paired" not in out["comparison"]["gates"]
     ranked = cli("rank", "--extra-trials", "2")
@@ -1090,7 +1093,16 @@ def test_constrained_campaign_and_registry(case, monkeypatch, capsys, tmp_path):
     assert cells[0]["returns_sha256"] != meta["returns_sha256"]
     baseline = c.load_trial(Path("evidence/T000"))
     trial = c.load_trial(Path("evidence/T001"))
-    trial[0]["scenarios"][0]["diagnostics"]["max_drawdown"] = 0.21
+    scenario = trial[0]["scenarios"][0]
+    scenario["signal_check"]["status"] = "manual"
+    pending = c.compare(baseline, trial, gates)
+    assert pending["decision"] == "inconclusive" and pending["stress_status"] == "pending"
+    assert not pending["gates"]["robustness"]
+    scenario["signal_check"]["status"] = "matched"
+    diagnostic = c.compare(baseline, trial, dict(gates, stress_constraints={}))
+    assert diagnostic["stress_status"] == "diagnostic_only"
+    assert diagnostic["decision"] == "inconclusive"
+    scenario["diagnostics"]["max_drawdown"] = 0.21
     assert c.compare(baseline, trial, gates)["decision"] == "reject"
     trial[0]["scenarios"].pop()
     with pytest.raises(ValueError, match="Incomplete robustness"):
@@ -1186,3 +1198,144 @@ def test_reserve_portfolio_evidence(case):
     assert meta["fill_count"] > 2 and meta["scenarios"][0]["cost_multiplier"] == 2
     check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
     assert check(out, Path("development.parquet"), "0.01", strict=True)[0] == 100
+
+
+def test_stress_policy_and_reporting(case):
+    c, _, _ = case
+    cmp = importlib.import_module("compare")
+    policy = json.loads(Path("gates.json").read_text())
+    with pytest.raises(ValueError, match="constraint"):
+        cmp.validate(dict(policy, constraint={"max_drawdown": 0.2}))
+    for change in ({"min_carg": 0.1}, {"max_cagr_degradation": True}):
+        with pytest.raises(ValueError, match="Invalid"):
+            cmp.validate(dict(policy, stress_constraints=change))
+    start = "2026-01-04T00:00:00Z"
+    cell = {
+        "score_start": start,
+        "cost_multiplier": 3,
+        "candidate_sha256": "x",
+        "diagnostics": {"cagr": -0.9, "max_drawdown": 0.99, "trade_count": 0},
+        "signal_check": {"status": "manual"},
+    }
+    meta = {
+        "candidate_sha256": "x",
+        "evaluator_sha256": "e",
+        "naughty": "v",
+        "manifest": {"score_start": start, "robustness": {"cost_multipliers": [3]}},
+        "scenarios": [cell],
+        "diagnostics": {"cagr": 0.17, "max_drawdown": 0.1},
+    }
+    result = cmp.stress_checks(meta, policy)[0]
+    assert not result["passed"] and result["status"] == "diagnostic_only"
+    assert result["verification"] == "pending"
+    policy.update(
+        constraints={"min_cagr": 0.1639},
+        stress_constraints={"min_cagr": 0.10, "max_drawdown": 0.2, "max_cagr_degradation": 0.30},
+    )
+    cmp.validate(policy)
+    assert cmp.stress_checks(meta, policy)[0]["status"] == "failed"
+    cell["diagnostics"].update(cagr=0.13, max_drawdown=0.15, trade_count=5)
+    assert cmp.stress_checks(meta, policy)[0]["status"] == "pending"
+    cell["signal_check"]["status"] = "matched"
+    assert cmp.stress_checks(meta, policy)[0]["passed"]
+    cell["diagnostics"]["cagr"] = 0.11
+    assert not cmp.stress_checks(meta, policy)[0]["gates"]["max_cagr_degradation"]
+    frame = pl.DataFrame(
+        {"ts_event": np.arange(100), "net_return": np.zeros(100), "periods_per_year": 252}
+    )
+    report = c.compare((meta, frame), (meta, frame), policy)
+    assert report["constraints"] == policy["constraints"]
+    assert report["stress_constraints"] == policy["stress_constraints"]
+
+
+def test_registry_rollback(case, tmp_path, monkeypatch, capsys):
+    c, _, _ = case
+    refresh = runpy.run_path(str(SKILL / "scripts/research_registry.py"))["refresh"]
+    monkeypatch.setattr(sys, "argv", ["campaign.py", "init", "ema10.py"])
+    c.main()
+    capsys.readouterr()
+    with sqlite3.connect("campaign.sqlite3") as db:
+        db.execute("INSERT INTO closing_counts VALUES(7)")
+    assert refresh(tmp_path)["declared_extra_trials"] == 7
+    with sqlite3.connect("campaign.sqlite3") as db:
+        db.execute("DELETE FROM closing_counts")
+    with pytest.raises(ValueError, match="cannot decrease"):
+        refresh(tmp_path)
+    with sqlite3.connect("campaign.sqlite3") as db:
+        db.execute("INSERT INTO closing_counts VALUES(7)")
+        record = json.loads(db.execute("SELECT record FROM trials").fetchone()[0])
+    for change in ({"decision": "pending"}, {"returns_sha256": None}, {"artifacts": {}}):
+        with sqlite3.connect("campaign.sqlite3") as db:
+            db.execute("UPDATE trials SET record=?", (json.dumps(record | change),))
+        with pytest.raises(ValueError, match="Completed trial evidence"):
+            refresh(tmp_path)
+    with sqlite3.connect("campaign.sqlite3") as db:
+        db.execute("UPDATE trials SET record=?", (json.dumps(record),))
+    assert refresh(tmp_path)["declared_extra_trials"] == 7
+
+
+def test_path_ranking(case, monkeypatch):
+    c, ev, _ = case
+    quality = ev.path_quality(
+        pl.DataFrame(
+            {"ts_event": np.arange(400) * 86400_000_000_000, "equity": 100 + np.arange(400)}
+        ),
+        100,
+    )
+    assert quality["positive_12m_frequency"] == 1 and quality["worst_6m_loss"] == 0
+    records = [
+        {"trial_id": t, "evidence": t, "decision": "review" if i else "baseline"}
+        for i, t in enumerate(["T000", "T001", "T002"])
+    ]
+
+    def load(path):
+        lucky = path.name == "T001"
+        return {
+            "diagnostics": {
+                "cagr": 0.19 if lucky else 0.17,
+                "time_underwater_pct": 0.7 if lucky else 0.3,
+            },
+            "scenarios": [
+                {"cost_multiplier": 1, "diagnostics": {"cagr": 0.07 if lucky else 0.15}},
+                {"cost_multiplier": 3, "diagnostics": {"cagr": -0.95}},
+            ],
+        }, None
+
+    monkeypatch.setattr(c, "load_trial", load)
+    monkeypatch.setattr(c, "compare", lambda *args: {"decision": "review"})
+    policy = {"selection": "constrained", "ranking_objective": "maximize_start_cagr_p10"}
+    report = c.rank_trials(records, policy, 0)
+    assert report["finalist"] == "T002"
+    assert report["ranked"][0]["score"] == pytest.approx(0.152)
+    for key in ("minimize_time_underwater", "minimize_start_cagr_std"):
+        policy["ranking_objective"] = key
+        assert c.rank_trials(records, policy, 0)["finalist"] == "T002"
+
+
+def test_execution_stress():
+    replay = runpy.run_path(str(SKILL / "scripts/execution_stress.py"))["replay"]
+    bars = pl.DataFrame(
+        {
+            "ts_event": np.arange(3) * 86400_000_000_000,
+            "open": [100, 101, 105],
+            "high": [101, 102, 106],
+            "low": [99, 100, 99],
+            "close": [100, 102, 105],
+            "qty": [2, -2, 0],
+            "limit": [100, None, None],
+        }
+    )
+
+    def run(**kwargs):
+        return replay(bars, capital=1000, fee=0, **kwargs)
+
+    assert run()["net_return"] == pytest.approx(0.01)
+    assert run(cash_yield=0.05)["net_return"] > run()["net_return"]
+    assert run(penetration=0.01)["fills"] == []
+    assert run(miss_probability=1)["fills"] == []
+    assert run(fill_fraction=0.5)["net_return"] == pytest.approx(0.005)
+    assert run(opening_gap=-0.1)["fills"][0]["price"] == pytest.approx(90.9)
+    assert run(delay_bars=1)["terminal_qty"] == 2
+    assert run(delay_bars=1)["fills"][0]["bar_ns"] == bars["ts_event"][2]
+    with pytest.raises(ValueError, match="Invalid execution"):
+        run(delay_bars=-1)

@@ -28,6 +28,11 @@ SECONDARY = {
     "minimize_time_underwater": "time_underwater_pct",
     "minimize_max_drawdown": "max_drawdown",
     "minimize_volatility": "volatility",
+    "minimize_worst_6m_loss": "worst_6m_loss",
+    "minimize_return_concentration": "best_10_days_profit_share",
+    "maximize_positive_12m_frequency": "positive_12m_frequency",
+    "maximize_start_cagr_p10": "start_cagr_p10",
+    "minimize_start_cagr_std": "start_cagr_std",
 }
 LIMITS = {
     "max_drawdown": "max_drawdown",
@@ -52,27 +57,125 @@ def meets_limits(diagnostics: dict, policy: dict) -> dict:
     return checks
 
 
+def ranking_value(meta: dict, key: str) -> float:
+    field = SECONDARY[key]
+    if field in ("start_cagr_p10", "start_cagr_std"):
+        # Count the original start once and never mix fee shocks into start sensitivity.
+        sample = [meta["diagnostics"].get("cagr")] + [
+            r["diagnostics"].get("cagr")
+            for r in meta.get("scenarios", [])
+            if r["cost_multiplier"] == 1
+        ]
+        if len(sample) < 2 or any(
+            type(x) not in (int, float) or not math.isfinite(x) for x in sample
+        ):
+            raise ValueError(f"Need multiple finite normal-cost starts for {key}")
+        value = float(np.quantile(sample, 0.1) if field == "start_cagr_p10" else np.std(sample))
+    else:
+        value = meta["diagnostics"].get(field, meta.get("quality", {}).get(field))
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"Missing ranking metric {key}")
+    return value
+
+
+def stress_limits(policy: dict) -> dict:
+    return policy.get("stress_constraints", policy.get("constraints", {}))
+
+
 def stress_checks(meta: dict, policy: dict) -> list[dict]:
     runs = meta.get("scenarios", [])
-    if "holdout_sha256" in meta or "robustness" not in meta["manifest"]:
+    if "holdout_sha256" in meta:
         if runs:
             raise ValueError("Unexpected scenarios")
         return []
-    if [(r["score_start"], r["cost_multiplier"]) for r in runs] != scenarios(meta["manifest"]):
+    expected = scenarios(meta["manifest"]) if "robustness" in meta["manifest"] else []
+    if [(r["score_start"], r["cost_multiplier"]) for r in runs] != expected:
         raise ValueError("Incomplete robustness grid")
+    if policy.get("stress_constraints") and not runs:
+        raise ValueError("Stress constraints require development scenarios")
+    criteria = stress_limits(policy)
+    limits = criteria.copy()
+    degradation = limits.pop("max_cagr_degradation", None)
     checks = []
     for run in runs:
         if run["candidate_sha256"] != meta["candidate_sha256"]:
             raise ValueError("Different stress candidate")
         diag = run["diagnostics"]
-        gates = meets_limits(diag, policy)
-        gates["trades"] = diag["trade_count"] >= policy.get("min_trades", 0)
-        gates["signals"] = run["signal_check"]["status"] != "failed"
-        checks.append({**run, "gates": gates, "passed": all(gates.values())})
+        gates = meets_limits(diag, {"constraints": limits})
+        details = {}
+        if degradation is not None:
+            normal = meta["diagnostics"].get("cagr")
+            stressed = diag.get("cagr")
+            if (
+                any(type(v) not in (int, float) or not math.isfinite(v) for v in (normal, stressed))
+                or normal <= 0
+            ):
+                raise ValueError("CAGR degradation requires positive normal and finite stress CAGR")
+            details["cagr_degradation"] = (normal - stressed) / normal
+            gates["max_cagr_degradation"] = stressed >= normal * (1 - degradation)
+        trades = diag["trade_count"]
+        if type(trades) not in (int, float) or not float(trades).is_integer() or trades < 0:
+            raise ValueError("Undefined trade_count")
+        gates["trades"] = trades >= policy.get("min_trades", 0)
+        signal = (run.get("signal_check") or {}).get("status", "manual")
+        if signal not in ("matched", "manual", "failed"):
+            raise ValueError("Unknown stress signal status")
+        if not all(gates.values()) or signal == "failed":
+            status = "failed"
+        elif not criteria:
+            status = "diagnostic_only"
+        elif signal == "manual":
+            status = "pending"
+        else:
+            status = "passed"
+        gates["signals"] = signal == "matched"
+        checks.append(
+            {
+                **run,
+                **details,
+                "gates": gates,
+                "status": status,
+                "verification": "pending" if signal == "manual" else signal,
+                "passed": status == "passed",
+            }
+        )
     return checks
 
 
+POLICY_KEYS = {
+    "budget",
+    "prior_trials_including_baseline",
+    "min_fold_wins",
+    "draws",
+    "seed",
+    "block_bars",
+    "fold_starts",
+    "alpha",
+    "objective",
+    "selection",
+    "secondary_objectives",
+    "objective_tie_tolerance",
+    "constraints",
+    "stress_constraints",
+    "min_trades",
+    "min_cagr",
+    "min_sharpe",
+    "min_cagr_gain",
+    "min_sharpe_gain",
+    "max_drawdown_increase",
+    "extra_trials",
+    "ranking_objective",
+}
+
+
 def validate(policy: dict) -> None:
+    if not isinstance(policy, dict):
+        raise TypeError("Expected a policy object")
+    if unknown := policy.keys() - POLICY_KEYS:
+        raise ValueError(f"Unknown policy keys: {sorted(unknown)}")
+    extra = policy.get("extra_trials", 0)
+    if type(extra) is not int or not 0 <= extra < policy["prior_trials_including_baseline"]:
+        raise ValueError("Invalid extra_trials within prior count")
     blocks = policy["block_bars"]
     starts = policy["fold_starts"]
     if not isinstance(starts, list) or not all(isinstance(s, str) for s in starts):
@@ -81,7 +184,11 @@ def validate(policy: dict) -> None:
     for key in ("budget", "prior_trials_including_baseline", "min_fold_wins", "draws", "seed"):
         if type(policy[key]) is not int or policy[key] < (0 if key == "seed" else 1):
             raise ValueError(f"Invalid {key}")
-    if not blocks or any(type(b) is not int or b < 1 for b in blocks):
+    if (
+        not isinstance(blocks, list)
+        or not blocks
+        or any(type(b) is not int or b < 1 for b in blocks)
+    ):
         raise ValueError("Choose positive block lengths")
     if not 0 < policy["alpha"] < 1 or policy["min_fold_wins"] > folds:
         raise ValueError("Invalid alpha or fold requirement")
@@ -102,6 +209,13 @@ def validate(policy: dict) -> None:
         or len(set(secondary)) != len(secondary)
     ):
         raise ValueError("Invalid secondary_objectives")
+    ranking = policy.get("ranking_objective", objective)
+    if not isinstance(ranking, str) or (
+        ranking != objective and (mode != "constrained" or ranking not in SECONDARY)
+    ):
+        raise ValueError("Invalid ranking_objective")
+    if ranking in secondary:
+        raise ValueError("Duplicate ranking_objective")
     tol = policy.get("objective_tie_tolerance", 0.0)
     if (
         isinstance(tol, bool)
@@ -134,6 +248,12 @@ def validate(policy: dict) -> None:
             or value < 0
         ):
             raise ValueError(f"Invalid {name}")
+    stress = policy.get("stress_constraints", {})
+    if not isinstance(stress, dict) or stress.keys() - LIMITS.keys() - {"max_cagr_degradation"}:
+        raise ValueError("Invalid stress_constraints")
+    for name, value in stress.items():
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"Invalid stress {name}")
     label = "Sharpe" if metric == "sharpe" else "CAGR"
     gain = policy.get(f"min_{metric}_gain", 0 if mode == "constrained" else None)
     if (
@@ -401,6 +521,15 @@ def _compare(
     checks = [(m.get("signal_check") or {}).get("status", "manual") for m in (old, new)]
     blocks = {str(b): math.ceil(len(pair) / b) for b in policy["block_bars"]}
     result = {
+        "constraints": policy.get("constraints", {}).copy(),
+        "stress_constraints": stress_limits(policy).copy(),
+        "min_trades": policy.get("min_trades", 0),
+        "policy": policy.copy(),
+        "signal_verification": "failed"
+        if "failed" in checks
+        else "matched"
+        if checks == ["matched", "matched"]
+        else "pending",
         "blocks_per_draw": blocks,
         "warnings": [
             f"Only {count} blocks per draw at length {b}. Check dependence and sample size."
@@ -438,7 +567,11 @@ def _compare(
     stresses = stress_checks(new, policy)
     if stresses:
         result["scenarios"] = stresses
-    if "failed" in checks or any(not r["gates"]["signals"] for r in stresses):
+        statuses = {r["status"] for r in stresses}
+        result["stress_status"] = next(
+            key for key in ("failed", "diagnostic_only", "pending", "passed") if key in statuses
+        )
+    if "failed" in checks or any(r["verification"] == "failed" for r in stresses):
         return dict(result, decision="inconclusive", reason="Signal replay mismatch")
     min_trades = policy.get("min_trades", 0)
     trades_ok = True
@@ -483,11 +616,12 @@ def _compare(
         **meets_limits(new["diagnostics"], policy),
     }
     if stresses:
-        gates["robustness"] = all(r["passed"] for r in stresses)
+        gates["robustness"] = result["stress_status"] == "passed"
     if not constrained:
         gates["margin"] = cand_score > base_score + policy[f"min_{metric}_gain"]
         gates["drawdown"] = drawdowns[1] <= drawdowns[0] + policy.get("max_drawdown_increase", 0.0)
-    point_pass = all(gates.values())
+    unresolved = result.get("stress_status") in ("pending", "diagnostic_only")
+    point_pass = all(v for k, v in gates.items() if not (unresolved and k == "robustness"))
     gates["folds"] = wins >= policy["min_fold_wins"]
     if not constrained:
         gates["paired"] = all(v is not None and v > 0 for v in bounds.values())
@@ -496,6 +630,9 @@ def _compare(
     reason: str | None = None
     if not point_pass:
         decision = "reject"
+    elif unresolved:
+        decision = "inconclusive"
+        reason = "Stress checks: " + result["stress_status"]
     elif not gates["folds"]:
         if defined_folds < policy["min_fold_wins"]:
             decision = "inconclusive"

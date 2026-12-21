@@ -493,13 +493,19 @@ def path_quality(equity: pl.DataFrame, capital: float) -> dict:
         "positive_day_fraction": float(np.mean(changes > 0)),
     }
     days = dates.gather(last)
-    for months in (3, 6):
+    for months in (3, 6, 12):
         cutoff = days.dt.offset_by(f"-{months}mo")
         prior = np.searchsorted(days.to_numpy(), cutoff.to_numpy(), side="right") - 1
         valid = (prior >= 0) & (daily[prior] > 0)
-        quality[f"worst_{months}m_return"] = (
-            float(np.min(daily[valid] / daily[prior[valid]] - 1)) if valid.any() else None
-        )
+        rolling = daily[valid] / daily[prior[valid]] - 1
+        if months == 12:
+            quality["positive_12m_frequency"] = (
+                float(np.mean(rolling > 0)) if rolling.size else None
+            )
+        else:
+            quality[f"worst_{months}m_return"] = float(rolling.min()) if rolling.size else None
+            if months == 6:
+                quality["worst_6m_loss"] = max(0.0, -float(rolling.min())) if rolling.size else None
     # Measure trough-to-recovery separately from peak-to-recovery, including initial capital.
     underwater = marks < np.maximum.accumulate(np.r_[capital, marks])[1:]
     changes_at = np.flatnonzero(np.diff(np.r_[False, underwater, False]))

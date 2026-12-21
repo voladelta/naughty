@@ -28,7 +28,7 @@ uv run python .agents/skills/naughty/scripts/research_registry.py research
 
 The command indexes campaign journals below the given root into `registry.sqlite3`. Keep campaign folder names stable and unique. Archived entries persist. Label the mechanism and parent campaign in the manifest. Record a reviewed conclusion with `--exhausted "mechanism name"` only after documenting the reason in progress notes. Rejected hypotheses alone do not establish exhaustion.
 
-Check earlier holdout starts, final scored timestamps (nanoseconds when available) and hashes for overlap. Also record any inspections outside the journal manually. The index reads journal metadata and development ledgers only. It does not enforce cross-campaign isolation. Reconcile engine attempts with declared extra trials and unjournaled screens. Avoid adding overlapping prior counts twice. Exact path hashes and nearest Pearson correlations on matching clocks and annualizations flag potential duplication. Confirm comparability of costs, universe and protocol before pooling. Constant paths have no correlation estimate.
+Check earlier holdout starts, final scored timestamps (nanoseconds when available) and hashes for overlap. Also record any inspections outside the journal manually. Refresh rejects decreases in prior or extra counts and changes to completed trial records. Restore the latest journal and evidence if this happens. The index reads journal metadata and development ledgers only. It does not enforce cross-campaign isolation. Reconcile engine attempts with declared extra trials and unjournaled screens. Avoid adding overlapping prior counts twice. Exact path hashes and nearest Pearson correlations on matching clocks and annualizations flag potential duplication. Confirm comparability of costs, universe and protocol before pooling. Constant paths have no correlation estimate.
 
 ## Protect the evidence
 
@@ -50,7 +50,7 @@ For Mode A snapshots containing `ts_init` or partial fills, and for non-close or
 
 ## Run one experiment at a time
 
-1. **Formulate one falsifiable change.** When hypothesis selection is delegated, weigh the [economic premise](edge-discovery.md), parsimony (change one causal component per trial relative to `--parent` rather than bundling edits or stacking conjunctive thresholds), what the next test could teach and which alternative it would displace. When diagnosing development losses or binding drawdowns, verify the revision targets a repeatable mechanism failure and helps outside the single worst episode rather than tailoring rules to specific `trades.parquet` timestamps or visible fold cuts. Save a reproducible candidate based on a known trial and keep unrelated user edits intact.
+1. **Formulate one falsifiable change.** Run a [mandatory control experiment](edge-discovery.md#what-would-falsify-this-edge) per proposed edge. When hypothesis selection is delegated, weigh the [economic premise](edge-discovery.md), parsimony (change one causal component per trial relative to `--parent` rather than bundling edits or stacking conjunctive thresholds), what the next test could teach and which alternative it would displace. When diagnosing development losses or binding drawdowns, verify the revision targets a repeatable mechanism failure and helps outside the single worst episode rather than tailoring rules to specific `trades.parquet` timestamps or visible fold cuts. Save a reproducible candidate based on a known trial and keep unrelated user edits intact.
 2. **Preflight and score.** Follow [backtesting](backtesting.md) and [validation](validation.md). Run `uv run python evaluate.py candidate.py --check-only` in the copied campaign before spending a slot. Resolve any `blocked` result before reserving. For enabled perp settlement, verify scored `funding_finite_rows` and the settlement schedule. Use the [campaign manifest rules](../assets/research/program.md#development-harness) for windows with no scheduled events. Inspect the plan. In a journaled campaign, use `uv run python campaign.py run candidate.py "hypothesis" --parent T000` as the sole scoring step. For an unjournaled trial use `uv run python evaluate.py candidate.py evidence/example`. Check trades and OMS diagnostics. Running `nt.run` on the full file permits warmup trades and slicing first loses history. Record broken runs as errors and diagnose them separately from poor performance.
 3. **Evaluate gates and diagnostics.**
    - With the default paired Sharpe screen, `campaign.py` screens every trial against fixed baseline `T000` using `gates.json`: point `floor` (`> min_sharpe` unless `null`), point `margin` (`> T000 + min_sharpe_gain`), `max_drawdown_increase`, `min_trades` (candidate trade count includes positions still open at the end), `min_fold_wins` (folds where the baseline Sharpe is undefined/`None` count toward neither `wins` nor `defined_folds`), Bonferroni circular block-bootstrap `paired` lower bound above zero (testing `> 0`; `min_sharpe_gain` is enforced on the point estimate only), and—whenever `min_sharpe` is not `null`—the candidate's `standalone` lower bound above `min_sharpe`.
@@ -75,3 +75,37 @@ Stop at the agreed limit, when the goal is met or when no credible test remains 
   - Use `uv run python evaluate.py <frozen_candidate.py> <eval_dir> --holdout /path/to/sealed_holdout.parquet` only for unjournaled runs.
   - Reconcile `holdout_eval/Txxx` with `reconcile_equity.py`, judge against pre-committed acceptance criteria and holdout-duration power limits, and report failure without retuning or trying another candidate on that holdout.
 - **Write the final report.** Use the [report template](../assets/research/report.md) to report baseline versus selected results, recent-fold, skewness and exposure-matched drift checks, finalist tie-break rule, nominal and pooled trial counts, pretraining-cutoff overlap, resource use, failed gates, uncertainty, holdout status and reproduction paths. State explicitly when no improvement was verified.
+
+## Fixed-order execution diagnostics
+
+Run `uv run python scripts/execution_stress.py intents.parquet cases.json`
+from the skill directory on development data only. Use one long-only
+cash asset with strictly increasing Int64 UTC nanosecond `ts_event`,
+`open`, `high`, `low`, `close`, signed unit `qty` decided at that close
+(zero for none), and nullable `limit` (null for market). Supply intended
+orders including unfilled attempts. Never infer order intent from fills.
+For example, save the following as `cases.json`.
+
+```json
+{
+  "normal": {"capital": 100000, "fee": 0.0005, "cash_yield": 0.04},
+  "zero": {"capital": 100000, "fee": 0.0005},
+  "friction": {"capital": 100000, "fee": 0.0005, "penetration": 0.02,
+    "miss_probability": 0.1, "seed": 42, "fill_fraction": 0.5,
+    "opening_gap": -0.03, "delay_bars": 1}
+}
+```
+
+Compare one change at a time as well as joint shocks. Annual cash yield
+compounds on prior free cash over elapsed close-to-close time. Market
+orders execute at the next open plus any delay in bars. The signed gap
+shifts that open only. Limits require penetration in quote points using
+the shifted open and observed extremes. Better opening prices apply.
+Seeded misses and fractional fills apply to both sides. Quantities are
+capped by cash including fees and inventory. Remainders expire after
+one bar. Inspect terminal inventory and close-mark drawdown.
+
+This diagnostic holds future intents fixed. It cannot establish robustness
+for strategies that resize, cancel or change signals after a fill. For
+those, rerun the strategy with a frozen execution model and verify the
+order sequence before making a survival claim.
