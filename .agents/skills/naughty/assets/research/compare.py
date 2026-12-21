@@ -799,15 +799,19 @@ def cached_reference(policy, n, years, quantile, manifest, evaluator, *, cache_p
     return key, checksum, hits, persistence_hits
 
 
-def _build_null_cagr_plan(n: int, block: int, draws: int, seed: int, method: str):
-    """Precompute identical RNG index batches once per block length for 1D CAGR null draws."""
+_PLAN_CACHE_BYTES = 64 * 1024**2
+
+
+def _build_null_cagr_plan(n: int, block: int, draws: int, seed: int, method: str, remaining: int):
+    """Return a reusable plan and its index bytes, or defer to batched bootstrap."""
+    used = 0
     sizes = np.full((n + block - 1) // block, block)
     sizes[-1] = n - (len(sizes) - 1) * block
     batch = max(1, 200_000 // len(sizes))
     if method == "stationary":
         batch = min(batch, max(1, 1_000_000 // n))
         if draws * n > 4_000_000:
-            return None
+            return None, 0
         rng = np.random.default_rng(seed)
         chunks = []
         for start in range(0, draws, batch):
@@ -817,18 +821,22 @@ def _build_null_cagr_plan(n: int, block: int, draws: int, seed: int, method: str
             starts = np.flatnonzero(jumps)
             lengths = np.diff(starts, append=count * n)
             offsets = np.flatnonzero(starts % n == 0)
+            used += 2 * starts.nbytes + offsets.nbytes
+            if used > remaining:
+                return None, 0
             idx = rng.integers(n, size=len(starts))
             chunks.append((idx, idx + lengths, offsets))
-        return ("stationary", chunks)
-    if draws * len(sizes) > 4_000_000:
-        return None
+        return ("stationary", chunks), used
+    used = 2 * draws * len(sizes) * np.dtype(np.intp).itemsize
+    if draws * len(sizes) > 4_000_000 or used > remaining:
+        return None, 0
     rng = np.random.default_rng(seed)
     stop = n if method == "circular" else n - block + 1
     idx = np.empty((draws, len(sizes)), dtype=np.intp)
     for start in range(0, draws, batch):
         count = min(batch, draws - start)
         idx[start : start + count] = rng.integers(stop, size=(count, len(sizes)))
-    return ("fixed", idx, idx + sizes)
+    return ("fixed", idx, idx + sizes), used
 
 
 def _null_cagr_lower_bound(
@@ -892,6 +900,7 @@ def reference_counts(encoded_policy, n, years, quantile):
     lo_i, hi_i = math.floor(pos), math.ceil(pos)
     frac = pos - lo_i
     plans: dict[int, object] = {}
+    remaining = _PLAN_CACHE_BYTES
     rng = np.random.default_rng(spec["seed"])
     hits = persistence_hits = 0
     scale = math.sqrt(1 - rho**2)
@@ -922,7 +931,8 @@ def reference_counts(encoded_policy, n, years, quantile):
         covered = False
         for b in ordered:
             if b not in plans:
-                plans[b] = _build_null_cagr_plan(n, b, draws, seed, method)
+                plans[b], used = _build_null_cagr_plan(n, b, draws, seed, method, remaining)
+                remaining -= used
             plan = plans[b]
             if plan is None:
                 pair = np.column_stack((np.zeros(n), simple))

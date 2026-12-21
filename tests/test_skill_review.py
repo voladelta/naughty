@@ -2146,6 +2146,14 @@ def test_calibration_failure_finish(case, monkeypatch, capsys):
         "inconclusive",
     )
     assert recovered["comparison"]["calibration"] == first["comparison"]["calibration"]
+    with sqlite3.connect(cmp.CACHE) as db:
+        db.execute("UPDATE calibration SET hits=999")
+    with pytest.raises(cmp.CalibrationError, match="checksum mismatch"):
+        cli("recheck", "T002", "--extra-trials", "0")
+    message = capsys.readouterr().err
+    assert "campaign.py recheck T002 --extra-trials 0" in message
+    assert "finish" not in message
+    cmp.CACHE.rename("quarantine-recheck")
     assert cli("recheck", "T002", "--extra-trials", "0")["calibration"]["hits"] == 947
     with pytest.raises(ValueError, match="Budget exhausted"):
         cli("run", "ema10.py", "blocked")
@@ -2309,6 +2317,42 @@ def test_extra_trials_no_double_count_in_audit_and_registry(case, tmp_path, monk
 
 
 @pytest.mark.parametrize("method", ["circular", "moving", "stationary"])
+def test_adaptive_plan_budget(case, monkeypatch, method):
+    cmp = importlib.import_module("compare")
+    policy = {
+        "draws": 400,
+        "seed": 17,
+        "block_bars": [],
+        "bootstrap_method": method,
+        "dependence_block": True,
+        "objective": "maximize_cagr",
+        "calibration": {"lag": 1, "rho": 0.95, "seed": 29, "replications": 4},
+    }
+
+    def replay():
+        lengths = iter([4, 8, 4, 8])
+        monkeypatch.setattr(
+            nt.validation, "dependence_block_length", lambda *a, **kw: next(lengths)
+        )
+        return cmp.reference_counts(json.dumps(policy), 128, 1.0, 0.05)
+
+    expected = replay()
+    plan, _ = cmp._build_null_cagr_plan(128, 4, 400, 17, method, cmp._PLAN_CACHE_BYTES)
+    chunks = plan[1] if method == "stationary" else [plan[1:]]
+    monkeypatch.setattr(cmp, "_PLAN_CACHE_BYTES", sum(a.nbytes for chunk in chunks for a in chunk))
+    fallback = []
+    bootstrap = cmp.bootstrap_bounds
+
+    def batched(pair, block, *args, **kwargs):
+        fallback.append(block)
+        return bootstrap(pair, block, *args, **kwargs)
+
+    monkeypatch.setattr(cmp, "bootstrap_bounds", batched)
+    assert replay() == expected
+    assert fallback == [8, 8]
+
+
+@pytest.mark.parametrize("method", ["circular", "moving", "stationary"])
 @pytest.mark.parametrize("use_dep", [False, True])
 def test_reference_counts_fast_path_parity(case, method, use_dep):
     cmp = importlib.import_module("compare")
@@ -2408,6 +2452,7 @@ def test_direct_finish_calibration_error_refreshes_tsv(case, monkeypatch, capsys
         writer.writerows(rows)
     with pytest.raises(cmp.CalibrationError):
         cli("finish", "T001")
+    assert capsys.readouterr().err.count("campaign.py finish T001") == 2
     with Path("results.tsv").open() as stream:
         refreshed = list(csv.DictReader(stream, delimiter="\t"))
     assert refreshed[-1]["decision"] == "calibration_pending"

@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import math
+import shlex
 import sqlite3
 import sys
 from contextlib import closing
@@ -1037,11 +1038,8 @@ def main() -> None:
             record = update(db, args, policy, expected_holdout_sha256=expected_ho_sha)
         except CalibrationError:
             export(db, policy["budget"])
-            if hasattr(args, "trial"):
-                print(
-                    f"Restore calibration and run campaign.py finish {args.trial}",
-                    file=sys.stderr,
-                )
+            retry = shlex.join(["campaign.py", *sys.argv[1:]])
+            print(f"Restore calibration and run {retry}", file=sys.stderr)
             raise
         if action in ("ledgers", "rank", "attest", "audit", "recheck"):
             print(json.dumps(record, indent=2, allow_nan=False))
