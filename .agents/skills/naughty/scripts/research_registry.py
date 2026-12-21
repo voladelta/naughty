@@ -43,6 +43,9 @@ def index_campaign(db: sqlite3.Connection, root: Path, journal: Path) -> None:
         ]
         tables = {r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         events = {"protocol": frozen}
+        if "calibration_failures" in tables:
+            for row in source.execute("SELECT * FROM calibration_failures"):
+                events[f"calibration_failure/{row[0]}"] = row
         if "reviews" in tables:
             for row in source.execute("SELECT * FROM reviews"):
                 events[f"review/{row[0]}/{row[1]}"] = row

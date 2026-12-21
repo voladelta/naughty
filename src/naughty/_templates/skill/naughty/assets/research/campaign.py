@@ -15,7 +15,10 @@ import integrity
 import numpy as np
 import polars as pl
 from compare import (
+    CalibrationError,
     apply_cli_overrides,
+    cagr_duration,
+    calibration_design,
     calibration_plan,
     calibration_preflight,
     compare,
@@ -59,8 +62,19 @@ FROZEN = (
 )
 
 
+UNFINISHED = ("pending", "calibration_pending")
+
+
 def rows(db: sqlite3.Connection) -> list[dict]:
-    return [json.loads(row[0]) for row in db.execute("SELECT record FROM trials ORDER BY rowid")]
+    records = [json.loads(row[0]) for row in db.execute("SELECT record FROM trials ORDER BY rowid")]
+    # Keep the reservation immutable until its single terminal transition.
+    if records and records[-1]["decision"] in UNFINISHED:
+        failure = db.execute(
+            "SELECT checkpoint FROM calibration_failures WHERE trial=?", (records[-1]["trial_id"],)
+        ).fetchone()
+        if failure:
+            records[-1].update(json.loads(failure[0]), decision="calibration_pending")
+    return records
 
 
 def holdout_rows(db: sqlite3.Connection) -> list[dict]:
@@ -195,7 +209,7 @@ def reserve(
 ) -> dict:
     if not args.hypothesis.strip():
         raise ValueError("Provide a hypothesis before scoring")
-    if records and (records[-1]["decision"] == "pending" or records[0]["decision"] != "baseline"):
+    if records and (records[-1]["decision"] in UNFINISHED or records[0]["decision"] != "baseline"):
         raise ValueError("Resolve the pending trial or failed baseline before continuing")
     if len(records) > budget:
         raise ValueError("Budget exhausted")
@@ -247,7 +261,7 @@ def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
     """Recheck provisional finalists with the closing denominator on verified evidence."""
     if policy.get("selection") != "constrained":
         raise ValueError("Ranking requires constrained selection")
-    if not records or records[0]["decision"] != "baseline" or records[-1]["decision"] == "pending":
+    if not records or records[0]["decision"] != "baseline" or records[-1]["decision"] in UNFINISHED:
         raise ValueError("Complete the baseline and pending trials before ranking")
     corrected = apply_cli_overrides(policy, extra_trials=extra_trials)
     base = integrity.reviewed(records[0], load_trial)
@@ -324,7 +338,7 @@ def _check_holdout_reservation(
     *,
     expected_holdout_sha256: str | None = None,
 ) -> tuple[dict, str, dict | None]:
-    if not records or records[-1]["decision"] == "pending" or records[0]["decision"] != "baseline":
+    if not records or records[-1]["decision"] in UNFINISHED or records[0]["decision"] != "baseline":
         raise ValueError("Resolve the pending trial or failed baseline before holdout")
     if ho_records and ho_records[-1]["decision"] == "pending":
         raise ValueError(f"Resolve the pending holdout for {ho_records[-1]['trial_id']}")
@@ -473,11 +487,18 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
             raise ValueError("Baseline drawdown is undefined")
         annual = float(frame["periods_per_year"][0])
         rets = frame["net_return"].to_numpy()
-        active_folds = sum(sharpe(fold, annual) is not None for fold in np.array_split(rets, cuts))
-        if sharpe(rets, annual) is None or active_folds < policy["min_fold_wins"]:
-            raise ValueError(
-                "Baseline Sharpe is undefined or has fewer active folds than min_fold_wins"
+        if not math.isfinite(annual) or annual <= 0 or frame["periods_per_year"].n_unique() != 1:
+            raise ValueError("Invalid baseline annualization")
+        if policy.get("objective") == "maximize_cagr":
+            cagr_duration(rets, frame["ts_event"].to_numpy(), meta["manifest"]["timeframe"])
+        elif policy.get("selection", "paired") == "paired":
+            active_folds = sum(
+                sharpe(fold, annual) is not None for fold in np.array_split(rets, cuts)
             )
+            if sharpe(rets, annual) is None or active_folds < policy["min_fold_wins"]:
+                raise ValueError(
+                    "Baseline Sharpe is undefined or has fewer active folds than min_fold_wins"
+                )
     record["artifacts"] = {**meta["artifacts"], "result.json": digest(out / "result.json")}
     record["scores"] = json.dumps(
         {
@@ -497,7 +518,22 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
                 break
     record["duplicate_of"] = json.dumps(duplicates) if duplicates else ""
     if len(records) > 1:
+        if "calibration" in policy:
+            years = cagr_duration(
+                frame["net_return"].to_numpy(),
+                frame["ts_event"].to_numpy(),
+                meta["manifest"]["timeframe"],
+            )
+            design = calibration_design(
+                policy, len(frame), years, tail(policy), meta["manifest"], meta["evaluator_sha256"]
+            )
+            if record.get("calibration_design", design) != design:
+                raise ValueError(
+                    "Restore the original calibration design and runtime before finish"
+                )
+            record["calibration_design"] = design
         report = compare(load_trial(Path(records[0]["evidence"])), trial, policy)
+        record.pop("error", None)
         control = next(r for r in records if r["trial_id"] == record["parent_id"])
         parent = load_trial(Path(control["evidence"]))[0]
         prediction = record.get("prediction") or policy.get("objective", "maximize_sharpe")
@@ -629,7 +665,7 @@ def update(
             )
             return record
         if args.action == "recheck":
-            if ho_records or records[-1]["decision"] == "pending":
+            if ho_records or records[-1]["decision"] in UNFINISHED:
                 raise ValueError("Recheck completed development trials before opening holdout")
             target = next((r for r in records[1:] if r["trial_id"] == args.trial), None)
             if not target or not target.get("artifacts"):
@@ -668,14 +704,17 @@ def update(
                 paths[trial] = str(out / "returns.parquet")
             return {"paths": paths, "excluded": excluded}
         if args.action == "status":
-            if records and records[-1]["decision"] == "pending":
+            if records and records[-1]["decision"] in UNFINISHED:
                 _ensure_pending_revision(db, records[-1])
             return None
-        if records and records[-1]["decision"] == "pending":
+        if records and records[-1]["decision"] in UNFINISHED:
             latest = records[-1]
             if args.trial != latest["trial_id"]:
                 raise ValueError("Expected the pending trial ID")
             _ensure_pending_revision(db, latest)
+            recovering = latest["decision"] == "calibration_pending"
+            if recovering and args.action != "finish":
+                raise ValueError("Recover calibration with finish using the original evidence")
             if args.action == "error":
                 if not args.reason.strip():
                     raise ValueError("Provide the failure reason")
@@ -683,7 +722,7 @@ def update(
                     # Preserve valid evidence even when a caller mistakenly requests an error.
                     try:
                         complete(latest.copy(), records, policy, frozen)
-                    except sqlite3.Error:
+                    except CalibrationError, sqlite3.Error:
                         raise
                     except Exception as exc:
                         latest.update(decision="invalid", error=f"{args.reason}: {exc}")
@@ -692,7 +731,21 @@ def update(
                 else:
                     latest.update(decision="error", error=args.reason)
             else:
-                complete(latest, records, policy, frozen)
+                try:
+                    complete(latest, records, policy, frozen)
+                except CalibrationError as exc:
+                    if not recovering:
+                        checkpoint = {
+                            "artifacts": latest["artifacts"],
+                            "calibration_design": latest["calibration_design"],
+                            "error": str(exc),
+                        }
+                        db.execute(
+                            "INSERT INTO calibration_failures(trial,checkpoint) VALUES(?,?)",
+                            (args.trial, json.dumps(checkpoint)),
+                        )
+                        db.commit()  # Preserve the validated evidence even as the CLI fails.
+                    raise
             db.execute(
                 "UPDATE trials SET record=?,finished=CURRENT_TIMESTAMP WHERE id=?",
                 (json.dumps(latest), args.trial),
@@ -941,6 +994,12 @@ def main() -> None:
                 phase = "Finish"
                 args.action = "finish"
                 update(db, args, policy)
+            except CalibrationError:
+                export(db, policy["budget"])
+                print(
+                    f"Restore calibration and run campaign.py finish {args.trial}", file=sys.stderr
+                )
+                raise
             except Exception as exc:
                 args.action = "error"
                 detail = f"{type(exc).__name__}: {exc}"

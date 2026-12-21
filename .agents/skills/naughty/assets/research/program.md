@@ -108,8 +108,10 @@ events are separate. Verify their expected schedule including zero rates.
 T000 is the fixed benchmark (`decision="baseline"`), costs no candidate slot, and cannot open
 the sealed holdout first—never spend a primary greenfield hypothesis as `T000` if that untuned
 rule itself might be the finalist. `campaign.py init` checks manifest
-digests and fold cuts before creating `campaign.sqlite3`, and verifies that `T000` has
-defined Sharpe on at least `min_fold_wins` folds. Each `run` reserves one slot before
+digests and fold cuts before creating `campaign.sqlite3`. Paired Sharpe requires
+defined benchmark Sharpe overall and on at least `min_fold_wins` folds.
+CAGR and constrained screens accept a flat cash benchmark. Candidate trade,
+fold and standalone requirements still apply. Each `run` reserves one slot before
 evaluation; change one causal component per attempt relative to `--parent` (`--parent T001`
 for lineage). All `campaign.py` comparisons stay relative
 to `T000`; to compare a child against a passing parent (`T001`), run
@@ -175,8 +177,10 @@ and both observed CAGR and every standalone lower bound strictly above
 16.39%. The floor defaults to zero. Use `null` only for a purely relative
 test. CAGR compounds net returns over elapsed calendar years including
 the first bar. Each paired draw spans the original duration. A loss of
-100% or more invalidates log compounding. The active Sharpe check on
-T000 still applies when recording the baseline.
+100% or more invalidates log compounding. For a zero-yield cash reference on
+positive-priced data, use a no-entry rule such as
+`nt.Strategy("cash").long(enter=nt.close < 0).size(qty=1)` and verify flat
+equity on the same scoring clock. Benchmark Sharpe remains undefined.
 
 Unknown top-level keys in `gates.json` fail validation. Every comparison
 includes the effective policy, normal and stress limits and minimum trades.
@@ -431,8 +435,17 @@ writers. A failed simulation publishes no partial result. The comparison
 includes the design and artifact hashes and remains reproducible without
 the cache. Use only a trusted local cache. Checksums detect accidental
 changes and cannot authenticate a writer. On checksum failure, stop
-writers, quarantine the cache with its side files and replay the same
-design. Preserve the campaign journal and frozen evidence.
+writers and move only `.naughty-calibration.sqlite3` and its SQLite side
+files to a quarantine directory. Preserve the journal and frozen evidence.
+
+If calibration fails after evaluation, `campaign.py status` reports
+`calibration_pending`. The attempt still counts. The journal pins the saved
+artifacts and calibration design and blocks further selection and new runs.
+Restore the original runtime, resolve the cache or simulation failure and
+run `uv run python campaign.py finish T001` with the affected trial ID.
+This replays the comparison from verified files without executing strategy
+code. Repeated failures leave the same attempt open. For a failure during
+a read-only comparison or ranking, retry the original command after repair.
 
 If extra trials tighten the tail after initialization, the frozen rule raises
 replications only as needed to preserve feasibility, alongside the existing

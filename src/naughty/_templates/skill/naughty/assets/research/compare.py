@@ -431,6 +431,15 @@ def elapsed_years(clock: np.ndarray, bar_ns: int) -> float:
     return (int(clock[-1]) - int(clock[0]) + bar_ns) / (365.25 * 86400e9)
 
 
+def cagr_duration(returns, clock, timeframe):
+    if np.any(returns <= -1):
+        raise ValueError("CAGR requires positive wealth")
+    years = elapsed_years(clock, parse_timeframe_ns(timeframe))
+    if not math.isfinite(years) or years <= 0:
+        raise ValueError("CAGR requires positive duration")
+    return years
+
+
 def cagr_scores(pair: np.ndarray, years: float) -> np.ndarray:
     return np.expm1(np.minimum(np.log1p(pair).sum(axis=0) / years, 700.0))
 
@@ -689,8 +698,11 @@ def calibration_preflight(policy, clock, timeframe):
 CACHE = Path(".naughty-calibration.sqlite3")
 
 
-def cached_reference(policy, n, years, quantile, manifest, evaluator):
-    """Serialize cold computations across CLI processes and verify every read."""
+class CalibrationError(ValueError):
+    """Calibration could not complete. The evaluated trial can be replayed."""
+
+
+def calibration_design(policy, n, years, quantile, manifest, evaluator):
     design = {
         "policy": policy,
         "manifest_sha256": metadata_digest(manifest),
@@ -703,7 +715,12 @@ def cached_reference(policy, n, years, quantile, manifest, evaluator):
         "evaluator_sha256": evaluator,
         "implementation": IMPLEMENTATION,
     }
-    key = metadata_digest(design)
+    return metadata_digest(design)
+
+
+def cached_reference(policy, n, years, quantile, manifest, evaluator):
+    """Serialize cold computations across CLI processes and verify every read."""
+    key = calibration_design(policy, n, years, quantile, manifest, evaluator)
     encoded = json.dumps(policy, sort_keys=True, allow_nan=False)
     with closing(sqlite3.connect(CACHE, timeout=3600)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -806,9 +823,12 @@ def wilson_interval(hits, count):
 def calibrate(result, n, years, quantile, manifest, evaluator=None):
     policy = result["policy"]
     spec = policy["calibration"]
-    key, checksum, hits, persistence_hits = cached_reference(
-        policy, n, years, quantile, manifest, evaluator
-    )
+    try:
+        key, checksum, hits, persistence_hits = cached_reference(
+            policy, n, years, quantile, manifest, evaluator
+        )
+    except Exception as exc:
+        raise CalibrationError(f"Calibration unavailable ({exc})") from exc
     count = spec["replications"]
     p = hits / count
     lower, upper = wilson_interval(hits, count)
@@ -1012,11 +1032,10 @@ def _measure(
     metric = policy.get("objective", "maximize_sharpe").removeprefix("maximize_")
     years = None
     if metric == "cagr":
-        if np.any(pair <= -1):
-            raise ValueError("CAGR requires positive wealth")
         clock = a["ts_event"].to_numpy()
-        bar_ns = parse_timeframe_ns(old["manifest"]["timeframe"])
-        years = elapsed_years(clock, bar_ns)
+        timeframe = old["manifest"]["timeframe"]
+        years = cagr_duration(pair, clock, timeframe)
+        bar_ns = parse_timeframe_ns(timeframe)
         scores = cagr_scores(pair, years).tolist()
         splits = [
             cagr_scores(f, elapsed_years(t, bar_ns)).tolist()
@@ -1162,9 +1181,9 @@ def _measure(
             decision="reject",
             reason="Insufficient trades",
         )
-    if base_score is None or cand_score is None:
-        return dict(result, decision="inconclusive", reason="Undefined Sharpe")
     constrained = result["selection"] == "constrained"
+    if cand_score is None or (base_score is None and not constrained):
+        return dict(result, decision="inconclusive", reason="Undefined Sharpe")
     minimum = policy.get(f"min_{metric}", 0.0)
     floor = None if minimum is None else float(minimum)
     hurdles = [(floor if constrained else left, right) for left, right in splits]

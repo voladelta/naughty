@@ -16,6 +16,9 @@ TOPICS = ("signals", "holdout_signals", "rationale", "control", "search", "robus
 
 
 def initialize(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE calibration_failures(
+        trial TEXT PRIMARY KEY, checkpoint TEXT NOT NULL,
+        recorded TEXT DEFAULT CURRENT_TIMESTAMP)""")
     db.execute("""CREATE TABLE reviews(
         trial TEXT, topic TEXT, result TEXT, verdict TEXT, reviewer TEXT, evidence TEXT,
         recorded TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(trial, topic))""")
@@ -25,6 +28,7 @@ def initialize(db: sqlite3.Connection) -> None:
         inspection INTEGER PRIMARY KEY, decision TEXT NOT NULL, reviewer TEXT, evidence TEXT,
         recorded TEXT DEFAULT CURRENT_TIMESTAMP)""")
     for table in (
+        "calibration_failures",
         "resolutions",
         "protocol",
         "trials",
@@ -55,6 +59,7 @@ def initialize(db: sqlite3.Connection) -> None:
                 {condition if action == "UPDATE" else ""}
                 BEGIN SELECT RAISE(ABORT,'Immutable campaign history'); END""")
     for table, key in (
+        ("calibration_failures", "trial"),
         ("trials", "id"),
         ("holdout", "trial_id"),
         ("reviews", "trial,topic"),
@@ -141,6 +146,7 @@ def attest(db, args, records, holds, load):
     evidence = args.evidence.read_text()
     if not evidence.strip():
         raise ValueError("Supply written evidence")
+    details = {}
     if args.topic == "robustness" and args.verdict == "accept":
         details = json.loads(evidence)
         required = ("parameters", "alternative_samples", "execution", "point_in_time")
@@ -151,7 +157,7 @@ def attest(db, args, records, holds, load):
     development = args.topic == "signals"
     scope = records if development else holds
     target = next((r for r in scope if r["trial_id"] == args.trial), None)
-    if not target or not target.get("artifacts"):
+    if not target or target["decision"] == "calibration_pending" or not target.get("artifacts"):
         raise ValueError("Review requires completed evidence")
     if development and holds:
         raise ValueError("Development reviews closed after opening holdout")

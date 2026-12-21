@@ -2025,3 +2025,111 @@ def test_edge_persistence_reliability(case, monkeypatch):
         report["calibration_coverage"] == 0.99 and report["inference_status"] == "within_tolerance"
     )
     assert report["decision"] == "review"
+
+
+@pytest.mark.parametrize(
+    ("selection", "metric"),
+    [("paired", "cagr"), ("constrained", "cagr"), ("constrained", "sharpe")],
+)
+def test_cash_benchmark(case, monkeypatch, capsys, selection, metric):
+    c, _, raw = case
+    prices = pl.Series(1000 + np.arange(240) * 0.5)
+    freeze(raw.head(240).with_columns(open=prices, high=prices + 1, low=prices - 1, close=prices))
+    path = Path("gates.json")
+    policy = json.loads(path.read_text())
+    del policy["min_sharpe_gain"], policy["min_sharpe"]
+    policy.update(selection=selection, objective=f"maximize_{metric}", min_trades=1, block_bars=[4])
+    if selection == "paired":
+        policy.update(min_cagr_gain=0, max_drawdown_increase=0.01)
+    else:
+        del policy["max_drawdown_increase"]
+    path.write_text(json.dumps(policy))
+    Path("cash.py").write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('cash').long(enter=nt.close<0).size(qty=1)\n"
+    )
+
+    def cli(*args):
+        monkeypatch.setattr(sys, "argv", ["campaign.py", *args])
+        c.main()
+        return json.loads(capsys.readouterr().out)
+
+    baseline = cli("init", "cash.py")
+    assert baseline["decision"] == "baseline" and baseline["scores"]["trade_count"] == 0
+    report = cli("run", "ema10.py", "test active strategy")["comparison"]
+    assert report["sharpe"][0] is None and report["sharpe"][1] is not None
+    assert report["gates"]["trades"] and report["decision"] == "review"
+    if selection == "constrained":
+        assert cli("rank", "--extra-trials", "0")["finalist"] == "T001"
+    if metric == "cagr":
+        assert report["cagr"][0] == 0
+    inactive = cli("run", "cash.py", "test inactive candidate")["comparison"]
+    assert inactive["decision"] == "reject" and not inactive["gates"]["trades"]
+
+
+def test_calibration_failure_finish(case, monkeypatch, capsys):
+    c, _, _ = case
+    cmp = importlib.import_module("compare")
+    path = Path("gates.json")
+    policy = json.loads(path.read_text())
+    del policy["min_sharpe"], policy["min_sharpe_gain"]
+    policy.update(
+        objective="maximize_cagr",
+        budget=2,
+        draws=4000,
+        min_cagr_gain=0,
+        calibration={"lag": 5, "rho": 0.8, "seed": 1, "replications": 1000},
+    )
+    path.write_text(json.dumps(policy))
+    monkeypatch.setattr(cmp, "reference_counts", lambda *args: (947, 800))
+
+    def cli(*args):
+        monkeypatch.setattr(sys, "argv", ["campaign.py", *args])
+        c.main()
+        return json.loads(capsys.readouterr().out)
+
+    cli("init", "ema50.py")
+    first = cli("run", "ema10.py", "warm cache")
+    with sqlite3.connect(cmp.CACHE) as db:
+        db.execute("UPDATE calibration SET hits=999")
+    with pytest.raises(cmp.CalibrationError, match="checksum mismatch"):
+        cli("run", "ema50.py", "last slot")
+    pending = cli("status")
+    assert pending["decision"] == "calibration_pending" and pending["remaining"] == 0
+    assert "checksum mismatch" in pending["error"]
+    evidence = Path(pending["evidence"]) / "result.json"
+    original = evidence.read_bytes()
+    monkeypatch.setattr(c, "evaluate", lambda *args: pytest.fail("duplicate evaluation"))
+    with pytest.raises(ValueError, match="pending trial"):
+        cli("run", "ema10.py", "blocked")
+    with pytest.raises(ValueError, match="finish"):
+        cli("error", "T002", "discard")
+    with pytest.raises(cmp.CalibrationError):
+        cli("finish", "T002")
+    cmp.CACHE.rename("quarantine")
+    cmp.CACHE.write_bytes(b"damaged SQLite header" * 100)
+    with pytest.raises(cmp.CalibrationError, match="not a database"):
+        cli("finish", "T002")
+    cmp.CACHE.unlink()
+    evidence.write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="Evidence changed"):
+        cli("finish", "T002")
+    evidence.write_bytes(original)
+    with monkeypatch.context() as mp:
+        mp.setitem(cmp.IMPLEMENTATION, "compare", "changed")
+        with pytest.raises(ValueError, match="original calibration design"):
+            cli("finish", "T002")
+    recovered = cli("finish", "T002")
+    assert recovered["trial"] == "T002" and recovered["used"] == 2
+    assert recovered["error"] is None and recovered["decision"] in (
+        "reject",
+        "review",
+        "inconclusive",
+    )
+    assert recovered["comparison"]["calibration"] == first["comparison"]["calibration"]
+    assert cli("recheck", "T002", "--extra-trials", "0")["calibration"]["hits"] == 947
+    with pytest.raises(ValueError, match="Budget exhausted"):
+        cli("run", "ema10.py", "blocked")
+    with sqlite3.connect("campaign.sqlite3") as db:
+        assert db.execute("SELECT trial FROM calibration_failures").fetchall() == [("T002",)]
+        with pytest.raises(sqlite3.IntegrityError, match="Immutable"):
+            db.execute("DELETE FROM calibration_failures")
