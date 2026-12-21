@@ -41,6 +41,7 @@ def market(
     persistence=8,
     correlation=0.0,
     adaptive=False,
+    regime=None,
 ):
     # Independent streams by case and replicate. Pair the budgets within a replicate.
     prices, signals = np.random.SeedSequence([seed, CASES.index(case)]).spawn(2)
@@ -56,6 +57,8 @@ def market(
     elif case == "cluster":
         for i in range(1, n):
             x[i] = noise[i] * math.sqrt(0.00001 + 0.9 * x[i - 1] ** 2)
+    if regime == "volatility":
+        x[WARM + dev // 2 :] *= 3
     fields = {}
     for j, child in enumerate(signals.spawn(budget)):
         rng = np.random.default_rng(child)
@@ -68,7 +71,14 @@ def market(
         if adaptive and j:
             fields[f"switch{j}"] = np.repeat(rng.choice([-1.0, 1.0], n), persistence)[:n]
         if case == "weak_edge" and j == 0:
-            x[1:] += (bps / 10000) * signal[:-1]
+            strength = np.full(n, bps / 10000)
+            if regime == "disappear":
+                strength[WARM + dev // 2 :] = 0
+            elif regime == "reverse":
+                strength[WARM + dev :] *= -1
+            elif regime == "intermittent":
+                strength[((np.arange(n) - WARM) // 64) % 2 == 1] = 0
+            x[1:] += strength[1:] * signal[:-1]
         if case == "lookahead":
             signal = np.sign(np.roll(x, -1))
         fields[f"feature{j}"] = signal
@@ -207,6 +217,12 @@ def experiment(task):
             raise AssertionError("Known future feature entered the campaign")
         cli("init", str(path))
         row["reference_lower"] = coverage(cmp, sample, policy)
+        if "regime" in design:
+            # Generator diagnostics only, never inputs to search or the reviewer.
+            aligned = bars["feature0"].to_numpy()[WARM - 1 : WARM - 1 + dev_length] * sample
+            row["quarter_signal_bps"] = [float(v.mean() * 1e4) for v in np.array_split(aligned, 4)]
+            left, right = np.array_split(sample, 2)
+            row["volatility_ratio"] = float(right.std() / left.std())
         candidates = []
         history = []
         for j in range(budget):
@@ -227,6 +243,10 @@ def experiment(task):
             if report["signal_verification"] != "matched":
                 raise AssertionError(report["signal_verification"])
             row.setdefault("inference", []).append(report["inference_status"])
+            if "regime" in design and j == 0:
+                # Fixed signal vs passive, including losers. Never feed the
+                # synthetic change point into candidate selection.
+                row["quarter_cagr_gain"] = [right - left for left, right in report["folds"]]
             history.append((report["cagr"][1] - report["cagr"][0], expression))
             if report["eligibility"] == "review":
                 candidates.append((report["cagr"][1] - report["cagr"][0], result["trial"]))
@@ -254,10 +274,16 @@ def experiment(task):
         row["holdout_gain"] = cagr(trial) - cagr("T000")
         # Test-only reviewer. Give every subjective gate a favorable verdict except
         # when the prespecified held-out passive comparison fails.
+        inference = cli("status")["inference_record"]
         for topic in ("rationale", "control", "search", "robustness", "unseen"):
             evidence = dict.fromkeys(
                 ("parameters", "alternative_samples", "execution", "point_in_time", "inference"),
                 "Synthetic calibration fixture",
+            )
+            evidence["inference"] = dict(
+                inference,
+                decision="override",
+                justification="Synthetic campaign measures selection without a calibration veto",
             )
             Path("fixture.json").write_text(json.dumps(evidence))
             verdict = "reject" if topic == "unseen" and row["holdout_gain"] <= 0 else "accept"
@@ -311,32 +337,51 @@ def _rates(rows):
         return {"n": n, "leakage_rejected": sum(r["leakage_rejected"] for r in rows)}
     selected = [r for r in rows if r["selected"]]
     truth = "T001" if case == "weak_edge" and rows[0]["design"].get("bps", 10) > 0 else None
+    regime = rows[0]["design"].get("regime")
+    # The development signal may have disappeared by the time of promotion.
+    persistent = None if regime in ("disappear", "reverse") else truth
     target = math.expm1(365.25 * (0.0006 if case == "drift" else 0))
     return {
         "n": n,
         "selected": len(selected),
+        **(
+            {
+                "quarter_signal_bps": np.mean(
+                    [r["quarter_signal_bps"] for r in rows], axis=0
+                ).tolist(),
+                "mean_quarter_cagr_gain": np.mean(
+                    [r["quarter_cagr_gain"] for r in rows], axis=0
+                ).tolist(),
+                "lost_last_two_folds": sum(max(r["quarter_cagr_gain"][-2:]) <= 0 for r in rows),
+                "median_volatility_ratio": float(np.median([r["volatility_ratio"] for r in rows])),
+                "holdout_outperformance": sum(r["holdout_gain"] > 0 for r in selected),
+            }
+            if regime
+            else {}
+        ),
         "mean_attempted_candidates": sum(r["attempted_candidates"] for r in rows) / n,
         "intervals_95": {
             "false_selection": wilson(sum(r["selected"] != truth for r in selected), n),
             "false_promotion": wilson(
-                sum(r["promoted"] and r["selected"] != truth for r in selected), n
+                sum(r["promoted"] and r["selected"] != persistent for r in selected), n
             ),
             "selection_power": wilson(sum(r["selected"] == truth for r in selected), n)
             if truth
             else None,
             "promotion_power": wilson(
-                sum(r["promoted"] and r["selected"] == truth for r in selected), n
+                sum(r["promoted"] and r["selected"] == persistent for r in selected), n
             )
-            if truth
+            if persistent
             else None,
         },
         "false_discovery_rate": sum(r["false_discovery_proportion"] for r in rows) / n,
         "promotions": sum(r["promoted"] for r in rows),
         "false_selection_rate": sum(r["selected"] != truth for r in selected) / n,
-        "false_promotion_rate": sum(r["promoted"] and r["selected"] != truth for r in selected) / n,
+        "false_promotion_rate": sum(r["promoted"] and r["selected"] != persistent for r in selected)
+        / n,
         "selection_power": sum(r["selected"] == truth for r in selected) / n if truth else None,
-        "promotion_power": sum(r["promoted"] and r["selected"] == truth for r in selected) / n
-        if truth
+        "promotion_power": sum(r["promoted"] and r["selected"] == persistent for r in selected) / n
+        if persistent
         else None,
         "mean_gain_decay": float(
             np.mean([r["development_gain"] - r["holdout_gain"] for r in selected])
@@ -358,9 +403,14 @@ def designs(stage, budgets):
         for dev in (256, 512, 1024, 2048):
             for bps in (0, 2, 5, 10, 20, 40):
                 yield f"{dev}/{bps}", "weak_edge", 1, {"bps": bps, "dev": dev}
+    elif stage == "breaks":
+        for b in budgets:
+            for regime in ("stable", "disappear", "reverse", "volatility", "intermittent"):
+                yield f"{regime}/{b}", "weak_edge", b, {"regime": regime, "bps": 20}
     elif stage == "seasonal":
         for b in budgets:
             yield f"weekly/{b}", "ar", b, {"lag": 5, "rho": 0.8}
+            yield f"monthly/{b}", "ar", b, {"lag": 21, "rho": 0.8}
     elif stage == "stopping":
         for b in budgets:
             for stop in (False, True):
@@ -386,7 +436,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--stage",
-        choices=["classic", "power", "adaptive", "stopping", "seasonal", "sensitivity"],
+        choices=["classic", "power", "adaptive", "stopping", "seasonal", "breaks", "sensitivity"],
         default="classic",
     )
     parser.add_argument("--replicates", type=int, default=64)

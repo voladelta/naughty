@@ -30,7 +30,7 @@ def case(tmp_path, monkeypatch):
     shutil.copytree(SKILL / "assets/research", tmp_path, dirs_exist_ok=True)
     monkeypatch.chdir(tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
-    for name in ("campaign", "compare", "evaluate"):
+    for name in ("campaign", "compare", "evaluate", "integrity"):
         monkeypatch.delitem(sys.modules, name, raising=False)
     campaign = importlib.import_module("campaign")
     evaluate = importlib.import_module("evaluate")
@@ -43,7 +43,7 @@ def case(tmp_path, monkeypatch):
             f"strategy=nt.Strategy('test').long(enter=close>ema(close,{n})).size(qty=1)\n"
         )
     yield campaign, evaluate, raw
-    for name in ("campaign", "compare", "evaluate"):
+    for name in ("campaign", "compare", "evaluate", "integrity"):
         sys.modules.pop(name, None)
 
 
@@ -1379,8 +1379,8 @@ def test_execution_stress():
         run(delay_bars=-1)
 
 
-@pytest.mark.parametrize("zero_fees", [False, True])
-def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys, zero_fees):
+@pytest.mark.parametrize(("zero_fees", "decline"), [(False, False), (True, False), (False, True)])
+def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys, zero_fees, decline):
     c, _, raw = case
 
     def cli(*args):
@@ -1482,18 +1482,39 @@ def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys, zero_fee
                         "alternative_samples": "Separate synthetic market fixture",
                         "execution": "Inspected order replay",
                         "point_in_time": "Synthetic universe and clocks",
-                        "inference": "Synthetic fixture accepts uncalibrated dependence risk",
+                        "inference": {
+                            **cli("status")["inference_record"],
+                            "decision": "insufficient_evidence" if decline else "override",
+                            "justification": "No applicable null"
+                            if decline
+                            else "Fixture accepts uncalibrated dependence risk",
+                        },
                     }
                 )
             )
             saved = Path("notes").read_text()
             details = json.loads(saved)
-            del details["inference"]
+            for key, value in (
+                ("nominal_confidence", 0.95),
+                ("empirical_coverage", 0.999),
+                ("decision", "accept"),
+                ("justification", " "),
+                ("comparison_sha256", "wrong"),
+            ):
+                invalid = {**details, "inference": {**details["inference"], key: value}}
+                Path("notes").write_text(json.dumps(invalid))
+                with pytest.raises(ValueError, match=r"[Ii]nference"):
+                    attest("T001", topic)
+            details["inference"] = "Looks fine."
             Path("notes").write_text(json.dumps(details))
             with pytest.raises(ValueError, match="inference"):
                 attest("T001", topic)
             Path("notes").write_text(saved)
         attest("T001", topic)
+    if decline:
+        assert cli("status")["inference_status"] == "insufficient_evidence"
+        assert cli("audit")["promotion"] == "blocked"
+        return
     assert cli("audit")["promotion"] == "pending"
     refresh = runpy.run_path(str(SKILL / "scripts/research_registry.py"))["refresh"]
     refresh(tmp_path)
@@ -1502,6 +1523,7 @@ def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys, zero_fee
     assert report["inference_status"] == "undercoverage_risk"
     assert report["calibration_coverage"] is None and report["promotion_requires_review"]
     assert robustness["inference_reviewed"]
+    assert report["inference_decision"] == "override"
     assert robustness["cost_shock"]
     assert [r["decision"] for r in report["inspections"]] == ["resume", "sealed"]
     assert [r["effect"] for r in robustness["shocks"]] == [
@@ -1653,3 +1675,88 @@ def test_bootstrap_seasonal_reference_matches_campaign(case, monkeypatch):
                 pair, block, 365.25, policy, quantile=q, years=len(x) / 365.25
             )
             assert bound == pytest.approx(np.expm1(365.25 * row["bounds"][key][j]), abs=1e-12)
+
+
+def test_bootstrap_calibration_veto(case):
+    c, _, _ = case
+    n = 256
+    meta = {
+        "manifest": {"timeframe": "1d"},
+        "evaluator_sha256": "e",
+        "naughty": "v",
+        "signal_check": {"status": "matched"},
+        "diagnostics": {"max_drawdown": 0.01},
+    }
+
+    def trial(gain):
+        return meta, pl.DataFrame(
+            {
+                "ts_event": np.arange(n) * 86400_000_000_000,
+                "periods_per_year": 365.25,
+                "net_return": np.tile([gain + 0.0001, gain - 0.0001], n // 2),
+            }
+        )
+
+    policy = dict(
+        json.loads(Path("gates.json").read_text()),
+        objective="maximize_cagr",
+        min_cagr_gain=0,
+        budget=1,
+        draws=2000,
+        block_bars=[42],
+        known_lags=[21],
+    )
+    del policy["min_sharpe"], policy["min_sharpe_gain"]
+    runs = trial(0), trial(0.001)
+    assert c.compare(*runs, policy)["eligibility"] == "review"
+    spec = {"lag": 21, "rho": 0.8, "seed": 91200, "replications": 1000}
+    for bad in (
+        dict(spec, lag=True),
+        dict(spec, rho=1),
+        dict(spec, replications=999),
+        dict(spec, hits=1000),
+    ):
+        with pytest.raises(ValueError, match="calibration"):
+            c.validate(dict(policy, calibration=bad))
+    report = c.compare(*runs, dict(policy, calibration=spec))
+    assert report["inference_status"] == "insufficient_evidence"
+    assert report["eligibility"] == "blocked"
+    assert report["decision"] == "inconclusive"
+    assert report["calibration"]["interval_95"][1] < 0.85
+    assert report["calibration"]["hits"] / 1000 == report["calibration_coverage"]
+    evidence = dict(
+        c.integrity.inference_record(report), decision="override", justification="override attempt"
+    )
+    with pytest.raises(ValueError, match="insufficient_evidence"):
+        c.integrity.validate_inference(evidence, report)
+
+
+@pytest.mark.parametrize(
+    ("hits", "expected", "decision"),
+    [
+        (990, "within_tolerance", "accept"),
+        (955, "inconclusive", "override"),
+        (900, "insufficient_evidence", "insufficient_evidence"),
+    ],
+)
+def test_bootstrap_calibration_policy(case, monkeypatch, hits, expected, decision):
+    c, _, _ = case
+    cmp = importlib.import_module("compare")
+    monkeypatch.setattr(cmp, "reference_hits", lambda *_: hits)
+    policy = {"calibration": {"lag": 1, "rho": 0, "replications": 1000, "seed": 1}}
+    report = {
+        "policy": policy,
+        "bootstrap_method": "circular",
+        "nominal_confidence": 0.975,
+        "inference_risks": [],
+    }
+    cmp.calibrate(report, 256, 1, 0.025, {"sha256": "first"})
+    assert report["calibration"]["status"] == expected
+    assert report["calibration"]["minimum_coverage"] == pytest.approx(0.955)
+    evidence = dict(
+        c.integrity.inference_record(report), decision=decision, justification="Fixture"
+    )
+    assert c.integrity.validate_inference(evidence, report) == decision
+    cmp.calibrate(report, 256, 1, 0.025, {"sha256": "different"})
+    with pytest.raises(ValueError, match="frozen comparison"):
+        c.integrity.validate_inference(evidence, report)

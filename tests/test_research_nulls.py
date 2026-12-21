@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 
 def test_synthetic_campaign_replay(tmp_path):
@@ -101,16 +102,35 @@ def test_delayed_dependence_regression_guard(monkeypatch):
     row = lab.measure((101000, "weekly", 200))
     assert 5 in row["detected_lags"]
     assert set(row["bounds"]) == {"4", "16", "auto", "plugin", "hac15", "block_t16", "combined"}
-    report = {
-        "weekly": {
-            "attempts": 1000,
-            "failures": 0,
-            "detected": 1000,
-            "median_auto": 30,
-            "0.95": {"auto": {"hits": 795}},
-            "0.975": {"auto": {"hits": 839}},
-        }
-    }
-    assert not lab.regression(report)
-    report["weekly"]["0.95"]["auto"]["hits"] = 733
-    assert lab.regression(report)
+    monthly = lab.measure((101000, "monthly", 200))
+    assert monthly["oracle_se"] == pytest.approx(0.00253783134648)
+    assert 21 in monthly["detected_lags"]
+    # Other harmonics remain present even if the detector drops the injected lag.
+    row["detected_lags"].remove(5)
+    report = lab.summarize([row] * 1000)
+    assert report["weekly"]["detected"] == 1000
+    assert report["weekly"]["coverage_given_injected_detection"]["0.95"] is None
+    assert "weekly missed injected lag 5" in lab.regression(report)
+    iid = lab.measure((101000, "iid", 200))
+    iid["detected_lags"] = [4]
+    assert "Excess IID false detections" in lab.regression(lab.summarize([iid] * 1000))
+
+
+def test_research_nulls_structural_breaks(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    lab = importlib.import_module("research_nulls")
+
+    def generate(regime):
+        bars, _ = lab.market("weak_edge", 42, 1, regime=regime, bps=20)
+        shocks = np.diff(bars["close"].to_numpy()) / bars["close"].to_numpy()[:-1]
+        return shocks[lab.WARM - 1 :] * bars["feature0"].to_numpy()[lab.WARM - 1 : -1]
+
+    stable = generate("stable")
+    for regime, cut, delta in (("disappear", lab.DEV // 2, 0.002), ("reverse", lab.DEV, 0.004)):
+        observed = generate(regime)
+        np.testing.assert_allclose(observed[:cut], stable[:cut])
+        np.testing.assert_allclose(stable[cut:] - observed[cut:], delta)
+    np.testing.assert_allclose(generate("volatility")[128:] - 0.002, 3 * (stable[128:] - 0.002))
+    np.testing.assert_allclose(
+        stable - generate("intermittent"), 0.002 * ((np.arange(len(stable)) // 64) % 2), atol=1e-14
+    )

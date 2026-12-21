@@ -1,8 +1,10 @@
 """Compare two frozen development trials using a prespecified paired Sharpe or CAGR test."""
 
 import argparse
+import hashlib
 import json
 import math
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -196,6 +198,7 @@ POLICY_KEYS = {
     "bootstrap_method",
     "dependence_block",
     "known_lags",
+    "calibration",
     "fold_starts",
     "alpha",
     "objective",
@@ -220,6 +223,8 @@ def validate(policy: dict) -> None:
         raise TypeError("Expected a policy object")
     if unknown := policy.keys() - POLICY_KEYS:
         raise ValueError(f"Unknown policy keys: {sorted(unknown)}")
+    if "calibration" in policy:
+        validate_calibration(policy)
     extra = policy.get("extra_trials", 0)
     if type(extra) is not int or not 0 <= extra < policy["prior_trials_including_baseline"]:
         raise ValueError("Invalid extra_trials within prior count")
@@ -547,11 +552,120 @@ def fold_cuts(ts: np.ndarray, policy: dict) -> int | np.ndarray:
     return cuts
 
 
+def validate_calibration(policy):
+    spec = policy["calibration"]
+    if (
+        policy.get("objective") != "maximize_cagr"
+        or not isinstance(spec, dict)
+        or set(spec) != {"lag", "rho", "seed", "replications"}
+        or any(type(spec[k]) is not int for k in ("lag", "seed", "replications"))
+        or spec["lag"] < 1
+        or spec["seed"] < 0
+        or spec["replications"] < 1000
+        or type(spec["rho"]) not in (int, float)
+        or not 0 <= spec["rho"] < 1
+    ):
+        raise ValueError(
+            "Invalid calibration. Use CAGR, lag >= 1, 0 <= rho < 1, seed >= 0, replications >= 1000"
+        )
+
+
+@lru_cache(maxsize=8)
+def reference_hits(encoded_policy, n, years, quantile):
+    """Replay the frozen lower-bound rule under zero log growth vs flat cash.
+
+    Condition on the actual bootstrap RNG seed. Independent market paths
+    start in stationarity, with marginal per-bar log SD fixed at one percent.
+    """
+    policy = json.loads(encoded_policy)
+    spec = policy["calibration"]
+    lag, rho = spec["lag"], spec["rho"]
+    if lag >= n:
+        raise ValueError("Calibration lag must be shorter than the scoring sample")
+    rng = np.random.default_rng(spec["seed"])
+    hits = 0
+    for _ in range(spec["replications"]):
+        x = rng.normal(0, 0.01, n)
+        x[lag:] *= math.sqrt(1 - rho**2)
+        for i in range(lag, n):
+            x[i] += rho * x[i - lag]
+        pair = np.column_stack((np.zeros(n), np.expm1(x)))
+        lengths = set(policy["block_bars"])
+        if policy.get("dependence_block"):
+            lengths.add(
+                nt.validation.dependence_block_length(
+                    np.log1p(pair[:, 1]), known_lags=policy.get("known_lags", [])
+                )
+            )
+        # A claim must clear every block length. Flat baseline makes
+        # standalone and paired lower bounds identical at this null.
+        lower = [
+            bootstrap_bounds(pair, b, 1, policy, quantile=quantile, years=years)[1]
+            for b in sorted(lengths)
+        ]
+        if any(v is None or not math.isfinite(v) for v in lower):
+            raise ValueError("Invalid calibration draw")
+        hits += int(min(lower) <= 0)
+    return hits
+
+
+def calibrate(result, n, years, quantile, manifest):
+    policy = result["policy"]
+    spec = policy["calibration"]
+    hits = reference_hits(json.dumps(policy, sort_keys=True), n, years, quantile)
+    count = spec["replications"]
+    p = hits / count
+    z = 1.96
+    center = (p + z * z / (2 * count)) / (1 + z * z / count)
+    half = z * math.sqrt((p * (1 - p) + z * z / (4 * count)) / count) / (1 + z * z / count)
+    nominal = result["nominal_confidence"]
+    # Never allow a two-point margin to swamp a small corrected tail.
+    floor = nominal - min(0.02, quantile)
+    status = (
+        "insufficient_evidence"
+        if center + half < floor
+        else "inconclusive"
+        if center - half < floor
+        else "within_tolerance"
+    )
+    result["calibration"] = {
+        "scope": "marginal_log_growth_vs_cash",
+        "representative_null": spec,
+        "scored_bars": n,
+        "years": years,
+        "engine": nt.__version__,
+        "design_sha256": hashlib.sha256(
+            json.dumps([manifest, policy, quantile], sort_keys=True, allow_nan=False).encode()
+        ).hexdigest(),
+        "method": result["bootstrap_method"],
+        "nominal_confidence": nominal,
+        "hits": hits,
+        "empirical_coverage": p,
+        "interval_95": [max(0, center - half), min(1, center + half)],
+        "minimum_coverage": floor,
+        "status": status,
+    }
+    result["calibration_coverage"] = p
+    if status == "insufficient_evidence":
+        result["inference_status"] = status
+        result["inference_risks"].append("Reference coverage interval entirely below tolerance")
+    elif status == "inconclusive":
+        result["inference_status"] = "undercoverage_risk"
+        result["inference_risks"].append("Reference coverage interval overlaps tolerance")
+    elif not result["inference_risks"]:
+        result["inference_status"] = status
+
+
 def compare(
     base: tuple[dict, pl.DataFrame], trial: tuple[dict, pl.DataFrame], policy: dict
 ) -> dict:
     report = _compare(base, trial, policy)
-    if report["signal_verification"] == "failed" or report.get("stress_status") in (
+    if report["inference_status"] == "insufficient_evidence":
+        report["eligibility"] = "blocked"
+        if report["decision"] == "review":
+            report["decision"] = "inconclusive"
+            report["reason"] = "insufficient_evidence"
+    elif report["signal_verification"] == "failed" or report.get("stress_status") in (
         "failed",
         "ineffective",
     ):
@@ -706,6 +820,8 @@ def _compare(
         result["warnings"].append(
             f"All blocks shorter than dependence estimate {recommended}. Check empirical coverage."
         )
+    if "calibration" in policy:
+        calibrate(result, len(pair), years, quantile, old["manifest"])
     if metric == "cagr":
         result["cagr"] = scores
     stresses = stress_checks(new, policy)

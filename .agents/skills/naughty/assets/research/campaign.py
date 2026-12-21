@@ -108,7 +108,9 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
     comparison = json.loads(last.get("gates") or "{}")
     inference = ho_records[0].get("final_comparison", {}) if ho_records else comparison
     return {
-        **integrity.inference_summary(inference or {}),
+        **integrity.inference_summary(
+            inference or {}, ho_records[0].get("reviews") if ho_records else None
+        ),
         "campaign_state": integrity.state(inspections, ho_records),
         "inspections": inspections,
         "reviews": {r["trial_id"]: r["reviews"] for r in records if r.get("reviews")},
@@ -759,6 +761,8 @@ def preflight_init(source: Path, policy: dict) -> None:
     available = _extract_timestamps_ns(pl.read_parquet(Path(manifest["development"])))
     scored_ts = np.unique(available[available >= score_start])
     fold_cuts(scored_ts, policy)
+    if policy.get("calibration", {}).get("lag", 0) >= len(scored_ts):
+        raise ValueError("Calibration lag must be shorter than the scoring sample")
 
 
 def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: dict) -> str:

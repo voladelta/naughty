@@ -1325,7 +1325,7 @@ def _compute_path_stats_precomp(
 def dependence_profile(
     returns: Sequence[float] | np.ndarray, *, known_lags: Sequence[int] = ()
 ) -> dict[str, Any]:
-    """Scan raw and absolute deviations through sqrt(n) and declared horizons.
+    """Scan raw and absolute deviations through 2 sqrt(n) and declared horizons.
 
     Flags are screening diagnostics. The threshold accounts for the number
     of inspected correlations under an IID Gaussian reference approximation.
@@ -1338,33 +1338,45 @@ def dependence_profile(
     if any(k >= n for k in declared):
         raise InvalidExprError("Known lags must be shorter than the sample")
     horizon = min(n - 1, math.ceil(math.sqrt(n)))
+    screen = min(n - 1, 2 * horizon)
     lags = sorted(set(range(1, horizon + 1)) | declared)
+    # Screen a wider range for inference warnings without changing the
+    # block estimator or using noisy long-lag mass to inflate its length.
+    scanned = sorted(set(range(1, screen + 1)) | declared)
     threshold = NormalDist().inv_cdf(1 - 0.05 / (4 * max(1, len(lags)))) / math.sqrt(n)
+    screen_threshold = NormalDist().inv_cdf(1 - 0.05 / (4 * max(1, len(scanned)))) / math.sqrt(n)
     x = x / max(float(np.abs(x).max()), np.finfo(float).tiny)
     centered = x - x.mean()
     persistence = 1.0
     detected = set()
+    length_lags = set()
     for series in (centered, np.abs(centered) - np.abs(centered).mean()):
         energy = float(series @ series)
         if not energy:
             continue
         mass = 0.0
-        for lag in lags:
+        for lag in scanned:
             corr = abs(float(series[:-lag] @ series[lag:]) / energy)
-            if corr > threshold:
+            if corr > screen_threshold:
                 detected.add(lag)
+            if lag > horizon and lag not in declared:
+                continue
+            if corr > threshold:
+                length_lags.add(lag)
             if corr > 2 / math.sqrt(n):
                 mass += corr
         persistence = max(persistence, 1 + 2 * mass)
     # Preserve at least half the within-block pairs at the longest flagged
     # or prespecified lag, subject to retaining four blocks.
-    floor = 2 * max(declared | detected, default=0)
+    floor = 2 * max(declared | length_lags, default=0)
     requested = max(floor, round((n * persistence**2) ** (1 / 3)))
     length = min(max(1, n // 4), requested)
     return {
         "block_length": length,
         "detected_lags": sorted(detected),
-        "scan_through": horizon,
+        "scan_through": screen,
+        "length_scan_through": horizon,
+        "length_lags": sorted(length_lags),
         "known_lags": sorted(declared),
         "capped": length < requested,
     }

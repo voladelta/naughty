@@ -114,7 +114,7 @@ The adaptive null pairs fixed and feedback-driven searches on identical IID path
 
 The sensitivity stage changes one factor at a time. It exercises budgets 1/4/16/64, AR coefficients 0/0.2/0.4/0.6/0.8, persistence 1/5/20/60 bars and signal copying probabilities 0/0.5/0.9/0.99. Copy probability is the expected correlation to the first binary signal. Realized return correlations differ. Persistence uses the 10 bp effect. The other sweeps use null signals. One replicate checks execution only. Larger budgets also increase bootstrap draws to maintain tail resolution.
 
-## Inference reliability and delayed dependence
+## Inference reliability and delayed dependence at cbba944
 
 Use three distinct checks. Smoke tests verify numerical behavior and data handling. The frozen regression detects deterioration on common random numbers. Larger scientific runs estimate uncertainty on a disjoint seed range. Rerunning a range reproduces the same study and adds no independent evidence.
 
@@ -166,3 +166,108 @@ The scan flagged at least one lag on every dependent path and 187 of 5,000 IID p
 In 64 independent lag-five campaigns at budget one, all 64 comparisons flagged undercoverage risk. None selected or promoted a winner. The Wilson 95% interval for false promotion spans 0% to 5.7%. This experiment uses the engine, independent signal signs, a declared five-bar lag, the extra automatic block gate and the same favorable synthetic review fixture used above. Its denominator counts campaigns, separately from reference coverage.
 
 The stopping stage compares adaptive searches that exhaust the reserved budget with paired searches that stop at the first qualifying development result. The full budget still determines the tail correction. The log records attempted candidates and parent choices. Seeds 95051–95063 were deliberately chosen to replay previously observed successes and exercise early stopping. They provide a functional check only. At 95063 early stopping selected T001 after one attempt while exhaustive search selected T003 after four. The scheduled sample uses separate seeds to estimate rates.
+
+## Seasonal reliability and structural breaks after cbba944
+
+Reproduce the independent checks with the locked environment. The campaign
+fixtures explicitly override uncalibrated inference to measure the behavior
+of the other gates. The synthetic reviewer never sees the injected regime.
+Keep these promotion rates separate from marginal reference coverage.
+
+```sh
+uv run --locked python tests/research_dependence.py --seed 410000 --replicates 2000 --output reference.json
+uv run --locked python tests/research_nulls.py --stage breaks --seed 420000 --replicates 32 --budgets 1 --output breaks.json
+uv run --locked python tests/research_nulls.py --stage seasonal --seed 430000 --replicates 32 --budgets 1 --output seasonal.json
+uv run --locked python tests/research_nulls.py --stage stopping --seed 440000 --replicates 32 --budgets 4 --output stopping.json
+```
+
+### Detecting a seasonal lag and measuring coverage
+
+The warning scan now checks through twice ceil(√n) and declared lags.
+The sensitivity length retains the original shorter scan, its own threshold
+and the declared lags. This separates warnings from the resampling rule.
+At n = 256 the warning scan includes 21. A monthly AR process with coefficient
+0.8 uses 21 independent stationary chains with 1% innovation standard deviation.
+The Gaussian oracle uses the exact variance of the sample mean. For lag L,
+coefficient ρ and innovation variance σ² it is
+
+```text
+σ² [n + 2 Σ (n − jL) ρ^j] / [(1 − ρ²) n²],   1 ≤ j ≤ floor((n − 1)/L).
+```
+
+The monthly standard error is 0.00253783. The oracle knows the generator.
+It is a simulation check and cannot supply a real strategy's standard error.
+
+| Process | Injected lag detected | Auto 95% | Wilson 95% interval | Auto 97.5% |
+| --- | ---: | ---: | ---: | ---: |
+| IID | 2.9% false flags | 95.55% | 94.56–96.37% | 97.60% |
+| AR(1) 0.6 | 100% | 93.00% | 91.80–94.04% | 95.55% |
+| AR(1) 0.8 | 100% | 91.55% | 90.25–92.69% | 94.15% |
+| Lag 5, 0.8 | 100% | 82.60% | 80.88–84.20% | 86.65% |
+| Lag 21, 0.8 | 100% | 71.45% | 69.43–73.39% | 75.05% |
+
+All dependent paths triggered their true lag. Conditional coverage therefore
+equals the unconditional result on those paths. Declaring lag 21 gave 71.10%
+and 74.10% coverage. The oracle gave 95.45% and 97.35%. The monthly
+automatic estimate and the declared variant both show insufficient evidence.
+
+CI requires at least 990 of 1,000 true-lag detections per dependent process,
+at most 40 IID paths with any detection, at least 98% detection of each
+weekly harmonic at lags 10 and 15, and a median last weekly flag of at
+least 15. The last flag is a screening horizon and can include noise.
+Removing lag five from the frozen weekly records leaves 1,000 paths with
+other flags and fails the injected-lag check. Frozen monthly coverage was
+698/732 hits at the two levels, 706/728 for declared lag and 944/972 for
+the oracle. CI guards both bootstrap series against losses over five hits
+and checks the oracle against a two-point absolute shortfall.
+
+For campaign use, see the [frozen calibration policy](../.agents/skills/naughty/assets/research/program.md).
+It simulates the prespecified zero-log-growth null with 1% marginal log
+standard deviation, uses the campaign bootstrap seed on every path and
+checks the minimum bound across required lengths at the corrected tail.
+This differs from the paired research table, which varies the bootstrap
+seed with each path. It never imports a row from this table as campaign evidence.
+
+### Paired change-point pilot
+
+Each cell uses the same 32 price innovations and signals with 20 bp conditional
+return shifts. The signal disappears after 128 development bars, reverses
+at the first holdout return, persists through tripled innovation volatility
+from bar 129 onward, or switches on and off in 64-bar runs. Each quarter
+below is a 64-bar development fold. Gains are average net CAGR differences
+against passive in percentage points for T001, including rejected trials.
+Annualizing short windows amplifies variation.
+
+| Regime | Four development fold gains | Selected | Beat passive in holdout | Promoted |
+| --- | --- | ---: | ---: | ---: |
+| Stable | 7.81, 7.54, 8.15, 6.85 | 17 | 17 | 16 |
+| Disappearing | 7.81, 7.54, 0.61, −0.53 | 5 | 3 | 2 |
+| Reversing | 7.81, 7.54, 8.15, 6.85 | 17 | 0 | 0 |
+| Volatility jump | 7.81, 7.54, 10.39, 6.05 | 3 | 3 | 2 |
+| Intermittent | 7.81, −0.02, 8.23, −0.53 | 6 | 6 | 5 |
+
+T001 carries development signal in every regime. Promotions in the
+disappearing and reversing cases count as false because the positive edge
+is gone at holdout. Two false promotions after disappearance give 6.25%
+with a Wilson 95% interval of 1.73–20.15%. The observed volatility ratio
+in the jump case had median 2.96. These pilot results leave substantial
+uncertainty. The changing regime is diagnostic information only.
+
+At budget one the seasonal campaigns selected one of 32 under each null,
+promoting one weekly and zero monthly. At budget four both adaptive searches
+selected one of 32 and promoted zero. Stopping at first qualification used
+3.90625 attempts on average against four for exhaustive search. The budget
+correction stays fixed. These paired operating characteristics do not
+establish valid post-selection confidence bounds.
+
+### Campaign calibration policy check
+
+A separate 1,000-path check per null used seed 450000, 256 daily bars,
+duration 256/365.25 years, circular blocks 4 and 16 plus the automatic
+length, the generating lag in `known_lags`, 2,000 draws with bootstrap seed
+42 and a 2.5% lower tail. The 95.5% floor follows from a 97.5% target.
+IID with lag 1 covered 973 paths (Wilson interval 96.10–98.14%) and cleared
+the floor. At coefficient 0.8, lag 5 covered 865 (84.24–88.48%) and lag
+21 covered 796 (76.99–81.98%). Both seasonal cells yielded
+`insufficient_evidence`. The raw counts measure the frozen reference
+rule before selection. Each campaign must justify its own null choice.

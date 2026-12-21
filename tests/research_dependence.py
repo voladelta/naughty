@@ -12,13 +12,21 @@ import numpy as np
 
 import naughty as nt
 
-PROCESSES = {"iid": (1, 0.0), "ar60": (1, 0.6), "ar80": (1, 0.8), "weekly": (5, 0.8)}
+PROCESSES = {
+    "iid": (1, 0.0),
+    "ar60": (1, 0.6),
+    "ar80": (1, 0.8),
+    "weekly": (5, 0.8),
+    "monthly": (21, 0.8),
+}
 N = 256
 
 
 def path(seed, name):
     lag, rho = PROCESSES[name]
     x = np.random.default_rng(seed).normal(0, 0.01, N + 128)
+    if name == "monthly":
+        x[:lag] /= math.sqrt(1 - rho**2)  # stationary, independent seasonal chains
     for t in range(lag, len(x)):
         x[t] += rho * x[t - lag]
     return x[128:]
@@ -86,12 +94,23 @@ def measure(task):
         x = path(seed, name)
         profile = nt.validation.dependence_profile(x)
         auto = profile["block_length"]
+        row["scan_through"] = profile["scan_through"]
         row["detected_lags"] = profile["detected_lags"]
         row["plugin"] = plugin_length(x)
         row["auto"] = auto
         bounds = {}
         q = np.array([0.05, 0.025])
-        for key, length in {"4": 4, "16": 16, "auto": auto, "plugin": row["plugin"]}.items():
+        lengths = {"4": 4, "16": 16, "auto": auto, "plugin": row["plugin"]}
+        lag, rho = PROCESSES[name]
+        if name == "monthly":
+            lengths["declared"] = nt.validation.dependence_block_length(x, known_lags=[lag])
+            # Exact Gaussian benchmark, with finite-sample pair counts.
+            pairs = N + 2 * sum((N - h) * rho ** (h // lag) for h in range(lag, N, lag))
+            row["oracle_se"] = 0.01 * math.sqrt(pairs / (1 - rho**2)) / N
+            bounds["oracle"] = x.mean() - row["oracle_se"] * np.array(
+                [NormalDist().inv_cdf(1 - p) for p in q]
+            )
+        for key, length in lengths.items():
             sums = circular(x, length, seed, draws)
             if key == "16":
                 bounds.update(sensitivities(x, sums, q))
@@ -109,7 +128,7 @@ def measure(task):
 
 def summarize(rows):
     report = {}
-    for name in PROCESSES:
+    for name, (lag, rho) in PROCESSES.items():
         subset = [r for r in rows if r["market"] == name]
         ok = [r for r in subset if "bounds" in r]
         n = len(ok)
@@ -118,9 +137,26 @@ def summarize(rows):
             continue
         cell["median_auto"] = float(np.median([r["auto"] for r in ok]))
         cell["detected"] = sum(bool(r["detected_lags"]) for r in ok)
+        detected = [r for r in ok if lag in r["detected_lags"]] if rho else []
+        cell["injected_hits"] = len(detected) if rho else None
+        cell["injected_rate"] = len(detected) / n if rho else None
+        cell["iid_false_rate"] = cell["detected"] / n if not rho else None
+        cell["harmonic_rates"] = {
+            str(k): sum(k in r["detected_lags"] for r in ok) / n
+            for k in (2 * lag, 3 * lag)
+            if rho and k <= ok[0]["scan_through"]
+        }
+        cell["median_last_detection"] = float(
+            np.median([max(r["detected_lags"], default=0) for r in ok])
+        )
         cell["median_plugin"] = float(np.median([r["plugin"] for r in ok]))
         for j, confidence in enumerate((0.95, 0.975)):
             rates = cell[str(confidence)] = {}
+            cell.setdefault("coverage_given_injected_detection", {})[str(confidence)] = (
+                sum(r["bounds"]["auto"][j] <= 0 for r in detected) / len(detected)
+                if detected
+                else None
+            )
             for k in ok[0]["bounds"]:
                 hits = sum(r["bounds"][k][j] <= 0 for r in ok)
                 p = hits / n
@@ -131,6 +167,7 @@ def summarize(rows):
                     "hits": hits,
                     "empirical": p,
                     "interval": [center - half, center + half],
+                    "insufficient_evidence": center + half < confidence - 0.02,
                     "undercoverage_risk": p < confidence - 0.02 and center + half < confidence,
                 }
     return report
@@ -138,25 +175,46 @@ def summarize(rows):
 
 # Hits on 1,000 shared paths per market at 95% and 97.5%, respectively.
 PREVIOUS = {"iid": (935, 968), "ar60": (914, 949), "ar80": (893, 933), "weekly": (733, 764)}
-FROZEN = {"iid": (937, 970), "ar60": (914, 946), "ar80": (891, 928), "weekly": (795, 839)}
+FROZEN = {
+    "iid": (937, 970),
+    "ar60": (914, 946),
+    "ar80": (891, 928),
+    "weekly": (795, 839),
+    "monthly": (698, 732),
+}
 
 
 def regression(report):
-    failures = []
+    failures = [name + " missing" for name in PROCESSES.keys() - report.keys()]
     for name, cell in report.items():
         if cell["failures"] or cell["attempts"] != 1000:
             failures.append(name + " incomplete")
             continue
         for j, level in enumerate(("0.95", "0.975")):
             result = cell[level]["auto"]
-            result["delta_hits_187ed66"] = result["hits"] - PREVIOUS[name][j]
+            if name in PREVIOUS:
+                result["delta_hits_187ed66"] = result["hits"] - PREVIOUS[name][j]
             result["delta_hits_frozen"] = result["hits"] - FROZEN[name][j]
-            if min(result["delta_hits_frozen"], result["delta_hits_187ed66"]) < -5:
+            if min(result["delta_hits_frozen"], result.get("delta_hits_187ed66", 0)) < -5:
                 failures.append(f"{name} at {level} lost over five covered seeds")
             if name == "iid" and result["empirical"] < float(level) - 0.02:
                 failures.append(f"IID coverage below absolute floor at {level}")
-        if name == "weekly" and (cell["detected"] < 990 or cell["median_auto"] < 25):
-            failures.append("Delayed dependence scan regressed")
+            if name == "monthly" and (
+                cell[level]["oracle"]["empirical"] < float(level) - 0.02
+                or cell[level]["declared"]["hits"] < (701, 723)[j]
+            ):
+                failures.append(f"Monthly oracle or declared-lag coverage regressed at {level}")
+        if name == "iid":
+            if cell["iid_false_rate"] > 0.04:
+                failures.append("Excess IID false detections")
+        elif cell["injected_hits"] < 990:
+            failures.append(f"{name} missed injected lag {PROCESSES[name][0]}")
+        if name == "weekly" and (
+            cell["median_auto"] < 25
+            or cell["median_last_detection"] < 15
+            or min(cell["harmonic_rates"].get(k, 0) for k in ("10", "15")) < 0.98
+        ):
+            failures.append("Weekly harmonics or estimated horizon regressed")
     return failures
 
 

@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stage: [coverage, seasonal, stopping, power]
+        stage: [coverage, seasonal, stopping, power, breaks]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6

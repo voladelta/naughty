@@ -337,7 +337,8 @@ from the baseline, candidate and spread. This preserves every configured
 Set `known_lags` to distinct positive bar counts for material holding,
 rebalance and seasonal periods, for example `[5, 10, 15]`. The heuristic
 checks every lag through the ceiling of the square root of sample size,
-plus declared lags, on returns and absolute deviations. Inspect
+plus declared lags, on returns and absolute deviations. The separate warning
+scan extends to twice this horizon and includes declared lags. Inspect
 `dependence_profiles` for the baseline, candidate and spread.
 For CAGR it uses log returns. Treat `nominal_confidence` as a target.
 At 256 observations with lag-five AR coefficient 0.8, automatic circular
@@ -347,7 +348,39 @@ interpreting bounds. `unknown` gives no assurance. Synthetic reference
 coverage cannot be assigned to an arbitrary campaign. Its
 `calibration_coverage` remains null. Review serial dependence, the adjusted
 tail, sample size and applicability of calibration before promotion.
-Calibrate the frozen design on representative nulls before relying on its bounds.
+
+Use `calibration` in `gates.json` for a CAGR campaign when a stationary
+seasonal Gaussian log-return process against flat cash is a defensible null.
+Describe why this approximates the claim in the research plan before init.
+For example, freeze the following field alongside the other policy fields.
+
+```json
+"calibration": {"lag": 21, "rho": 0.8, "seed": 91200, "replications": 1000}
+```
+
+The null starts independent seasonal chains in stationarity at zero mean
+and 1% marginal per-bar log standard deviation. Choose a positive lag
+shorter than the sample, 0 ≤ rho < 1, a nonnegative seed and at least
+1,000 paths. Set rho to zero for IID. Set `known_lags` separately to test
+the rule with explicit knowledge of the seasonal period. The evaluator
+replays the actual duration, block rules, method, draw count, bootstrap
+seed and adjusted tail. Runtime scales with replications and draws.
+Each path counts once. The smallest lower bound must cover zero because
+a positive claim requires every length to clear zero. The comparison
+stores the specification, hits, coverage, 95% Wilson interval and design
+digest in the campaign journal. This is a marginal check of a zero-growth
+bound. Selection, nonzero hurdles, risky benchmarks and actual strategy
+returns require separate evidence. Leave calibration unset for unsupported
+claims including Sharpe. Empirical coverage then stays null.
+
+The coverage floor is nominal confidence less the smaller of two percentage
+points and the adjusted tail probability. This operational tolerance limits
+the allowed excess error to at most one additional nominal tail. An interval
+entirely below the floor yields `insufficient_evidence`, blocks qualification
+before holdout access and cannot be overridden. An interval crossing the floor
+is inconclusive. Even an interval entirely above the floor cannot establish
+that the null represents the strategy. Record selection risk separately.
+
 Increase draws for small tails. Inspect `blocks_per_draw` and `warnings` for every
 block length. Fewer than five blocks triggers a warning because draws may vary too
 little. Assess sample adequacy before freezing the protocol. A failed `signal_check` always marks the comparison
@@ -492,8 +525,23 @@ Provide a separate evidence file for each topic.
 | `rationale` | Economic mechanism, counterparties, time horizon and conditions for decay |
 | `control` | Prespecified competing explanation, control revision, directional prediction, effect and uncertainty. A failed parent prediction blocks promotion. |
 | `search` | Reconciled prior, actual and unjournaled trials including losers and errors. Explain the statistical diagnostics. |
-| `robustness` | JSON with five nonempty text fields named `parameters`, `alternative_samples`, `execution`, `point_in_time` and `inference`. In `inference`, explain whether dependence, sample size and calibration support the claimed uncertainty. Cite evidence and results for each. A passing fee shock above 1× is required. |
+| `robustness` | JSON with four nonempty text fields named `parameters`, `alternative_samples`, `execution`, `point_in_time` and the structured `inference` object below. Cite evidence and results for each. A passing fee shock above 1× is required. |
 | `unseen` | Independent custody, dates, prior access, overlapping samples, power and prespecified holdout results including the benchmark when required |
+
+For the robustness attestation, copy the finalist's `inference_record`
+from `campaign.py status` after holdout evaluation into the `inference`
+object. Add exactly `decision` and `justification`. Explain sample size,
+dependence, null applicability and selection effects. Both attestation and
+audit verify the fields and SHA-256 against the immutable final comparison.
+The journal is the evidence artifact. External coverage estimates can be
+discussed in the justification but cannot replace the recorded estimate.
+
+- Use `accept` only for a reference within tolerance without risk warnings.
+- Unknown or inconclusive calibration and outstanding warnings require
+  `override` to proceed. Document independent support and the limitations
+  of the claim. The audit retains the override and original warning.
+- Use `insufficient_evidence` to stop promotion even if other checks pass.
+  When the computed interval fails the floor this is the only outcome.
 
 For alternative samples use independent market or regime tests with
 frozen boundaries and the same revision. Include poor outcomes. Check

@@ -143,7 +143,7 @@ def attest(db, args, records, holds, load):
         raise ValueError("Supply written evidence")
     if args.topic == "robustness" and args.verdict == "accept":
         details = json.loads(evidence)
-        required = ("parameters", "alternative_samples", "execution", "point_in_time", "inference")
+        required = ("parameters", "alternative_samples", "execution", "point_in_time")
         if not isinstance(details, dict) or any(
             not isinstance(details.get(key), str) or not details[key].strip() for key in required
         ):
@@ -162,6 +162,8 @@ def attest(db, args, records, holds, load):
             raise ValueError("Only unresolved manual checks can be reviewed")
     elif target is not holds[0] or any(h["decision"] != "evaluated" for h in holds):
         raise ValueError("Review the evaluated finalist")
+    if args.topic == "robustness" and args.verdict == "accept":
+        validate_inference(details.get("inference"), target["final_comparison"])
     result = target["artifacts"]["result.json"]
     db.execute(
         "INSERT INTO reviews(trial,topic,result,verdict,reviewer,evidence) VALUES(?,?,?,?,?,?)",
@@ -429,10 +431,59 @@ def plateau(grid, records, trial, policy):
     }
 
 
-def inference_summary(comparison):
-    """Never infer empirical coverage from a similar-looking reference null."""
+def inference_record(comparison):
+    """Bind review to the exact journal artifact including design and adjusted tail."""
+    artifact = json.dumps(comparison, sort_keys=True, allow_nan=False).encode()
+    calibration = comparison.get("calibration", {})
     return {
-        "inference_status": comparison.get("inference_status", "unknown"),
+        "comparison_sha256": hashlib.sha256(artifact).hexdigest(),
+        "method": comparison["bootstrap_method"],
+        "nominal_confidence": comparison["nominal_confidence"],
+        "calibration_status": calibration.get("status", "unknown"),
+        "representative_null": calibration.get("representative_null"),
+        "empirical_coverage": calibration.get("empirical_coverage"),
+        "replications": calibration.get("representative_null", {}).get("replications"),
+    }
+
+
+def validate_inference(review, comparison):
+    expected = inference_record(comparison)
+    if not isinstance(review, dict) or set(review) != set(expected) | {"decision", "justification"}:
+        raise ValueError("Structured inference evidence required")
+    if any(
+        json.dumps(review[k], sort_keys=True, allow_nan=False) != json.dumps(v, sort_keys=True)
+        for k, v in expected.items()
+    ):
+        raise ValueError("Inference evidence does not match the frozen comparison")
+    status = expected["calibration_status"]
+    if status == "insufficient_evidence":
+        allowed = ("insufficient_evidence",)
+    elif status == "within_tolerance" and not comparison["inference_risks"]:
+        allowed = ("accept", "insufficient_evidence")
+    else:
+        allowed = ("override", "insufficient_evidence")
+    if review["decision"] not in allowed:
+        raise ValueError(f"Inference decision must be one of {allowed}")
+    if not isinstance(review["justification"], str) or not review["justification"].strip():
+        raise ValueError("Explain the inference decision and null applicability")
+    return review["decision"]
+
+
+def inference_summary(comparison, reviews=None):
+    """Never infer empirical coverage from a similar-looking reference null."""
+    review = (reviews or {}).get("robustness", {})
+    decision = None
+    if review.get("verdict") == "accept":
+        decision = validate_inference(json.loads(review["evidence"]).get("inference"), comparison)
+    return {
+        "inference_decision": decision,
+        "calibration": comparison.get("calibration"),
+        "inference_record": inference_record(comparison)
+        if "bootstrap_method" in comparison
+        else None,
+        "inference_status": decision
+        if decision == "insufficient_evidence"
+        else comparison.get("inference_status", "unknown"),
         "nominal_confidence": comparison.get("nominal_confidence"),
         "calibration_coverage": comparison.get("calibration_coverage"),
         "dependence_detected": comparison.get("dependence_detected"),
@@ -449,10 +500,10 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
     reviews = finalist.get("reviews", {})
     final = finalist.get("final_comparison", {})
     latest = json.loads(records[-1].get("gates") or "{}") if records else {}
-    inference = inference_summary(final if holds else latest)
-    robustness = reviews.get("robustness", {})
-    evidence = json.loads(robustness["evidence"]) if robustness.get("verdict") == "accept" else {}
-    reviewed_inference = bool(str(evidence.get("inference") or "").strip())
+    inference = inference_summary(final if holds else latest, reviews)
+    decision = inference["inference_decision"]
+    insufficient = inference["inference_status"] == "insufficient_evidence"
+    reviewed_inference = decision is not None
     extra = final.get("extra_trials")
     total = (
         None
@@ -528,7 +579,7 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
         and not ineffective
         and final.get("stress_status") == "passed"
         and ("parameter_grid" not in manifest or neighbors["status"] == "passed"),
-        final.get("stress_status") == "failed" or neighbors["status"] == "failed",
+        insufficient or final.get("stress_status") == "failed" or neighbors["status"] == "failed",
         inference_reviewed=reviewed_inference,
         parameter_stability=neighbors,
         cost_shock=cost,
@@ -585,7 +636,7 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
         "campaign_state": lifecycle,
         "inspections": inspections,
         "promotion": "blocked"
-        if "failed" in states
+        if insufficient or "failed" in states
         else "pending"
         if "pending" in states
         else "eligible",
