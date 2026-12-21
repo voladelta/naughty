@@ -4,6 +4,16 @@ Follow the user's thesis and constraints. Explore only the choices they delegate
 
 Start with **game selection**. Favor opportunities where you can explain why this account could earn a positive expected return after costs, why competitors might leave it available, why it should still persist in current market structure and what evidence would change your mind.
 
+## Where might others be looking past an opportunity?
+
+When the thesis is open, use these prompts to generate candidates. For each, explain what others might miss and predict when the effect should weaken.
+
+- **Research barriers.** What gets skipped because the data are hard to acquire or the trade is hard to backtest? Identify what this account can reconstruct reliably. If the missing history also prevents a credible test, specify what to collect prospectively.
+- **Transformation and granularity.** Can a costly calculation on familiar inputs reveal something a simpler measure misses? A bar total can hide the order of events, while aggregating across venues can reveal persistent demand. Compare against the simplest available measure at the same decision time.
+- **Transfer.** Where else might a mechanism from another market, horizon or field apply? Name the shared constraint and a case where it is absent. Predict how the effect should change with the local trading or decision cycle.
+- **Information across markets.** Does a liquid market incorporate news before a thinner peer? Check whether the peer's executable quotes still lag after observation and routing delays. A stale last trade can mimic a lead.
+- **Excess liquidity.** Where might competition to provide liquidity leave quotes unusually cheap to trade against? Identify what sustains that supply, such as a quoting incentive, and check whether the depth remains available when the signal fires.
+
 ## Where does small size help?
 
 Consider the best-equipped competitor for this particular trade. What limits their willingness or ability to take the other side? A small annual dollar profit pool may barely cover a firm's fixed costs. Mandates, inventory limits and fragmented liquidity can also restrict arbitrage. Check which constraints apply to this account, whether small-account frictions—retail taker fee tiers, minimum notional, lot or tick rounding and borrow or funding asymmetries—offset the nimble-size advantage, and whether the opportunity still exists under current fees, liquidity and participation rather than fading as the market matured or reflecting a historical fee, rebate or promotional zero-fee volume regime. Compare expected gross edge per trade with contemporaneous spread and depth rather than assuming today's tight friction held across historical spikes.
@@ -17,7 +27,7 @@ Start from the expectation already embedded in price. Even a high hit rate can l
 - **Risk premium.** Who values transferring the risk? Identify the adverse state in which the position loses and capital is scarce. Attribute returns to systematic exposures—including passive asset drift or market beta on a single instrument—before calling the residual alpha.
 - **Liquidity provision.** Who needs immediacy, in which direction and under what constraint? Urgent flow can move prices temporarily when it overwhelms available liquidity. Inventory risk, adverse selection and negatively skewed jump losses are the cost of absorbing it; quiet-window hit rates can overstate Sharpe before a tail event arrives. Informed flow can produce a lasting repricing.
 - **Forced or mechanical flow.** Identify non-economic schedules or rules that compel trading regardless of fair value, such as index or ETF rebalances, funding resets, option expiries, margin liquidations or mandate-driven sales. Account for contract mechanics—such as perpetual funding clamps, dynamic settlement intervals and mark-to-last divergence during cascades—and check whether predictable flow is already front-run before execution.
-- **Behavioral demand.** Trace a belief or habit to an observable decision, then to signed order flow. Ask what those participants would do differently without that belief.
+- **Behavioral demand.** Trace a belief or habit to an observable decision, then to signed order flow. Ask what those participants would do differently without that belief. If the thesis depends on a particular group, measure its participation independently and predict how flow changes when it is less active. Small orders alone do not establish inexperience.
 
 ## What observation would separate the explanations?
 
