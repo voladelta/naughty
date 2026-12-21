@@ -1,10 +1,12 @@
 """Compare two frozen development trials using a prespecified paired Sharpe or CAGR test."""
 
 import argparse
-import hashlib
 import json
 import math
-from functools import lru_cache
+import platform
+import sqlite3
+import time
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +26,13 @@ from integrity import diversity
 
 import naughty as nt
 from naughty.expr import parse_timeframe_ns
+from naughty.validation import stats
+
+IMPLEMENTATION = {
+    "compare": digest(Path(__file__)),
+    "evaluate": digest(Path(__file__).with_name("evaluate.py")),
+    "stats": digest(Path(stats.__file__)),
+}
 
 MIN_TAIL_SAMPLES = 50
 SECONDARY = {
@@ -471,6 +480,7 @@ def bootstrap_bounds(
     sqrt_annual = math.sqrt(annual)
     for start in range(0, draws, batch):
         count = min(batch, draws - start)
+        runs = None
         if method == "stationary":
             # A Bernoulli restart at each observation gives geometric runs.
             jumps = rng.random((count, n)) < 1 / block
@@ -478,6 +488,7 @@ def bootstrap_bounds(
             starts = np.flatnonzero(jumps)
             lengths = np.diff(starts, append=count * n)
             offsets = np.flatnonzero(starts % n == 0)
+            runs = offsets, starts, lengths
             idx = rng.integers(n, size=len(starts))
             sums = np.add.reduceat(prefix[idx + lengths] - prefix[idx], offsets, axis=0)
         else:
@@ -505,7 +516,8 @@ def bootstrap_bounds(
             if invalid:
                 continue
             for row in np.flatnonzero(bad[:, col]):
-                if method == "stationary":
+                if runs is not None:
+                    offsets, starts, lengths = runs
                     begin = offsets[row]
                     end = offsets[row + 1] if row + 1 < count else len(idx)
                     displacement = idx[begin:end] - starts[begin:end]
@@ -577,7 +589,7 @@ def fold_cuts(ts: np.ndarray, policy: dict) -> int | np.ndarray:
 WILSON_Z = 1.96
 
 
-def calibration_plan(quantile: float) -> dict:
+def calibration_plan(quantile: float, replications: int | None = None) -> dict:
     """Size a two-sided Wilson lower-limit check under nominal coverage."""
     margin = min(0.02, quantile)
     allowed_miss = quantile + margin
@@ -591,6 +603,8 @@ def calibration_plan(quantile: float) -> dict:
     # iff misses <= n*(1-floor) - z*sqrt(n*floor*(1-floor)).
     def power(n):
         cutoff = math.floor(n * allowed_miss - WILSON_Z * math.sqrt(n * floor * allowed_miss))
+        if cutoff < 0:
+            return 0.0
         # Sum the binomial lower tail in log space, even for rare misses.
         log_mass = n * math.log1p(-quantile)
         log_odds = math.log(quantile) - math.log1p(-quantile)
@@ -607,7 +621,7 @@ def calibration_plan(quantile: float) -> dict:
     recommended = max(required, math.ceil((scale / margin) ** 2))
     while (probability := power(recommended)) < 0.80:
         recommended = math.ceil(1.05 * recommended)
-    return {
+    plan = {
         "minimum_coverage": floor,
         "minimum_feasible_replications": minimum,
         "required_replications": required,
@@ -615,6 +629,18 @@ def calibration_plan(quantile: float) -> dict:
         "power_at_recommendation": probability,
         "assumed_coverage": 1 - quantile,
     }
+
+    if replications is not None:
+        configured = power(replications)
+        plan.update(
+            configured_replications=replications,
+            power_at_configured_replications=configured,
+            target_power=0.80,
+            power_warning="Configured calibration power below 80% at nominal coverage"
+            if configured < 0.80
+            else None,
+        )
+    return plan
 
 
 def validate_calibration(policy):
@@ -643,8 +669,85 @@ def validate_calibration(policy):
         )
 
 
-@lru_cache(maxsize=8)
-def reference_hits(encoded_policy, n, years, quantile):
+def calibration_preflight(policy, clock, timeframe):
+    """Time a short uncached pilot. Timing must never enter frozen comparisons."""
+    q = tail(policy)
+    count = policy["calibration"]["replications"]
+    runs = 3
+    pilot = dict(policy, calibration=dict(policy["calibration"], replications=runs))
+    start = time.perf_counter()
+    years = elapsed_years(clock, parse_timeframe_ns(timeframe))
+    reference_counts(json.dumps(pilot, sort_keys=True), len(clock), years, q)
+    elapsed = time.perf_counter() - start
+    return {
+        **calibration_plan(q, count),
+        "pilot_replications": runs,
+        "estimated_uncached_seconds": elapsed * count / runs,
+    }
+
+
+CACHE = Path(".naughty-calibration.sqlite3")
+
+
+def cached_reference(policy, n, years, quantile, manifest, evaluator):
+    """Serialize cold computations across CLI processes and verify every read."""
+    design = {
+        "policy": policy,
+        "manifest_sha256": metadata_digest(manifest),
+        "scored_bars": n,
+        "years": years,
+        "tail": quantile,
+        "engine": nt.__version__,
+        "numpy": np.__version__,
+        "python": platform.python_version(),
+        "evaluator_sha256": evaluator,
+        "implementation": IMPLEMENTATION,
+    }
+    key = metadata_digest(design)
+    encoded = json.dumps(policy, sort_keys=True, allow_nan=False)
+    with closing(sqlite3.connect(CACHE, timeout=3600)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS calibration (
+            design_sha256 TEXT PRIMARY KEY, hits INTEGER NOT NULL,
+            persistence_hits INTEGER NOT NULL, checksum TEXT NOT NULL)""")
+        row = db.execute(
+            "SELECT hits, persistence_hits, checksum FROM calibration WHERE design_sha256=?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            hits, persistence_hits = reference_counts(encoded, n, years, quantile)
+        else:
+            hits, persistence_hits, _ = row
+        count = policy["calibration"]["replications"]
+        if any(type(x) is not int or not 0 <= x <= count for x in (hits, persistence_hits)):
+            raise ValueError("Invalid calibration cache counts")
+        checksum = metadata_digest(
+            {"design_sha256": key, "hits": hits, "persistence_hits": persistence_hits}
+        )
+        if row is None:
+            db.execute(
+                "INSERT INTO calibration VALUES (?,?,?,?)", (key, hits, persistence_hits, checksum)
+            )
+        elif row[2] != checksum:
+            raise ValueError(
+                "Calibration cache checksum mismatch. Quarantine the cache and replay."
+            )
+    return key, checksum, hits, persistence_hits
+
+
+def persistence_contrast(spread, block):
+    """Fixed two-half contrast and descriptive Bartlett HAC standard error."""
+    half = len(spread) // 2
+    past, recent = spread[:half], spread[half:]
+    left, right = past.mean(), recent.mean()
+    # Overlapping sums include covariance across the midpoint.
+    residual = np.r_[(left - past) / len(past), (recent - right) / len(recent)]
+    sums = np.cumsum(np.pad(residual, (block, block - 1)))
+    se = np.linalg.norm(sums[block:] - sums[:-block]) / math.sqrt(block)
+    return float(left), float(right), float(se)
+
+
+def reference_counts(encoded_policy, n, years, quantile):
     """Replay the frozen lower-bound rule under zero log growth vs flat cash.
 
     Condition on the actual bootstrap RNG seed. Independent market paths
@@ -656,7 +759,7 @@ def reference_hits(encoded_policy, n, years, quantile):
     if lag >= n:
         raise ValueError("Calibration lag must be shorter than the scoring sample")
     rng = np.random.default_rng(spec["seed"])
-    hits = 0
+    hits = persistence_hits = 0
     for _ in range(spec["replications"]):
         x = rng.normal(0, 0.01, n)
         x[lag:] *= math.sqrt(1 - rho**2)
@@ -672,34 +775,52 @@ def reference_hits(encoded_policy, n, years, quantile):
             )
         # A claim must clear every block length. Flat baseline makes
         # standalone and paired lower bounds identical at this null.
-        lower = [
-            bootstrap_bounds(pair, b, 1, policy, quantile=quantile, years=years)[1]
-            for b in sorted(lengths)
-        ]
-        if any(v is None or not math.isfinite(v) for v in lower):
-            raise ValueError("Invalid calibration draw")
-        hits += int(min(lower) <= 0)
-    return hits
+        covered = False
+        for b in sorted(lengths):
+            bound = bootstrap_bounds(pair, b, 1, policy, quantile=quantile, years=years)[1]
+            if bound is None or not math.isfinite(bound):
+                raise ValueError("Invalid calibration draw")
+            covered |= bound <= 0
+        hits += int(covered)
+        # Separate two-sided 95% diagnostic for a zero midpoint change
+        # in simple net returns under this same stationary cash null.
+        left, right, se = persistence_contrast(pair[:, 1], max(lengths))
+        persistence_hits += int(abs(right - left) <= 1.96 * se)
+    return hits, persistence_hits
 
 
-def calibrate(result, n, years, quantile, manifest):
-    policy = result["policy"]
-    spec = policy["calibration"]
-    hits = reference_hits(json.dumps(policy, sort_keys=True), n, years, quantile)
-    count = spec["replications"]
+def reference_hits(encoded_policy, n, years, quantile):
+    """Standalone count with a separate cache key from manifest-bound campaigns."""
+    policy = json.loads(encoded_policy)
+    return cached_reference(policy, n, years, quantile, {}, IMPLEMENTATION["evaluate"])[2]
+
+
+def wilson_interval(hits, count):
     p = hits / count
     z = WILSON_Z
     center = (p + z * z / (2 * count)) / (1 + z * z / count)
     half = z * math.sqrt((p * (1 - p) + z * z / (4 * count)) / count) / (1 + z * z / count)
+    return [max(0, center - half), min(1, center + half)]
+
+
+def calibrate(result, n, years, quantile, manifest, evaluator=None):
+    policy = result["policy"]
+    spec = policy["calibration"]
+    key, checksum, hits, persistence_hits = cached_reference(
+        policy, n, years, quantile, manifest, evaluator
+    )
+    count = spec["replications"]
+    p = hits / count
+    lower, upper = wilson_interval(hits, count)
     nominal = result["nominal_confidence"]
     # Never allow a two-point margin to swamp a small corrected tail.
-    plan = calibration_plan(quantile)
+    plan = calibration_plan(quantile, count)
     floor = plan["minimum_coverage"]
     status = (
         "insufficient_evidence"
-        if center + half < floor
+        if upper < floor
         else "inconclusive"
-        if center - half < floor
+        if lower < floor
         else "within_tolerance"
     )
     result["calibration"] = {
@@ -708,17 +829,35 @@ def calibrate(result, n, years, quantile, manifest):
         "scored_bars": n,
         "years": years,
         "engine": nt.__version__,
-        "design_sha256": hashlib.sha256(
-            json.dumps([manifest, policy, quantile], sort_keys=True, allow_nan=False).encode()
-        ).hexdigest(),
+        "design_sha256": key,
+        "artifact_sha256": checksum,
+        "implementation": IMPLEMENTATION,
+        "evaluator_sha256": evaluator,
+        "numpy": np.__version__,
+        "python": platform.python_version(),
         "method": result["bootstrap_method"],
         "nominal_confidence": nominal,
         "hits": hits,
         "empirical_coverage": p,
-        "interval_95": [max(0, center - half), min(1, center + half)],
+        "interval_95": [lower, upper],
         **plan,
         "status": status,
     }
+    if "edge_persistence" in result:
+        diagnostic = result["edge_persistence"]
+        interval = wilson_interval(persistence_hits, count)
+        diagnostic["reference_calibration"] = {
+            "scope": "two_sided_midpoint_change_vs_cash",
+            "nominal_coverage": 0.95,
+            "empirical_coverage": persistence_hits / count,
+            "hits": persistence_hits,
+            "interval_95": interval,
+            "replications": count,
+            "design_sha256": key,
+        }
+        if interval[1] < 0.95:
+            diagnostic["uncertainty_risks"].append("Reference midpoint coverage below 95%")
+            diagnostic["uncertainty_status"] = "unreliable"
     result["calibration_coverage"] = p
     if status == "insufficient_evidence":
         result["inference_status"] = status
@@ -730,27 +869,38 @@ def calibrate(result, n, years, quantile, manifest):
         result["inference_status"] = status
 
 
-def edge_persistence(pair, frame, block):
+def edge_persistence(pair, frame, block, *, dependence=False):
     """Fixed descriptive windows, independent of ranking, gates and fold choices."""
     n = len(pair)
     half = n // 2
     width = n // 4
-    report = {"diagnostic_only": True, "benchmark": "baseline", "window_bars": width}
-    # Avoid overflow in the unscaled sum of squares for extreme Sharpe inputs.
+    risks = []
+    spans = [half / block, (n - half) / block]
+    if min(spans) < 5:
+        risks.append("Fewer than five HAC block spans in a half")
+    if dependence:
+        risks.append("Detected or declared dependence may exceed the HAC span")
+    report = {
+        "diagnostic_only": True,
+        "benchmark": "baseline",
+        "window_bars": width,
+        "blocks_per_half": spans,
+        "uncertainty_status": "unreliable" if risks else "uncalibrated",
+        "uncertainty_risks": risks,
+        "reference_calibration": None,
+        "significance_test_supported": False,
+    }
     if np.abs(pair).max() > 1e140:
         return dict(report, unavailable="Returns outside diagnostic range")
     spread = pair[:, 1] - pair[:, 0]
-    past, recent = spread[:half], spread[half:]
-    delta = recent.mean() - past.mean()
-    # Bartlett HAC for the fixed contrast of means. Overlapping sums of
-    # weighted residuals include covariance across the midpoint.
-    residual = np.r_[(past.mean() - past) / len(past), (recent - recent.mean()) / len(recent)]
-    sums = np.cumsum(np.pad(residual, (block, block - 1)))
-    se = np.linalg.norm(sums[block:] - sums[:-block]) / math.sqrt(block)
+    left, right, se = persistence_contrast(spread, block)
+    if not se:
+        risks.append("Degenerate HAC variance")
+        report["uncertainty_status"] = "unreliable"
     centered = np.cumsum(spread - spread.mean())
     peak = width + int(np.argmax(np.abs(centered[width - 1 : n - width])))
     market = score = None
-    regimes = {}
+    regimes: dict[str, dict] = {}
     if "market_close" in frame.columns:
         close = frame["market_close"].to_numpy()
         market = np.diff(np.log(close))
@@ -775,7 +925,7 @@ def edge_persistence(pair, frame, block):
     for end in np.unique(np.linspace(width, n, min(13, n - width + 1), dtype=int)):
         start = end - width
         ic = None
-        if score is not None:
+        if score is not None and market is not None:
             x, y = score[start : end - 1], market[start : end - 1]
             if len(x) >= 3 and np.isfinite(x).all() and x.max() != x.min() and y.max() != y.min():
                 value = np.corrcoef(_rescale(x), y)[0, 1]
@@ -791,9 +941,9 @@ def edge_persistence(pair, frame, block):
     return dict(
         report,
         rolling=rolling,
-        historical_mean_excess=float(past.mean()),
-        recent_mean_excess=float(recent.mean()),
-        recent_minus_historical=float(delta),
+        historical_mean_excess=left,
+        recent_mean_excess=right,
+        recent_minus_historical=right - left,
         hac_block_bars=block,
         hac_standard_error=float(se),
         peak_cusum_split=peak if spread.max() != spread.min() else None,
@@ -911,7 +1061,7 @@ def _measure(
         risks.append("Fewer than five blocks per draw")
     if any(k >= max(lengths) for k in policy.get("known_lags", [])):
         risks.append("Declared lag outside all fixed block spans")
-    result = {
+    result: dict = {
         "inference_status": "undercoverage_risk" if risks else "unknown",
         "inference_risks": risks,
         "dependence_detected": bool(detected),
@@ -935,7 +1085,9 @@ def _measure(
         "blocks_per_draw_is_expectation": stationary,
         "bootstrap_method": policy.get("bootstrap_method", "circular"),
         "dependence_block_length": recommended,
-        "edge_persistence": edge_persistence(pair, b, max(lengths)),
+        "edge_persistence": edge_persistence(
+            pair, b, max(lengths), dependence=bool(detected or policy.get("known_lags"))
+        ),
         "nominal_confidence": 1 - quantile,
         "warnings": [
             f"Only {count:.3g} blocks per draw at length {b}. Check dependence and sample size."
@@ -973,7 +1125,7 @@ def _measure(
             f"All blocks shorter than dependence estimate {recommended}. Check empirical coverage."
         )
     if "calibration" in policy:
-        calibrate(result, len(pair), years, quantile, old["manifest"])
+        calibrate(result, len(pair), years, quantile, old["manifest"], old["evaluator_sha256"])
     if metric == "cagr":
         result["cagr"] = scores
     stresses = stress_checks(new, policy)

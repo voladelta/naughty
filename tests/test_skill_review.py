@@ -6,6 +6,7 @@ import json
 import runpy
 import shutil
 import sqlite3
+import subprocess
 import sys
 from argparse import Namespace
 from decimal import Decimal
@@ -1781,7 +1782,7 @@ def test_bootstrap_calibration_veto(case):
 def test_bootstrap_calibration_policy(case, monkeypatch, hits, expected, decision):
     c, _, _ = case
     cmp = importlib.import_module("compare")
-    monkeypatch.setattr(cmp, "reference_hits", lambda *_: hits)
+    monkeypatch.setattr(cmp, "reference_counts", lambda *_: (hits, 950))
     policy = {"calibration": {"lag": 1, "rho": 0, "replications": 1000, "seed": 1}}
     report = {
         "policy": policy,
@@ -1838,6 +1839,9 @@ def test_calibration_preflight(case, budget, minimum):
         mass *= (n - misses) / (misses + 1) * q / (1 - q)
     assert power >= 0.80
     assert power == pytest.approx(plan["power_at_recommendation"])
+    configured = cmp.calibration_plan(q, n)
+    assert power == pytest.approx(configured["power_at_configured_replications"])
+    assert configured["power_warning"] is None
     if minimum > 1000:
         with pytest.raises(ValueError, match=f"Infeasible calibration.*{minimum}.*{n}"):
             c.preflight_init(Path("missing.py"), policy)
@@ -1899,5 +1903,125 @@ def test_calibration_preflight_before_reservation(case, monkeypatch, capsys):
     c.main()
     output = capsys.readouterr()
     plan = json.loads(output.out)["initial_calibration_plan"]
+    assert plan["configured_replications"] == 2494
+    assert plan["power_at_configured_replications"] == pytest.approx((1 - 0.05 / 65) ** 2494)
+    assert plan["power_warning"] and plan["target_power"] == 0.80
+    assert plan["estimated_uncached_seconds"] > 0
+    assert plan["pilot_replications"] == 3
     assert plan["required_replications"] == 2494
     assert str(plan["recommended_replications"]) in output.err
+
+
+def test_calibration_cache_process_reuse_and_checksum(case):
+    cmp = importlib.import_module("compare")
+    # Race two independent interpreters. Exactly one should execute the cold path.
+    script = """
+import compare, time
+from pathlib import Path
+def simulate(*args):
+    with Path('calls').open('a') as log:
+        print('computed', file=log)
+    time.sleep(0.3)
+    return 970, 710
+compare.reference_counts = simulate
+print(compare.cached_reference({'calibration': {'replications': 1000}}, 256, 1., .025, {}, 'v'))
+"""
+    workers = [
+        subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+        for _ in range(2)
+    ]
+    output = [p.communicate(timeout=60)[0] for p in workers]
+    assert all(p.returncode == 0 for p in workers)
+    assert output[0] == output[1]
+    assert Path("calls").read_text().splitlines() == ["computed"]
+    with sqlite3.connect(cmp.CACHE) as db:
+        assert db.execute("SELECT COUNT(*) FROM calibration").fetchone() == (1,)
+        db.execute("UPDATE calibration SET hits=1000")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        cmp.cached_reference({"calibration": {"replications": 1000}}, 256, 1.0, 0.025, {}, "v")
+
+
+def test_calibration_cache_design_and_rollback(case, monkeypatch):
+    cmp = importlib.import_module("compare")
+    policy = {"seed": 1, "calibration": {"seed": 2, "replications": 1000}}
+    calls = []
+
+    def simulate(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("interrupted")
+        return 940, 700
+
+    monkeypatch.setattr(cmp, "reference_counts", simulate)
+
+    def replay(**kw):
+        return cmp.cached_reference(
+            **(
+                {
+                    "policy": policy,
+                    "n": 256,
+                    "years": 1.0,
+                    "quantile": 0.025,
+                    "manifest": {},
+                    "evaluator": "v",
+                }
+                | kw
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        replay()
+    first = replay()
+    assert replay(policy=dict(reversed(list(policy.items())))) == first
+    assert len(calls) == 2
+    keys = {
+        first[0],
+        replay(n=257)[0],
+        replay(years=1.1)[0],
+        replay(quantile=0.02)[0],
+        replay(manifest={"sha256": "new"})[0],
+        replay(evaluator="new")[0],
+        replay(policy=dict(policy, seed=10))[0],
+        replay(policy=dict(policy, calibration=dict(policy["calibration"], seed=22)))[0],
+    }
+    monkeypatch.setattr(cmp, "IMPLEMENTATION", dict(cmp.IMPLEMENTATION, stats="other"))
+    keys.add(replay()[0])
+    monkeypatch.setattr(cmp.nt, "__version__", "other")
+    keys.add(replay()[0])
+    assert len(keys) == 10 and len(calls) == 11
+    for _ in range(2):
+        assert cmp.reference_hits(json.dumps(policy), 256, 1.0, 0.025) == 940
+    assert len(calls) == 12
+
+
+def test_edge_persistence_reliability(case, monkeypatch):
+    cmp = importlib.import_module("compare")
+    x = np.random.default_rng(5).normal(0, 0.01, 256)
+    pair = np.column_stack((np.zeros(256), x))
+    diagnostic = cmp.edge_persistence(pair, pl.DataFrame(), 48)
+    assert diagnostic["blocks_per_half"] == pytest.approx([128 / 48] * 2)
+    assert diagnostic["uncertainty_status"] == "unreliable"
+    assert diagnostic["reference_calibration"] is None
+    assert not diagnostic["significance_test_supported"]
+    assert (
+        cmp.edge_persistence(pair, pl.DataFrame(), 4, dependence=True)["uncertainty_status"]
+        == "unreliable"
+    )
+    report = {
+        "policy": {"calibration": {"replications": 1000}},
+        "bootstrap_method": "circular",
+        "nominal_confidence": 0.975,
+        "inference_risks": [],
+        "edge_persistence": cmp.edge_persistence(pair, pl.DataFrame(), 4),
+        "decision": "review",
+    }
+    monkeypatch.setattr(cmp, "reference_counts", lambda *_: (990, 700))
+    cmp.calibrate(report, 256, 1.0, 0.025, {})
+    result = report["edge_persistence"]
+    assert result["uncertainty_status"] == "unreliable"
+    assert result["reference_calibration"]["empirical_coverage"] == 0.7
+    assert result["reference_calibration"]["interval_95"][1] < 0.95
+    assert (
+        report["calibration_coverage"] == 0.99 and report["inference_status"] == "within_tolerance"
+    )
+    assert report["decision"] == "review"

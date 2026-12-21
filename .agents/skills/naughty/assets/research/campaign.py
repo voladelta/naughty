@@ -17,6 +17,7 @@ import polars as pl
 from compare import (
     apply_cli_overrides,
     calibration_plan,
+    calibration_preflight,
     compare,
     fold_cuts,
     load_trial,
@@ -725,11 +726,9 @@ def update(
         raise ValueError("Expected the pending trial ID")
 
 
-def preflight_init(source: Path, policy: dict) -> None:
+def preflight_init(source: Path, policy: dict) -> dict | None:
     """Validate frozen inputs and fold boundaries before creating campaign.sqlite3."""
     validate(policy)
-    if "calibration" in policy:
-        print("Calibration plan " + json.dumps(calibration_plan(tail(policy))), file=sys.stderr)
     if not source.is_file():
         raise ValueError(f"Baseline strategy not found: {source}")
     log = Path("results.tsv")
@@ -768,6 +767,11 @@ def preflight_init(source: Path, policy: dict) -> None:
     fold_cuts(scored_ts, policy)
     if policy.get("calibration", {}).get("lag", 0) >= len(scored_ts):
         raise ValueError("Calibration lag must be shorter than the scoring sample")
+    if "calibration" in policy:
+        plan = calibration_preflight(policy, scored_ts, manifest["timeframe"])
+        print("Calibration plan " + json.dumps(plan), file=sys.stderr)
+        return plan
+    return None
 
 
 def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: dict) -> str:
@@ -894,11 +898,12 @@ def main() -> None:
     policy = json.loads(Path("gates.json").read_text())
     validate(policy)
     journal = Path("campaign.sqlite3")
+    initial_plan = None
     expected_ho_sha: str | None = None
     if args.action == "init":
         if journal.exists():
             parser.error("Campaign journal already exists")
-        preflight_init(args.source, policy)
+        initial_plan = preflight_init(args.source, policy)
     elif not journal.is_file():
         parser.error("Initialize a new campaign or restore the missing journal")
     elif args.action == "holdout":
@@ -957,7 +962,11 @@ def main() -> None:
                 raise
             status = export(db, policy["budget"])
         if "calibration" in policy:
-            status["initial_calibration_plan"] = calibration_plan(tail(policy))
+            status["initial_calibration_plan"] = (
+                initial_plan
+                if initial_plan is not None
+                else calibration_plan(tail(policy), policy["calibration"]["replications"])
+            )
         print(json.dumps(status, indent=2))
 
 

@@ -134,3 +134,56 @@ def test_research_nulls_structural_breaks(monkeypatch):
     np.testing.assert_allclose(
         stable - generate("intermittent"), 0.002 * ((np.arange(len(stable)) // 64) % 2), atol=1e-14
     )
+
+
+def test_research_nulls_persistence(tmp_path):
+    output = tmp_path / "persistence.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("research_persistence.py")),
+            "--output",
+            str(output),
+        ],
+        check=True,
+        timeout=60,
+    )
+    markets = json.loads(output.read_text())["markets"]
+    for name, oracle_bps in (("iid", 12.5), ("ar80", 60.85), ("monthly", 31.69)):
+        row = markets[name]
+        assert row["oracle_se"] * 10000 == pytest.approx(oracle_bps, abs=0.01)
+        assert row["empirical_sd"] == pytest.approx(row["oracle_se"], rel=0.06)
+        assert row["mean_hac_se"] < row["oracle_se"]
+        assert row["interval_95"][0] > 0.10
+        assert 0.03 < row["calibrated_false_alarm_rate"] < 0.07
+    assert markets["monthly"]["false_alarm_rate"] > 0.35
+
+
+def test_research_nulls_lucky_holdout(tmp_path):
+    output = tmp_path / "breaks.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("research_nulls.py")),
+            "--stage",
+            "breaks",
+            "--seed",
+            "610002",
+            "--replicates",
+            "1",
+            "--budgets",
+            "1",
+            "--workers",
+            "1",
+            "--output",
+            str(output),
+        ],
+        check=True,
+        timeout=90,
+    )
+    rows = [json.loads(line) for line in output.with_suffix(".rows.jsonl").read_text().splitlines()]
+    row = next(r for r in rows if r["cell"] == "disappear/1")
+    assert row["selected"] == "T001" and row["promoted"]
+    assert row["recent_minus_historical"] * 1e4 == pytest.approx(-1.39, abs=0.01)
+    assert row["holdout_gain"] == pytest.approx(0.1037, abs=0.0001)
+    assert json.loads(output.read_text())["summary"]["disappear/1"]["false_promotion_rate"] == 1

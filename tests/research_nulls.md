@@ -291,3 +291,37 @@ It is the same at both budgets because the first candidate is shared.
 Reversal starts in holdout, so the development diagnostics match the stable
 case. No persistence statistic enters selection. Sixteen seeds per cell
 cannot establish false promotion rates or validate a rejection threshold.
+
+### Midpoint uncertainty under a constant edge
+
+Run `python tests/research_persistence.py --seed 620000 --replicates 2000 --output persistence.json`.
+Each of three stationary Gaussian nulls uses 256 bars, 1% innovation SD
+and a 48-bar Bartlett span, giving only 2.67 spans per half. Innovations
+are paired across markets. The exact standard error uses the covariance
+of the two halves, including their cross-covariance. A false alarm means
+the absolute change exceeds the multiplier times the reported HAC error.
+
+| Process | Exact SE (bps) | Mean HAC SE (bps) | False alarms at 1.96 | Fitted multiplier | Test false alarms (95% Wilson interval) |
+|---|---:|---:|---:|---:|---:|
+| IID | 12.50 | 10.06 | 15.05% | 2.857 | 4.55% (3.72–5.55%) |
+| AR(1), ρ = 0.8 | 60.85 | 44.94 | 18.50% | 3.314 | 4.30% (3.50–5.28%) |
+| AR(21), ρ = 0.8 | 31.69 | 13.90 | 43.50% | 4.896 | 4.75% (3.90–5.77%) |
+
+Within each market, seeds 620000–621999 fit the order statistic at
+rank ceil(0.95 × 2001) of absolute standardized changes. Seeds
+622000–623999 measure both alarm rates. Intervals condition on that
+training run. These multipliers are specific to the simulated law,
+sample size and span. They never enter the campaign. The campaign's
+optional log-growth reference uses a different generator with fixed
+marginal volatility and measures midpoint coverage separately.
+
+### Lucky holdout regression
+
+Run `python tests/research_nulls.py --stage breaks --seed 610000 --replicates 6 --budgets 1 --output breaks.json`.
+All 30 synthetic campaigns completed. Seed 610002 with a disappearing
+edge returned a development CAGR advantage of 7.68 percentage points,
+a holdout advantage of 10.37 points and a recent change of −1.39 bps
+per bar. The permissive fixture promoted it. The suite records that as a
+false promotion because the injected signal had ceased. This regression
+checks the known counterexample and its classification. Six paths per
+regime give little precision for estimating error rates.

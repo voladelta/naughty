@@ -336,8 +336,22 @@ new searches prompted by these diagnostics.
   Compare the first floor(n/2) bars with the remainder. Positive
   `recent_minus_historical` means improvement. The Bartlett HAC standard
   error uses the longest tested block span, including covariance across
-  the midpoint. It is descriptive and can be unreliable with few blocks
-  or dependence beyond that span.
+  the midpoint. Report `blocks_per_half` as the number of HAC spans each
+  half contains. Overlap and serial dependence prevent interpreting that
+  ratio as a count of independent observations. Fewer than five spans in
+  either half, detected or declared dependence, or zero estimated variance
+  flags uncertainty as unreliable. Five spans is a warning threshold only.
+- Never use a fixed 1.96 multiplier to assert that the edge deteriorated.
+  `significance_test_supported` is always false. Read `uncertainty_status`
+  and `uncertainty_risks` together with the observed change. Without an
+  applicable study, `reference_calibration` remains null. When a CAGR
+  calibration is configured, the same stationary paths also measure how
+  often the two-sided 1.96 × HAC interval for the simple-return midpoint
+  change covers zero against flat cash. The reference replays the longest
+  tested span on each path, including the automatic rule when enabled.
+  Its 95% Wilson upper limit below 95% flags unreliable uncertainty.
+  This diagnostic cannot establish coverage for the selected strategy,
+  alter its qualification or validate a rejection threshold.
 - Rolling windows span floor(n/4) bars at up to 13 evenly spaced endpoints.
   End indices are exclusive. Windows overlap. The peak absolute cumulative
   sum of demeaned excess returns locates a possible shift with at least a
@@ -399,6 +413,26 @@ approximation and checks the binomial probability at the recommended count,
 increasing by 5% until it reaches 80%. Discrete power can vary between
 adjacent counts. This measures calibration precision, separate from power
 to detect an edge. More simulations cannot repair a biased interval.
+
+Inspect `power_at_configured_replications` and `power_warning` in the plan.
+The 2,494-path minimum above gives only 14.67% power under nominal coverage.
+The warning threshold is 80%. The initialization report extrapolates
+`estimated_uncached_seconds` from three paths on the current machine using
+the actual scored clock, bootstrap policy and draws. Timing is approximate
+and excluded from the journal comparison. The pilot contributes no hits
+to the final counts.
+
+The first comparison stores both coverage counts in
+`.naughty-calibration.sqlite3` in the working directory. Subsequent CLI
+processes reuse the row only for a matching manifest digest, policy
+(including both seeds), sample length, duration, tail, runtime versions,
+evaluator digest and implementation fingerprints. A transaction serializes
+writers. A failed simulation publishes no partial result. The comparison
+includes the design and artifact hashes and remains reproducible without
+the cache. Use only a trusted local cache. Checksums detect accidental
+changes and cannot authenticate a writer. On checksum failure, stop
+writers, quarantine the cache with its side files and replay the same
+design. Preserve the campaign journal and frozen evidence.
 
 If extra trials tighten the tail after initialization, the frozen rule raises
 replications only as needed to preserve feasibility, alongside the existing
