@@ -30,7 +30,17 @@ START = datetime(2020, 1, 1, tzinfo=UTC)
 
 
 def market(
-    case, seed, budget, *, dev=DEV, bps=10, rho=None, persistence=8, correlation=0.0, adaptive=False
+    case,
+    seed,
+    budget,
+    *,
+    dev=DEV,
+    bps=10,
+    rho=None,
+    lag=1,
+    persistence=8,
+    correlation=0.0,
+    adaptive=False,
 ):
     # Independent streams by case and replicate. Pair the budgets within a replicate.
     prices, signals = np.random.SeedSequence([seed, CASES.index(case)]).spawn(2)
@@ -41,8 +51,8 @@ def market(
         x += 0.0006
     elif case == "ar" or rho:
         coefficient = 0.6 if rho is None else rho
-        for i in range(1, n):
-            x[i] += coefficient * x[i - 1]
+        for i in range(lag, n):
+            x[i] += coefficient * x[i - lag]
     elif case == "cluster":
         for i in range(1, n):
             x[i] = noise[i] * math.sqrt(0.00001 + 0.9 * x[i - 1] ** 2)
@@ -128,7 +138,9 @@ def experiment(task):
         campaign = importlib.import_module("campaign")
         sys.path.pop(0)
         cmp = sys.modules["compare"]
-        bars, sample = market(case, seed, budget, **design)
+        bars, sample = market(
+            case, seed, budget, **{k: v for k, v in design.items() if k != "stop_first"}
+        )
         dev = Path("development.parquet")
         bars.head(WARM + dev_length).write_parquet(dev)
         bars.slice(dev_length).write_parquet("sealed.parquet")
@@ -164,6 +176,8 @@ def experiment(task):
             "seed": seed,
             "alpha": 0.05,
         }
+        if "lag" in design:
+            policy.update(known_lags=[design["lag"]], dependence_block=True)
         Path("gates.json").write_text(json.dumps(policy))
 
         def cli(*args):
@@ -212,9 +226,13 @@ def experiment(task):
             report = result["comparison"]
             if report["signal_verification"] != "matched":
                 raise AssertionError(report["signal_verification"])
+            row.setdefault("inference", []).append(report["inference_status"])
             history.append((report["cagr"][1] - report["cagr"][0], expression))
             if report["eligibility"] == "review":
                 candidates.append((report["cagr"][1] - report["cagr"][0], result["trial"]))
+                if design.get("stop_first"):
+                    break
+        row["attempted_candidates"] = len(history)
         row["discoveries"] = len(candidates)
         truth = "T001" if case == "weak_edge" and design.get("bps", 10) > 0 else None
         row["false_discovery_proportion"] = sum(t != truth for _, t in candidates) / max(
@@ -238,7 +256,7 @@ def experiment(task):
         # when the prespecified held-out passive comparison fails.
         for topic in ("rationale", "control", "search", "robustness", "unseen"):
             evidence = dict.fromkeys(
-                ("parameters", "alternative_samples", "execution", "point_in_time"),
+                ("parameters", "alternative_samples", "execution", "point_in_time", "inference"),
                 "Synthetic calibration fixture",
             )
             Path("fixture.json").write_text(json.dumps(evidence))
@@ -278,6 +296,14 @@ def summarize(rows):
     }
 
 
+def wilson(hits, n):
+    p = hits / n
+    z = 1.96
+    center = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * math.sqrt((p * (1 - p) + z * z / (4 * n)) / n) / (1 + z * z / n)
+    return [max(0.0, center - half), min(1.0, center + half)]
+
+
 def _rates(rows):
     case = rows[0]["case"]
     n = len(rows)
@@ -289,6 +315,21 @@ def _rates(rows):
     return {
         "n": n,
         "selected": len(selected),
+        "mean_attempted_candidates": sum(r["attempted_candidates"] for r in rows) / n,
+        "intervals_95": {
+            "false_selection": wilson(sum(r["selected"] != truth for r in selected), n),
+            "false_promotion": wilson(
+                sum(r["promoted"] and r["selected"] != truth for r in selected), n
+            ),
+            "selection_power": wilson(sum(r["selected"] == truth for r in selected), n)
+            if truth
+            else None,
+            "promotion_power": wilson(
+                sum(r["promoted"] and r["selected"] == truth for r in selected), n
+            )
+            if truth
+            else None,
+        },
         "false_discovery_rate": sum(r["false_discovery_proportion"] for r in rows) / n,
         "promotions": sum(r["promoted"] for r in rows),
         "false_selection_rate": sum(r["selected"] != truth for r in selected) / n,
@@ -317,6 +358,13 @@ def designs(stage, budgets):
         for dev in (256, 512, 1024, 2048):
             for bps in (0, 2, 5, 10, 20, 40):
                 yield f"{dev}/{bps}", "weak_edge", 1, {"bps": bps, "dev": dev}
+    elif stage == "seasonal":
+        for b in budgets:
+            yield f"weekly/{b}", "ar", b, {"lag": 5, "rho": 0.8}
+    elif stage == "stopping":
+        for b in budgets:
+            for stop in (False, True):
+                yield f"{b}/{stop}", "iid", b, {"adaptive": True, "stop_first": stop}
     elif stage == "adaptive":
         for b in budgets:
             for adaptive in (False, True):
@@ -337,7 +385,9 @@ def designs(stage, budgets):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--stage", choices=["classic", "power", "adaptive", "sensitivity"], default="classic"
+        "--stage",
+        choices=["classic", "power", "adaptive", "stopping", "seasonal", "sensitivity"],
+        default="classic",
     )
     parser.add_argument("--replicates", type=int, default=64)
     parser.add_argument("--budgets", type=int, nargs="+", default=[1, 4])

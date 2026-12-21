@@ -143,7 +143,7 @@ def attest(db, args, records, holds, load):
         raise ValueError("Supply written evidence")
     if args.topic == "robustness" and args.verdict == "accept":
         details = json.loads(evidence)
-        required = ("parameters", "alternative_samples", "execution", "point_in_time")
+        required = ("parameters", "alternative_samples", "execution", "point_in_time", "inference")
         if not isinstance(details, dict) or any(
             not isinstance(details.get(key), str) or not details[key].strip() for key in required
         ):
@@ -429,12 +429,30 @@ def plateau(grid, records, trial, policy):
     }
 
 
+def inference_summary(comparison):
+    """Never infer empirical coverage from a similar-looking reference null."""
+    return {
+        "inference_status": comparison.get("inference_status", "unknown"),
+        "nominal_confidence": comparison.get("nominal_confidence"),
+        "calibration_coverage": comparison.get("calibration_coverage"),
+        "dependence_detected": comparison.get("dependence_detected"),
+        "detected_lags": comparison.get("detected_lags", []),
+        "inference_risks": comparison.get("inference_risks", []),
+        "promotion_requires_review": True,
+    }
+
+
 def audit(records, holds, manifest, policy, load, meets_limits, registry, inspections):
 
     finalist = holds[0] if holds else {}
     trial = next((r for r in records if r["trial_id"] == finalist.get("trial_id")), {})
     reviews = finalist.get("reviews", {})
     final = finalist.get("final_comparison", {})
+    latest = json.loads(records[-1].get("gates") or "{}") if records else {}
+    inference = inference_summary(final if holds else latest)
+    robustness = reviews.get("robustness", {})
+    evidence = json.loads(robustness["evidence"]) if robustness.get("verdict") == "accept" else {}
+    reviewed_inference = bool(str(evidence.get("inference") or "").strip())
     extra = final.get("extra_trials")
     total = (
         None
@@ -506,16 +524,19 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
     answer(
         "robustness",
         cost
+        and reviewed_inference
         and not ineffective
         and final.get("stress_status") == "passed"
         and ("parameter_grid" not in manifest or neighbors["status"] == "passed"),
         final.get("stress_status") == "failed" or neighbors["status"] == "failed",
+        inference_reviewed=reviewed_inference,
         parameter_stability=neighbors,
         cost_shock=cost,
         shocks=shocks,
         sample_diversity=sample,
         execution_models=[r["execution"] for r in scenarios if r.get("execution")],
         human_checks=[
+            "inference reliability and dependence calibration",
             "parameter perturbations",
             "independent markets or regimes",
             "stateful execution realism",
@@ -560,6 +581,7 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
     )
     states = {q["status"] for q in checks.values()}
     return {
+        **inference,
         "campaign_state": lifecycle,
         "inspections": inspections,
         "promotion": "blocked"

@@ -57,7 +57,7 @@ Across the five stochastic null families, 5/320 and 4/320 campaigns selected a f
 
 These results show low sensitivity to the injected effect and occasional false promotions. They do not establish universal error control. In particular, the weakest reference coverage was 58/64 (90.6%). Check additional seeds, longer series and varying dependence lengths before drawing conclusions about block choice. The JSON includes each selected trial ID, paired development and holdout gains, discovery counts, false discovery proportions and reference lower bounds.
 
-## Coverage under dependence
+## Historical coverage under dependence at `187ed66`
 
 Run these separately from the engine experiments. Both use 256 observations and 2,000 draws per path. Each path supplies the same observations to all 15 method and length combinations. The first command reproduces the independent review design.
 
@@ -66,9 +66,9 @@ uv run python tests/research_coverage.py --seed 91200 --replicates 2000 --draws 
 uv run python tests/research_coverage.py --seed 97000 --replicates 400 --draws 2000 --rho .2 .4 .8 --output horizons.json
 ```
 
-The automatic rule starts at the cube root of sample size. For returns and absolute deviations separately, sum absolute sample autocorrelations above 2/√n until two consecutive quiet lags or √n lags. Multiply the starting length by (1 + twice the larger sum) to the power 2/3, round and cap at a quarter of the sample. The campaign takes the largest estimate across both paths and their spread. The flat reference path here contributes only the starting length.
+The previous automatic rule starts at the cube root of sample size. For returns and absolute deviations separately, sum absolute sample autocorrelations above 2/√n until two consecutive quiet lags or √n lags. Multiply the starting length by (1 + twice the larger sum) to the power 2/3, round and cap at a quarter of the sample. The campaign takes the largest estimate across both paths and their spread. The flat reference path here contributes only the starting length.
 
-Each cell reports the empirical fraction of lower bounds covering zero, a marginal Wilson 95% interval across independent seeds and a warning flag. Flag coverage more than two percentage points below nominal when the upper endpoint is also below nominal. These are screening flags with no multiplicity correction. Use `--fail-on-flag` for a strict exit status after writing results. The smaller pytest regression checks catastrophic drift against fixed seeds and exercises all methods.
+Each cell reports the empirical fraction of lower bounds covering zero, a marginal Wilson 95% interval across independent seeds and a warning flag. Flag coverage more than two percentage points below nominal when the upper endpoint is also below nominal. These are screening flags with no multiplicity correction. Use `--fail-on-flag` for a strict exit status after writing results. The current smoke suite exercises these methods. The frozen regression below checks statistical drift.
 
 | Process | Method | 4 | 16 | 32 | 64 | Automatic |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -113,3 +113,56 @@ At 10 basis points the longer windows improved selection while promotion remaine
 The adaptive null pairs fixed and feedback-driven searches on identical IID paths. At each step after the first, take the previous leader by development CAGR gain, reverse its signal if that gain was negative and randomly splice in a new signal in eight-bar runs. The log records the zero-based parent and sign. Only a finalist can open the synthetic holdout. Across 64 seeds, fixed search selected 1 and promoted 1. Adaptive search selected 2 and promoted 1. These sparse counts leave differences in risk unresolved.
 
 The sensitivity stage changes one factor at a time. It exercises budgets 1/4/16/64, AR coefficients 0/0.2/0.4/0.6/0.8, persistence 1/5/20/60 bars and signal copying probabilities 0/0.5/0.9/0.99. Copy probability is the expected correlation to the first binary signal. Realized return correlations differ. Persistence uses the 10 bp effect. The other sweeps use null signals. One replicate checks execution only. Larger budgets also increase bootstrap draws to maintain tail resolution.
+
+## Inference reliability and delayed dependence
+
+Use three distinct checks. Smoke tests verify numerical behavior and data handling. The frozen regression detects deterioration on common random numbers. Larger scientific runs estimate uncertainty on a disjoint seed range. Rerunning a range reproduces the same study and adds no independent evidence.
+
+```sh
+uv run --locked python tests/research_dependence.py --regression --output frozen.json
+uv run --locked python tests/research_dependence.py --seed 200000 --replicates 5000 --output science.json
+uv run --locked python tests/research_nulls.py --stage seasonal --seed 103000 --replicates 64 --budgets 1 --output seasonal.json
+uv run --locked python tests/research_nulls.py --stage stopping --seed 95051 --replicates 13 --budgets 4 --output stopping.json
+```
+
+### Design
+
+Take 256 log returns after 128 burn-in observations. Use zero-mean Gaussian innovations with 1% standard deviation, shared across each seed's four processes. The weekly process adds 0.8 times the return five bars earlier. Compare lower bounds on geometric growth against zero, using 2,000 draws and both 5% and 2.5% lower tails. The latter matches a budget-one comparison with its baseline at family alpha 0.05. Each method uses the same data. Report Wilson 95% intervals over independent seeds per cell. Treat method differences as paired. All bounds in the row log use per-bar log units. Percentile interpolation occurs in annualized CAGR units.
+
+The length rule scans every lag through ceil(√n) plus any frozen `known_lags`. Estimate persistence using the larger absolute correlation mass above 2/√n from centered returns and their centered absolute deviations. Also flag individual correlations exceeding a two-sided Gaussian screening threshold with a 5% Bonferroni allowance across the two series and scanned lags within one profile. This approximation does not establish independence. Use the larger of the persistence rule and twice the longest flagged or declared lag, capped at a quarter of the sample. This retains room for at least four blocks for n ≥ 4. A cap, detected dependence, insufficient block length or very few blocks triggers a risk warning. The campaign considers baseline, candidate and spread. A human must document inference reliability in the robustness attestation even when no risk was detected.
+
+The reference plug-in uses the [corrected Politis–White circular formula](https://arch.readthedocs.io/en/latest/bootstrap/generated/arch.bootstrap.optimal_block_length.html) with a flat-top kernel, a consecutive quiet-lag bandwidth search, integer rounding and a minimum of one. Block-t uses circular draws of sixteen 16-bar blocks, studentizes each draw with its block means and scales back with the original nonoverlapping block means. HAC uses a Bartlett kernel through lag 15 with a normal critical value. These sensitivity calculations apply to the reference mean log growth. They do not calibrate a ratio such as Sharpe or a selected strategy. The combined rule takes the smallest lower bound across 4, 16 and automatic blocks, corresponding to requiring all three gates.
+
+### Frozen regression
+
+Seeds 101000–101999 gave the following marginal 95% coverage percentages. Previous and current estimates use the same paths. The previous rule stopped after two quiet lags. On the weekly process, its median length was 8. The current median was 30 and all 1,000 paths had at least one flagged lag.
+
+| Process | Previous auto | Current auto | Plug-in | Block-t | HAC | Combined |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| IID | 93.5 | 93.7 | 94.3 | 94.2 | 93.2 | 94.6 |
+| AR(1) 0.6 | 91.4 | 91.4 | 90.1 | 93.2 | 91.6 | 91.5 |
+| AR(1) 0.8 | 89.3 | 89.1 | 88.3 | 90.9 | 89.1 | 89.7 |
+| Lag 5, 0.8 | 73.3 | 79.5 | 78.4 | 78.6 | 75.6 | 79.5 |
+
+At 97.5% nominal confidence, lag-five coverage increased from 76.4% to 83.9%. Combining all three bounds gave 84.0%. Every dependent process triggered the automatic coverage warning at both levels.
+
+The PR regression fails on incomplete paths, a loss exceeding five covered paths per 1,000 relative to either frozen comparison, IID shortfall exceeding two percentage points, or a weekly detection count below 990 or median length below 25. These fixed-seed tolerances guard implementation drift. Separately, emit an absolute undercoverage warning when coverage misses nominal by more than two points and its Wilson upper limit is below nominal. A passing regression can still have serious absolute undercoverage. Monthly and manual runs retain per-seed records and summaries for coverage, power, delayed dependence and adaptive stopping.
+
+### Independent coverage check
+
+Seeds 200000–204999 supplied 5,000 paths per process with no failed replicates. The automatic rule missed both targets for every process. The IID shortfall was smaller than the two-point warning threshold. The table gives percentages and a Wilson interval for automatic coverage at the 95% target.
+
+| Process | 4 bars | 16 bars | Automatic | 95% interval | Automatic at 97.5% nominal |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| IID | 94.56 | 93.80 | 94.26 | 93.58–94.87 | 96.98 |
+| AR(1) 0.6 | 89.36 | 92.46 | 92.16 | 91.38–92.87 | 95.12 |
+| AR(1) 0.8 | 83.00 | 90.42 | 90.80 | 89.97–91.57 | 93.66 |
+| Lag 5, 0.8 | 71.48 | 79.56 | 82.90 | 81.83–83.92 | 86.64 |
+
+The scan flagged at least one lag on every dependent path and 187 of 5,000 IID paths. Detection alone does not correct confidence bounds. Do not infer an effective posterior confidence level for a real strategy from these cells.
+
+### Campaign checks
+
+In 64 independent lag-five campaigns at budget one, all 64 comparisons flagged undercoverage risk. None selected or promoted a winner. The Wilson 95% interval for false promotion spans 0% to 5.7%. This experiment uses the engine, independent signal signs, a declared five-bar lag, the extra automatic block gate and the same favorable synthetic review fixture used above. Its denominator counts campaigns, separately from reference coverage.
+
+The stopping stage compares adaptive searches that exhaust the reserved budget with paired searches that stop at the first qualifying development result. The full budget still determines the tail correction. The log records attempted candidates and parent choices. Seeds 95051–95063 were deliberately chosen to replay previously observed successes and exercise early stopping. They provide a functional check only. At 95063 early stopping selected T001 after one attempt while exhaustive search selected T003 after four. The scheduled sample uses separate seeds to estimate rates.

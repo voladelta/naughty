@@ -334,10 +334,19 @@ or `stationary` (geometric runs, expected block count reported).
 Set `dependence_block` to true to require an additional length estimated
 from the baseline, candidate and spread. This preserves every configured
 `block_bars` gate. Inspect `dependence_block_length` even when disabled.
-The heuristic considers serial dependence in returns and absolute deviations.
+Set `known_lags` to distinct positive bar counts for material holding,
+rebalance and seasonal periods, for example `[5, 10, 15]`. The heuristic
+checks every lag through the ceiling of the square root of sample size,
+plus declared lags, on returns and absolute deviations. Inspect
+`dependence_profiles` for the baseline, candidate and spread.
 For CAGR it uses log returns. Treat `nominal_confidence` as a target.
-At 256 observations with AR(1) coefficient 0.6, automatic circular lengths
-covered zero in only 92.2% of 2,000 marginal 95% reference checks.
+At 256 observations with lag-five AR coefficient 0.8, automatic circular
+lengths covered zero in only 79.5% of 1,000 marginal 95% reference checks.
+Treat `inference_status` of `undercoverage_risk` as a warning before
+interpreting bounds. `unknown` gives no assurance. Synthetic reference
+coverage cannot be assigned to an arbitrary campaign. Its
+`calibration_coverage` remains null. Review serial dependence, the adjusted
+tail, sample size and applicability of calibration before promotion.
 Calibrate the frozen design on representative nulls before relying on its bounds.
 Increase draws for small tails. Inspect `blocks_per_draw` and `warnings` for every
 block length. Fewer than five blocks triggers a warning because draws may vary too
@@ -483,7 +492,7 @@ Provide a separate evidence file for each topic.
 | `rationale` | Economic mechanism, counterparties, time horizon and conditions for decay |
 | `control` | Prespecified competing explanation, control revision, directional prediction, effect and uncertainty. A failed parent prediction blocks promotion. |
 | `search` | Reconciled prior, actual and unjournaled trials including losers and errors. Explain the statistical diagnostics. |
-| `robustness` | JSON with four nonempty text fields named `parameters`, `alternative_samples`, `execution` and `point_in_time`. Cite evidence and results for each. A passing fee shock above 1× is required. |
+| `robustness` | JSON with five nonempty text fields named `parameters`, `alternative_samples`, `execution`, `point_in_time` and `inference`. In `inference`, explain whether dependence, sample size and calibration support the claimed uncertainty. Cite evidence and results for each. A passing fee shock above 1× is required. |
 | `unseen` | Independent custody, dates, prior access, overlapping samples, power and prespecified holdout results including the benchmark when required |
 
 For alternative samples use independent market or regime tests with

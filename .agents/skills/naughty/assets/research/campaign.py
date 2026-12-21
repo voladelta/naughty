@@ -105,7 +105,10 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
             temp.replace("results.tsv")
     used = max(0, len(records) - 1)
     last = records[-1]
+    comparison = json.loads(last.get("gates") or "{}")
+    inference = ho_records[0].get("final_comparison", {}) if ho_records else comparison
     return {
+        **integrity.inference_summary(inference or {}),
         "campaign_state": integrity.state(inspections, ho_records),
         "inspections": inspections,
         "reviews": {r["trial_id"]: r["reviews"] for r in records if r.get("reviews")},
@@ -117,7 +120,7 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
         "evidence": last["evidence"],
         "scores": json.loads(last.get("scores", "{}")),
         "signal_check": last.get("signal_check"),
-        "comparison": json.loads(last.get("gates", "{}")),
+        "comparison": comparison,
         "duplicate_of": json.loads(last.get("duplicate_of") or "{}"),
         "error": last.get("error"),
         "holdout": [
@@ -272,7 +275,14 @@ def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
             if objective == f"maximize_{metric}"
             else ranking_value(candidate[0], objective)
         )
-        ranked.append({"trial": trial, "score": score, "secondary": secondary})
+        ranked.append(
+            {
+                "trial": trial,
+                "score": score,
+                "secondary": secondary,
+                **integrity.inference_summary(report),
+            }
+        )
     tol = float(policy.get("objective_tie_tolerance", 0.0))
     if ranked:
         sign = direction(objective)

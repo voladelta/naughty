@@ -1418,6 +1418,7 @@ def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys, zero_fee
         ranking_objective="minimize_volatility",
         constraints={"max_drawdown": 0.2},
         block_bars=[4],
+        known_lags=[5, 10, 15],
     )
     Path("gates.json").write_text(json.dumps(gates))
     for i in range(4):
@@ -1481,15 +1482,26 @@ def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys, zero_fee
                         "alternative_samples": "Separate synthetic market fixture",
                         "execution": "Inspected order replay",
                         "point_in_time": "Synthetic universe and clocks",
+                        "inference": "Synthetic fixture accepts uncalibrated dependence risk",
                     }
                 )
             )
+            saved = Path("notes").read_text()
+            details = json.loads(saved)
+            del details["inference"]
+            Path("notes").write_text(json.dumps(details))
+            with pytest.raises(ValueError, match="inference"):
+                attest("T001", topic)
+            Path("notes").write_text(saved)
         attest("T001", topic)
     assert cli("audit")["promotion"] == "pending"
     refresh = runpy.run_path(str(SKILL / "scripts/research_registry.py"))["refresh"]
     refresh(tmp_path)
     report = cli("audit", "--registry", "registry.sqlite3")
     robustness = report["questions"]["robustness"]
+    assert report["inference_status"] == "undercoverage_risk"
+    assert report["calibration_coverage"] is None and report["promotion_requires_review"]
+    assert robustness["inference_reviewed"]
     assert robustness["cost_shock"]
     assert [r["decision"] for r in report["inspections"]] == ["resume", "sealed"]
     assert [r["effect"] for r in robustness["shocks"]] == [
@@ -1624,3 +1636,20 @@ def test_paired_bootstrap_matches_raw_resampling(case, method):
         actual = cmp.bootstrap_bounds(pair, block, 252, policy, quantile=0.05, years=1)
         expected = np.quantile([scores[:, 1] - scores[:, 0], scores[:, 1]], 0.05, axis=1)
         np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+
+def test_bootstrap_seasonal_reference_matches_campaign(case, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    lab = importlib.import_module("research_dependence")
+    cmp = importlib.import_module("compare")
+    seed = 101001
+    row = lab.measure((seed, "weekly", 2000))
+    x = lab.path(seed, "weekly")
+    pair = np.column_stack((np.zeros(len(x)), np.expm1(x)))
+    policy = {"objective": "maximize_cagr", "draws": 2000, "seed": seed}
+    for key, block in (("4", 4), ("16", 16), ("auto", row["auto"])):
+        for j, q in enumerate((0.05, 0.025)):
+            bound, _ = cmp.bootstrap_bounds(
+                pair, block, 365.25, policy, quantile=q, years=len(x) / 365.25
+            )
+            assert bound == pytest.approx(np.expm1(365.25 * row["bounds"][key][j]), abs=1e-12)

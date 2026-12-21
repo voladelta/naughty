@@ -195,6 +195,7 @@ POLICY_KEYS = {
     "block_bars",
     "bootstrap_method",
     "dependence_block",
+    "known_lags",
     "fold_starts",
     "alpha",
     "objective",
@@ -226,6 +227,13 @@ def validate(policy: dict) -> None:
         raise ValueError("Invalid bootstrap_method")
     if type(policy.get("dependence_block", False)) is not bool:
         raise ValueError("Invalid dependence_block")
+    known = policy.get("known_lags", [])
+    if (
+        not isinstance(known, list)
+        or any(type(k) is not int or k < 1 for k in known)
+        or len(set(known)) != len(known)
+    ):
+        raise ValueError("known_lags must be distinct positive integer bar counts")
     blocks = policy["block_bars"]
     starts = policy["fold_starts"]
     if not isinstance(starts, list) or not all(isinstance(s, str) for s in starts):
@@ -526,6 +534,8 @@ def apply_cli_overrides(policy: dict, *, extra_trials: int = 0, draws: int | Non
 
 
 def fold_cuts(ts: np.ndarray, policy: dict) -> int | np.ndarray:
+    if any(k >= len(ts) for k in policy.get("known_lags", [])):
+        raise ValueError("known_lags must be shorter than the sample")
     if max(policy["block_bars"]) >= len(ts):
         raise ValueError("Block length must be shorter than the sample")
     starts = [boundary_ns(t) for t in policy["fold_starts"]]
@@ -609,17 +619,41 @@ def _compare(
     sample = (
         np.log1p(pair) if metric == "cagr" else np.ldexp(pair, -np.frexp(np.abs(pair).max())[1])
     )
-    recommended = max(
-        nt.validation.dependence_block_length(series)
-        for series in (*sample.T, sample[:, 1] - sample[:, 0])
-    )
+    profiles = {
+        name: nt.validation.dependence_profile(series, known_lags=policy.get("known_lags", []))
+        for name, series in zip(
+            ("baseline", "candidate", "spread"),
+            (*sample.T, sample[:, 1] - sample[:, 0]),
+            strict=True,
+        )
+    }
+    recommended = max(p["block_length"] for p in profiles.values())
+    detected = sorted({k for p in profiles.values() for k in p["detected_lags"]})
     if policy.get("dependence_block") and recommended not in lengths:
         lengths.append(recommended)
     stationary = policy.get("bootstrap_method") == "stationary"
     blocks = {
         str(b): 1 + (len(pair) - 1) / b if stationary else math.ceil(len(pair) / b) for b in lengths
     }
+    risks = []
+    if detected:
+        risks.append("Detected serial dependence in returns or absolute deviations")
+    if any(p["capped"] for p in profiles.values()):
+        risks.append("Recommended horizon capped by sample size")
+    if max(lengths) < recommended:
+        risks.append("All blocks shorter than dependence estimate")
+    if min(blocks.values()) < 5:
+        risks.append("Fewer than five blocks per draw")
+    if any(k >= max(lengths) for k in policy.get("known_lags", [])):
+        risks.append("Declared lag outside all fixed block spans")
     result = {
+        "inference_status": "undercoverage_risk" if risks else "unknown",
+        "inference_risks": risks,
+        "dependence_detected": bool(detected),
+        "detected_lags": detected,
+        "dependence_profiles": profiles,
+        "calibration_coverage": None,
+        "promotion_requires_review": True,
         "constraints": policy.get("constraints", {}).copy(),
         "stress_constraints": stress_limits(policy).copy(),
         "min_trades": policy.get("min_trades", 0),

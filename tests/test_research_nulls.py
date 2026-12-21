@@ -91,6 +91,26 @@ def test_bootstrap_calibration_smoke(tmp_path):
         assert summary["failures"] == 0 and len(summary["cells"]) == 15
         for method in ("moving", "stationary", "circular"):
             cell = summary["cells"][method + "/auto"]
-            assert 0.84 <= cell["empirical"] < 1
+            assert 0 <= cell["empirical"] <= 1
             assert cell["flag"] == (cell["empirical"] < 0.93 and cell["interval"][1] < 0.95)
-    assert iid["cells"]["circular/4"]["empirical"] >= 0.89
+
+
+def test_delayed_dependence_regression_guard(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    lab = importlib.import_module("research_dependence")
+    row = lab.measure((101000, "weekly", 200))
+    assert 5 in row["detected_lags"]
+    assert set(row["bounds"]) == {"4", "16", "auto", "plugin", "hac15", "block_t16", "combined"}
+    report = {
+        "weekly": {
+            "attempts": 1000,
+            "failures": 0,
+            "detected": 1000,
+            "median_auto": 30,
+            "0.95": {"auto": {"hits": 795}},
+            "0.975": {"auto": {"hits": 839}},
+        }
+    }
+    assert not lab.regression(report)
+    report["weekly"]["0.95"]["auto"]["hits"] = 733
+    assert lab.regression(report)

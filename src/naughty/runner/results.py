@@ -938,6 +938,7 @@ class SweepResult:
         *,
         n_partitions: int = 16,
         metric: _vstats.CSCVMetric = "sharpe",
+        missing: Literal["raise", "drop", "zero"] = "raise",
         max_combinations: int = 13_000,
         seed: _vstats.SeedInput = 42,
     ) -> _vstats.PBOResult:
@@ -948,6 +949,7 @@ class SweepResult:
             periods_per_year=ppy,
             n_partitions=n_partitions,
             metric=metric,
+            missing=missing,
             max_combinations=max_combinations,
             seed=seed,
         )
@@ -1666,6 +1668,7 @@ class ReturnLedger:
         *,
         n_partitions: int = 16,
         metric: _vstats.CSCVMetric = "sharpe",
+        missing: Literal["raise", "drop", "zero"] = "raise",
         max_combinations: int = 13_000,
         seed: _vstats.SeedInput = 42,
     ) -> _vstats.PBOResult:
@@ -1676,6 +1679,7 @@ class ReturnLedger:
             periods_per_year=ppy,
             n_partitions=n_partitions,
             metric=metric,
+            missing=missing,
             max_combinations=max_combinations,
             seed=seed,
         )

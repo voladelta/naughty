@@ -3,20 +3,63 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: '17 3 1 * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  POLARS_MAX_THREADS: "1"
+
 jobs:
-  calibration:
+  smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      OPENBLAS_NUM_THREADS: "1"
-      OMP_NUM_THREADS: "1"
-      POLARS_MAX_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: uv run --locked pytest tests/test_validation_regressions.py tests/test_research_nulls.py tests/test_skill_review.py -k 'pbo or cscv or bootstrap or block_length or research_nulls or pooled_sensitivity'
+      - run: >-
+          uv run --locked pytest tests/test_validation_regressions.py
+          tests/test_research_nulls.py tests/test_skill_review.py
+          -k 'pbo or cscv or bootstrap or block_length or research_nulls or pooled_sensitivity or verification_to_promotion'
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --locked python tests/research_dependence.py --workers 2 --regression --output frozen.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frozen-coverage
+          path: frozen*.json*
+  science:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [coverage, seasonal, stopping, power]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Run independent calibration
+        env:
+          STAGE: ${{ matrix.stage }}
+        run: |
+          if [ "$STAGE" = coverage ]; then
+            uv run --locked python tests/research_dependence.py --seed 200000 --replicates 5000 --workers 2 --output study.json
+          else
+            uv run --locked python tests/research_nulls.py --stage "$STAGE" --seed 300000 --replicates 128 --budgets 4 --workers 2 --output study.json
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: science-${{ matrix.stage }}
+          path: study*.json*

@@ -1322,37 +1322,59 @@ def _compute_path_stats_precomp(
     return sharpes, total_rets, cagrs, max_dds, gm_bps
 
 
-def dependence_block_length(returns: Sequence[float] | np.ndarray) -> int:
-    """Heuristic block length for short-memory returns, including volatility persistence.
+def dependence_profile(
+    returns: Sequence[float] | np.ndarray, *, known_lags: Sequence[int] = ()
+) -> dict[str, Any]:
+    """Scan raw and absolute deviations through sqrt(n) and declared horizons.
 
-    Inflate the cube-root baseline by the estimated absolute correlation time
-    to the power 2/3. Stop after two quiet lags and retain at least four blocks.
-    This is a sensitivity design, not a calibrated coverage guarantee.
+    Flags are screening diagnostics. The threshold accounts for the number
+    of inspected correlations under an IID Gaussian reference approximation.
     """
     x = np.asarray(returns, dtype=np.float64)
     if x.ndim != 1 or not x.size or not np.isfinite(x).all():
         raise InvalidExprError("Expected a nonempty vector of finite returns")
     n = len(x)
+    declared = {_validate_int(k, "known_lags") for k in known_lags}
+    if any(k >= n for k in declared):
+        raise InvalidExprError("Known lags must be shorter than the sample")
+    horizon = min(n - 1, math.ceil(math.sqrt(n)))
+    lags = sorted(set(range(1, horizon + 1)) | declared)
+    threshold = NormalDist().inv_cdf(1 - 0.05 / (4 * max(1, len(lags)))) / math.sqrt(n)
     x = x / max(float(np.abs(x).max()), np.finfo(float).tiny)
     centered = x - x.mean()
     persistence = 1.0
+    detected = set()
     for series in (centered, np.abs(centered) - np.abs(centered).mean()):
         energy = float(series @ series)
         if not energy:
             continue
-        quiet = 0
         mass = 0.0
-        for lag in range(1, min(n // 4, math.ceil(math.sqrt(n))) + 1):
+        for lag in lags:
             corr = abs(float(series[:-lag] @ series[lag:]) / energy)
-            if corr <= 2 / math.sqrt(n):
-                quiet += 1
-                if quiet == 2:
-                    break
-            else:
-                quiet = 0
+            if corr > threshold:
+                detected.add(lag)
+            if corr > 2 / math.sqrt(n):
                 mass += corr
         persistence = max(persistence, 1 + 2 * mass)
-    return min(max(1, n // 4), max(1, round((n * persistence**2) ** (1 / 3))))
+    # Preserve at least half the within-block pairs at the longest flagged
+    # or prespecified lag, subject to retaining four blocks.
+    floor = 2 * max(declared | detected, default=0)
+    requested = max(floor, round((n * persistence**2) ** (1 / 3)))
+    length = min(max(1, n // 4), requested)
+    return {
+        "block_length": length,
+        "detected_lags": sorted(detected),
+        "scan_through": horizon,
+        "known_lags": sorted(declared),
+        "capped": length < requested,
+    }
+
+
+def dependence_block_length(
+    returns: Sequence[float] | np.ndarray, *, known_lags: Sequence[int] = ()
+) -> int:
+    """Return a sensitivity length. Empirical coverage requires separate calibration."""
+    return dependence_profile(returns, known_lags=known_lags)["block_length"]
 
 
 def block_bootstrap(
@@ -1759,11 +1781,14 @@ def cscv_pbo(
     periods_per_year: float,
     n_partitions: int = 16,
     metric: CSCVMetric = "sharpe",
+    missing: Literal["raise", "drop", "zero"] = "raise",
     max_combinations: int = 13_000,
     seed: SeedInput = 42,
 ) -> PBOResult:
     """Compute CSCV Probability of Backtest Overfitting over a ``(T, N)`` variant return matrix.
 
+    Nonfinite observations raise by default. Explicit "drop" removes an
+    entire timestamp across variants and "zero" replaces individual cells.
     Each split shares one vote among winners within 32 float64 epsilons
     at the score scale (floor one). OOS median midranks receive half credit.
     Each side is computed solely from its own blocks. Logits are split means.
@@ -1779,6 +1804,15 @@ def cscv_pbo(
     mat = np.asarray(returns_matrix, dtype=np.float64)
     if mat.ndim != 2:
         raise InvalidExprError(f"returns_matrix must be 2D (T, N), got shape {mat.shape}.")
+    if missing not in ("raise", "drop", "zero"):
+        raise InvalidExprError("missing must be 'raise', 'drop' or 'zero'")
+    valid = np.isfinite(mat)
+    if not valid.all():
+        if missing == "raise":
+            raise InvalidExprError(
+                "Nonfinite PBO returns. Explicitly choose missing='drop' or 'zero' if justified."
+            )
+        mat = mat[valid.all(axis=1)] if missing == "drop" else np.where(valid, mat, 0.0)
     t_len, n_vars = mat.shape
     if n_vars < 2:
         raise InvalidExprError(f"CSCV/PBO requires at least 2 variants, got {n_vars}.")
@@ -1790,9 +1824,8 @@ def cscv_pbo(
             f"CSCV/PBO requires at least 8 observations (got {t_len}) to form >= 4 partitions."
         )
 
-    clean = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
     # Normalize strides so permutations use the same reduction order.
-    clean = np.ascontiguousarray(clean)
+    clean = np.ascontiguousarray(mat)
     split_blocks = np.array_split(clean, s_eff, axis=0)
     blk_counts_f = np.asarray([b.shape[0] for b in split_blocks], dtype=np.float64)
     if metric == "sharpe":

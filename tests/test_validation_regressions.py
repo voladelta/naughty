@@ -195,3 +195,36 @@ def test_block_length_responds_to_serial_dependence():
     )
     assert report.block_len == length(persistent)
     assert report.method == "moving"
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_pbo_missing_data_is_explicit(bad):
+    x = np.random.default_rng(777).normal(0, 0.01, (24, 4))
+    x[3, 1] = bad
+
+    def score(matrix, **kwargs):
+        return nt.validation.cscv_pbo(matrix, periods_per_year=252, **kwargs)
+
+    with pytest.raises(nt.InvalidExprError, match="Nonfinite"):
+        score(x)
+    with pytest.raises(nt.InvalidExprError, match="missing"):
+        score(x, missing="ignore")
+    assert score(x, missing="drop") == score(np.delete(x, 3, axis=0))
+    assert score(x, missing="zero") == score(np.where(np.isfinite(x), x, 0))
+    assert not np.isfinite(x[3, 1])
+    with pytest.raises(nt.InvalidExprError, match="8 observations"):
+        score(x[:8], missing="drop")
+
+
+def test_block_length_scans_delayed_and_declared_lags():
+    x = np.random.default_rng(123).normal(size=256)
+    for i in range(5, len(x)):
+        x[i] += 0.8 * x[i - 5]
+    profile = nt.validation.dependence_profile(x)
+    assert {5, 10, 15} <= set(profile["detected_lags"])
+    assert profile["block_length"] >= 30
+    assert nt.validation.dependence_block_length(x, known_lags=[28]) >= 56
+    assert nt.validation.dependence_profile(x, known_lags=[40])["capped"]
+    for lag in (-1, True, 256):
+        with pytest.raises(nt.InvalidExprError):
+            nt.validation.dependence_block_length(x, known_lags=[lag])
