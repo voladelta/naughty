@@ -1,0 +1,447 @@
+"""Evidence-bound manual reviews and research promotion checks."""
+
+import hashlib
+import json
+import math
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+
+import naughty as nt
+from naughty.expr import InvalidExprError
+
+TOPICS = ("signals", "holdout_signals", "rationale", "control", "search", "robustness", "unseen")
+
+
+def initialize(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE reviews(
+        trial TEXT, topic TEXT, result TEXT, verdict TEXT, reviewer TEXT, evidence TEXT,
+        recorded TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(trial, topic))""")
+    db.execute("""CREATE TABLE inspections(
+        trial TEXT, snapshot TEXT, extra INTEGER, recorded TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    for table in ("protocol", "trials", "holdout", "closing_counts", "reviews", "inspections"):
+        # Permit only the single pending -> terminal transition in reservation tables.
+        condition = ""
+        if table in ("trials", "holdout"):
+            identity = (
+                "OLD.id IS NOT NEW.id OR OLD.source IS NOT NEW.source"
+                if table == "trials"
+                else (
+                    "OLD.trial_id IS NOT NEW.trial_id OR "
+                    "OLD.holdout_sha256 IS NOT NEW.holdout_sha256"
+                )
+            )
+            condition = f"""WHEN {identity} OR OLD.finished IS NOT NULL OR NEW.finished IS NULL
+                OR json_extract(OLD.record,'$.decision') IS NOT 'pending'
+                OR json_extract(NEW.record,'$.decision') IS 'pending'"""
+        db.execute(f"""CREATE TRIGGER protect_row_{table} BEFORE INSERT ON {table}
+            WHEN EXISTS(SELECT 1 FROM {table} WHERE rowid=NEW.rowid)
+            BEGIN SELECT RAISE(ABORT,'Immutable campaign history'); END""")
+        for action in ("UPDATE", "DELETE"):
+            db.execute(f"""CREATE TRIGGER protect_{table}_{action} BEFORE {action} ON {table}
+                {condition if action == "UPDATE" else ""}
+                BEGIN SELECT RAISE(ABORT,'Immutable campaign history'); END""")
+    for table, key in (
+        ("trials", "id"),
+        ("holdout", "trial_id"),
+        ("reviews", "trial,topic"),
+        ("protocol", ""),
+    ):
+        where = (
+            f"WHERE ({key}) = (" + ",".join(f"NEW.{k}" for k in key.split(",")) + ")" if key else ""
+        )
+        db.execute(f"""CREATE TRIGGER prevent_replace_{table} BEFORE INSERT ON {table}
+            WHEN EXISTS(SELECT 1 FROM {table} {where})
+            BEGIN SELECT RAISE(ABORT,'Immutable campaign history'); END""")
+
+
+def attach(db, records, holds):
+    for trial, topic, result, verdict, reviewer, evidence, recorded in db.execute(
+        "SELECT trial,topic,result,verdict,reviewer,evidence,recorded FROM reviews"
+    ):
+        scope = records if topic == "signals" else holds
+        target = next((r for r in scope if r["trial_id"] == trial), None)
+        if not target or target.get("artifacts", {}).get("result.json") != result:
+            raise ValueError("Review does not match evidence")
+        target.setdefault("reviews", {})[topic] = {
+            "verdict": verdict,
+            "reviewer": reviewer,
+            "recorded": recorded,
+            "evidence": evidence,
+            "result": result,
+        }
+
+
+def attest(db, args, records, holds, load):
+    if not args.reviewer.strip():
+        raise ValueError("Identify the reviewer")
+    evidence = args.evidence.read_text()
+    if not evidence.strip():
+        raise ValueError("Supply written evidence")
+    if args.topic == "robustness" and args.verdict == "accept":
+        details = json.loads(evidence)
+        required = ("parameters", "alternative_samples", "execution", "point_in_time")
+        if not isinstance(details, dict) or any(
+            not isinstance(details.get(key), str) or not details[key].strip() for key in required
+        ):
+            raise ValueError(f"Missing robustness evidence for {required}")
+    development = args.topic == "signals"
+    scope = records if development else holds
+    target = next((r for r in scope if r["trial_id"] == args.trial), None)
+    if not target or not target.get("artifacts"):
+        raise ValueError("Review requires completed evidence")
+    if development and holds:
+        raise ValueError("Development reviews closed after opening holdout")
+    if args.topic.endswith("signals"):
+        meta, _ = load(Path(target["evidence"]))
+        statuses = [r["signal_check"]["status"] for r in [meta, *meta.get("scenarios", [])]]
+        if "manual" not in statuses or "failed" in statuses:
+            raise ValueError("Only unresolved manual checks can be reviewed")
+    elif target is not holds[0] or any(h["decision"] != "evaluated" for h in holds):
+        raise ValueError("Review the evaluated finalist")
+    result = target["artifacts"]["result.json"]
+    db.execute(
+        "INSERT INTO reviews(trial,topic,result,verdict,reviewer,evidence) VALUES(?,?,?,?,?,?)",
+        (args.trial, args.topic, result, args.verdict, args.reviewer, evidence),
+    )
+    return {"trial": args.trial, "topic": args.topic, "verdict": args.verdict, "result": result}
+
+
+def reviewed(record, load):
+    trial = load(Path(record["evidence"]))
+    review = record.get("reviews", {}).get("signals")
+    if not review:
+        return trial
+    meta, frame = trial
+
+    def resolve(run):
+        if run["signal_check"]["status"] != "manual":
+            return run
+        status = "attested" if review["verdict"] == "accept" else "failed"
+        return {**run, "signal_check": {"status": status, "review": review}}
+
+    return {**resolve(meta), "scenarios": [resolve(r) for r in meta["scenarios"]]}, frame
+
+
+def diagnostics(records, trial, total, policy, load):
+    """Use actual attempts for DSR. PBO describes only aligned distinct development paths."""
+    _, frame = load(Path(trial["evidence"]))
+    annual = frame["periods_per_year"][0]
+    x = frame["net_return"].to_numpy()
+    result = {"nominal": total, "finalist": trial["trial_id"], "diagnostic_only": True}
+    paths = {}
+    excluded = {}
+    for r in records:
+        key = r["trial_id"]
+        if not r.get("returns_sha256"):
+            excluded[key] = r["decision"]
+            continue
+        _, f = load(Path(r["evidence"]))
+        values = f["net_return"].to_numpy()
+        if not f["ts_event"].equals(frame["ts_event"]) or not f["periods_per_year"].equals(
+            frame["periods_per_year"]
+        ):
+            excluded[key] = "unaligned"
+        elif np.ptp(values) == 0:
+            excluded[key] = "constant"
+        elif r["returns_sha256"] in paths:
+            excluded[key] = "duplicate"
+        else:
+            paths[r["returns_sha256"]] = (key, values)
+    result.update(
+        included=[k for k, _ in paths.values()], excluded=excluded, unpooled=total - len(records)
+    )
+    result["scope"] = "Nominal Sharpe DSR and distinct-path PBO exclude selection gates"
+    if np.ptp(x) and len(x) >= 3:
+        try:
+            dsr = nt.validation.deflated_sharpe_ratio(
+                x, periods_per_year=annual, n_trials=total, seed=policy["seed"]
+            )
+            result["dsr"] = dsr.dsr if math.isfinite(dsr.dsr) else None
+            result["expected_max_sharpe"] = dsr.expected_max_sharpe
+        except InvalidExprError as exc:
+            result["dsr_reason"] = str(exc)
+    else:
+        result["dsr_reason"] = "Insufficient variable returns"
+    if len(paths) >= 2 and len(x) >= 8:
+        matrix = np.column_stack([values for _, values in paths.values()])
+        metric = "total_return" if policy.get("objective") == "maximize_cagr" else "sharpe"
+        pbo = nt.validation.cscv_pbo(
+            matrix, periods_per_year=annual, metric=metric, seed=policy["seed"]
+        )
+        result["pbo"] = {
+            "metric": metric,
+            "probability": pbo.pbo,
+            "partitions": pbo.n_partitions,
+            "splits": pbo.n_combinations,
+            "oos_loss": pbo.prob_oos_loss,
+        }
+    else:
+        result["pbo_reason"] = "Need two distinct variable paths and eight aligned observations"
+    return result
+
+
+def diversity(meta):
+    """All starts are suffixes of the same snapshot. Cost shocks do not add samples."""
+    windows = [
+        meta,
+        *(
+            r
+            for r in meta.get("scenarios", [])
+            if r["cost_multiplier"] == 1 and not r.get("execution")
+        ),
+    ]
+    lengths = [r["scored_bars"] for r in windows]
+    if any(type(n) is not int or n <= 0 for n in lengths) or lengths != sorted(
+        set(lengths), reverse=True
+    ):
+        raise ValueError("Duplicate or invalid scored windows")
+    return {
+        "windows": len(lengths),
+        "disjoint_windows": 1,
+        "unique_bars": lengths[0],
+        "reused_bar_fraction": 1 - lengths[0] / sum(lengths),
+        "shortest_fraction": lengths[-1] / lengths[0],
+    }
+
+
+def registry_check(registry, records, holds):
+    finalist = holds[0] if holds else {}
+    if not registry or not finalist or finalist["decision"] != "evaluated":
+        return {"status": "pending"}
+    path = registry.resolve(strict=True)
+    name = Path.cwd().relative_to(path.parent).as_posix()
+    snapshot = finalist["holdout_sha256"]
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+
+        def fingerprint(item):
+            return hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+
+        completed = dict(db.execute("SELECT trial,digest FROM completed WHERE campaign=?", (name,)))
+        history = dict(db.execute("SELECT event,digest FROM history WHERE campaign=?", (name,)))
+        expected = {}
+        for row in [*records, *holds]:
+            trial = row["trial_id"]
+            raw = {k: v for k, v in row.items() if k != "reviews"}
+            if "holdout_sha256" in row:
+                if row["decision"] != "pending":
+                    expected[f"holdout/{trial}/closed"] = fingerprint(raw)
+            elif completed.get(trial) != fingerprint(raw):
+                return {"status": "pending", "reason": "Refresh the development registry"}
+            for topic, review in row.get("reviews", {}).items():
+                expected[f"review/{trial}/{topic}"] = fingerprint(
+                    [
+                        trial,
+                        topic,
+                        review["result"],
+                        review["verdict"],
+                        review["reviewer"],
+                        review["evidence"],
+                        review["recorded"],
+                    ]
+                )
+        archived = {
+            k: v for k, v in history.items() if k.startswith("review/") or k.endswith("/closed")
+        }
+        if expected != archived or len(completed) != len(records):
+            return {"status": "pending", "reason": "Refresh the review and holdout registry"}
+        other = db.execute(
+            """SELECT campaign FROM inspections WHERE snapshot=? AND campaign!=?
+            UNION SELECT campaign FROM openings WHERE snapshot=? AND campaign!=?
+            UNION SELECT name FROM campaigns WHERE snapshot=? AND name!=? ORDER BY 1""",
+            (snapshot, name) * 3,
+        ).fetchall()
+        related = db.execute(
+            """SELECT t.campaign,t.trial,t.decision,c.score_start,c.holdout_start
+            FROM trials t JOIN campaigns c ON t.campaign=c.name
+            WHERE t.revision=? AND t.campaign!=? ORDER BY t.campaign,t.trial""",
+            (finalist["revision"], name),
+        ).fetchall()
+    return {
+        "status": "failed" if other else "checked",
+        "reused_by": [r[0] for r in other],
+        "same_revision_elsewhere": related,
+    }
+
+
+def validate_grid(grid):
+    if not isinstance(grid, dict) or set(grid) != {"values", "max_drop", "parameter"}:
+        raise ValueError("Invalid parameter_grid")
+    values = grid["values"]
+    if (
+        not isinstance(grid["parameter"], str)
+        or not grid["parameter"].strip()
+        or not isinstance(values, dict)
+        or len(values) < 3
+        or any(
+            type(v) not in (int, float) or not math.isfinite(v)
+            for v in [*values.values(), grid["max_drop"]]
+        )
+        or len(set(values.values())) != len(values)
+        or grid["max_drop"] < 0
+    ):
+        raise ValueError("Invalid parameter_grid")
+
+
+def verification(row):
+    status = row.get("signal_check", {}).get("status")
+    if status == "matched":
+        return "passed"
+    verdict = row.get("reviews", {}).get("signals", {}).get("verdict")
+    if status == "failed" or verdict == "reject":
+        return "failed"
+    return "passed" if status == "manual" and verdict == "accept" else "pending"
+
+
+def plateau(grid, records, trial, policy):
+    if not grid or not trial:
+        return {"status": "pending"}
+    values = grid["values"]
+    ordered = sorted(values, key=values.get)
+    t = trial["trial_id"]
+    if t not in ordered[1:-1]:
+        return {"status": "pending", "reason": "Missing interior candidate"}
+    i = ordered.index(t)
+    key = policy.get("objective", "maximize_sharpe").removeprefix("maximize_")
+    rows = {r["trial_id"]: r for r in records}
+    scores = {}
+    revisions = set()
+    for k in ordered[i - 1 : i + 2]:
+        row = rows.get(k, {})
+        score = json.loads(row.get("scores") or "{}").get(key)
+        if type(score) not in (float, int) or not math.isfinite(score):
+            return {"status": "pending", "reason": f"Missing {key} for {k}"}
+        if verification(row) != "passed":
+            return {"status": verification(row), "reason": f"Unverified neighbor {k}"}
+        scores[k] = score
+        revisions.add(row["revision"])
+    if len(revisions) != 3:
+        return {"status": "pending", "reason": "Duplicate revisions"}
+    drop = scores[t] - min(scores.values())
+    return {
+        "status": "passed" if drop <= grid["max_drop"] else "failed",
+        "metric": key,
+        "scores": scores,
+        "worst_drop": drop,
+        "grid": grid,
+    }
+
+
+def audit(records, holds, manifest, policy, load, meets_limits, registry):
+
+    finalist = holds[0] if holds else {}
+    trial = next((r for r in records if r["trial_id"] == finalist.get("trial_id")), {})
+    reviews = finalist.get("reviews", {})
+    final = finalist.get("final_comparison", {})
+    extra = final.get("extra_trials")
+    total = (
+        None
+        if extra is None
+        else policy["prior_trials_including_baseline"] + len(records) - 1 + extra
+    )
+    checks = {}
+
+    def answer(topic, ready, failed=False, **details):
+        review = reviews.get(topic)
+        status = "pending"
+        if failed or (review and review["verdict"] == "reject"):
+            status = "failed"
+        elif ready and review:
+            status = "passed"
+        checks[topic] = {"status": status, "review": review, **details}
+
+    mechanism = manifest.get("mechanism", "")
+    answer("rationale", bool(isinstance(mechanism, str) and mechanism.strip()), mechanism=mechanism)
+    experiment = json.loads(trial.get("gates") or "{}").get("falsification", {})
+    control = next((r for r in records if r["trial_id"] == experiment.get("control")), {})
+    answer(
+        "control",
+        experiment.get("outcome") == "supported" and verification(control) == "passed",
+        experiment.get("outcome") == "falsified" or verification(control) == "failed",
+        verification=verification(control),
+        experiment=experiment,
+        hypothesis=trial.get("hypothesis"),
+    )
+    answer(
+        "search",
+        total is not None,
+        nominal=total,
+        extra=extra,
+        prior_including_baseline=policy["prior_trials_including_baseline"],
+        attempted_candidates=len(records) - 1,
+        reserved_budget=policy["budget"],
+    )
+    stats = None
+    sample = None
+    if trial:
+        meta, _ = load(Path(trial["evidence"]))
+        sample = diversity(meta)
+        if total is not None:
+            stats = diagnostics(records, trial, total, policy, load)
+    neighbors = plateau(manifest.get("parameter_grid"), records, trial, policy)
+    scenarios = final.get("scenarios", [])
+    cost = any(r["cost_multiplier"] > 1 for r in scenarios)
+    answer(
+        "robustness",
+        cost
+        and final.get("stress_status") == "passed"
+        and ("parameter_grid" not in manifest or neighbors["status"] == "passed"),
+        final.get("stress_status") == "failed" or neighbors["status"] == "failed",
+        parameter_stability=neighbors,
+        cost_shock=cost,
+        sample_diversity=sample,
+        execution_models=[r["execution"] for r in scenarios if r.get("execution")],
+        human_checks=[
+            "parameter perturbations",
+            "independent markets or regimes",
+            "stateful execution realism",
+            "point-in-time provenance and universe",
+        ],
+    )
+    limits = manifest.get("holdout_constraints", {})
+    gates = {}
+    signals = {}
+    failed = any(h["decision"] in ("invalid", "error") for h in holds)
+    for h in holds:
+        if h["decision"] != "evaluated":
+            continue
+        status = h["signal_check"]["status"]
+        if status == "manual":
+            status = h.get("reviews", {}).get("holdout_signals", {}).get("verdict", "pending")
+        signals[h["trial_id"]] = status
+        failed |= status in ("failed", "reject")
+        if h is finalist:
+            meta, _ = load(Path(h["evidence"]))
+            gates = meets_limits(meta["diagnostics"], {"constraints": limits})
+            gates["trades"] = meta["diagnostics"]["trade_count"] >= policy.get("min_trades", 0)
+    history = registry_check(registry, records, holds)
+    ready = (
+        history["status"] == "checked"
+        and bool(limits)
+        and len(signals) == (2 if manifest.get("compare_baseline", True) else 1)
+        and all(v in ("matched", "accept") for v in signals.values())
+    )
+    answer(
+        "unseen",
+        ready,
+        failed or not all(gates.values()) or history["status"] == "failed",
+        history=history,
+        gates=gates,
+        signals=signals,
+        snapshot=finalist.get("holdout_sha256"),
+        constraints=limits,
+    )
+    states = {q["status"] for q in checks.values()}
+    return {
+        "promotion": "blocked"
+        if "failed" in states
+        else "pending"
+        if "pending" in states
+        else "eligible",
+        "finalist": finalist.get("trial_id"),
+        "questions": checks,
+        "selection_bias": stats,
+    }

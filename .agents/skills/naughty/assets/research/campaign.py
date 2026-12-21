@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import integrity
 import numpy as np
 import polars as pl
 from compare import (
@@ -18,6 +19,7 @@ from compare import (
     compare,
     fold_cuts,
     load_trial,
+    meets_limits,
     ranking_value,
     sharpe,
     validate,
@@ -50,6 +52,7 @@ FROZEN = (
     "compare.py",
     "evaluate.py",
     "evaluate_pit.py",
+    "integrity.py",
 )
 
 
@@ -79,6 +82,7 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
         db.execute("BEGIN IMMEDIATE")
         records = rows(db)
         ho_records = holdout_rows(db)
+        integrity.attach(db, records, ho_records)
         with TemporaryDirectory(dir=".") as tmp:
             temp = Path(tmp) / "results.tsv"
             with temp.open("w", newline="") as stream:
@@ -101,6 +105,8 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
     used = max(0, len(records) - 1)
     last = records[-1]
     return {
+        "reviews": {r["trial_id"]: r["reviews"] for r in records if r.get("reviews")},
+        "holdout_reviews": {r["trial_id"]: r["reviews"] for r in ho_records if r.get("reviews")},
         "used": used,
         "remaining": budget - used,
         "trial": last["trial_id"],
@@ -140,6 +146,7 @@ def initialize(db: sqlite3.Connection, frozen: dict) -> None:
         reserved TEXT DEFAULT CURRENT_TIMESTAMP, finished TEXT
     )""")
     ensure_holdout_table(db)
+    integrity.initialize(db)
 
 
 def verify(record: dict) -> None:
@@ -208,9 +215,21 @@ def reserve(
 
 def check_count(db: sqlite3.Connection, extra: int | None) -> None:
     if extra is not None:
-        prior = db.execute("SELECT max(extra) FROM closing_counts").fetchone()[0]
+        prior = db.execute(
+            "SELECT max(extra) FROM (SELECT extra FROM closing_counts "
+            "UNION ALL SELECT extra FROM inspections)"
+        ).fetchone()[0]
         if prior is not None and extra < prior:
             raise ValueError("Extra trial count cannot decrease after ranking")
+
+
+def eligible_for_recheck(record):
+    if record["decision"] == "review":
+        return True
+    return (
+        record["decision"] == "inconclusive"
+        and json.loads(record.get("gates") or "{}").get("stress_status") == "pending"
+    )
 
 
 def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
@@ -220,7 +239,7 @@ def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
     if not records or records[0]["decision"] != "baseline" or records[-1]["decision"] == "pending":
         raise ValueError("Complete the baseline and pending trials before ranking")
     corrected = apply_cli_overrides(policy, extra_trials=extra_trials)
-    base = load_trial(Path(records[0]["evidence"]))
+    base = integrity.reviewed(records[0], load_trial)
     metric = policy.get("objective", "maximize_sharpe").removeprefix("maximize_")
     objective = policy.get("ranking_objective", f"maximize_{metric}")
 
@@ -231,11 +250,14 @@ def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
     excluded = {}
     for r in records[1:]:
         trial = r["trial_id"]
-        if r["decision"] != "review":
+        if not eligible_for_recheck(r):
             excluded[trial] = r["decision"]
             continue
-        candidate = load_trial(Path(r["evidence"]))
+        candidate = integrity.reviewed(r, load_trial)
         report = compare(base, candidate, corrected)
+        if report.get("eligibility") == "pending_verification":
+            excluded[trial] = "pending_verification"
+            continue
         if report["decision"] != "review":
             excluded[trial] = report["decision"]
             continue
@@ -292,7 +314,7 @@ def _check_holdout_reservation(
     if target is None:
         raise ValueError(f"Unknown trial: {trial_id}")
     if not ho_records:
-        if target["decision"] != "review":
+        if not eligible_for_recheck(target):
             raise ValueError("Only a 'review' candidate may open the sealed holdout")
     else:
         first = ho_records[0]
@@ -327,11 +349,11 @@ def _check_holdout_reservation(
                 )
         corrected = apply_cli_overrides(policy, extra_trials=extra_trials)
         final = compare(
-            load_trial(Path(records[0]["evidence"])),
-            load_trial(Path(target["evidence"])),
+            integrity.reviewed(records[0], load_trial),
+            integrity.reviewed(target, load_trial),
             corrected,
         )
-        if final["decision"] != "review" or final.get("signal_verification") == "pending":
+        if final.get("eligibility", final["decision"]) != "review":
             raise ValueError(f"Full-search comparison blocked holdout: {json.dumps(final)}")
     elif extra_trials is not None:
         raise ValueError("T000 uses the finalist's frozen search count. Omit --extra-trials.")
@@ -534,12 +556,19 @@ def update(
             raise ValueError("Development snapshot changed")
         records = rows(db)
         ho_records = holdout_rows(db)
+        integrity.attach(db, records, ho_records)
         for r in records:
             if r["decision"] not in ("pending", "error", "invalid"):
                 verify(r)
         for h in ho_records:
             if h["decision"] not in ("pending", "error", "invalid"):
                 verify(h)
+        if args.action == "attest":
+            return integrity.attest(db, args, records, ho_records, load_trial)
+        if args.action == "audit":
+            return integrity.audit(
+                records, ho_records, manifest, policy, load_trial, meets_limits, args.registry
+            )
         if args.action in ("init", "run"):
             if ho_records:
                 raise ValueError("Campaign closed after opening the sealed holdout")
@@ -555,6 +584,26 @@ def update(
                 policy,
                 expected_holdout_sha256=expected_holdout_sha256,
             )
+        if args.action == "recheck":
+            if ho_records or records[-1]["decision"] == "pending":
+                raise ValueError("Recheck completed development trials before opening holdout")
+            target = next((r for r in records[1:] if r["trial_id"] == args.trial), None)
+            if not target or not target.get("artifacts"):
+                raise ValueError("Expected a completed candidate")
+            check_count(db, args.extra_trials)
+            corrected = apply_cli_overrides(policy, extra_trials=args.extra_trials)
+            report = compare(
+                integrity.reviewed(records[0], load_trial),
+                integrity.reviewed(target, load_trial),
+                corrected,
+            )
+            total = corrected["prior_trials_including_baseline"] + len(records) - 1
+            report["selection_bias"] = integrity.diagnostics(
+                records, target, total, policy, load_trial
+            )
+            report["falsification"] = json.loads(target["gates"])["falsification"]
+            db.execute("INSERT INTO closing_counts VALUES(?)", (args.extra_trials,))
+            return report
         if args.action == "rank":
             if ho_records:
                 raise ValueError("Selection closed after opening the sealed holdout")
@@ -653,9 +702,17 @@ def preflight_init(source: Path, policy: dict) -> None:
             for warning in warnings:
                 print(f"warning: {warning}", file=sys.stderr)
     manifest = json.loads(Path("manifest.json").read_text())
+    if "parameter_grid" in manifest:
+        integrity.validate_grid(manifest["parameter_grid"])
+    if "holdout_constraints" in manifest:
+        if not manifest["holdout_constraints"]:
+            raise ValueError("Empty holdout_constraints")
+        validate(dict(policy, constraints=manifest["holdout_constraints"]))
     grid = scenarios(manifest)
     ranking = [policy.get("ranking_objective", ""), *policy.get("secondary_objectives", [])]
-    if any("_start_cagr_" in key for key in ranking) and not any(c == 1 for _, c in grid):
+    if any("_start_cagr_" in key for key in ranking) and not any(
+        len(cell) == 2 and cell[1] == 1 for cell in grid
+    ):
         raise ValueError("Start CAGR ranking requires additional start dates")
     if policy.get("stress_constraints") and not grid:
         raise ValueError("Stress constraints require development scenarios")
@@ -685,6 +742,7 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
             raise ValueError("Development snapshot changed")
         records = rows(db)
         ho_records = holdout_rows(db)
+        integrity.attach(db, records, ho_records)
         check_count(db, args.extra_trials)
     for r in records:
         if r["decision"] not in ("pending", "error", "invalid"):
@@ -695,6 +753,14 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
     target, expected, _ = _check_holdout_reservation(
         records, ho_records, args.trial, args.holdout, manifest, policy, args.extra_trials
     )
+    # Persist exposure even if the snapshot later fails structural preflight.
+    with closing(sqlite3.connect(journal, timeout=60)) as log, log:
+        log.execute("BEGIN IMMEDIATE")
+        check_count(log, args.extra_trials)
+        log.execute(
+            "INSERT INTO inspections(trial,snapshot,extra) VALUES(?,?,?)",
+            (args.trial, expected, args.extra_trials),
+        )
     verify(target)
     saved = Path(target["parameters"])
     snapshot = preflight_holdout(saved, args.holdout, policy=policy)
@@ -743,6 +809,19 @@ def main() -> None:
     sub.add_parser(
         "rank", help="Rank constrained review candidates before opening holdout"
     ).add_argument("--extra-trials", type=int, required=True)
+    recheck = sub.add_parser("recheck", help="Recheck a development trial with journal reviews")
+    recheck.add_argument("trial")
+    recheck.add_argument("--extra-trials", type=int, required=True)
+    review = sub.add_parser("attest", help="Record a human review against immutable evidence")
+    review.add_argument("trial")
+    review.add_argument("topic", choices=integrity.TOPICS)
+    review.add_argument("verdict", choices=["accept", "reject"])
+    review.add_argument("evidence", type=Path)
+    review.add_argument("--reviewer", required=True)
+    audit = sub.add_parser(
+        "audit", help="Check five promotion questions against verified campaign evidence"
+    )
+    audit.add_argument("--registry", type=Path)
     sub.add_parser("ledgers", help="List verified development ledgers in trial order")
     sub.add_parser("status", help="Recover the export and display the remaining budget")
     sub.add_parser("finish", help="Recover completed evidence without scoring").add_argument(
@@ -769,8 +848,8 @@ def main() -> None:
     with closing(sqlite3.connect(journal, timeout=60)) as db:
         action = args.action
         record = update(db, args, policy, expected_holdout_sha256=expected_ho_sha)
-        if action in ("ledgers", "rank"):
-            print(json.dumps(record, indent=2))
+        if action in ("ledgers", "rank", "attest", "audit", "recheck"):
+            print(json.dumps(record, indent=2, allow_nan=False))
             return
         status = export(db, policy["budget"])
         if record:

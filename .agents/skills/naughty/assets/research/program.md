@@ -400,3 +400,103 @@ Legacy position summaries cannot recover individual fills. Run
 `uv run python .agents/skills/naughty/scripts/reconcile_equity.py` from the project root
 with the trial directory (development or holdout), `--bars <snapshot.parquet> --atol <absolute_tolerance> --strict` before promoting a simple
 Mode A or Mode B market candidate. Preserve partial output on errors.
+
+## Evidence and promotion
+
+Use a fresh campaign directory with the complete template, including
+`integrity.py`. Finish older campaigns with their original frozen files.
+Before initialization, freeze the economic mechanism and holdout limits in
+`manifest.json`. The following fragment illustrates one possible design.
+Replace the thresholds, parameter mapping and data fields with the actual
+protocol. Set explicit stress criteria in `gates.json` too.
+
+```json
+{
+  "mechanism": "Forced sales temporarily depress prices, followed by inventory replenishment.",
+  "holdout_constraints": {"max_drawdown": 0.20, "min_cagr": 0.05},
+  "point_in_time": ["published_ns", "revision_ns", "membership_known_ns"],
+  "robustness": {"cost_multipliers": [2], "execution_models": ["no_touch", "partial"]},
+  "parameter_grid": {
+    "parameter": "entry_distance",
+    "values": {"T001": 0.8, "T002": 1.0, "T003": 1.2},
+    "max_drop": 0.02
+  }
+}
+```
+
+- Supply each required knowledge clock on all rows including warmup, references and holdout. The evaluator checks these columns and `action_known_ns` whenever present. Use exact Int64 UTC nanoseconds for the latest publication, vintage, membership or corporate action used. Revision time must be at least publication time. Each clock must be at or before bar availability. Audit missing constituents, delistings, true vendor vintages, transformations and publication latency independently. A timestamp alone cannot prove provenance.
+- The two optional execution models rerun the strategy at the original start and fees with seed 42. `no_touch` sets the engine's probability of filling on a limit touch to zero. `partial` uses its LimitOrderPartialFillModel. Check whether the relevant orders were actually affected. Neither model estimates queue depth or latency. Start windows share one end date. `sample_diversity` reports one disjoint sample and the fraction of repeated bar observations. Fee and execution scenarios never add independent windows.
+- The optional one-dimensional grid compares the finalist to its immediate neighbors using the statistical objective in native units. Audit that revisions actually differ only by the declared parameter. A boundary winner, missing neighbor or duplicate revision leaves the test pending. The largest observed drop must be at most `max_drop`. Without a grid, supply independent perturbation evidence in the human review.
+- Holdout constraints use the same inclusive point limits as development. The global trade minimum also applies. Freeze separate power, uncertainty and relative benchmark tests in the mandate and document the results in the unseen evidence review.
+
+### Review and recheck
+
+A human reviewer must inspect every manual decision replay, including
+all stress runs covered by the result. Record the verdict against the
+trial's result checksum. Never issue an attestation on a human's behalf
+without their actual decision and supporting evidence.
+
+```sh
+uv run python campaign.py attest T001 signals accept replay.md --reviewer "Reviewer name"
+uv run python campaign.py recheck T001 --extra-trials 7
+```
+
+Use `reject` for failed human review. Supply a separate review for T000
+when required. An immutable review cannot override an automated failure.
+Raw evidence retains `manual`. Journal rechecks show `attested` separately
+from automated matches. Use `eligibility` for qualification. Standalone
+`compare.py` has no journal approvals. Constrained ranking still determines
+the one permitted finalist. Recheck, rank and holdout inspection counts
+cannot decrease. Resolve development reviews before opening.
+
+Recheck reports the selected trial's nominal Deflated Sharpe Ratio using
+the engine's default variance estimate and the actual count including
+errors and external screens. CSCV PBO uses distinct nonconstant aligned
+development paths including losers. Inspect exclusions, metric, partition
+count and unpooled trials. Total return approximates growth selection over
+equal durations. PBO does not reproduce constrained selection, risk gates
+or adaptive generation. Sharpe diagnostics do not test a CAGR target.
+Check dependence, regime coverage and sample size. Neither diagnostic
+relaxes the original multiplicity correction.
+
+### Five promotion questions
+
+After the finalist and any required baseline have been evaluated, record
+`holdout_signals` reviews on each manual holdout result. Use the same
+attestation command with the finalist ID for the five topics below.
+Provide a separate evidence file for each topic.
+
+| Topic | Required evidence |
+| --- | --- |
+| `rationale` | Economic mechanism, counterparties, time horizon and conditions for decay |
+| `control` | Prespecified competing explanation, control revision, directional prediction, effect and uncertainty. A failed parent prediction blocks promotion. |
+| `search` | Reconciled prior, actual and unjournaled trials including losers and errors. Explain the statistical diagnostics. |
+| `robustness` | JSON with four nonempty text fields named `parameters`, `alternative_samples`, `execution` and `point_in_time`. Cite evidence and results for each. A passing fee shock above 1× is required. |
+| `unseen` | Independent custody, dates, prior access, overlapping samples, power and prespecified holdout results including the benchmark when required |
+
+For alternative samples use independent market or regime tests with
+frozen boundaries and the same revision. Include poor outcomes. Check
+common factors and overlapping dates. Review the registry's other uses of
+that revision. Never count overlapping start windows as independent tests.
+
+Refresh the shared registry with `research_registry.py` at the common
+campaign root. Then run from the campaign directory
+
+```sh
+uv run python campaign.py audit --registry /path/to/root/registry.sqlite3
+```
+
+Save the JSON with the report. Only `promotion="eligible"` clears these
+research checks. Missing evidence stays pending. A failed check blocks
+promotion. Eligibility never authorizes trading. Without a registry, the
+unseen question stays pending. Exact snapshot reuse by another indexed
+campaign blocks promotion. Check reformatted data, partially overlapping
+intervals, outside inspections and stale registry coverage manually.
+
+Journal protections prevent ordinary updates, replacement and deletion
+of completed records. The registry checks prior protocol, reviews,
+inspections and openings on refresh, including failed preflights that
+reached structural validation. Retain independent backups of both
+databases, frozen code, dependency lock and sidecars. Local SQLite
+protections cannot prevent an administrator from replacing both copies.
+Reviewer names are recorded declarations without identity authentication.

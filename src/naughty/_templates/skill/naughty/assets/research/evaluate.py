@@ -16,6 +16,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 import polars as pl
+from nautilus_trader.execution import DefaultFillModel, LimitOrderPartialFillModel
 from nautilus_trader.model import Currency, Money, Price, Quantity
 
 import naughty as nt
@@ -519,12 +520,16 @@ def path_quality(equity: pl.DataFrame, capital: float) -> dict:
     return quality
 
 
-def scenarios(config: dict) -> list[tuple[str, float]]:
+Scenario = tuple[str, float] | tuple[str, float, str]
+
+
+def scenarios(config: dict) -> list[Scenario]:
     """Additional development cells only. Cash earns zero in this evaluator."""
     spec = config.get("robustness", {})
     if not isinstance(spec, dict) or spec.keys() - {
         "start_dates",
         "cost_multipliers",
+        "execution_models",
         "zero_cash_yield",
     }:
         raise ValueError("Unknown robustness settings")
@@ -533,6 +538,13 @@ def scenarios(config: dict) -> list[tuple[str, float]]:
     dates, costs = spec.get("start_dates", []), spec.get("cost_multipliers", [])
     if not isinstance(dates, list) or not isinstance(costs, list):
         raise TypeError("Expected lists of start_dates and cost_multipliers")
+    models = spec.get("execution_models", [])
+    if (
+        not isinstance(models, list)
+        or any(m not in ("no_touch", "partial") for m in models)
+        or len(set(models)) != len(models)
+    ):
+        raise ValueError("Invalid execution_models")
     start = config["score_start"]
     if any(
         not isinstance(d, str)
@@ -543,16 +555,18 @@ def scenarios(config: dict) -> list[tuple[str, float]]:
     if any(type(c) not in (int, float) or not math.isfinite(c) or c < 1 for c in costs):
         raise ValueError("Invalid cost multiplier")
     starts = {boundary_ns(d): d for d in [*dates, start]}
-    return [
+    cells: list[Scenario] = [
         (d, c)
         for _, d in sorted(starts.items())
         for c in sorted({1, *costs})
         if (d, c) != (start, 1)
     ]
+    cells.extend((start, 1, model) for model in models)
+    return cells
 
 
-def stress_config(config: dict, scenario: tuple[str, float]) -> dict:
-    start, multiplier = scenario
+def stress_config(config: dict, scenario: Scenario) -> dict:
+    start, multiplier = scenario[:2]
     fees = config["fees"].copy()
     for key in ("maker", "taker", "stop_slip_offset"):
         if key in fees:
@@ -561,12 +575,29 @@ def stress_config(config: dict, scenario: tuple[str, float]) -> dict:
     return dict(config, score_start=start, fees=fees)
 
 
+def validate_availability(frame: pl.DataFrame, required: list[str]) -> None:
+    # Each supplied clock is the latest information used to construct this row.
+    clocks = {"published_ns", "revision_ns", "membership_known_ns", "action_known_ns"}
+    if missing := set(required) - set(frame.columns):
+        raise ValueError(f"Missing point-in-time clocks: {sorted(missing)}")
+    for name in clocks.intersection(frame.columns):
+        values = frame[name]
+        if values.dtype != pl.Int64 or values.null_count():
+            raise ValueError(f"Expected complete Int64 nanoseconds for {name}")
+        if np.any(values.to_numpy() > _extract_timestamps_ns(frame)):
+            raise ValueError(f"Future information in {name}")
+    if {"published_ns", "revision_ns"} <= set(frame.columns) and (
+        frame["revision_ns"] < frame["published_ns"]
+    ).any():
+        raise ValueError("Revision before publication")
+
+
 def _prepare_inputs(
     candidate: Path,
     *,
     holdout: Path | None = None,
     expected_holdout_sha256: str | None = None,
-    scenario: tuple[str, float] | None = None,
+    scenario: Scenario | None = None,
 ) -> _PreparedInputs:
     root = Path(__file__).parent
     config = json.loads((root / "manifest.json").read_text())
@@ -640,6 +671,14 @@ def _prepare_inputs(
         stream.seek(0)
         bars = pl.read_parquet(stream)
     frames = split_snapshot(bars, names, "snapshot")
+    required_clocks = config.get("point_in_time", [])
+    if not isinstance(required_clocks, list) or any(
+        key not in ("published_ns", "revision_ns", "membership_known_ns", "action_known_ns")
+        for key in required_clocks
+    ):
+        raise ValueError("Invalid point_in_time clocks")
+    for frame in frames.values():
+        validate_availability(frame, required_clocks)
     development = None
     if holdout is not None:
         dev_path = root / config["development"]
@@ -831,7 +870,7 @@ def evaluate(
     holdout: Path | None = None,
     expected_holdout_sha256: str | None = None,
     quiet: bool = False,
-    _scenario: tuple[str, float] | None = None,
+    _scenario: Scenario | None = None,
 ) -> dict[str, object] | None:
     if output is None and holdout is not None:
         raise ValueError("Do not inspect a sealed holdout with check-only")
@@ -914,8 +953,15 @@ def evaluate(
         compiled.naughty_set_observer(recorder)
     if _scenario is None:
         output.mkdir(parents=True, exist_ok=False)
+    execution = _scenario[2] if _scenario and len(_scenario) == 3 else None
+    fill_model = None
+    if execution == "no_touch":
+        fill_model = DefaultFillModel(0.0, 0.0, 42)
+    elif execution == "partial":
+        fill_model = LimitOrderPartialFillModel(1.0, 0.0, 42)
     result = execute_nautilus_backtest(
         compiled,
+        fill_model=fill_model,
         strategy_name=strategy.name,
         dataset=scored,
         capital=config["capital"],
@@ -931,6 +977,7 @@ def evaluate(
         return {
             "score_start": _scenario[0],
             "cost_multiplier": _scenario[1],
+            "execution": execution,
             "signal_check": replay,
             "scored_bars": scored_bars,
             "candidate_sha256": revision,

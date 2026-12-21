@@ -1125,6 +1125,22 @@ def test_constrained_campaign_and_registry(case, monkeypatch, capsys, tmp_path):
     assert report["duplicate_paths"]
     assert len(report["similarity"]) == 4 and report["exhausted"] == [{"mechanism": "inventory"}]
     assert report["campaigns"][0]["parent"] == "prototype"
+    audit = cli("audit", "--registry", "registry.sqlite3")
+    assert audit["promotion"] == "blocked"
+    assert audit["questions"]["control"]["status"] == "failed"
+    assert audit["questions"]["search"]["nominal"] == 6
+    assert audit["questions"]["unseen"]["history"]["status"] == "checked"
+    assert audit["selection_bias"]["excluded"]["T003"] == "duplicate"
+    assert audit["selection_bias"]["pbo"]["metric"] == "total_return"
+    assert 0 <= audit["selection_bias"]["dsr"] <= 1
+    assert report["inspections"][0]["trial"] == "T002"
+    with sqlite3.connect("campaign.sqlite3") as db:
+        with pytest.raises(sqlite3.IntegrityError, match="Immutable"):
+            db.execute("DELETE FROM holdout")
+        db.execute("DROP TRIGGER protect_holdout_DELETE")
+        db.execute("DELETE FROM holdout")
+    with pytest.raises(ValueError, match="Holdout history changed"):
+        refresh(tmp_path)
 
 
 def test_registry_retains_related_history(case, tmp_path, monkeypatch, capsys):
@@ -1258,6 +1274,13 @@ def test_registry_rollback(case, tmp_path, monkeypatch, capsys):
         db.execute("INSERT INTO closing_counts VALUES(7)")
     assert refresh(tmp_path)["declared_extra_trials"] == 7
     with sqlite3.connect("campaign.sqlite3") as db:
+        with pytest.raises(sqlite3.IntegrityError, match="Immutable"):
+            db.execute("DELETE FROM closing_counts")
+        with pytest.raises(sqlite3.IntegrityError, match="Immutable"):
+            db.execute("UPDATE trials SET record='{}'")
+        # Simulate an older restored journal without local protections.
+        db.execute("DROP TRIGGER protect_closing_counts_DELETE")
+        db.execute("DROP TRIGGER protect_trials_UPDATE")
         db.execute("DELETE FROM closing_counts")
     with pytest.raises(ValueError, match="cannot decrease"):
         refresh(tmp_path)
@@ -1339,3 +1362,127 @@ def test_execution_stress():
     assert run(delay_bars=1)["fills"][0]["bar_ns"] == bars["ts_event"][2]
     with pytest.raises(ValueError, match="Invalid execution"):
         run(delay_bars=-1)
+
+
+def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys):
+    c, _, raw = case
+
+    def cli(*args):
+        monkeypatch.setattr(sys, "argv", ["campaign.py", *args])
+        c.main()
+        return json.loads(capsys.readouterr().out)
+
+    prices = 1000 + np.arange(raw.height) * 0.1
+    bars = raw.with_columns(
+        open=pl.Series(prices),
+        high=pl.Series(prices + 1),
+        low=pl.Series(prices - 1),
+        close=pl.Series(prices),
+    )
+    freeze(
+        bars.head(240),
+        mechanism="test inventory",
+        compare_baseline=False,
+        holdout_constraints={"max_drawdown": 0.2},
+        robustness={"cost_multipliers": [2], "execution_models": ["no_touch", "partial"]},
+        parameter_grid={
+            "parameter": "quantity",
+            "values": {"T000": 1, "T001": 2, "T002": 3},
+            "max_drop": 1.0,
+        },
+    )
+    gates = json.loads(Path("gates.json").read_text())
+    for k in ("min_sharpe", "min_sharpe_gain", "max_drawdown_increase"):
+        del gates[k]
+    gates.update(
+        selection="constrained",
+        objective="maximize_cagr",
+        min_cagr=0,
+        ranking_objective="minimize_volatility",
+        constraints={"max_drawdown": 0.2},
+        block_bars=[4],
+    )
+    Path("gates.json").write_text(json.dumps(gates))
+    for i in range(4):
+        Path(f"s{i}.py").write_text(
+            "import naughty as nt\n"
+            f"strategy=nt.Strategy('s{i}').long(enter=nt.close>0)"
+            f".size(qty={i + 1}).max_hold('500b')\n"
+        )
+    cli("init", "s0.py")
+    for i in (1, 2, 3):
+        cli("run", f"s{i}.py", "adjust inventory")
+    assert cli("rank", "--extra-trials", "0")["finalist"] is None
+    assert cli("audit")["promotion"] == "pending"
+    Path("notes").write_text("Fixture review of all checks")
+
+    def attest(trial, topic, verdict="accept"):
+        return cli("attest", trial, topic, verdict, "notes", "--reviewer", "fixture")
+
+    attest("T000", "signals")
+    attest("T001", "signals")
+    attest("T002", "signals")
+    attest("T003", "signals", "reject")
+    with pytest.raises(sqlite3.IntegrityError, match="Immutable"):
+        attest("T002", "signals")
+    rank = cli("rank", "--extra-trials", "0")
+    assert rank["finalist"] == "T001"
+    approved = cli("recheck", "T001", "--extra-trials", "0")
+    assert approved["eligibility"] == "review"
+    assert approved["signal_verification"] == "attested"
+    assert approved["selection_bias"]["nominal"] == 4
+    assert cli("recheck", "T003", "--extra-trials", "0")["eligibility"] == "blocked"
+    assert c.load_trial(Path("evidence/T001"))[0]["signal_check"]["status"] == "manual"
+    bars.slice(180).write_parquet("hold.parquet")
+    cli("holdout", "T001", "hold.parquet", "--extra-trials", "0")
+    for topic in ("rationale", "control", "search", "robustness", "unseen", "holdout_signals"):
+        if topic == "robustness":
+            Path("notes").write_text(
+                json.dumps(
+                    {
+                        "parameters": "Quantity neighbors T000 and T002",
+                        "alternative_samples": "Separate synthetic market fixture",
+                        "execution": "Inspected order replay",
+                        "point_in_time": "Synthetic universe and clocks",
+                    }
+                )
+            )
+        attest("T001", topic)
+    assert cli("audit")["promotion"] == "pending"
+    refresh = runpy.run_path(str(SKILL / "scripts/research_registry.py"))["refresh"]
+    refresh(tmp_path)
+    report = cli("audit", "--registry", "registry.sqlite3")
+    assert report["promotion"] == "eligible", report["questions"]
+    assert report["questions"]["control"]["review"]["evidence"] == "Fixture review of all checks"
+    assert report["questions"]["robustness"]["execution_models"] == ["no_touch", "partial"]
+    with sqlite3.connect("registry.sqlite3") as db:
+        db.execute(
+            "INSERT INTO inspections SELECT 'other',seq,trial,snapshot,recorded FROM inspections"
+        )
+    assert cli("audit", "--registry", "registry.sqlite3")["promotion"] == "blocked"
+
+
+def test_information_clocks_and_sample_reuse(case):
+    c, ev, raw = case
+    timestamps = raw["timestamp"].dt.epoch("ns")
+    snapshot = raw.with_columns(published_ns=timestamps, revision_ns=timestamps)
+    ev.validate_availability(snapshot, ["published_ns"])
+    with pytest.raises(ValueError, match="Missing point-in-time"):
+        ev.validate_availability(snapshot, ["membership_known_ns"])
+    with pytest.raises(ValueError, match="Future information"):
+        ev.validate_availability(snapshot.with_columns(revision_ns=timestamps + 1), [])
+    with pytest.raises(ValueError, match="Revision before"):
+        ev.validate_availability(snapshot.with_columns(revision_ns=timestamps - 1), [])
+    meta = {
+        "scored_bars": 100,
+        "scenarios": [
+            {"scored_bars": 90, "cost_multiplier": 1},
+            {"scored_bars": 100, "cost_multiplier": 2},
+        ],
+    }
+    report = c.integrity.diversity(meta)
+    assert report["disjoint_windows"] == 1 and report["windows"] == 2
+    assert report["reused_bar_fraction"] == pytest.approx(90 / 190)
+    meta["scenarios"][0]["scored_bars"] = 100
+    with pytest.raises(ValueError, match="Duplicate"):
+        c.integrity.diversity(meta)

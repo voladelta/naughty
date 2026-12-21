@@ -1,5 +1,7 @@
 # Research outcome
 
+Attach the promotion audit, five answers, evidence references, reviewer decisions and all pending or blocked checks.
+
 - Decision, finalist tie-break rule and stopping reason, including whether any improvement was verified
 - Selection mode and objective, absolute limits, standalone bounds, ranked finalists and any underperformance relative to the benchmark
 - Falsification experiment per edge, control revision, prediction, result and unresolved alternative explanations

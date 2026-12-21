@@ -41,6 +41,47 @@ def index_campaign(db: sqlite3.Connection, root: Path, journal: Path) -> None:
             json.loads(row[0])
             for row in source.execute("SELECT record FROM holdout ORDER BY rowid")
         ]
+        tables = {r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        events = {"protocol": frozen}
+        if "reviews" in tables:
+            for row in source.execute("SELECT * FROM reviews"):
+                events[f"review/{row[0]}/{row[1]}"] = row
+        if "inspections" in tables:
+            for row in source.execute("SELECT rowid,* FROM inspections"):
+                events[f"inspection/{row[0]}"] = row
+                db.execute(
+                    "INSERT OR IGNORE INTO inspections VALUES(?,?,?,?,?)",
+                    (name, row[0], row[1], row[2], row[4]),
+                )
+                ranked_extra = max(ranked_extra, row[3] or 0)
+    for h in holds:
+        key = "holdout/" + h["trial_id"]
+        events[key] = [
+            h.get(k) for k in ("trial_id", "revision", "holdout_sha256", "final_comparison")
+        ]
+        if h["decision"] != "pending":
+            events[key + "/closed"] = h
+    for snapshot, trial, last in db.execute(
+        "SELECT snapshot,trial,last_scored_ns FROM openings WHERE campaign=?", (name,)
+    ):
+        if not any(
+            h["trial_id"] == trial
+            and h["holdout_sha256"] == snapshot
+            and (last is None or h.get("last_scored_ns") == last)
+            for h in holds
+        ):
+            raise ValueError(f"Holdout history changed: {name}")
+    known_events = dict(db.execute("SELECT event,digest FROM history WHERE campaign=?", (name,)))
+    fingerprints = {
+        k: hashlib.sha256(json.dumps(v, sort_keys=True).encode()).hexdigest()
+        for k, v in events.items()
+    }
+    if not known_events.items() <= fingerprints.items():
+        raise ValueError(f"Research history changed: {name}")
+    db.executemany(
+        "INSERT OR IGNORE INTO history VALUES(?,?,?)",
+        [(name, k, v) for k, v in fingerprints.items()],
+    )
     if not records:
         raise ValueError(f"Missing baseline in {name}")
     # Refuse to overwrite prior history when a folder is recycled or a journal rolled back.
@@ -192,6 +233,10 @@ def refresh(root: Path, exhausted: list[str] | None = None) -> dict:
         CREATE TABLE IF NOT EXISTS openings(campaign TEXT,snapshot TEXT,start TEXT,
             trial TEXT,last_scored_ns INTEGER,
             PRIMARY KEY(campaign,snapshot,trial));
+        CREATE TABLE IF NOT EXISTS history(campaign TEXT,event TEXT,digest TEXT,
+            PRIMARY KEY(campaign,event));
+        CREATE TABLE IF NOT EXISTS inspections(campaign TEXT,seq INTEGER,trial TEXT,snapshot TEXT,
+            recorded TEXT,PRIMARY KEY(campaign,seq));
         CREATE TABLE IF NOT EXISTS exhausted(mechanism TEXT PRIMARY KEY);
         """)
         with db:
@@ -213,6 +258,18 @@ def refresh(root: Path, exhausted: list[str] | None = None) -> dict:
             "campaigns": campaigns,
             "engine_attempts": sum(c["attempts"] for c in campaigns),
             "declared_extra_trials": sum(c["extra"] for c in campaigns),
+            "inspections": query("SELECT * FROM inspections ORDER BY campaign,seq"),
+            "reused_holdouts": query(
+                "SELECT snapshot, count(DISTINCT campaign) AS campaigns FROM "
+                "(SELECT campaign,snapshot FROM inspections UNION "
+                "SELECT campaign,snapshot FROM openings) "
+                "GROUP BY snapshot HAVING count(DISTINCT campaign)>1 ORDER BY snapshot"
+            ),
+            "repeated_hypotheses": query(
+                "SELECT lower(trim(hypothesis)) AS hypothesis,count(*) AS attempts FROM trials "
+                "WHERE trial!='T000' AND hypothesis IS NOT NULL GROUP BY lower(trim(hypothesis)) "
+                "HAVING count(*)>1 ORDER BY attempts DESC,hypothesis"
+            ),
             "openings": query("SELECT * FROM openings ORDER BY start,campaign"),
             "rejected": query(
                 "SELECT campaign,trial,hypothesis FROM trials "

@@ -17,6 +17,7 @@ from evaluate import (
     scenarios,
     signal_clock_matches,
 )
+from integrity import diversity
 
 import naughty as nt
 from naughty.expr import parse_timeframe_ns
@@ -64,7 +65,7 @@ def ranking_value(meta: dict, key: str) -> float:
         sample = [meta["diagnostics"].get("cagr")] + [
             r["diagnostics"].get("cagr")
             for r in meta.get("scenarios", [])
-            if r["cost_multiplier"] == 1
+            if r["cost_multiplier"] == 1 and not r.get("execution")
         ]
         if len(sample) < 2 or any(
             type(x) not in (int, float) or not math.isfinite(x) for x in sample
@@ -89,7 +90,13 @@ def stress_checks(meta: dict, policy: dict) -> list[dict]:
             raise ValueError("Unexpected scenarios")
         return []
     expected = scenarios(meta["manifest"]) if "robustness" in meta["manifest"] else []
-    if [(r["score_start"], r["cost_multiplier"]) for r in runs] != expected:
+    observed = [
+        (r["score_start"], r["cost_multiplier"], r["execution"])
+        if r.get("execution")
+        else (r["score_start"], r["cost_multiplier"])
+        for r in runs
+    ]
+    if observed != expected:
         raise ValueError("Incomplete robustness grid")
     if policy.get("stress_constraints") and not runs:
         raise ValueError("Stress constraints require development scenarios")
@@ -118,7 +125,7 @@ def stress_checks(meta: dict, policy: dict) -> list[dict]:
             raise ValueError("Undefined trade_count")
         gates["trades"] = trades >= policy.get("min_trades", 0)
         signal = (run.get("signal_check") or {}).get("status", "manual")
-        if signal not in ("matched", "manual", "failed"):
+        if signal not in ("matched", "attested", "manual", "failed"):
             raise ValueError("Unknown stress signal status")
         if not all(gates.values()) or signal == "failed":
             status = "failed"
@@ -128,7 +135,7 @@ def stress_checks(meta: dict, policy: dict) -> list[dict]:
             status = "pending"
         else:
             status = "passed"
-        gates["signals"] = signal == "matched"
+        gates["signals"] = signal in ("matched", "attested")
         checks.append(
             {
                 **run,
@@ -467,7 +474,16 @@ def fold_cuts(ts: np.ndarray, policy: dict) -> int | np.ndarray:
 def compare(
     base: tuple[dict, pl.DataFrame], trial: tuple[dict, pl.DataFrame], policy: dict
 ) -> dict:
-    return _compare(base, trial, policy)
+    report = _compare(base, trial, policy)
+    if report["signal_verification"] == "failed" or report.get("stress_status") == "failed":
+        report["eligibility"] = "blocked"
+    elif report["signal_verification"] == "pending" or report.get("stress_status") == "pending":
+        report["eligibility"] = (
+            "pending_verification" if report["decision"] != "reject" else "blocked"
+        )
+    else:
+        report["eligibility"] = "review" if report["decision"] == "review" else "blocked"
+    return report
 
 
 def _compare(
@@ -529,7 +545,10 @@ def _compare(
         if "failed" in checks
         else "matched"
         if checks == ["matched", "matched"]
+        else "attested"
+        if all(v in ("attested", "matched") for v in checks)
         else "pending",
+        "signal_reviews": [(m.get("signal_check") or {}).get("review") for m in (old, new)],
         "blocks_per_draw": blocks,
         "warnings": [
             f"Only {count} blocks per draw at length {b}. Check dependence and sample size."
@@ -567,6 +586,8 @@ def _compare(
     stresses = stress_checks(new, policy)
     if stresses:
         result["scenarios"] = stresses
+        if "scored_bars" in new:
+            result["sample_diversity"] = diversity(new)
         statuses = {r["status"] for r in stresses}
         result["stress_status"] = next(
             key for key in ("failed", "diagnostic_only", "pending", "passed") if key in statuses
