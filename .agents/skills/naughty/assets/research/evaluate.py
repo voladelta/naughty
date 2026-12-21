@@ -12,7 +12,7 @@ from datetime import datetime
 from decimal import Decimal
 from itertools import zip_longest
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeIs
 
 import numpy as np
 import polars as pl
@@ -44,7 +44,7 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def metadata_digest(meta: dict) -> str:
+def metadata_digest(meta: Any) -> str:
     content = json.dumps(meta, sort_keys=True, allow_nan=False).encode()
     return hashlib.sha256(content).hexdigest()
 
@@ -520,7 +520,61 @@ def path_quality(equity: pl.DataFrame, capital: float) -> dict:
     return quality
 
 
-Scenario = tuple[str, float] | tuple[str, float, str]
+def is_finite_number(value: object) -> TypeIs[int | float | np.integer | np.floating]:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, int | float | np.integer | np.floating)
+        and math.isfinite(float(value))
+    )
+
+
+def finite_or_none(value: object) -> float | int | None:
+    if not is_finite_number(value):
+        return None
+    if isinstance(value, int | np.integer):
+        return int(value)
+    return float(value)
+
+
+def require_finite(
+    value: object,
+    message: str,
+    *,
+    ge: float | None = None,
+    gt: float | None = None,
+    lt: float | None = None,
+) -> float:
+    if not is_finite_number(value):
+        raise ValueError(message)
+    num = float(value)
+    if (
+        (ge is not None and num < ge)
+        or (gt is not None and num <= gt)
+        or (lt is not None and num >= lt)
+    ):
+        raise ValueError(message)
+    return num
+
+
+def require_int(value: object, message: str, *, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(message)
+    return value
+
+
+def require_trade_count(value: object) -> int:
+    if not is_finite_number(value):
+        raise ValueError("Undefined trade_count")
+    num = float(value)
+    if num < 0 or not num.is_integer():
+        raise ValueError("Undefined trade_count")
+    return int(num)
+
+
+class Scenario(NamedTuple):
+    score_start: str
+    cost_multiplier: float = 1.0
+    execution: str | None = None
 
 
 def scenarios(config: dict) -> list[Scenario]:
@@ -552,21 +606,21 @@ def scenarios(config: dict) -> list[Scenario]:
         for d in dates
     ):
         raise ValueError("Stress starts must be within development")
-    if any(type(c) not in (int, float) or not math.isfinite(c) or c < 1 for c in costs):
+    if any(not is_finite_number(c) or float(c) < 1 for c in costs):
         raise ValueError("Invalid cost multiplier")
     starts = {boundary_ns(d): d for d in [*dates, start]}
     cells: list[Scenario] = [
-        (d, c)
+        Scenario(d, c)
         for _, d in sorted(starts.items())
         for c in sorted({1, *costs})
         if (d, c) != (start, 1)
     ]
-    cells.extend((start, 1, model) for model in models)
+    cells.extend(Scenario(start, 1, model) for model in models)
     return cells
 
 
 def stress_config(config: dict, scenario: Scenario) -> dict:
-    start, multiplier = scenario[:2]
+    start, multiplier = scenario.score_start, scenario.cost_multiplier
     fees = config["fees"].copy()
     for key in ("maker", "taker", "stop_slip_offset"):
         if key in fees:
@@ -580,12 +634,15 @@ def validate_availability(frame: pl.DataFrame, required: list[str]) -> None:
     clocks = {"published_ns", "revision_ns", "membership_known_ns", "action_known_ns"}
     if missing := set(required) - set(frame.columns):
         raise ValueError(f"Missing point-in-time clocks: {sorted(missing)}")
-    for name in clocks.intersection(frame.columns):
-        values = frame[name]
-        if values.dtype != pl.Int64 or values.null_count():
-            raise ValueError(f"Expected complete Int64 nanoseconds for {name}")
-        if np.any(values.to_numpy() > _extract_timestamps_ns(frame)):
-            raise ValueError(f"Future information in {name}")
+    present = clocks.intersection(frame.columns)
+    if present:
+        timestamps = _extract_timestamps_ns(frame)
+        for name in present:
+            values = frame[name]
+            if values.dtype != pl.Int64 or values.null_count():
+                raise ValueError(f"Expected complete Int64 nanoseconds for {name}")
+            if np.any(values.to_numpy() > timestamps):
+                raise ValueError(f"Future information in {name}")
     if {"published_ns", "revision_ns"} <= set(frame.columns) and (
         frame["revision_ns"] < frame["published_ns"]
     ).any():
@@ -953,7 +1010,7 @@ def evaluate(
         compiled.naughty_set_observer(recorder)
     if _scenario is None:
         output.mkdir(parents=True, exist_ok=False)
-    execution = _scenario[2] if _scenario and len(_scenario) == 3 else None
+    execution = _scenario.execution if _scenario is not None else None
     fill_model = None
     if execution == "no_touch":
         fill_model = DefaultFillModel(0.0, 0.0, 42)
@@ -973,10 +1030,13 @@ def evaluate(
     returns = ledger.to_polars()
     replay = verify_signals(strategy, signals, trades, returns["ts_event"])
     diagnostics = result.diagnose()
+    rets = returns["net_return"].to_numpy()
+    if len(rets) == 0 or rets.max() == rets.min():
+        diagnostics["sharpe"] = None
     if _scenario is not None:
         return {
-            "score_start": _scenario[0],
-            "cost_multiplier": _scenario[1],
+            "score_start": _scenario.score_start,
+            "cost_multiplier": _scenario.cost_multiplier,
             "execution": execution,
             "fill_model": type(fill_model).__name__ if fill_model is not None else None,
             "effective_fees": {

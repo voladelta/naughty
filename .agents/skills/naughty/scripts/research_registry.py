@@ -12,6 +12,10 @@ import numpy as np
 import polars as pl
 
 
+def _digest(item: object) -> str:
+    return hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+
+
 def checked(path: Path, expected: str) -> bytes:
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != expected:
@@ -78,10 +82,7 @@ def index_campaign(db: sqlite3.Connection, root: Path, journal: Path) -> None:
         ):
             raise ValueError(f"Holdout history changed: {name}")
     known_events = dict(db.execute("SELECT event,digest FROM history WHERE campaign=?", (name,)))
-    fingerprints = {
-        k: hashlib.sha256(json.dumps(v, sort_keys=True).encode()).hexdigest()
-        for k, v in events.items()
-    }
+    fingerprints = {k: _digest(v) for k, v in events.items()}
     if not known_events.items() <= fingerprints.items():
         raise ValueError(f"Research history changed: {name}")
     db.executemany(
@@ -110,10 +111,11 @@ def index_campaign(db: sqlite3.Connection, root: Path, journal: Path) -> None:
     previous = db.execute(
         "SELECT snapshot,extra,prior_including_baseline FROM campaigns WHERE name=?", (name,)
     ).fetchone()
-    counts = [ranked_extra, *(h.get("final_comparison", {}).get("extra_trials", 0) for h in holds)]
-    if any(type(n) is not int or n < 0 for n in counts):
+    holdout_extras = [h.get("final_comparison", {}).get("extra_trials", 0) for h in holds]
+    if any(type(n) is not int or n < 0 for n in [ranked_extra, *holdout_extras]):
         raise ValueError(f"Invalid extra trial count in {name}")
-    extra = max(counts)
+    prior_extra = int(gates.get("extra_trials", 0))
+    extra = max([ranked_extra, *(max(0, n - prior_extra) for n in holdout_extras)])
     if previous:
         if previous[0] != manifest["sha256"]:
             raise ValueError(f"Development data changed for {name}")
@@ -122,7 +124,7 @@ def index_campaign(db: sqlite3.Connection, root: Path, journal: Path) -> None:
     for r in records:
         if r["decision"] == "pending":
             continue
-        fingerprint = hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest()
+        fingerprint = _digest(r)
         key = (name, r["trial_id"])
         db.execute("INSERT OR IGNORE INTO completed VALUES(?,?,?)", (*key, fingerprint))
         saved = db.execute("SELECT digest FROM completed WHERE campaign=? AND trial=?", key)

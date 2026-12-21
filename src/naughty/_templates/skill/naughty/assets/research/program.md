@@ -197,7 +197,10 @@ example, if the change should reduce drawdown. Other choices are
 `minimize_ulcer_index`. The default is the frozen statistical objective.
 The comparison records both observations in `falsification`. A tie or
 worse result falsifies the prediction. An undefined result leaves it
-unresolved. This is a descriptive control experiment, separate from the
+unresolved. When `--parent` has an undefined metric (such as Sharpe on a
+zero-yield cash benchmark), pass an explicit defined `--prediction`
+(for example `--prediction maximize_cagr`). This is a descriptive control
+experiment, separate from the
 selection gates. Explain any disagreement before claiming an edge.
 
 ### Constrained selection

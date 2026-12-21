@@ -1354,9 +1354,15 @@ def dependence_profile(
         energy = float(series @ series)
         if not energy:
             continue
+        acov: np.ndarray | None = None
+        if len(scanned) > 16 and n >= 64:
+            fft_len = 1 << (2 * n - 1).bit_length()
+            spec = np.fft.rfft(series, n=fft_len)
+            acov = np.fft.irfft(spec * np.conj(spec), n=fft_len)
         mass = 0.0
         for lag in scanned:
-            corr = abs(float(series[:-lag] @ series[lag:]) / energy)
+            raw_cov = float(acov[lag]) if acov is not None else float(series[:-lag] @ series[lag:])
+            corr = abs(raw_cov / energy)
             if corr > screen_threshold:
                 detected.add(lag)
             if lag > horizon and lag not in declared:
@@ -1841,12 +1847,17 @@ def cscv_pbo(
     split_blocks = np.array_split(clean, s_eff, axis=0)
     blk_counts_f = np.asarray([b.shape[0] for b in split_blocks], dtype=np.float64)
     if metric == "sharpe":
+        # Rescale each column by exact powers of two so moments cannot overflow or underflow.
+        _, exp = np.frexp(np.max(np.abs(clean), axis=0))
+        scaled = np.ldexp(clean, -exp)
+        split_blocks = np.array_split(scaled, s_eff, axis=0)
         # Within- and between-block sums of squares are nonnegative. Never
         # subtract the training moments from full-sample moments to get OOS.
         means = np.stack([blk.mean(axis=0) for blk in split_blocks])
         within = np.stack(
             [np.square(blk - mu).sum(axis=0) for blk, mu in zip(split_blocks, means, strict=True)]
         )
+        blk_energy = np.stack([np.square(blk).sum(axis=0) for blk in split_blocks])
 
         def _score(idx: np.ndarray) -> np.ndarray:
             weights = blk_counts_f[idx, None]
@@ -1854,8 +1865,10 @@ def cscv_pbo(
             local = means[idx]
             mean = (weights * local).sum(axis=1) / count
             ss = (within[idx] + weights * np.square(local - mean[:, None, :])).sum(axis=1)
-            sd = np.sqrt(ss / (count - 1))
-            return np.divide(mean, sd, out=np.zeros_like(mean), where=sd > 1e-15) * math.sqrt(ppy)
+            energy = blk_energy[idx].sum(axis=1)
+            # Guard against float64 roundoff on constant columns across uneven partition sizes.
+            sd = np.sqrt(np.where(ss > 1e-24 * energy, ss / (count - 1), 0.0))
+            return np.divide(mean, sd, out=np.zeros_like(mean), where=sd > 0.0) * math.sqrt(ppy)
 
     else:
         # A ruined block contributes -inf only to subsets containing it.

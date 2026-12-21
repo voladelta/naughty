@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 import naughty as nt
-from research_nulls import DEV, SKILL, market
+from research_nulls import DEV, SKILL, market, wilson
 
 sys.path.insert(0, str(SKILL / "assets/research"))
 import compare
@@ -54,15 +54,13 @@ def summarize(rows):
         return result
     result["median_auto"] = float(np.median([r["auto"] for r in ok]))
     for key in ok[0]["bounds"]:
-        p = sum(r["bounds"][key] <= 0 for r in ok) / len(ok)
-        # Two-sided Wilson interval for independent market replications.
-        z, n = 1.96, len(ok)
-        center = (p + z * z / (2 * n)) / (1 + z * z / n)
-        half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+        hits = sum(r["bounds"][key] <= 0 for r in ok)
+        p = hits / len(ok)
+        interval = wilson(hits, len(ok))
         result["cells"][key] = {
             "empirical": p,
-            "interval": [center - half, center + half],
-            "flag": p < 0.93 and center + half < 0.95,
+            "interval": interval,
+            "flag": p < 0.93 and interval[1] < 0.95,
         }
     return result
 

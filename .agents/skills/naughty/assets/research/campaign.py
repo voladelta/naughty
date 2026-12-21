@@ -8,6 +8,7 @@ import math
 import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -16,6 +17,7 @@ import numpy as np
 import polars as pl
 from compare import (
     CalibrationError,
+    Decision,
     apply_cli_overrides,
     cagr_duration,
     calibration_design,
@@ -28,9 +30,18 @@ from compare import (
     ranking_value,
     sharpe,
     tail,
+    trial_metric,
+    trial_scores,
     validate,
 )
-from evaluate import boundary_ns, digest, evaluate, preflight_holdout, scenarios
+from evaluate import (
+    boundary_ns,
+    digest,
+    evaluate,
+    is_finite_number,
+    preflight_holdout,
+    scenarios,
+)
 
 import naughty as nt
 from naughty.runner.data import _extract_timestamps_ns
@@ -62,7 +73,16 @@ FROZEN = (
 )
 
 
-UNFINISHED = ("pending", "calibration_pending")
+UNFINISHED = (Decision.PENDING, Decision.CALIBRATION_PENDING)
+
+
+@dataclass(frozen=True, slots=True)
+class _CampaignState:
+    frozen: dict
+    manifest: dict
+    records: list[dict]
+    ho_records: list[dict]
+    inspections: list[dict]
 
 
 def rows(db: sqlite3.Connection) -> list[dict]:
@@ -73,7 +93,7 @@ def rows(db: sqlite3.Connection) -> list[dict]:
             "SELECT checkpoint FROM calibration_failures WHERE trial=?", (records[-1]["trial_id"],)
         ).fetchone()
         if failure:
-            records[-1].update(json.loads(failure[0]), decision="calibration_pending")
+            records[-1].update(json.loads(failure[0]), decision=str(Decision.CALIBRATION_PENDING))
     return records
 
 
@@ -84,13 +104,6 @@ def holdout_rows(db: sqlite3.Connection) -> list[dict]:
     if not exists:
         return []
     return [json.loads(row[0]) for row in db.execute("SELECT record FROM holdout ORDER BY rowid")]
-
-
-def ensure_holdout_table(db: sqlite3.Connection) -> None:
-    db.execute("""CREATE TABLE IF NOT EXISTS holdout (
-        trial_id TEXT PRIMARY KEY, holdout_sha256 TEXT NOT NULL, record TEXT NOT NULL,
-        opened TEXT DEFAULT CURRENT_TIMESTAMP, finished TEXT
-    )""")
 
 
 def export(db: sqlite3.Connection, budget: int) -> dict:
@@ -170,7 +183,10 @@ def initialize(db: sqlite3.Connection, frozen: dict) -> None:
         id TEXT PRIMARY KEY, source BLOB NOT NULL, record TEXT NOT NULL,
         reserved TEXT DEFAULT CURRENT_TIMESTAMP, finished TEXT
     )""")
-    ensure_holdout_table(db)
+    db.execute("""CREATE TABLE holdout (
+        trial_id TEXT PRIMARY KEY, holdout_sha256 TEXT NOT NULL, record TEXT NOT NULL,
+        opened TEXT DEFAULT CURRENT_TIMESTAMP, finished TEXT
+    )""")
     integrity.initialize(db)
 
 
@@ -205,20 +221,39 @@ def trial_paths(trial: str) -> tuple[Path, Path]:
 
 
 def reserve(
-    db: sqlite3.Connection, records: list[dict], args: argparse.Namespace, budget: int
+    db: sqlite3.Connection, records: list[dict], args: argparse.Namespace, policy: dict
 ) -> dict:
+    budget = policy["budget"]
     if not args.hypothesis.strip():
         raise ValueError("Provide a hypothesis before scoring")
-    if records and (records[-1]["decision"] in UNFINISHED or records[0]["decision"] != "baseline"):
+    if records and (
+        records[-1]["decision"] in UNFINISHED or records[0]["decision"] != Decision.BASELINE
+    ):
         raise ValueError("Resolve the pending trial or failed baseline before continuing")
     if len(records) > budget:
         raise ValueError("Budget exhausted")
     trial = f"T{len(records):03}"
     parent = args.parent if records else ""
-    if records and not any(
-        r["trial_id"] == parent and r["decision"] not in ("error", "invalid") for r in records
-    ):
-        raise ValueError("Unknown or failed parent")
+    if records:
+        parent_record = next(
+            (
+                r
+                for r in records
+                if r["trial_id"] == parent
+                and r["decision"] not in (Decision.ERROR, Decision.INVALID)
+            ),
+            None,
+        )
+        if parent_record is None:
+            raise ValueError("Unknown or failed parent")
+        prediction = args.prediction or policy.get("objective", "maximize_sharpe")
+        _, field = prediction.split("_", 1)
+        parent_value = trial_metric(load_trial(Path(parent_record["evidence"])), field)
+        if parent_value is None:
+            raise ValueError(
+                f"Control {parent} has undefined {field}; "
+                "pass an explicit --prediction such as maximize_cagr"
+            )
     source = args.source.read_bytes()
     saved, out = trial_paths(trial)
     record = {
@@ -229,7 +264,7 @@ def reserve(
         "revision": hashlib.sha256(source).hexdigest(),
         "parameters": saved.as_posix(),
         "command": f"uv run python evaluate.py {saved.as_posix()} {out.as_posix()}",
-        "decision": "pending",
+        "decision": str(Decision.PENDING),
         "evidence": out.as_posix(),
     }
     db.execute(
@@ -257,11 +292,15 @@ def eligible_for_recheck(record):
     )
 
 
-def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
+def _rank_trials(records: list[dict], policy: dict, extra_trials: int) -> tuple[dict, dict | None]:
     """Recheck provisional finalists with the closing denominator on verified evidence."""
     if policy.get("selection") != "constrained":
         raise ValueError("Ranking requires constrained selection")
-    if not records or records[0]["decision"] != "baseline" or records[-1]["decision"] in UNFINISHED:
+    if (
+        not records
+        or records[0]["decision"] != Decision.BASELINE
+        or records[-1]["decision"] in UNFINISHED
+    ):
         raise ValueError("Complete the baseline and pending trials before ranking")
     corrected = apply_cli_overrides(policy, extra_trials=extra_trials)
     base = integrity.reviewed(records[0], load_trial)
@@ -272,6 +311,7 @@ def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
         return -1 if key.startswith("maximize_") else 1
 
     ranked: list[dict] = []
+    reports: dict[str, dict] = {}
     excluded = {}
     for r in records[1:]:
         trial = r["trial_id"]
@@ -283,7 +323,7 @@ def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
         if report.get("eligibility") == "pending_verification":
             excluded[trial] = "pending_verification"
             continue
-        if report["decision"] != "review":
+        if report["decision"] != Decision.REVIEW:
             excluded[trial] = report["decision"]
             continue
         secondary = {
@@ -294,6 +334,7 @@ def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
             if objective == f"maximize_{metric}"
             else ranking_value(candidate[0], objective)
         )
+        reports[trial] = report
         ranked.append(
             {
                 "trial": trial,
@@ -312,19 +353,31 @@ def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
         def rank_key(row: dict) -> tuple:
             secondary = tuple(direction(k) * v for k, v in row["secondary"].items())
             primary = sign * row["score"]
-            order = (secondary, primary) if row["in_top_band"] else (primary, secondary)
-            return (not row["in_top_band"], order, int(row["trial"][1:]))
+            return (
+                not row["in_top_band"],
+                secondary if row["in_top_band"] else (),
+                primary,
+                secondary,
+                int(row["trial"][1:]),
+            )
 
         ranked.sort(key=rank_key)
-    return {
+    finalist = ranked[0]["trial"] if ranked else None
+    result = {
         "metric": objective.split("_", 1)[1],
         "ranking_objective": objective,
         "objective_tie_tolerance": tol,
         "extra_trials": extra_trials,
         "ranked": ranked,
         "excluded": excluded,
-        "finalist": ranked[0]["trial"] if ranked else None,
+        "finalist": finalist,
     }
+    return result, (reports[finalist] if finalist is not None else None)
+
+
+def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
+    """Recheck provisional finalists with the closing denominator on verified evidence."""
+    return _rank_trials(records, policy, extra_trials)[0]
 
 
 def _check_holdout_reservation(
@@ -374,17 +427,18 @@ def _check_holdout_reservation(
         if extra_trials is None:
             raise ValueError("Declare --extra-trials for the finalist (use 0 if none)")
         if policy.get("selection") == "constrained":
-            ranking = rank_trials(records, policy, extra_trials)
+            ranking, final = _rank_trials(records, policy, extra_trials)
             if ranking["finalist"] != trial_id:
                 raise ValueError(
                     f"Only the top constrained finalist may open holdout: {ranking['finalist']}"
                 )
-        corrected = apply_cli_overrides(policy, extra_trials=extra_trials)
-        final = compare(
-            integrity.reviewed(records[0], load_trial),
-            integrity.reviewed(target, load_trial),
-            corrected,
-        )
+        if final is None:
+            corrected = apply_cli_overrides(policy, extra_trials=extra_trials)
+            final = compare(
+                integrity.reviewed(records[0], load_trial),
+                integrity.reviewed(target, load_trial),
+                corrected,
+            )
         if final.get("eligibility", final["decision"]) != "review":
             raise ValueError(f"Full-search comparison blocked holdout: {json.dumps(final)}")
     elif extra_trials is not None:
@@ -458,12 +512,18 @@ def reserve_holdout(
     if final is not None:
         record["final_comparison"] = final
     out.parent.mkdir(exist_ok=True)
-    ensure_holdout_table(db)
     db.execute(
         "INSERT INTO holdout(trial_id,holdout_sha256,record) VALUES(?,?,?)",
         (args.trial, ho_sha, json.dumps(record)),
     )
     return record
+
+
+def _populate_evidence_fields(record: dict, trial: tuple[dict, pl.DataFrame], out: Path) -> None:
+    meta, _ = trial
+    record["artifacts"] = {**meta["artifacts"], "result.json": digest(out / "result.json")}
+    record["scores"] = json.dumps(trial_scores(trial))
+    record["signal_check"] = meta["signal_check"]
 
 
 def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> None:
@@ -499,16 +559,7 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
                 raise ValueError(
                     "Baseline Sharpe is undefined or has fewer active folds than min_fold_wins"
                 )
-    record["artifacts"] = {**meta["artifacts"], "result.json": digest(out / "result.json")}
-    record["scores"] = json.dumps(
-        {
-            k: meta["diagnostics"][k]
-            for k in ("sharpe", "cagr", "volatility", "max_drawdown", "trade_count")
-            if k in meta["diagnostics"]
-        }
-    )
-    record["signal_check"] = meta["signal_check"]
-    record["decision"] = "baseline"
+    _populate_evidence_fields(record, trial, out)
     duplicates = {}
     for key in ("signals_sha256", "returns_sha256"):
         record[key] = meta[key]
@@ -517,47 +568,50 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
                 duplicates[key] = earlier["trial_id"]
                 break
     record["duplicate_of"] = json.dumps(duplicates) if duplicates else ""
-    if len(records) > 1:
-        if "calibration" in policy:
-            years = cagr_duration(
-                frame["net_return"].to_numpy(),
-                frame["ts_event"].to_numpy(),
-                meta["manifest"]["timeframe"],
-            )
-            design = calibration_design(
-                policy, len(frame), years, tail(policy), meta["manifest"], meta["evaluator_sha256"]
-            )
-            if record.get("calibration_design", design) != design:
-                raise ValueError(
-                    "Restore the original calibration design and runtime before finish"
-                )
-            record["calibration_design"] = design
-        report = compare(load_trial(Path(records[0]["evidence"])), trial, policy)
-        record.pop("error", None)
-        control = next(r for r in records if r["trial_id"] == record["parent_id"])
-        parent = load_trial(Path(control["evidence"]))[0]
-        prediction = record.get("prediction") or policy.get("objective", "maximize_sharpe")
-        direction, field = prediction.split("_", 1)
-        left, right = (m["diagnostics"].get(field) for m in (parent, meta))
-        outcome = "undefined"
-        if all(type(v) in (int, float) and math.isfinite(v) for v in (left, right)):
-            improved = right > left if direction == "maximize" else right < left
-            outcome = "supported" if improved else "falsified"
-        report["falsification"] = {
-            "control": control["trial_id"],
-            "prediction": prediction,
-            "control_value": left,
-            "candidate_value": right,
-            "outcome": outcome,
-        }
-        record["decision"] = report["decision"]
-        record["gates"] = json.dumps(report, allow_nan=False)
+    if len(records) == 1:
+        record["decision"] = str(Decision.BASELINE)
+        return
+    if "calibration" in policy:
+        years = cagr_duration(
+            frame["net_return"].to_numpy(),
+            frame["ts_event"].to_numpy(),
+            meta["manifest"]["timeframe"],
+        )
+        design = calibration_design(
+            policy, len(frame), years, tail(policy), meta["manifest"], meta["evaluator_sha256"]
+        )
+        if record.get("calibration_design", design) != design:
+            raise ValueError("Restore the original calibration design and runtime before finish")
+        record["calibration_design"] = design
+    report = compare(load_trial(Path(records[0]["evidence"])), trial, policy)
+    record.pop("error", None)
+    control = next(r for r in records if r["trial_id"] == record["parent_id"])
+    parent_trial = load_trial(Path(control["evidence"]))
+    prediction = record.get("prediction") or policy.get("objective", "maximize_sharpe")
+    direction, field = prediction.split("_", 1)
+    left, right = (trial_metric(t, field) for t in (parent_trial, trial))
+    outcome = "undefined"
+    if is_finite_number(left) and is_finite_number(right):
+        improved = (
+            float(right) > float(left) if direction == "maximize" else float(right) < float(left)
+        )
+        outcome = "supported" if improved else "falsified"
+    report["falsification"] = {
+        "control": control["trial_id"],
+        "prediction": prediction,
+        "control_value": left,
+        "candidate_value": right,
+        "outcome": outcome,
+    }
+    record["decision"] = report["decision"]
+    record["gates"] = json.dumps(report, allow_nan=False)
 
 
 def complete_holdout(record: dict, frozen: dict) -> None:
     verify(record)
     out = Path(record["evidence"])
-    meta, frame = load_trial(out)
+    trial = load_trial(out)
+    meta, frame = trial
     record["last_scored_ns"] = int(frame["ts_event"][-1])
     if (
         meta["manifest"] != json.loads(Path("manifest.json").read_text())
@@ -567,16 +621,149 @@ def complete_holdout(record: dict, frozen: dict) -> None:
         or meta["evaluator_sha256"] != frozen["evaluate.py"]
     ):
         raise ValueError("Holdout result does not match reservation")
-    record["artifacts"] = {**meta["artifacts"], "result.json": digest(out / "result.json")}
-    record["scores"] = json.dumps(
-        {
-            k: meta["diagnostics"][k]
-            for k in ("sharpe", "cagr", "volatility", "max_drawdown", "trade_count")
-            if k in meta["diagnostics"]
-        }
+    _populate_evidence_fields(record, trial, out)
+    record["decision"] = str(Decision.EVALUATED)
+
+
+def _load_verified_campaign(db: sqlite3.Connection) -> _CampaignState:
+    frozen = {name: digest(Path(name)) for name in FROZEN}
+    original = json.loads(db.execute("SELECT config FROM protocol").fetchone()[0])
+    if "engine" not in original:
+        raise ValueError(
+            "Use the original frozen scripts for a legacy journal without an engine version"
+        )
+    frozen["engine"] = original["engine"]
+    if original != frozen:
+        raise ValueError("Frozen campaign files changed")
+    manifest = json.loads(Path("manifest.json").read_text())
+    if digest(Path(manifest["development"])) != manifest["sha256"]:
+        raise ValueError("Development snapshot changed")
+    records = rows(db)
+    ho_records = holdout_rows(db)
+    integrity.attach(db, records, ho_records)
+    inspections = integrity.exposure_history(db)
+    for r in (*records, *ho_records):
+        if r["decision"] not in (Decision.PENDING, Decision.ERROR, Decision.INVALID):
+            verify(r)
+    return _CampaignState(frozen, manifest, records, ho_records, inspections)
+
+
+def _close_pending_error(latest: dict, reason: str, complete_fn) -> None:
+    if not reason.strip():
+        raise ValueError("Provide the failure reason")
+    if (Path(latest["evidence"]) / "result.json").exists():
+        # Preserve valid evidence even when a caller mistakenly requests an error.
+        try:
+            complete_fn(latest.copy())
+        except CalibrationError, sqlite3.Error:
+            raise
+        except Exception as exc:
+            latest.update(decision=str(Decision.INVALID), error=f"{reason}: {exc}")
+        else:
+            raise ValueError("Recover completed evidence with finish")
+    else:
+        latest.update(decision=str(Decision.ERROR), error=reason)
+
+
+def _finish_pending_trial(
+    db: sqlite3.Connection,
+    args: argparse.Namespace,
+    policy: dict,
+    state: _CampaignState,
+) -> None:
+    latest = state.records[-1]
+    if args.trial != latest["trial_id"]:
+        raise ValueError("Expected the pending trial ID")
+    if latest["decision"] == Decision.PENDING:
+        _ensure_pending_revision(db, latest)
+    recovering = latest["decision"] == Decision.CALIBRATION_PENDING
+    if recovering and args.action != "finish":
+        raise ValueError("Recover calibration with finish using the original evidence")
+    if args.action == "error":
+        _close_pending_error(
+            latest, args.reason, lambda copy: complete(copy, state.records, policy, state.frozen)
+        )
+    else:
+        try:
+            complete(latest, state.records, policy, state.frozen)
+        except CalibrationError as exc:
+            if not recovering:
+                checkpoint = {
+                    "artifacts": latest["artifacts"],
+                    "calibration_design": latest["calibration_design"],
+                    "error": str(exc),
+                }
+                db.execute(
+                    "INSERT INTO calibration_failures(trial,checkpoint) VALUES(?,?)",
+                    (args.trial, json.dumps(checkpoint)),
+                )
+                db.commit()  # Preserve the validated evidence even as the CLI fails.
+            raise
+    db.execute(
+        "UPDATE trials SET record=?,finished=CURRENT_TIMESTAMP WHERE id=?",
+        (json.dumps(latest), args.trial),
     )
-    record["signal_check"] = meta["signal_check"]
-    record["decision"] = "evaluated"
+
+
+def _finish_pending_holdout(
+    db: sqlite3.Connection, args: argparse.Namespace, state: _CampaignState
+) -> None:
+    latest_ho = state.ho_records[-1]
+    if args.trial != latest_ho["trial_id"]:
+        raise ValueError("Expected the pending trial ID")
+    if args.action == "error":
+        _close_pending_error(
+            latest_ho, args.reason, lambda copy: complete_holdout(copy, state.frozen)
+        )
+    else:
+        complete_holdout(latest_ho, state.frozen)
+    db.execute(
+        "UPDATE holdout SET record=?,finished=CURRENT_TIMESTAMP WHERE trial_id=?",
+        (json.dumps(latest_ho), args.trial),
+    )
+
+
+def _recheck_trial(
+    db: sqlite3.Connection, args: argparse.Namespace, policy: dict, state: _CampaignState
+) -> dict:
+    if state.ho_records or state.records[-1]["decision"] in UNFINISHED:
+        raise ValueError("Recheck completed development trials before opening holdout")
+    target = next((r for r in state.records[1:] if r["trial_id"] == args.trial), None)
+    if not target or not target.get("artifacts"):
+        raise ValueError("Expected a completed candidate")
+    check_count(db, args.extra_trials)
+    corrected = apply_cli_overrides(policy, extra_trials=args.extra_trials)
+    report = compare(
+        integrity.reviewed(state.records[0], load_trial),
+        integrity.reviewed(target, load_trial),
+        corrected,
+    )
+    total = corrected["prior_trials_including_baseline"] + len(state.records) - 1
+    report["selection_bias"] = integrity.diagnostics(
+        state.records, target, total, policy, load_trial
+    )
+    report["falsification"] = json.loads(target["gates"])["falsification"]
+    db.execute("INSERT INTO closing_counts VALUES(?)", (args.extra_trials,))
+    return report
+
+
+def _list_ledgers(state: _CampaignState) -> dict:
+    paths = {}
+    excluded = {}
+    for record in state.records:
+        trial = record["trial_id"]
+        if record["decision"] not in (
+            Decision.BASELINE,
+            Decision.REVIEW,
+            Decision.REJECT,
+            Decision.INCONCLUSIVE,
+        ):
+            excluded[trial] = record["decision"]
+            continue
+        out = Path(record["evidence"])
+        load_trial(out)  # verify() above also binds the files to the journal.
+        paths[trial] = str(out / "returns.parquet")
+    return {"paths": paths, "excluded": excluded}
 
 
 def update(
@@ -588,195 +775,93 @@ def update(
 ) -> dict | None:
     with db:
         db.execute("BEGIN IMMEDIATE")
-        frozen = {name: digest(Path(name)) for name in FROZEN}
         if args.action == "init":
+            frozen = {name: digest(Path(name)) for name in FROZEN}
             frozen["engine"] = nt.__version__
             initialize(db, frozen)
-        else:
-            original = json.loads(db.execute("SELECT config FROM protocol").fetchone()[0])
-            if "engine" not in original:
-                raise ValueError(
-                    "Use the original frozen scripts for a legacy journal without an engine version"
-                )
-            frozen["engine"] = original["engine"]
-            if original != frozen:
-                raise ValueError("Frozen campaign files changed")
-            if args.action == "run" and nt.__version__ != frozen["engine"]:
-                raise ValueError(f"Restore naughty {frozen['engine']} before reserving a trial")
-            if args.action == "holdout" and nt.__version__ != frozen["engine"]:
-                raise ValueError(f"Restore naughty {frozen['engine']} before holdout evaluation")
-        manifest = json.loads(Path("manifest.json").read_text())
-        if digest(Path(manifest["development"])) != manifest["sha256"]:
-            raise ValueError("Development snapshot changed")
-        records = rows(db)
-        ho_records = holdout_rows(db)
-        integrity.attach(db, records, ho_records)
-        inspections = integrity.exposure_history(db)
-        for r in records:
-            if r["decision"] not in ("pending", "error", "invalid"):
-                verify(r)
-        for h in ho_records:
-            if h["decision"] not in ("pending", "error", "invalid"):
-                verify(h)
-        if args.action == "adjudicate":
-            integrity.adjudicate(db, args, inspections)
-            return None
+            manifest = json.loads(Path("manifest.json").read_text())
+            if digest(Path(manifest["development"])) != manifest["sha256"]:
+                raise ValueError("Development snapshot changed")
+            return reserve(db, [], args, policy)
+        state = _load_verified_campaign(db)
+        if args.action == "run" and nt.__version__ != state.frozen["engine"]:
+            raise ValueError(f"Restore naughty {state.frozen['engine']} before reserving a trial")
+        if args.action == "holdout" and nt.__version__ != state.frozen["engine"]:
+            raise ValueError(f"Restore naughty {state.frozen['engine']} before holdout evaluation")
         if args.action in ("run", "rank", "recheck", "attest", "ledgers"):
-            integrity.check_exposure(inspections)
-        if args.action == "attest":
-            return integrity.attest(db, args, records, ho_records, load_trial)
-        if args.action == "audit":
-            return integrity.audit(
-                records,
-                ho_records,
-                manifest,
-                policy,
-                load_trial,
-                meets_limits,
-                args.registry,
-                inspections,
-            )
-        if args.action in ("init", "run"):
-            if ho_records:
-                raise ValueError("Campaign closed after opening the sealed holdout")
-            return reserve(db, records, args, policy["budget"])
-        if args.action == "holdout":
-            check_count(db, args.extra_trials)
-            if (
-                not inspections
-                or inspections[-1]["decision"] is not None
-                or inspections[-1]["id"] != args.inspection
-                or inspections[-1]["trial"] != args.trial
-                or inspections[-1]["snapshot"] != expected_holdout_sha256
-            ):
-                raise ValueError("Holdout inspection is no longer current")
-            record = reserve_holdout(
-                db,
-                records,
-                ho_records,
-                args,
-                manifest,
-                policy,
-                expected_holdout_sha256=expected_holdout_sha256,
-            )
-            db.execute(
-                "INSERT INTO resolutions(inspection,decision) VALUES(?, 'sealed')",
-                (args.inspection,),
-            )
-            return record
-        if args.action == "recheck":
-            if ho_records or records[-1]["decision"] in UNFINISHED:
-                raise ValueError("Recheck completed development trials before opening holdout")
-            target = next((r for r in records[1:] if r["trial_id"] == args.trial), None)
-            if not target or not target.get("artifacts"):
-                raise ValueError("Expected a completed candidate")
-            check_count(db, args.extra_trials)
-            corrected = apply_cli_overrides(policy, extra_trials=args.extra_trials)
-            report = compare(
-                integrity.reviewed(records[0], load_trial),
-                integrity.reviewed(target, load_trial),
-                corrected,
-            )
-            total = corrected["prior_trials_including_baseline"] + len(records) - 1
-            report["selection_bias"] = integrity.diagnostics(
-                records, target, total, policy, load_trial
-            )
-            report["falsification"] = json.loads(target["gates"])["falsification"]
-            db.execute("INSERT INTO closing_counts VALUES(?)", (args.extra_trials,))
-            return report
-        if args.action == "rank":
-            if ho_records:
-                raise ValueError("Selection closed after opening the sealed holdout")
-            check_count(db, args.extra_trials)
-            ranking = rank_trials(records, policy, args.extra_trials)
-            db.execute("INSERT INTO closing_counts VALUES(?)", (args.extra_trials,))
-            return ranking
-        if args.action == "ledgers":
-            paths = {}
-            excluded = {}
-            for record in records:
-                trial = record["trial_id"]
-                if record["decision"] not in ("baseline", "review", "reject", "inconclusive"):
-                    excluded[trial] = record["decision"]
-                    continue
-                out = Path(record["evidence"])
-                load_trial(out)  # verify() above also binds the files to the journal.
-                paths[trial] = str(out / "returns.parquet")
-            return {"paths": paths, "excluded": excluded}
-        if args.action == "status":
-            if records and records[-1]["decision"] in UNFINISHED:
-                _ensure_pending_revision(db, records[-1])
-            return None
-        if records and records[-1]["decision"] in UNFINISHED:
-            latest = records[-1]
-            if args.trial != latest["trial_id"]:
+            integrity.check_exposure(state.inspections)
+        match args.action:
+            case "adjudicate":
+                integrity.adjudicate(db, args, state.inspections)
+                return None
+            case "attest":
+                return integrity.attest(
+                    db, args, state.records, state.ho_records, load_trial, manifest=state.manifest
+                )
+            case "audit":
+                return integrity.audit(
+                    state.records,
+                    state.ho_records,
+                    state.manifest,
+                    policy,
+                    load_trial,
+                    meets_limits,
+                    args.registry,
+                    state.inspections,
+                )
+            case "run":
+                if state.ho_records:
+                    raise ValueError("Campaign closed after opening the sealed holdout")
+                return reserve(db, state.records, args, policy)
+            case "holdout":
+                check_count(db, args.extra_trials)
+                if (
+                    not state.inspections
+                    or state.inspections[-1]["decision"] is not None
+                    or state.inspections[-1]["id"] != args.inspection
+                    or state.inspections[-1]["trial"] != args.trial
+                    or state.inspections[-1]["snapshot"] != expected_holdout_sha256
+                ):
+                    raise ValueError("Holdout inspection is no longer current")
+                record = reserve_holdout(
+                    db,
+                    state.records,
+                    state.ho_records,
+                    args,
+                    state.manifest,
+                    policy,
+                    expected_holdout_sha256=expected_holdout_sha256,
+                )
+                db.execute(
+                    "INSERT INTO resolutions(inspection,decision) VALUES(?, 'sealed')",
+                    (args.inspection,),
+                )
+                return record
+            case "recheck":
+                return _recheck_trial(db, args, policy, state)
+            case "rank":
+                if state.ho_records:
+                    raise ValueError("Selection closed after opening the sealed holdout")
+                check_count(db, args.extra_trials)
+                ranking = rank_trials(state.records, policy, args.extra_trials)
+                db.execute("INSERT INTO closing_counts VALUES(?)", (args.extra_trials,))
+                return ranking
+            case "ledgers":
+                return _list_ledgers(state)
+            case "status":
+                if state.records and state.records[-1]["decision"] == Decision.PENDING:
+                    _ensure_pending_revision(db, state.records[-1])
+                return None
+            case "finish" | "error":
+                if state.records and state.records[-1]["decision"] in UNFINISHED:
+                    _finish_pending_trial(db, args, policy, state)
+                    return None
+                if state.ho_records and state.ho_records[-1]["decision"] == Decision.PENDING:
+                    _finish_pending_holdout(db, args, state)
+                    return None
                 raise ValueError("Expected the pending trial ID")
-            _ensure_pending_revision(db, latest)
-            recovering = latest["decision"] == "calibration_pending"
-            if recovering and args.action != "finish":
-                raise ValueError("Recover calibration with finish using the original evidence")
-            if args.action == "error":
-                if not args.reason.strip():
-                    raise ValueError("Provide the failure reason")
-                if (Path(latest["evidence"]) / "result.json").exists():
-                    # Preserve valid evidence even when a caller mistakenly requests an error.
-                    try:
-                        complete(latest.copy(), records, policy, frozen)
-                    except CalibrationError, sqlite3.Error:
-                        raise
-                    except Exception as exc:
-                        latest.update(decision="invalid", error=f"{args.reason}: {exc}")
-                    else:
-                        raise ValueError("Recover completed evidence with finish")
-                else:
-                    latest.update(decision="error", error=args.reason)
-            else:
-                try:
-                    complete(latest, records, policy, frozen)
-                except CalibrationError as exc:
-                    if not recovering:
-                        checkpoint = {
-                            "artifacts": latest["artifacts"],
-                            "calibration_design": latest["calibration_design"],
-                            "error": str(exc),
-                        }
-                        db.execute(
-                            "INSERT INTO calibration_failures(trial,checkpoint) VALUES(?,?)",
-                            (args.trial, json.dumps(checkpoint)),
-                        )
-                        db.commit()  # Preserve the validated evidence even as the CLI fails.
-                    raise
-            db.execute(
-                "UPDATE trials SET record=?,finished=CURRENT_TIMESTAMP WHERE id=?",
-                (json.dumps(latest), args.trial),
-            )
-            return None
-        if ho_records and ho_records[-1]["decision"] == "pending":
-            latest_ho = ho_records[-1]
-            if args.trial != latest_ho["trial_id"]:
-                raise ValueError("Expected the pending trial ID")
-            if args.action == "error":
-                if not args.reason.strip():
-                    raise ValueError("Provide the failure reason")
-                if (Path(latest_ho["evidence"]) / "result.json").exists():
-                    try:
-                        complete_holdout(latest_ho.copy(), frozen)
-                    except sqlite3.Error:
-                        raise
-                    except Exception as exc:
-                        latest_ho.update(decision="invalid", error=f"{args.reason}: {exc}")
-                    else:
-                        raise ValueError("Recover completed evidence with finish")
-                else:
-                    latest_ho.update(decision="error", error=args.reason)
-            else:
-                complete_holdout(latest_ho, frozen)
-            db.execute(
-                "UPDATE holdout SET record=?,finished=CURRENT_TIMESTAMP WHERE trial_id=?",
-                (json.dumps(latest_ho), args.trial),
-            )
-            return None
-        raise ValueError("Expected the pending trial ID")
+            case _:
+                raise ValueError(f"Unknown action: {args.action}")
 
 
 def preflight_init(source: Path, policy: dict) -> dict | None:
@@ -809,7 +894,7 @@ def preflight_init(source: Path, policy: dict) -> dict | None:
     grid = scenarios(manifest)
     ranking = [policy.get("ranking_objective", ""), *policy.get("secondary_objectives", [])]
     if any("_start_cagr_" in key for key in ranking) and not any(
-        len(cell) == 2 and cell[1] == 1 for cell in grid
+        cell.cost_multiplier == 1 and cell.execution is None for cell in grid
     ):
         raise ValueError("Start CAGR ranking requires additional start dates")
     if policy.get("stress_constraints") and not grid:
@@ -829,42 +914,27 @@ def preflight_init(source: Path, policy: dict) -> dict | None:
 
 def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: dict) -> str:
     """Run holdout validation outside the SQLite BEGIN IMMEDIATE write lock."""
-    frozen = {name: digest(Path(name)) for name in FROZEN}
     ro_uri = f"{journal.resolve().as_uri()}?mode=ro"
     with closing(sqlite3.connect(ro_uri, uri=True, timeout=60)) as db:
-        original = json.loads(db.execute("SELECT config FROM protocol").fetchone()[0])
-        if "engine" not in original:
-            raise ValueError(
-                "Use the original frozen scripts for a legacy journal without an engine version"
-            )
-        frozen["engine"] = original["engine"]
-        if original != frozen:
-            raise ValueError("Frozen campaign files changed")
-        if nt.__version__ != frozen["engine"]:
-            raise ValueError(f"Restore naughty {frozen['engine']} before holdout evaluation")
-        manifest = json.loads(Path("manifest.json").read_text())
-        if digest(Path(manifest["development"])) != manifest["sha256"]:
-            raise ValueError("Development snapshot changed")
-        records = rows(db)
-        ho_records = holdout_rows(db)
-        integrity.attach(db, records, ho_records)
-        inspections = integrity.exposure_history(db)
-        integrity.check_exposure(inspections)
+        state = _load_verified_campaign(db)
+        if nt.__version__ != state.frozen["engine"]:
+            raise ValueError(f"Restore naughty {state.frozen['engine']} before holdout evaluation")
+        integrity.check_exposure(state.inspections)
         check_count(db, args.extra_trials)
-    for r in records:
-        if r["decision"] not in ("pending", "error", "invalid"):
-            verify(r)
-    for h in ho_records:
-        if h["decision"] not in ("pending", "error", "invalid"):
-            verify(h)
     target, expected, _ = _check_holdout_reservation(
-        records, ho_records, args.trial, args.holdout, manifest, policy, args.extra_trials
+        state.records,
+        state.ho_records,
+        args.trial,
+        args.holdout,
+        state.manifest,
+        policy,
+        args.extra_trials,
     )
     # Persist exposure even if the snapshot later fails structural preflight.
     with closing(sqlite3.connect(journal, timeout=60)) as log, log:
         log.execute("BEGIN IMMEDIATE")
         integrity.check_exposure(integrity.exposure_history(log))
-        if len(rows(log)) != len(records) or len(holdout_rows(log)) != len(ho_records):
+        if len(rows(log)) != len(state.records) or len(holdout_rows(log)) != len(state.ho_records):
             raise ValueError("Campaign changed before holdout inspection")
         check_count(log, args.extra_trials)
         args.inspection = log.execute(
@@ -876,8 +946,8 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
     snapshot = preflight_holdout(saved, args.holdout, policy=policy)
     if snapshot != expected:
         raise ValueError("Holdout snapshot changed since eligibility check")
-    if not ho_records and manifest.get("compare_baseline", True):
-        baseline = Path(records[0]["parameters"])
+    if not state.ho_records and state.manifest.get("compare_baseline", True):
+        baseline = Path(state.records[0]["parameters"])
         if preflight_holdout(baseline, args.holdout, policy=policy) != snapshot:
             raise ValueError("Holdout snapshot changed since preflight")
     return snapshot
@@ -963,18 +1033,27 @@ def main() -> None:
         expected_ho_sha = preflight_holdout_action(journal, args, policy)
     with closing(sqlite3.connect(journal, timeout=60)) as db:
         action = args.action
-        record = update(db, args, policy, expected_holdout_sha256=expected_ho_sha)
+        try:
+            record = update(db, args, policy, expected_holdout_sha256=expected_ho_sha)
+        except CalibrationError:
+            export(db, policy["budget"])
+            if hasattr(args, "trial"):
+                print(
+                    f"Restore calibration and run campaign.py finish {args.trial}",
+                    file=sys.stderr,
+                )
+            raise
         if action in ("ledgers", "rank", "attest", "audit", "recheck"):
             print(json.dumps(record, indent=2, allow_nan=False))
             return
         status = export(db, policy["budget"])
         if record:
-            args.trial = record["trial_id"]
+            trial_id = record["trial_id"]
             saved = Path(record["parameters"])
             if action == "holdout":
-                print(f"Reserved holdout {args.trial}", file=sys.stderr, flush=True)
+                print(f"Reserved holdout {trial_id}", file=sys.stderr, flush=True)
             else:
-                print(f"Reserved {args.trial}", file=sys.stderr, flush=True)
+                print(f"Reserved {trial_id}", file=sys.stderr, flush=True)
                 # A concurrent status check may already have restored this revision.
                 with db:
                     db.execute("BEGIN IMMEDIATE")
@@ -992,24 +1071,24 @@ def main() -> None:
                 else:
                     evaluate(saved, out)
                 phase = "Finish"
-                args.action = "finish"
-                update(db, args, policy)
+                update(db, argparse.Namespace(action="finish", trial=trial_id), policy)
             except CalibrationError:
                 export(db, policy["budget"])
-                print(
-                    f"Restore calibration and run campaign.py finish {args.trial}", file=sys.stderr
-                )
+                print(f"Restore calibration and run campaign.py finish {trial_id}", file=sys.stderr)
                 raise
             except Exception as exc:
-                args.action = "error"
                 detail = f"{type(exc).__name__}: {exc}"
-                args.reason = (
+                reason = (
                     f"{phase} failed ({detail})"
                     if (Path(record["evidence"]) / "result.json").exists()
                     else detail
                 )
                 try:
-                    update(db, args, policy)
+                    update(
+                        db,
+                        argparse.Namespace(action="error", trial=trial_id, reason=reason),
+                        policy,
+                    )
                     export(db, policy["budget"])
                 except Exception as fallback_exc:
                     print(

@@ -5,8 +5,13 @@ import json
 import math
 import random
 from pathlib import Path
+from typing import TypeIs
 
 import polars as pl
+
+
+def _is_finite_num(value: object) -> TypeIs[int | float]:
+    return not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value)
 
 
 def replay(
@@ -25,7 +30,7 @@ def replay(
     """One-bar orders, signed fractional quantities. Unfilled remainders expire."""
     params = (capital, fee, cash_yield, penetration, miss_probability, fill_fraction, opening_gap)
     if (
-        any(type(x) not in (int, float) or not math.isfinite(x) for x in params)
+        any(not _is_finite_num(x) for x in params)
         or capital <= 0
         or not 0 <= fee < 1
         or cash_yield <= -1
@@ -48,28 +53,19 @@ def replay(
     ):
         raise ValueError("Expected strictly increasing Int64 nanosecond timestamps")
     rng = random.Random(seed)
-    cash = peak = capital
+    cash = peak = equity = capital
     shares = drawdown = 0.0
     fills = []
     qtys, limits = bars["qty"].to_list(), bars["limit"].to_list()
-    prior = clock[0]
+    clocks = clock.to_list()
+    prior = clocks[0]
     for i, (ts, op, hi, lo, close) in enumerate(
         bars.select("ts_event", "open", "high", "low", "close").iter_rows()
     ):
         if (
-            any(
-                type(x) not in (int, float) or not math.isfinite(x)
-                for x in (op, hi, lo, close, qtys[i])
-            )
+            any(not _is_finite_num(x) for x in (op, hi, lo, close, qtys[i]))
             or not 0 < lo <= min(op, close) <= max(op, close) <= hi
-            or (
-                limits[i] is not None
-                and (
-                    type(limits[i]) not in (int, float)
-                    or not math.isfinite(limits[i])
-                    or limits[i] <= 0
-                )
-            )
+            or (limits[i] is not None and (not _is_finite_num(limits[i]) or limits[i] <= 0))
         ):
             raise ValueError(f"Invalid bar or intent at {ts}")
         # Approximate close-to-close carry using prior free cash.
@@ -98,7 +94,7 @@ def replay(
                     cash = max(0.0, cash - quantity * price - abs(quantity) * price * fee)
                     shares += quantity
                     fills.append(
-                        {"intent_ns": clock[j], "bar_ns": ts, "qty": quantity, "price": price}
+                        {"intent_ns": clocks[j], "bar_ns": ts, "qty": quantity, "price": price}
                     )
         equity = cash + shares * close
         peak = max(peak, equity)

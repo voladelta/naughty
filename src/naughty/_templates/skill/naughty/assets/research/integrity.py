@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 
 import numpy as np
+from evaluate import is_finite_number, metadata_digest, require_trade_count
 
 import naughty as nt
 from naughty.expr import InvalidExprError
@@ -140,7 +141,7 @@ def attach(db, records, holds):
         }
 
 
-def attest(db, args, records, holds, load):
+def attest(db, args, records, holds, load, manifest=None):
     if not args.reviewer.strip():
         raise ValueError("Identify the reviewer")
     evidence = args.evidence.read_text()
@@ -166,8 +167,12 @@ def attest(db, args, records, holds, load):
         statuses = [r["signal_check"]["status"] for r in [meta, *meta.get("scenarios", [])]]
         if "manual" not in statuses or "failed" in statuses:
             raise ValueError("Only unresolved manual checks can be reviewed")
-    elif target is not holds[0] or any(h["decision"] != "evaluated" for h in holds):
+    elif not holds or target is not holds[0] or any(h["decision"] != "evaluated" for h in holds):
         raise ValueError("Review the evaluated finalist")
+    if args.topic == "unseen":
+        expected_holds = 2 if (manifest or {}).get("compare_baseline", True) else 1
+        if len(holds) != expected_holds:
+            raise ValueError("Complete baseline holdout evaluation before attesting unseen")
     if args.topic == "robustness" and args.verdict == "accept":
         validate_inference(details.get("inference"), target["final_comparison"])
     result = target["artifacts"]["result.json"]
@@ -313,9 +318,6 @@ def registry_check(registry, records, holds, inspections):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
 
-        def fingerprint(item):
-            return hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
-
         completed = dict(db.execute("SELECT trial,digest FROM completed WHERE campaign=?", (name,)))
         history = dict(db.execute("SELECT event,digest FROM history WHERE campaign=?", (name,)))
         expected = {}
@@ -324,11 +326,11 @@ def registry_check(registry, records, holds, inspections):
             raw = {k: v for k, v in row.items() if k != "reviews"}
             if "holdout_sha256" in row:
                 if row["decision"] != "pending":
-                    expected[f"holdout/{trial}/closed"] = fingerprint(raw)
-            elif completed.get(trial) != fingerprint(raw):
+                    expected[f"holdout/{trial}/closed"] = metadata_digest(raw)
+            elif completed.get(trial) != metadata_digest(raw):
                 return {"status": "pending", "reason": "Refresh the development registry"}
             for topic, review in row.get("reviews", {}).items():
-                expected[f"review/{trial}/{topic}"] = fingerprint(
+                expected[f"review/{trial}/{topic}"] = metadata_digest(
                     [
                         trial,
                         topic,
@@ -341,11 +343,11 @@ def registry_check(registry, records, holds, inspections):
                 )
         for item in inspections:
             seq = item["id"]
-            expected[f"inspection/{seq}"] = fingerprint(
+            expected[f"inspection/{seq}"] = metadata_digest(
                 [seq, item["trial"], item["snapshot"], item["extra"], item["inspected"]]
             )
             if item["decision"]:
-                expected[f"resolution/{seq}"] = fingerprint(
+                expected[f"resolution/{seq}"] = metadata_digest(
                     [seq, item["decision"], item["reviewer"], item["evidence"], item["resolved"]]
                 )
         archived = {
@@ -383,10 +385,7 @@ def validate_grid(grid):
         or not grid["parameter"].strip()
         or not isinstance(values, dict)
         or len(values) < 3
-        or any(
-            type(v) not in (int, float) or not math.isfinite(v)
-            for v in [*values.values(), grid["max_drop"]]
-        )
+        or any(not is_finite_number(v) for v in [*values.values(), grid["max_drop"]])
         or len(set(values.values())) != len(values)
         or grid["max_drop"] < 0
     ):
@@ -419,7 +418,7 @@ def plateau(grid, records, trial, policy):
     for k in ordered[i - 1 : i + 2]:
         row = rows.get(k, {})
         score = json.loads(row.get("scores") or "{}").get(key)
-        if type(score) not in (float, int) or not math.isfinite(score):
+        if not is_finite_number(score):
             return {"status": "pending", "reason": f"Missing {key} for {k}"}
         if verification(row) != "passed":
             return {"status": verification(row), "reason": f"Unverified neighbor {k}"}
@@ -440,7 +439,7 @@ def plateau(grid, records, trial, policy):
 def inference_record(comparison):
     """Bind review to the exact journal artifact including design and adjusted tail."""
     artifact = json.dumps(comparison, sort_keys=True, allow_nan=False).encode()
-    calibration = comparison.get("calibration", {})
+    calibration = comparison.get("calibration") or {}
     return {
         "comparison_sha256": hashlib.sha256(artifact).hexdigest(),
         "method": comparison["bootstrap_method"],
@@ -448,7 +447,7 @@ def inference_record(comparison):
         "calibration_status": calibration.get("status", "unknown"),
         "representative_null": calibration.get("representative_null"),
         "empirical_coverage": calibration.get("empirical_coverage"),
-        "replications": calibration.get("representative_null", {}).get("replications"),
+        "replications": (calibration.get("representative_null") or {}).get("replications"),
     }
 
 
@@ -511,11 +510,21 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
     insufficient = inference["inference_status"] == "insufficient_evidence"
     reviewed_inference = decision is not None
     extra = final.get("extra_trials")
-    total = (
-        None
-        if extra is None
-        else policy["prior_trials_including_baseline"] + len(records) - 1 + extra
-    )
+    if extra is None:
+        total = None
+    elif (
+        isinstance(final.get("policy"), dict)
+        and "prior_trials_including_baseline" in final["policy"]
+    ):
+        total = final["policy"]["prior_trials_including_baseline"] + len(records) - 1
+    else:
+        total = (
+            policy["prior_trials_including_baseline"]
+            + extra
+            - int(policy.get("extra_trials", 0))
+            + len(records)
+            - 1
+        )
     checks = {}
 
     def answer(topic, ready, failed=False, **details):
@@ -533,7 +542,10 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
     control = next((r for r in records if r["trial_id"] == experiment.get("control")), {})
     answer(
         "control",
-        experiment.get("outcome") == "supported" and verification(control) == "passed",
+        experiment.get("outcome") == "supported"
+        and is_finite_number(experiment.get("control_value"))
+        and is_finite_number(experiment.get("candidate_value"))
+        and verification(control) == "passed",
         experiment.get("outcome") == "falsified" or verification(control) == "failed",
         verification=verification(control),
         experiment=experiment,
@@ -615,7 +627,9 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
         if h is finalist:
             meta, _ = load(Path(h["evidence"]))
             gates = meets_limits(meta["diagnostics"], {"constraints": limits})
-            gates["trades"] = meta["diagnostics"]["trade_count"] >= policy.get("min_trades", 0)
+            gates["trades"] = require_trade_count(
+                meta["diagnostics"].get("trade_count")
+            ) >= policy.get("min_trades", 0)
     history = registry_check(registry, records, holds, inspections)
     lifecycle = state(inspections, holds)
     failed |= lifecycle == "retired"

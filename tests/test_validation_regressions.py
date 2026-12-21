@@ -1,4 +1,5 @@
 import itertools
+from statistics import NormalDist
 
 import numpy as np
 import pytest
@@ -228,3 +229,45 @@ def test_block_length_scans_delayed_and_declared_lags():
     for lag in (-1, True, 256):
         with pytest.raises(nt.InvalidExprError):
             nt.validation.dependence_block_length(x, known_lags=[lag])
+
+
+def test_pbo_sharpe_scale_invariance_and_constant_columns():
+    rng = np.random.default_rng(0)
+    base = rng.normal(0.001, 0.01, (64, 4))
+    expected = nt.validation.cscv_pbo(base, periods_per_year=252, metric="sharpe")
+    tiny = nt.validation.cscv_pbo(base * 1e-14, periods_per_year=252, metric="sharpe")
+    huge = nt.validation.cscv_pbo(base * 1e160, periods_per_year=252, metric="sharpe")
+    assert tiny.pbo == pytest.approx(expected.pbo)
+    assert huge.pbo == pytest.approx(expected.pbo)
+    assert tiny.mean_is_score == pytest.approx(expected.mean_is_score)
+    assert huge.mean_is_score == pytest.approx(expected.mean_is_score)
+    # Constant non-power-of-two returns with uneven partition sizes must stay zero-variance ties.
+    const_uneven = np.full((65, 2), 1e6 + 0.3)
+    const_uneven[:, 1] = 1e6 + 1.3
+    const = nt.validation.cscv_pbo(const_uneven, periods_per_year=252, metric="sharpe")
+    assert const.mean_is_score == 0.0
+    assert const.pbo == 0.5
+    assert const.tie_frequency == 1.0
+
+
+@pytest.mark.parametrize("n", [256, 2000])
+def test_dependence_profile_fft_matches_direct(n):
+    rng = np.random.default_rng(42 + n)
+    x = rng.normal(0, 0.01, n)
+    for i in range(5, n):
+        x[i] += 0.7 * x[i - 5]
+    profile = nt.validation.dependence_profile(x)
+    # Direct dot-product reference over the exact same scanned lags.
+    horizon = min(n - 1, int(np.ceil(np.sqrt(n))))
+    screen = min(n - 1, 2 * horizon)
+    scanned = list(range(1, screen + 1))
+    screen_threshold = NormalDist().inv_cdf(1 - 0.05 / (4 * len(scanned))) / np.sqrt(n)
+    scaled = x / max(float(np.abs(x).max()), np.finfo(float).tiny)
+    centered = scaled - scaled.mean()
+    detected = set()
+    for series in (centered, np.abs(centered) - np.abs(centered).mean()):
+        energy = float(series @ series)
+        for lag in scanned:
+            if abs(float(series[:-lag] @ series[lag:]) / energy) > screen_threshold:
+                detected.add(lag)
+    assert profile["detected_lags"] == sorted(detected)

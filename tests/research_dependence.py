@@ -11,6 +11,7 @@ from statistics import NormalDist
 import numpy as np
 
 import naughty as nt
+from research_nulls import wilson
 
 PROCESSES = {
     "iid": (1, 0.0),
@@ -160,15 +161,13 @@ def summarize(rows):
             for k in ok[0]["bounds"]:
                 hits = sum(r["bounds"][k][j] <= 0 for r in ok)
                 p = hits / n
-                z = 1.96
-                center = (p + z * z / (2 * n)) / (1 + z * z / n)
-                half = z * math.sqrt((p * (1 - p) + z * z / (4 * n)) / n) / (1 + z * z / n)
+                interval = wilson(hits, n)
                 rates[k] = {
                     "hits": hits,
                     "empirical": p,
-                    "interval": [center - half, center + half],
-                    "insufficient_evidence": center + half < confidence - 0.02,
-                    "undercoverage_risk": p < confidence - 0.02 and center + half < confidence,
+                    "interval": interval,
+                    "insufficient_evidence": interval[1] < confidence - 0.02,
+                    "undercoverage_risk": p < confidence - 0.02 and interval[1] < confidence,
                 }
     return report
 

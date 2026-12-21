@@ -1,5 +1,6 @@
 """Regression cases for the companion campaign, snapshot audit and engine."""
 
+import csv
 import hashlib
 import importlib
 import json
@@ -1613,15 +1614,19 @@ def test_same_start_stress_reference():
     }
     scenarios = [
         {
-            "score_start": date,
-            "cost_multiplier": cost,
+            "score_start": cell.score_start,
+            "cost_multiplier": cell.cost_multiplier,
             "candidate_sha256": "x",
             "signal_check": {"status": "matched"},
             "diagnostics": {"trade_count": 1, "max_drawdown": 0.01},
-            "effective_fees": {"maker": -0.0002 / cost, "taker": 0, "stop_slip_offset": 0},
+            "effective_fees": {
+                "maker": -0.0002 / cell.cost_multiplier,
+                "taker": 0,
+                "stop_slip_offset": 0,
+            },
             "returns_sha256": "later",
         }
-        for date, cost in cmp.scenarios(manifest)
+        for cell in cmp.scenarios(manifest)
     ]
     meta = {
         "manifest": manifest,
@@ -2055,14 +2060,29 @@ def test_cash_benchmark(case, monkeypatch, capsys, selection, metric):
 
     baseline = cli("init", "cash.py")
     assert baseline["decision"] == "baseline" and baseline["scores"]["trade_count"] == 0
-    report = cli("run", "ema10.py", "test active strategy")["comparison"]
+    assert baseline["scores"]["sharpe"] is None
+    assert (
+        json.loads((Path(baseline["evidence"]) / "result.json").read_text())["diagnostics"][
+            "sharpe"
+        ]
+        is None
+    )
+    extra_args = ()
+    if selection == "constrained" and metric == "sharpe":
+        with pytest.raises(ValueError, match="undefined sharpe"):
+            cli("run", "ema10.py", "missing prediction")
+        extra_args = ("--prediction", "maximize_cagr")
+    report = cli("run", "ema10.py", "test active strategy", *extra_args)["comparison"]
     assert report["sharpe"][0] is None and report["sharpe"][1] is not None
     assert report["gates"]["trades"] and report["decision"] == "review"
+    if selection == "constrained" and metric == "sharpe":
+        assert report["falsification"]["control_value"] == 0
+        assert report["falsification"]["outcome"] == "supported"
     if selection == "constrained":
         assert cli("rank", "--extra-trials", "0")["finalist"] == "T001"
     if metric == "cagr":
         assert report["cagr"][0] == 0
-    inactive = cli("run", "cash.py", "test inactive candidate")["comparison"]
+    inactive = cli("run", "cash.py", "test inactive candidate", *extra_args)["comparison"]
     assert inactive["decision"] == "reject" and not inactive["gates"]["trades"]
 
 
@@ -2133,3 +2153,325 @@ def test_calibration_failure_finish(case, monkeypatch, capsys):
         assert db.execute("SELECT trial FROM calibration_failures").fetchall() == [("T002",)]
         with pytest.raises(sqlite3.IntegrityError, match="Immutable"):
             db.execute("DELETE FROM calibration_failures")
+
+
+def test_cash_benchmark_control_audit_end_to_end(case, tmp_path, monkeypatch, capsys):
+    c, _, raw = case
+    prices = pl.Series(1000 + np.arange(raw.height) * 0.5)
+    bars = raw.with_columns(open=prices, high=prices + 1, low=prices - 1, close=prices)
+    freeze(
+        bars.head(240),
+        mechanism="trend following vs cash",
+        compare_baseline=True,
+        holdout_constraints={"max_drawdown": 0.2},
+        fees={"maker": 0, "taker": 0.0002},
+        robustness={"cost_multipliers": [2]},
+    )
+    bars.write_parquet("hold.parquet")
+    path = Path("gates.json")
+    policy = json.loads(path.read_text())
+    del policy["min_sharpe_gain"], policy["max_drawdown_increase"]
+    policy.update(
+        selection="constrained",
+        objective="maximize_sharpe",
+        min_sharpe=0.0,
+        min_trades=1,
+        block_bars=[4],
+        stress_constraints={"max_drawdown": 0.2},
+    )
+    path.write_text(json.dumps(policy))
+    Path("cash.py").write_text(
+        "import naughty as nt\nstrategy=nt.Strategy('cash').long(enter=nt.close<0).size(qty=1)\n"
+    )
+
+    def cli(*args):
+        monkeypatch.setattr(sys, "argv", ["campaign.py", *args])
+        c.main()
+        return json.loads(capsys.readouterr().out)
+
+    baseline = cli("init", "cash.py")
+    assert baseline["scores"]["sharpe"] is None
+    assert (
+        json.loads((Path(baseline["evidence"]) / "result.json").read_text())["diagnostics"][
+            "sharpe"
+        ]
+        is None
+    )
+    with pytest.raises(ValueError, match="undefined sharpe"):
+        cli("run", "ema10.py", "missing explicit prediction")
+    assert not (Path("evidence/T001")).exists()
+
+    run = cli("run", "ema10.py", "active vs cash", "--prediction", "maximize_cagr")
+    exp = run["comparison"]["falsification"]
+    assert exp["prediction"] == "maximize_cagr"
+    assert exp["control_value"] == 0 and exp["outcome"] == "supported"
+    assert cli("rank", "--extra-trials", "0")["finalist"] == "T001"
+
+    cli("holdout", "T001", "hold.parquet", "--extra-trials", "0")
+    Path("note.txt").write_text("Fixture review")
+    with pytest.raises(ValueError, match="baseline holdout evaluation"):
+        cli("attest", "T001", "unseen", "accept", "note.txt", "--reviewer", "fixture")
+
+    cli("holdout", "T000", "hold.parquet")
+    # Defense in depth: audit() must never pass a control check with undefined/None metrics.
+    with sqlite3.connect("campaign.sqlite3") as db:
+        records = c.rows(db)
+        ho_records = c.holdout_rows(db)
+    corrupted = json.loads(records[1]["gates"])
+    corrupted["falsification"] = {
+        **corrupted["falsification"],
+        "control_value": None,
+        "outcome": "supported",
+    }
+    tampered_records = [records[0], {**records[1], "gates": json.dumps(corrupted)}]
+    ho_with_control_review = [
+        {
+            **ho_records[0],
+            "reviews": {"control": {"verdict": "accept", "reviewer": "fixture"}},
+        },
+        ho_records[1],
+    ]
+    manifest = json.loads(Path("manifest.json").read_text())
+    audit_bad = c.integrity.audit(
+        tampered_records,
+        ho_with_control_review,
+        manifest,
+        policy,
+        c.load_trial,
+        c.meets_limits,
+        None,
+        [],
+    )
+    assert audit_bad["questions"]["control"]["status"] == "pending"
+
+    for topic in ("rationale", "control", "search", "robustness", "unseen"):
+        if topic == "robustness":
+            Path("note.txt").write_text(
+                json.dumps(
+                    {
+                        "parameters": "Single EMA baseline check",
+                        "alternative_samples": "Synthetic holdout fixture",
+                        "execution": "Cost shock applied",
+                        "point_in_time": "Synthetic clocks",
+                        "inference": {
+                            **cli("status")["inference_record"],
+                            "decision": "override",
+                            "justification": "Synthetic control-audit fixture",
+                        },
+                    }
+                )
+            )
+        else:
+            Path("note.txt").write_text("Fixture review")
+        cli("attest", "T001", topic, "accept", "note.txt", "--reviewer", "fixture")
+    runpy.run_path(str(SKILL / "scripts/research_registry.py"))["refresh"](tmp_path)
+    report = cli("audit", "--registry", "registry.sqlite3")
+    assert report["questions"]["control"]["status"] == "passed"
+    assert report["promotion"] == "eligible"
+
+
+def test_extra_trials_no_double_count_in_audit_and_registry(case, tmp_path, monkeypatch, capsys):
+    c, _, raw = case
+    prices = pl.Series(1000 + np.arange(raw.height) * 0.5)
+    bars = raw.with_columns(open=prices, high=prices + 1, low=prices - 1, close=prices)
+    freeze(bars.head(240), compare_baseline=False, holdout_constraints={"max_drawdown": 0.2})
+    bars.write_parquet("hold.parquet")
+    path = Path("gates.json")
+    policy = json.loads(path.read_text())
+    del policy["min_sharpe_gain"], policy["max_drawdown_increase"]
+    policy.update(
+        selection="constrained",
+        objective="maximize_cagr",
+        min_cagr=0.0,
+        prior_trials_including_baseline=5,
+        extra_trials=2,
+        draws=20000,
+        block_bars=[4],
+    )
+    del policy["min_sharpe"]
+    path.write_text(json.dumps(policy))
+
+    def cli(*args):
+        monkeypatch.setattr(sys, "argv", ["campaign.py", *args])
+        c.main()
+        return json.loads(capsys.readouterr().out)
+
+    cli("init", "ema50.py")
+    cli("run", "ema10.py", "candidate")
+    recheck = cli("recheck", "T001", "--extra-trials", "3")
+    cli("holdout", "T001", "hold.parquet", "--extra-trials", "3")
+    reg = runpy.run_path(str(SKILL / "scripts/research_registry.py"))["refresh"](tmp_path)
+    audit = cli("audit", "--registry", "registry.sqlite3")
+    # prior=5 already includes gates.json extra_trials=2; CLI adds 3; T001 adds 1 => 9 total.
+    assert recheck["selection_bias"]["nominal"] == 9
+    assert audit["questions"]["search"]["nominal"] == 9
+    assert reg["declared_extra_trials"] == 3
+
+
+@pytest.mark.parametrize("method", ["circular", "moving", "stationary"])
+@pytest.mark.parametrize("use_dep", [False, True])
+def test_reference_counts_fast_path_parity(case, method, use_dep):
+    cmp = importlib.import_module("compare")
+    policy = {
+        "budget": 2,
+        "prior_trials_including_baseline": 1,
+        "min_fold_wins": 2,
+        "draws": 400,
+        "seed": 17,
+        "block_bars": [4, 16],
+        "bootstrap_method": method,
+        "dependence_block": use_dep,
+        "known_lags": [5] if use_dep else [],
+        "fold_starts": [],
+        "alpha": 0.05,
+        "objective": "maximize_cagr",
+        "calibration": {"lag": 1, "rho": 0.5, "seed": 29, "replications": 20},
+    }
+    n, years, q = 128, 128 / 365.25, 0.05
+    fast = cmp.reference_counts(json.dumps(policy, sort_keys=True), n, years, q)
+    # Slow reference using bootstrap_bounds directly.
+    rng = np.random.default_rng(policy["calibration"]["seed"])
+    hits = phits = 0
+    for _ in range(policy["calibration"]["replications"]):
+        x = rng.normal(0, 0.01, n)
+        x[1:] *= np.sqrt(1 - 0.5**2)
+        for i in range(1, n):
+            x[i] += 0.5 * x[i - 1]
+        pair = np.column_stack((np.zeros(n), np.expm1(x)))
+        lengths = set(policy["block_bars"])
+        if use_dep:
+            lengths.add(
+                nt.validation.dependence_block_length(
+                    np.log1p(pair[:, 1]), known_lags=policy["known_lags"]
+                )
+            )
+        covered = False
+        for b in sorted(lengths):
+            bound = cmp.bootstrap_bounds(pair, b, 1, policy, quantile=q, years=years)[1]
+            assert bound is not None
+            covered |= bound <= 0
+        hits += int(covered)
+        left, right, se = cmp.persistence_contrast(pair[:, 1], max(lengths))
+        phits += int(abs(right - left) <= 1.96 * se)
+    assert fast == (hits, phits)
+
+
+def test_calibration_non_cache_error_not_swallowed(case, monkeypatch):
+    cmp = importlib.import_module("compare")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("unexpected bug")
+
+    monkeypatch.setattr(cmp, "cached_reference", boom)
+    report = {
+        "policy": {"calibration": {"lag": 1, "rho": 0.0, "seed": 1, "replications": 1000}},
+        "bootstrap_method": "circular",
+        "nominal_confidence": 0.975,
+        "inference_risks": [],
+    }
+    with pytest.raises(RuntimeError, match="unexpected bug"):
+        cmp.calibrate(report, 256, 1.0, 0.025, {})
+
+
+def test_direct_finish_calibration_error_refreshes_tsv(case, monkeypatch, capsys):
+    c, _, _ = case
+    cmp = importlib.import_module("compare")
+    path = Path("gates.json")
+    policy = json.loads(path.read_text())
+    del policy["min_sharpe"], policy["min_sharpe_gain"]
+    policy.update(
+        objective="maximize_cagr",
+        budget=2,
+        draws=4000,
+        min_cagr_gain=0,
+        calibration={"lag": 5, "rho": 0.8, "seed": 1, "replications": 1000},
+    )
+    path.write_text(json.dumps(policy))
+    monkeypatch.setattr(cmp, "reference_counts", lambda *args: (947, 800))
+
+    def cli(*args):
+        monkeypatch.setattr(sys, "argv", ["campaign.py", *args])
+        c.main()
+        return json.loads(capsys.readouterr().out)
+
+    cli("init", "ema50.py")
+    monkeypatch.setattr(cmp, "reference_counts", lambda *args: (_ for _ in ()).throw(OSError("io")))
+    with pytest.raises(cmp.CalibrationError):
+        cli("run", "ema10.py", "triggers calibration error")
+    # Reset results.tsv to stale pending and verify direct finish still refreshes it on error.
+    with Path("results.tsv").open() as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    rows[-1]["decision"] = "pending"
+    with Path("results.tsv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=c.COLUMNS, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(rows)
+    with pytest.raises(cmp.CalibrationError):
+        cli("finish", "T001")
+    with Path("results.tsv").open() as stream:
+        refreshed = list(csv.DictReader(stream, delimiter="\t"))
+    assert refreshed[-1]["decision"] == "calibration_pending"
+
+
+def test_load_trial_bool_and_nullable_int_signals(case):
+    ev = importlib.import_module("evaluate")
+    cmp = importlib.import_module("compare")
+    out = Path("sig_fixture")
+    out.mkdir()
+    n = 16
+    ts = np.arange(n, dtype=np.int64) * 86400_000_000_000
+    returns = pl.DataFrame(
+        {
+            "ts_event": ts,
+            "periods_per_year": np.full(n, 365.25),
+            "net_return": np.zeros(n),
+            "code_version": ["rev"] * n,
+        }
+    )
+    equity = pl.DataFrame(
+        {
+            "ts_event": ts,
+            "market_close": 100.0 + np.arange(n),
+            "market_volume": np.array([10.0] * (n - 1) + [float("nan")]),
+        }
+    )
+    signals = pl.DataFrame(
+        {
+            "ts_event": ts,
+            "research_long_enter": [i % 2 == 0 for i in range(n)],
+            "research_short_enter": [i % 3 == 0 for i in range(n)],
+        }
+    )
+    fields = ["research_long_enter", "research_short_enter"]
+    returns.write_parquet(out / "returns.parquet")
+    equity.write_parquet(out / "equity.parquet")
+    signals.write_parquet(out / "signals.parquet")
+    (out / "trades.parquet").write_bytes(b"")
+    meta = {
+        "artifacts": {name: ev.digest(out / name) for name in ev.SIDECARS},
+        "scored_bars": n,
+        "candidate_sha256": "rev",
+        "returns_sha256": ev.fingerprint(returns, ["net_return"]),
+        "signals_sha256": ev.fingerprint(signals, fields),
+        "signal_fields": fields,
+        "manifest": {"symbol": "BTC"},
+    }
+    meta["metadata_sha256"] = ev.metadata_digest(meta)
+    (out / "result.json").write_text(json.dumps(meta))
+    _, frame = cmp.load_trial(out)
+    assert frame["decision_score"].dtype == pl.Float64
+    ep = cmp.edge_persistence(np.column_stack((np.zeros(n), np.zeros(n))), frame, 2)
+    assert "volume" not in (ep["regimes"] or {})
+    # Nullable integer research_weight must also cast cleanly to Float64.
+    signals_w = pl.DataFrame(
+        {"ts_event": ts, "research_weight": [1 if i % 2 else None for i in range(n)]}
+    )
+    signals_w.write_parquet(out / "signals.parquet")
+    meta.pop("metadata_sha256")
+    meta["artifacts"]["signals.parquet"] = ev.digest(out / "signals.parquet")
+    meta["signals_sha256"] = ev.fingerprint(signals_w, ["research_weight"])
+    meta["signal_fields"] = ["research_weight"]
+    meta["metadata_sha256"] = ev.metadata_digest(meta)
+    (out / "result.json").write_text(json.dumps(meta))
+    _, frame_w = cmp.load_trial(out)
+    assert frame_w["decision_score"].dtype == pl.Float64

@@ -7,17 +7,24 @@ import platform
 import sqlite3
 import time
 from contextlib import closing
+from enum import StrEnum
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 from evaluate import (
     SIDECARS,
+    Scenario,
     bindings,
     boundary_ns,
     digest,
     fingerprint,
+    finite_or_none,
+    is_finite_number,
     metadata_digest,
+    require_finite,
+    require_int,
+    require_trade_count,
     scenarios,
     signal_clock_matches,
     stress_config,
@@ -34,6 +41,26 @@ IMPLEMENTATION = {
     "stats": digest(Path(stats.__file__)),
 }
 
+
+class Decision(StrEnum):
+    PENDING = "pending"
+    CALIBRATION_PENDING = "calibration_pending"
+    BASELINE = "baseline"
+    REVIEW = "review"
+    REJECT = "reject"
+    INCONCLUSIVE = "inconclusive"
+    EVALUATED = "evaluated"
+    ERROR = "error"
+    INVALID = "invalid"
+
+
+class Eligibility(StrEnum):
+    REVIEW = "review"
+    PENDING_VERIFICATION = "pending_verification"
+    BLOCKED = "blocked"
+
+
+SCORE_KEYS = ("sharpe", "cagr", "volatility", "max_drawdown", "trade_count")
 MIN_TAIL_SAMPLES = 50
 SECONDARY = {
     "minimize_ulcer_index": "ulcer_index",
@@ -58,14 +85,11 @@ def meets_limits(diagnostics: dict, policy: dict) -> dict:
     checks = {}
     for name, limit in policy.get("constraints", {}).items():
         key = LIMITS[name]
-        value = diagnostics.get(key)
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int | float)
-            or not math.isfinite(value)
-            or (value < 0 and name.startswith("max_"))
-        ):
-            raise ValueError(f"Undefined {key}")
+        value = require_finite(
+            diagnostics.get(key),
+            f"Undefined {key}",
+            ge=0.0 if name.startswith("max_") else None,
+        )
         checks[name] = value >= limit if name.startswith("min_") else value <= limit
     return checks
 
@@ -79,16 +103,12 @@ def ranking_value(meta: dict, key: str) -> float:
             for r in meta.get("scenarios", [])
             if r["cost_multiplier"] == 1 and not r.get("execution")
         ]
-        if len(sample) < 2 or any(
-            type(x) not in (int, float) or not math.isfinite(x) for x in sample
-        ):
+        if len(sample) < 2 or any(not is_finite_number(x) for x in sample):
             raise ValueError(f"Need multiple finite normal-cost starts for {key}")
         value = float(np.quantile(sample, 0.1) if field == "start_cagr_p10" else np.std(sample))
     else:
         value = meta["diagnostics"].get(field, meta.get("quality", {}).get(field))
-    if type(value) not in (int, float) or not math.isfinite(value):
-        raise ValueError(f"Missing ranking metric {key}")
-    return value
+    return require_finite(value, f"Missing ranking metric {key}")
 
 
 def stress_limits(policy: dict) -> dict:
@@ -103,7 +123,7 @@ def stress_effect(manifest, run, reference):
     if multiplier > 1:
         baseline = manifest.get("fees", {})
         actual = run.get("effective_fees", {})
-        expected = stress_config(manifest, (start, multiplier))["fees"] if baseline else {}
+        expected = stress_config(manifest, Scenario(start, multiplier))["fees"] if baseline else {}
         keys = ("maker", "taker", "stop_slip_offset")
         changed = all(actual.get(k) == expected.get(k, 0) for k in keys) and any(
             actual[k] > baseline.get(k, 0) for k in keys
@@ -128,12 +148,7 @@ def stress_checks(meta: dict, policy: dict) -> list[dict]:
             raise ValueError("Unexpected scenarios")
         return []
     expected = scenarios(meta["manifest"]) if "robustness" in meta["manifest"] else []
-    observed = [
-        (r["score_start"], r["cost_multiplier"], r["execution"])
-        if r.get("execution")
-        else (r["score_start"], r["cost_multiplier"])
-        for r in runs
-    ]
+    observed = [Scenario(r["score_start"], r["cost_multiplier"], r.get("execution")) for r in runs]
     if observed != expected:
         raise ValueError("Incomplete robustness grid")
     if policy.get("stress_constraints") and not runs:
@@ -157,18 +172,18 @@ def stress_checks(meta: dict, policy: dict) -> list[dict]:
         gates = meets_limits(diag, {"constraints": limits})
         details = stress_effect(meta["manifest"], run, references.get(run["score_start"]))
         if degradation is not None:
-            normal = meta["diagnostics"].get("cagr")
-            stressed = diag.get("cagr")
-            if (
-                any(type(v) not in (int, float) or not math.isfinite(v) for v in (normal, stressed))
-                or normal <= 0
-            ):
-                raise ValueError("CAGR degradation requires positive normal and finite stress CAGR")
+            normal = require_finite(
+                meta["diagnostics"].get("cagr"),
+                "CAGR degradation requires positive normal and finite stress CAGR",
+                gt=0.0,
+            )
+            stressed = require_finite(
+                diag.get("cagr"),
+                "CAGR degradation requires positive normal and finite stress CAGR",
+            )
             details["cagr_degradation"] = (normal - stressed) / normal
             gates["max_cagr_degradation"] = stressed >= normal * (1 - degradation)
-        trades = diag["trade_count"]
-        if type(trades) not in (int, float) or not float(trades).is_integer() or trades < 0:
-            raise ValueError("Undefined trade_count")
+        trades = require_trade_count(diag.get("trade_count"))
         gates["trades"] = trades >= policy.get("min_trades", 0)
         signal = (run.get("signal_check") or {}).get("status", "manual")
         if signal not in ("matched", "attested", "manual", "failed"):
@@ -252,8 +267,7 @@ def validate(policy: dict) -> None:
         raise ValueError("Invalid fold_starts")
     folds = len(starts) + 1 if starts else 4
     for key in ("budget", "prior_trials_including_baseline", "min_fold_wins", "draws", "seed"):
-        if type(policy[key]) is not int or policy[key] < (0 if key == "seed" else 1):
-            raise ValueError(f"Invalid {key}")
+        require_int(policy[key], f"Invalid {key}", minimum=0 if key == "seed" else 1)
     if (
         not isinstance(blocks, list)
         or not blocks
@@ -286,14 +300,9 @@ def validate(policy: dict) -> None:
         raise ValueError("Invalid ranking_objective")
     if ranking in secondary:
         raise ValueError("Duplicate ranking_objective")
-    tol = policy.get("objective_tie_tolerance", 0.0)
-    if (
-        isinstance(tol, bool)
-        or not isinstance(tol, int | float)
-        or not math.isfinite(tol)
-        or tol < 0
-    ):
-        raise ValueError("Invalid objective_tie_tolerance")
+    tol = require_finite(
+        policy.get("objective_tie_tolerance", 0.0), "Invalid objective_tie_tolerance", ge=0.0
+    )
     if tol and (mode != "constrained" or not secondary):
         raise ValueError(
             "objective_tie_tolerance requires constrained selection and secondary_objectives"
@@ -311,46 +320,23 @@ def validate(policy: dict) -> None:
     if not isinstance(limits, dict) or limits.keys() - LIMITS.keys():
         raise ValueError("Invalid constraints")
     for name, value in limits.items():
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int | float)
-            or not math.isfinite(value)
-            or value < 0
-        ):
-            raise ValueError(f"Invalid {name}")
+        require_finite(value, f"Invalid {name}", ge=0.0)
     stress = policy.get("stress_constraints", {})
     if not isinstance(stress, dict) or stress.keys() - LIMITS.keys() - {"max_cagr_degradation"}:
         raise ValueError("Invalid stress_constraints")
     for name, value in stress.items():
-        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-            raise ValueError(f"Invalid stress {name}")
+        require_finite(value, f"Invalid stress {name}", ge=0.0)
     label = "Sharpe" if metric == "sharpe" else "CAGR"
-    gain = policy.get(f"min_{metric}_gain", 0 if mode == "constrained" else None)
-    if (
-        isinstance(gain, bool)
-        or not isinstance(gain, int | float)
-        or not math.isfinite(gain)
-        or gain < 0
-    ):
-        raise ValueError(f"Invalid {label} margin")
+    require_finite(
+        policy.get(f"min_{metric}_gain", 0 if mode == "constrained" else None),
+        f"Invalid {label} margin",
+        ge=0.0,
+    )
     minimum = policy.get(f"min_{metric}", 0.0)
-    if minimum is not None and (
-        isinstance(minimum, bool)
-        or not isinstance(minimum, int | float)
-        or not math.isfinite(minimum)
-    ):
-        raise ValueError(f"Invalid minimum {label}")
-    min_trades = policy.get("min_trades", 0)
-    if type(min_trades) is not int or min_trades < 0:
-        raise ValueError("Invalid minimum trade count")
-    dd_slack = policy.get("max_drawdown_increase", 0.0)
-    if (
-        isinstance(dd_slack, bool)
-        or not isinstance(dd_slack, int | float)
-        or not math.isfinite(dd_slack)
-        or dd_slack < 0
-    ):
-        raise ValueError("Invalid drawdown tolerance")
+    if minimum is not None:
+        require_finite(minimum, f"Invalid minimum {label}")
+    require_int(policy.get("min_trades", 0), "Invalid minimum trade count", minimum=0)
+    require_finite(policy.get("max_drawdown_increase", 0.0), "Invalid drawdown tolerance", ge=0.0)
     if "calibration" in policy:
         validate_calibration(policy)
     if policy["draws"] * tail(policy) < MIN_TAIL_SAMPLES:
@@ -401,13 +387,13 @@ def load_trial(path: Path) -> tuple[dict, pl.DataFrame]:
         if "market_close" in frame.columns:
             fields = meta["signal_fields"]
             if "research_weight" in fields:
-                score = signals["research_weight"]
+                score = signals["research_weight"].cast(pl.Float64)
             else:
-                score = pl.Series(np.zeros(len(frame)))
-                for side, sign in (("long", 1), ("short", -1)):
+                score = pl.Series(np.zeros(len(frame), dtype=np.float64))
+                for side, sign in (("long", 1.0), ("short", -1.0)):
                     key = f"research_{side}_enter"
                     if key in fields:
-                        score = score + signals[key] * sign
+                        score = score + signals[key].cast(pl.Float64) * sign
             frame = frame.with_columns(score.alias("decision_score"))
     return meta, frame
 
@@ -442,6 +428,38 @@ def cagr_duration(returns, clock, timeframe):
 
 def cagr_scores(pair: np.ndarray, years: float) -> np.ndarray:
     return np.expm1(np.minimum(np.log1p(pair).sum(axis=0) / years, 700.0))
+
+
+def trial_metric(trial: tuple[dict, pl.DataFrame], field: str) -> float | int | None:
+    """Single source of truth for scalar metrics across comparison, falsification, and scores."""
+    meta, frame = trial
+    if field == "sharpe":
+        if not len(frame):
+            return None
+        annual = float(frame["periods_per_year"][0])
+        if not math.isfinite(annual) or annual <= 0:
+            return None
+        return sharpe(frame["net_return"].to_numpy(), annual)
+    if field == "cagr":
+        timeframe = meta.get("manifest", {}).get("timeframe")
+        if timeframe and len(frame):
+            rets = frame["net_return"].to_numpy()
+            if np.any(rets <= -1):
+                return None
+            years = elapsed_years(frame["ts_event"].to_numpy(), parse_timeframe_ns(timeframe))
+            if not math.isfinite(years) or years <= 0:
+                return None
+            return float(np.expm1(min(float(np.log1p(rets).sum()) / years, 700.0)))
+        return finite_or_none(meta.get("diagnostics", {}).get("cagr"))
+    return finite_or_none(
+        meta.get("diagnostics", {}).get(field, meta.get("quality", {}).get(field))
+    )
+
+
+def trial_scores(trial: tuple[dict, pl.DataFrame]) -> dict[str, float | int | None]:
+    meta, _ = trial
+    diag = meta.get("diagnostics", {})
+    return {k: trial_metric(trial, k) for k in SCORE_KEYS if k in diag or k in ("sharpe", "cagr")}
 
 
 def bootstrap_bounds(
@@ -550,10 +568,6 @@ def bootstrap_bounds(
     paired_q = None if (bad_base or bad_cand) else float(np.quantile(gains, q))
     cand_q = None if bad_cand else float(np.quantile(cand_scores, q))
     return paired_q, cand_q
-
-
-def lower_bound(pair: np.ndarray, block: int, annual: float, policy: dict) -> float | None:
-    return bootstrap_bounds(pair, block, annual, policy)[0]
 
 
 def apply_cli_overrides(policy: dict, *, extra_trials: int = 0, draws: int | None = None) -> dict:
@@ -702,6 +716,10 @@ class CalibrationError(ValueError):
     """Calibration could not complete. The evaluated trial can be replayed."""
 
 
+class CalibrationCacheError(CalibrationError):
+    """Calibration cache corruption or invalid persisted counts."""
+
+
 def calibration_design(policy, n, years, quantile, manifest, evaluator):
     design = {
         "policy": policy,
@@ -718,11 +736,46 @@ def calibration_design(policy, n, years, quantile, manifest, evaluator):
     return metadata_digest(design)
 
 
-def cached_reference(policy, n, years, quantile, manifest, evaluator):
+def _verify_cache_row(key: str, row: tuple, count: int) -> tuple[str, int, int]:
+    hits, persistence_hits, stored_checksum = row
+    if any(type(x) is not int or not 0 <= x <= count for x in (hits, persistence_hits)):
+        raise CalibrationCacheError("Invalid calibration cache counts")
+    checksum = metadata_digest(
+        {"design_sha256": key, "hits": hits, "persistence_hits": persistence_hits}
+    )
+    if stored_checksum != checksum:
+        raise CalibrationCacheError(
+            "Calibration cache checksum mismatch. Quarantine the cache and replay."
+        )
+    return checksum, hits, persistence_hits
+
+
+def cached_reference(policy, n, years, quantile, manifest, evaluator, *, cache_path=None):
     """Serialize cold computations across CLI processes and verify every read."""
+    target = CACHE if cache_path is None else Path(cache_path)
     key = calibration_design(policy, n, years, quantile, manifest, evaluator)
+    count = policy["calibration"]["replications"]
+    # Fast read-only lookup avoids blocking cache hits behind an active cold writer.
+    if target.is_file():
+        ro_uri = f"{target.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(ro_uri, uri=True, timeout=60)) as ro:
+            has_table = ro.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='calibration'"
+            ).fetchone()
+            row = (
+                ro.execute(
+                    "SELECT hits, persistence_hits, checksum "
+                    "FROM calibration WHERE design_sha256=?",
+                    (key,),
+                ).fetchone()
+                if has_table
+                else None
+            )
+        if row is not None:
+            checksum, hits, persistence_hits = _verify_cache_row(key, row, count)
+            return key, checksum, hits, persistence_hits
     encoded = json.dumps(policy, sort_keys=True, allow_nan=False)
-    with closing(sqlite3.connect(CACHE, timeout=3600)) as db, db:
+    with closing(sqlite3.connect(target, timeout=3600)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS calibration (
             design_sha256 TEXT PRIMARY KEY, hits INTEGER NOT NULL,
@@ -731,25 +784,80 @@ def cached_reference(policy, n, years, quantile, manifest, evaluator):
             "SELECT hits, persistence_hits, checksum FROM calibration WHERE design_sha256=?",
             (key,),
         ).fetchone()
-        if row is None:
-            hits, persistence_hits = reference_counts(encoded, n, years, quantile)
-        else:
-            hits, persistence_hits, _ = row
-        count = policy["calibration"]["replications"]
+        if row is not None:
+            checksum, hits, persistence_hits = _verify_cache_row(key, row, count)
+            return key, checksum, hits, persistence_hits
+        hits, persistence_hits = reference_counts(encoded, n, years, quantile)
         if any(type(x) is not int or not 0 <= x <= count for x in (hits, persistence_hits)):
-            raise ValueError("Invalid calibration cache counts")
+            raise CalibrationCacheError("Invalid calibration cache counts")
         checksum = metadata_digest(
             {"design_sha256": key, "hits": hits, "persistence_hits": persistence_hits}
         )
-        if row is None:
-            db.execute(
-                "INSERT INTO calibration VALUES (?,?,?,?)", (key, hits, persistence_hits, checksum)
-            )
-        elif row[2] != checksum:
-            raise ValueError(
-                "Calibration cache checksum mismatch. Quarantine the cache and replay."
-            )
+        db.execute(
+            "INSERT INTO calibration VALUES (?,?,?,?)", (key, hits, persistence_hits, checksum)
+        )
     return key, checksum, hits, persistence_hits
+
+
+def _build_null_cagr_plan(n: int, block: int, draws: int, seed: int, method: str):
+    """Precompute identical RNG index batches once per block length for 1D CAGR null draws."""
+    sizes = np.full((n + block - 1) // block, block)
+    sizes[-1] = n - (len(sizes) - 1) * block
+    batch = max(1, 200_000 // len(sizes))
+    if method == "stationary":
+        batch = min(batch, max(1, 1_000_000 // n))
+        if draws * n > 4_000_000:
+            return None
+        rng = np.random.default_rng(seed)
+        chunks = []
+        for start in range(0, draws, batch):
+            count = min(batch, draws - start)
+            jumps = rng.random((count, n)) < 1 / block
+            jumps[:, 0] = True
+            starts = np.flatnonzero(jumps)
+            lengths = np.diff(starts, append=count * n)
+            offsets = np.flatnonzero(starts % n == 0)
+            idx = rng.integers(n, size=len(starts))
+            chunks.append((idx, idx + lengths, offsets))
+        return ("stationary", chunks)
+    if draws * len(sizes) > 4_000_000:
+        return None
+    rng = np.random.default_rng(seed)
+    stop = n if method == "circular" else n - block + 1
+    idx = np.empty((draws, len(sizes)), dtype=np.intp)
+    for start in range(0, draws, batch):
+        count = min(batch, draws - start)
+        idx[start : start + count] = rng.integers(stop, size=(count, len(sizes)))
+    return ("fixed", idx, idx + sizes)
+
+
+def _null_cagr_lower_bound(
+    prefix: np.ndarray,
+    plan,
+    *,
+    years: float,
+    draws: int,
+    lo_i: int,
+    hi_i: int,
+    frac: float,
+) -> float:
+    if plan[0] == "fixed":
+        _, idx, idx_end = plan
+        sums = (prefix[idx_end] - prefix[idx]).sum(axis=1)
+    else:
+        _, chunks = plan
+        sums = np.empty(draws, dtype=np.float64)
+        pos = 0
+        for idx, idx_end, offsets in chunks:
+            count = len(offsets)
+            sums[pos : pos + count] = np.add.reduceat(prefix[idx_end] - prefix[idx], offsets)
+            pos += count
+    part = np.partition(sums, [lo_i, hi_i] if lo_i != hi_i else lo_i)
+    v_lo = math.expm1(min(float(part[lo_i]) / years, 700.0))
+    if lo_i == hi_i:
+        return v_lo
+    v_hi = math.expm1(min(float(part[hi_i]) / years, 700.0))
+    return v_lo + frac * (v_hi - v_lo)
 
 
 def persistence_contrast(spread, block):
@@ -775,33 +883,63 @@ def reference_counts(encoded_policy, n, years, quantile):
     lag, rho = spec["lag"], spec["rho"]
     if lag >= n:
         raise ValueError("Calibration lag must be shorter than the scoring sample")
+    method = policy.get("bootstrap_method", "circular")
+    if method not in ("stationary", "moving", "circular"):
+        raise ValueError("Invalid bootstrap method or length")
+    draws = policy["draws"]
+    seed = policy["seed"]
+    pos = quantile * (draws - 1)
+    lo_i, hi_i = math.floor(pos), math.ceil(pos)
+    frac = pos - lo_i
+    plans: dict[int, object] = {}
     rng = np.random.default_rng(spec["seed"])
     hits = persistence_hits = 0
+    scale = math.sqrt(1 - rho**2)
+    base_lengths = set(policy["block_bars"])
+    use_dep = bool(policy.get("dependence_block"))
+    known_lags = policy.get("known_lags", [])
     for _ in range(spec["replications"]):
         x = rng.normal(0, 0.01, n)
-        x[lag:] *= math.sqrt(1 - rho**2)
+        x[lag:] *= scale
         for i in range(lag, n):
             x[i] += rho * x[i - lag]
-        pair = np.column_stack((np.zeros(n), np.expm1(x)))
-        lengths = set(policy["block_bars"])
-        if policy.get("dependence_block"):
-            lengths.add(
-                nt.validation.dependence_block_length(
-                    np.log1p(pair[:, 1]), known_lags=policy.get("known_lags", [])
-                )
-            )
+        simple = np.expm1(x)
+        logs = np.log1p(simple)
+        lengths = set(base_lengths)
+        if use_dep:
+            lengths.add(nt.validation.dependence_block_length(logs, known_lags=known_lags))
+        ordered = sorted(lengths)
+        if ordered[0] < 1 or ordered[-1] > n:
+            raise ValueError("Invalid bootstrap method or length")
+        max_ext = n if method == "stationary" else ordered[-1]
+        prefix = np.empty(n + max_ext + 1, dtype=np.float64)
+        prefix[0] = 0.0
+        np.cumsum(logs, out=prefix[1 : n + 1])
+        np.cumsum(logs[:max_ext], out=prefix[n + 1 :])
+        prefix[n + 1 :] += prefix[n]
         # A claim must clear every block length. Flat baseline makes
         # standalone and paired lower bounds identical at this null.
         covered = False
-        for b in sorted(lengths):
-            bound = bootstrap_bounds(pair, b, 1, policy, quantile=quantile, years=years)[1]
+        for b in ordered:
+            if b not in plans:
+                plans[b] = _build_null_cagr_plan(n, b, draws, seed, method)
+            plan = plans[b]
+            if plan is None:
+                pair = np.column_stack((np.zeros(n), simple))
+                bound = bootstrap_bounds(pair, b, 1, policy, quantile=quantile, years=years)[1]
+            else:
+                bound = _null_cagr_lower_bound(
+                    prefix, plan, years=years, draws=draws, lo_i=lo_i, hi_i=hi_i, frac=frac
+                )
             if bound is None or not math.isfinite(bound):
                 raise ValueError("Invalid calibration draw")
-            covered |= bound <= 0
+            if bound <= 0:
+                covered = True
+                break
         hits += int(covered)
         # Separate two-sided 95% diagnostic for a zero midpoint change
         # in simple net returns under this same stationary cash null.
-        left, right, se = persistence_contrast(pair[:, 1], max(lengths))
+        left, right, se = persistence_contrast(simple, ordered[-1])
         persistence_hits += int(abs(right - left) <= 1.96 * se)
     return hits, persistence_hits
 
@@ -827,7 +965,7 @@ def calibrate(result, n, years, quantile, manifest, evaluator=None):
         key, checksum, hits, persistence_hits = cached_reference(
             policy, n, years, quantile, manifest, evaluator
         )
-    except Exception as exc:
+    except (CalibrationError, sqlite3.Error, OSError) as exc:
         raise CalibrationError(f"Calibration unavailable ({exc})") from exc
     count = spec["replications"]
     p = hits / count
@@ -930,6 +1068,8 @@ def edge_persistence(pair, frame, block, *, dependence=False):
             ("absolute_log_move", np.abs(market)),
             ("volume", frame["market_volume"].to_numpy()[1:]),
         ):
+            if not np.isfinite(values).all():
+                continue
             median = np.median(values)
             high = values > median
             regimes[name] = {"median": float(median)}
@@ -972,32 +1112,37 @@ def edge_persistence(pair, frame, block, *, dependence=False):
     )
 
 
-def compare(
-    base: tuple[dict, pl.DataFrame], trial: tuple[dict, pl.DataFrame], policy: dict
-) -> dict:
-    return _compare(base, trial, policy)
-
-
-def _compare(base, trial, policy, *, quantile=None):
-    """Qualify every calculation, including alternative trial denominators."""
-    report = _measure(base, trial, policy, quantile=quantile)
+def _qualify(report: dict) -> dict:
+    """Compute final decision and eligibility in one pass from measured report fields."""
+    decision = report["decision"]
     if report["inference_status"] == "insufficient_evidence":
-        report["eligibility"] = "blocked"
-        if report["decision"] == "review":
-            report["decision"] = "inconclusive"
-            report["reason"] = "insufficient_evidence"
+        eligibility = Eligibility.BLOCKED
+        if decision == Decision.REVIEW:
+            decision = Decision.INCONCLUSIVE
+            report = {**report, "reason": "insufficient_evidence"}
     elif report["signal_verification"] == "failed" or report.get("stress_status") in (
         "failed",
         "ineffective",
     ):
-        report["eligibility"] = "blocked"
+        eligibility = Eligibility.BLOCKED
     elif report["signal_verification"] == "pending" or report.get("stress_status") == "pending":
-        report["eligibility"] = (
-            "pending_verification" if report["decision"] != "reject" else "blocked"
+        eligibility = (
+            Eligibility.PENDING_VERIFICATION if decision != Decision.REJECT else Eligibility.BLOCKED
         )
     else:
-        report["eligibility"] = "review" if report["decision"] == "review" else "blocked"
-    return report
+        eligibility = Eligibility.REVIEW if decision == Decision.REVIEW else Eligibility.BLOCKED
+    return {**report, "decision": str(decision), "eligibility": str(eligibility)}
+
+
+def compare(
+    base: tuple[dict, pl.DataFrame],
+    trial: tuple[dict, pl.DataFrame],
+    policy: dict,
+    *,
+    _quantile: float | None = None,
+) -> dict:
+    """Compare two frozen development trials and qualify the decision."""
+    return _qualify(_measure(base, trial, policy, quantile=_quantile))
 
 
 def _measure(
@@ -1163,16 +1308,7 @@ def _measure(
     min_trades = policy.get("min_trades", 0)
     trades_ok = True
     if min_trades > 0:
-        raw_trades = new["diagnostics"].get("trade_count")
-        if (
-            isinstance(raw_trades, bool)
-            or not isinstance(raw_trades, int | float)
-            or not math.isfinite(raw_trades)
-            or raw_trades < 0
-            or not float(raw_trades).is_integer()
-        ):
-            raise ValueError("Undefined trade_count")
-        trades_ok = int(raw_trades) >= min_trades
+        trades_ok = require_trade_count(new["diagnostics"].get("trade_count")) >= min_trades
     base_score, cand_score = scores
     if cand_score is None and not trades_ok:
         return dict(
@@ -1304,7 +1440,7 @@ def compare_pooled(
     adjusted = total - count + effective
     if not math.isfinite(adjusted) or not 1 <= adjusted <= total:
         raise ValueError("Invalid effective trial count")
-    sensitivity = _compare(base, trial, policy, quantile=policy["alpha"] / adjusted)
+    sensitivity = compare(base, trial, policy, _quantile=policy["alpha"] / adjusted)
     report["effective_trials"] = {
         **sensitivity,
         "sensitivity_only": True,
