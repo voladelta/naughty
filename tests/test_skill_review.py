@@ -1418,10 +1418,107 @@ def test_execution_stress():
     assert run(miss_probability=1)["fills"] == []
     assert run(fill_fraction=0.5)["net_return"] == pytest.approx(0.005)
     assert run(opening_gap=-0.1)["fills"][0]["price"] == pytest.approx(90.9)
+    # The fallback buys before the new market sell, with no short cash inventory.
+    recovered = run(penetration=0.01, taker_fallback=True, taker_fee=0.001)
+    assert [f["kind"] for f in recovered["fills"]] == ["fallback", "market"]
+    assert recovered["terminal_qty"] == 0
+    assert recovered["fees"] == pytest.approx(0.42)
     assert run(delay_bars=1)["terminal_qty"] == 2
     assert run(delay_bars=1)["fills"][0]["bar_ns"] == bars["ts_event"][2]
     with pytest.raises(ValueError, match="Invalid execution"):
         run(delay_bars=-1)
+
+
+def test_execution_stress_perp():
+    replay = runpy.run_path(str(SKILL / "scripts/execution_stress.py"))["replay"]
+    bars = pl.DataFrame(
+        {
+            "ts_event": [0, 1, 2, 3],
+            "open": [100, 100, 90, 95],
+            "high": [100, 100, 95, 100],
+            "low": [100, 90, 90, 95],
+            "close": [100, 90, 95, 100],
+            "qty": [-2, 3, 0, 0],
+            "limit": [None] * 4,
+            "funding_settlement": [None, 0.1, 0.01, 0.02],
+            "mark_px": [None, None, 80, None],
+        }
+    )
+
+    def run(data=bars, **kwargs):
+        return replay(data, mode="perp", capital=100, fee=0, **kwargs)
+
+    # Short earns 20, flip to long earns 10. Funding precedes each fill.
+    result = run()
+    assert result["terminal_qty"] == 1
+    assert result["funding_pnl"] == pytest.approx(1.6 - 2)
+    assert result["terminal_cash"] == pytest.approx(129.6)
+    assert run(funding_multiplier=2)["net_return"] == pytest.approx(0.292)
+    assert run(bars.with_columns(funding_settlement=-pl.col("funding_settlement")))[
+        "funding_pnl"
+    ] == pytest.approx(0.4)
+    missing = bars.rename({"funding_settlement": "funding"})
+    assert run(missing, funding_multiplier=0)["terminal_cash"] == 130
+    with pytest.raises(ValueError, match="funding_settlement"):
+        run(missing)
+    with pytest.raises(ValueError, match="funding_settlement"):
+        run(bars.with_columns(funding_settlement=float("inf")))
+    for settings in (
+        {"cash_yield": 0.1},
+        {"taker_fee": -1},
+        {"taker_fallback": 1},
+        {"taker_slippage": 1},
+        {"funding_multiplier": float("nan")},
+    ):
+        with pytest.raises(ValueError, match="Invalid execution"):
+            run(**settings)
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_execution_stress_fallback(side):
+    replay = runpy.run_path(str(SKILL / "scripts/execution_stress.py"))["replay"]
+    bars = pl.DataFrame(
+        {
+            "ts_event": [0, 1, 2],
+            "open": [100, 100, 110],
+            "high": [100, 100, 110],
+            "low": [100, 100, 110],
+            "close": [100, 100, 110],
+            "qty": [2 * side, 0, 0],
+            "limit": [100, None, None],
+            "funding_settlement": [None, float("nan"), 0.01],
+        }
+    )
+
+    def run(**kwargs):
+        return replay(
+            bars,
+            mode="perp",
+            capital=1000,
+            fee=0.001,
+            taker_fee=0.002,
+            taker_slippage=0.01,
+            taker_fallback=True,
+            **kwargs,
+        )
+
+    result = run(fill_fraction=0.5)
+    first, second = result["fills"]
+    assert first["kind"] == "limit" and first["qty"] == side
+    assert second["kind"] == "fallback" and second["qty"] == side
+    assert second["intent_ns"] == 0 and second["bar_ns"] == 2
+    price = 110 * (1 + side * 0.01)
+    assert second["price"] == pytest.approx(price)
+    assert result["fees"] == pytest.approx(0.1 + price * 0.002)
+    assert result["funding_pnl"] == pytest.approx(-side * 1.1)
+    assert result["terminal_cash"] == pytest.approx(1000 + side * 8.9 - 1.1 - result["fees"])
+    assert len(run()["fills"]) == 1
+    for settings in ({"miss_probability": 1}, {"penetration": 1}):
+        (fallback,) = run(**settings)["fills"]
+        assert fallback["kind"] == "fallback" and fallback["qty"] == 2 * side
+    delayed = run(delay_bars=1, miss_probability=1)
+    assert delayed["fills"] == []
+    assert delayed["pending_fallback_qty"] == 2 * side
 
 
 @pytest.mark.parametrize(("zero_fees", "decline"), [(False, False), (True, False), (False, True)])

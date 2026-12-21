@@ -83,8 +83,8 @@ Stop at the agreed limit, when the goal is met or when no credible test remains 
 ## Fixed-order execution diagnostics
 
 Run `uv run python scripts/execution_stress.py intents.parquet cases.json`
-from the skill directory on development data only. Use one long-only
-cash asset with strictly increasing Int64 UTC nanosecond `ts_event`,
+from the skill directory on development data only. Use one cash asset or linear
+perpetual contract with strictly increasing Int64 UTC nanosecond `ts_event`,
 `open`, `high`, `low`, `close`, signed unit `qty` decided at that close
 (zero for none), and nullable `limit` (null for market). Supply intended
 orders including unfilled attempts. Never infer order intent from fills.
@@ -105,9 +105,43 @@ compounds on prior free cash over elapsed close-to-close time. Market
 orders execute at the next open plus any delay in bars. The signed gap
 shifts that open only. Limits require penetration in quote points using
 the shifted open and observed extremes. Better opening prices apply.
-Seeded misses and fractional fills apply to both sides. Quantities are
-capped by cash including fees and inventory. Remainders expire after
-one bar. Inspect terminal inventory and close-mark drawdown.
+Seeded misses and fractional fills apply to both sides. In default `mode="cash"`,
+buys are capped by cash including fees and sells by inventory.
+Inspect terminal inventory and close-mark drawdown.
+
+For a perp grid, use signed base-unit changes (including reversals).
+Supply sparse decimal `funding_settlement` rates. Null and NaN skip a
+bar. Audit the schedule separately. Never forward-fill settlements.
+Positive rates debit carried longs and credit shorts before that bar's
+fills, using positive finite `mark_px` or the close. A nonnegative
+`funding_multiplier` scales both credits and debits (default 1, zero
+disables settlement and permits omitting the column). Try this grid.
+
+```json
+{
+  "base": {"mode": "perp", "capital": 100000, "fee": 0.0002, "taker_fee": 0.0005},
+  "double_funding": {"mode": "perp", "capital": 100000, "fee": 0.0002,
+    "taker_fee": 0.0005, "funding_multiplier": 2},
+  "partial": {"mode": "perp", "capital": 100000, "fee": 0.0002,
+    "taker_fee": 0.0005, "fill_fraction": 0.5},
+  "fallback": {"mode": "perp", "capital": 100000, "fee": 0.0002,
+    "taker_fee": 0.0005, "fill_fraction": 0.5, "taker_fallback": true,
+    "taker_slippage": 0.0003}
+}
+```
+
+In either mode, remainders expire after one bar by default. With
+`taker_fallback=true`, an untouched, missed or partially filled limit
+sends its remainder once at the following shifted open before new orders.
+This fallback skips the miss and fraction shocks and respects cash caps.
+A final-bar remainder stays in `pending_fallback_qty`. Limits use `fee`.
+Markets and fallbacks use `taker_fee` (defaults to `fee`) and adverse
+fractional `taker_slippage` (default zero). Inspect fill kinds, total
+`fees` and signed `funding_pnl` in quote currency.
+
+Perp `terminal_cash` includes P&L marked through the last close. There
+is no cash yield, notional cap, margin check, liquidation, venue rounding
+or forced unwind. Check collateral feasibility separately.
 
 This diagnostic holds future intents fixed. It cannot establish robustness
 for strategies that resize, cancel or change signals after a fill. For
