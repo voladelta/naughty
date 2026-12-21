@@ -1,5 +1,6 @@
 {
   "budget": 10,
+  "objective_tie_tolerance": 0.0,
   "prior_trials_including_baseline": 1,
   "min_sharpe": 0.0,
   "min_sharpe_gain": 0.10,

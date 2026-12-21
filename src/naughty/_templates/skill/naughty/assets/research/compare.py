@@ -102,6 +102,18 @@ def validate(policy: dict) -> None:
         or len(set(secondary)) != len(secondary)
     ):
         raise ValueError("Invalid secondary_objectives")
+    tol = policy.get("objective_tie_tolerance", 0.0)
+    if (
+        isinstance(tol, bool)
+        or not isinstance(tol, int | float)
+        or not math.isfinite(tol)
+        or tol < 0
+    ):
+        raise ValueError("Invalid objective_tie_tolerance")
+    if tol and (mode != "constrained" or not secondary):
+        raise ValueError(
+            "objective_tie_tolerance requires constrained selection and secondary_objectives"
+        )
     if mode == "constrained":
         if f"min_{metric}_gain" in policy or "max_drawdown_increase" in policy:
             raise ValueError(

@@ -236,9 +236,22 @@ def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
                 raise ValueError(f"Missing tie-breaker {key} for {trial}")
             secondary[key] = value
         ranked.append({"trial": trial, "score": report[metric][1], "secondary": secondary})
-    ranked.sort(key=lambda x: (-x["score"], *x["secondary"].values(), int(x["trial"][1:])))
+    tol = float(policy.get("objective_tie_tolerance", 0.0))
+    if ranked:
+        cutoff = max(row["score"] for row in ranked) - tol
+        for row in ranked:
+            row["in_top_band"] = row["score"] >= cutoff
+
+        def rank_key(row: dict) -> tuple:
+            secondary = tuple(row["secondary"].values())
+            primary = -row["score"]
+            order = (secondary, primary) if row["in_top_band"] else (primary, secondary)
+            return (not row["in_top_band"], order, int(row["trial"][1:]))
+
+        ranked.sort(key=rank_key)
     return {
         "metric": metric,
+        "objective_tie_tolerance": tol,
         "extra_trials": extra_trials,
         "ranked": ranked,
         "excluded": excluded,

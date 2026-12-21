@@ -197,6 +197,7 @@ of T000. To adapt the default `gates.json`, remove `min_sharpe`,
     "max_drawdown": 0.20,
     "max_annualized_volatility": 0.14
   },
+  "objective_tie_tolerance": 0.005,
   "secondary_objectives": [
     "minimize_ulcer_index",
     "minimize_downside_deviation",
@@ -216,9 +217,17 @@ mode. Passing provides no evidence by itself of beating T000.
 At close run `uv run python campaign.py rank --extra-trials M` with the
 actual count of additional screens and sweeps, including zero. The journal
 remembers the highest declared count. Rank rechecks provisional review
-candidates against the full count and sorts by descending objective,
-then ascending secondary metrics in declared order for exact ties,
-then earliest trial. Other tie-breakers include `minimize_max_drawdown`
+candidates against the full count. Freeze `objective_tie_tolerance` in
+`gates.json` before starting. It defaults to zero (exact ties). A positive
+value requires constrained selection and at least one secondary objective.
+Use primary score units, e.g. 0.005 for 50 basis points of CAGR or 0.05
+for 0.05 Sharpe.
+
+Candidates within the tolerance of the best eligible score, including
+the boundary, rank first (`in_top_band`). Within that band, lower secondary
+metrics win in declared order, followed by higher primary score. Outside
+the band, higher primary score comes first, followed by lower secondary
+metrics. Remaining ties go to the earliest trial. Other tie-breakers include `minimize_max_drawdown`
 and `minimize_volatility`. Only the first eligible trial can open holdout.
 If none qualify or a manual check fails, leave it sealed.
 

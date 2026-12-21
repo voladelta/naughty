@@ -980,6 +980,58 @@ def test_quality_calendar_and_recovery(case):
     assert ev.path_quality(frame.head(201), 100)["best_10_days_profit_share"] == 2
 
 
+def test_objective_tie_tolerance_validation(case):
+    c, _, _ = case
+    policy = json.loads(Path("gates.json").read_text())
+    c.validate(policy)
+    policy["objective_tie_tolerance"] = 0.05
+    with pytest.raises(ValueError, match="objective_tie_tolerance"):
+        c.validate(policy)
+    policy.update(selection="constrained")
+    del policy["min_sharpe_gain"], policy["max_drawdown_increase"]
+    with pytest.raises(ValueError, match="objective_tie_tolerance"):
+        c.validate(policy)
+    policy["secondary_objectives"] = ["minimize_ulcer_index"]
+    c.validate(policy)
+    for tol in (-1, float("inf"), float("nan"), True, "0.05", None):
+        with pytest.raises(ValueError, match="objective_tie_tolerance"):
+            c.validate(dict(policy, objective_tie_tolerance=tol))
+
+
+def test_rank_trials_top_band(case, monkeypatch):
+    c, _, _ = case
+    policy = {"selection": "constrained", "secondary_objectives": ["minimize_ulcer_index"]}
+    baseline = {"decision": "baseline", "evidence": "T000"}
+    scores = {"T001": 1.0, "T002": 0.875, "T003": 0.874, "T004": 0.8, "T005": 0.9}
+    ulcers = {"T001": 4, "T002": 2, "T003": 1, "T004": 0, "T005": 4}
+    records = [{"trial_id": t, "decision": "review", "evidence": t} for t in scores]
+
+    def load(path):
+        return ({"diagnostics": {"ulcer_index": ulcers.get(path.name)}, "id": path.name}, None)
+
+    def compare(base, candidate, corrected):
+        return {"decision": "review", "sharpe": [0, scores[candidate[0]["id"]]]}
+
+    monkeypatch.setattr(c, "load_trial", load)
+    monkeypatch.setattr(c, "compare", compare)
+    strict = c.rank_trials([baseline, *records], policy, 0)
+    assert strict["objective_tie_tolerance"] == 0.0
+    assert strict["finalist"] == "T001"
+    policy["objective_tie_tolerance"] = 0.125
+    report = c.rank_trials([baseline, *records], policy, 0)
+    assert report == c.rank_trials([baseline, *reversed(records)], policy, 0)
+    assert report["objective_tie_tolerance"] == 0.125
+    assert report["finalist"] == "T002"
+    assert [(r["trial"], r["in_top_band"]) for r in report["ranked"]] == [
+        ("T002", True),
+        ("T001", True),
+        ("T005", True),
+        ("T003", False),
+        ("T004", False),
+    ]
+    assert c.rank_trials([baseline], policy, 0)["finalist"] is None
+
+
 def test_constrained_campaign_and_registry(case, monkeypatch, capsys, tmp_path):
     c, _, raw = case
 
