@@ -25,7 +25,7 @@ jobs:
       - run: >-
           uv run --locked pytest tests/test_validation_regressions.py
           tests/test_research_nulls.py tests/test_skill_review.py
-          -k 'pbo or cscv or bootstrap or block_length or research_nulls or pooled_sensitivity or verification_to_promotion'
+          -k 'pbo or cscv or bootstrap or block_length or research_nulls or calibration_preflight or edge_persistence or pooled_sensitivity or verification_to_promotion'
   regression:
     runs-on: ubuntu-latest
     timeout-minutes: 15

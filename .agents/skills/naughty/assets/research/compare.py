@@ -223,8 +223,6 @@ def validate(policy: dict) -> None:
         raise TypeError("Expected a policy object")
     if unknown := policy.keys() - POLICY_KEYS:
         raise ValueError(f"Unknown policy keys: {sorted(unknown)}")
-    if "calibration" in policy:
-        validate_calibration(policy)
     extra = policy.get("extra_trials", 0)
     if type(extra) is not int or not 0 <= extra < policy["prior_trials_including_baseline"]:
         raise ValueError("Invalid extra_trials within prior count")
@@ -344,6 +342,8 @@ def validate(policy: dict) -> None:
         or dd_slack < 0
     ):
         raise ValueError("Invalid drawdown tolerance")
+    if "calibration" in policy:
+        validate_calibration(policy)
     if policy["draws"] * tail(policy) < MIN_TAIL_SAMPLES:
         raise ValueError(
             f"Increase draws for at least {MIN_TAIL_SAMPLES} expected samples in the corrected tail"
@@ -377,6 +377,11 @@ def load_trial(path: Path) -> tuple[dict, pl.DataFrame]:
         or fingerprint(frame, ["net_return"]) != meta["returns_sha256"]
     ):
         raise ValueError(f"Invalid return evidence in {path}")
+    marks = pl.read_parquet(path / "equity.parquet")
+    if "market_close" in marks.columns:
+        if not marks["ts_event"].equals(ts):
+            raise ValueError("Market and return clocks differ")
+        frame = frame.hstack(marks.select("market_close", "market_volume"))
     if meta["signals_sha256"]:
         signals = pl.read_parquet(path / "signals.parquet")
         if (
@@ -384,6 +389,17 @@ def load_trial(path: Path) -> tuple[dict, pl.DataFrame]:
             or fingerprint(signals, meta["signal_fields"]) != meta["signals_sha256"]
         ):
             raise ValueError(f"Invalid signal evidence in {path}")
+        if "market_close" in frame.columns:
+            fields = meta["signal_fields"]
+            if "research_weight" in fields:
+                score = signals["research_weight"]
+            else:
+                score = pl.Series(np.zeros(len(frame)))
+                for side, sign in (("long", 1), ("short", -1)):
+                    key = f"research_{side}_enter"
+                    if key in fields:
+                        score = score + signals[key] * sign
+            frame = frame.with_columns(score.alias("decision_score"))
     return meta, frame
 
 
@@ -535,6 +551,12 @@ def apply_cli_overrides(policy: dict, *, extra_trials: int = 0, draws: int | Non
         if min_draws * tail(updated) < MIN_TAIL_SAMPLES:
             min_draws += 1
         updated["draws"] = max(updated["draws"], min_draws)
+    if extra_trials and "calibration" in updated:
+        validate_calibration(policy)
+        # Same deterministic expansion rule as bootstrap draws, frozen before scoring.
+        spec = updated["calibration"]
+        required = calibration_plan(tail(updated))["required_replications"]
+        updated["calibration"] = dict(spec, replications=max(spec["replications"], required))
     return updated
 
 
@@ -552,6 +574,49 @@ def fold_cuts(ts: np.ndarray, policy: dict) -> int | np.ndarray:
     return cuts
 
 
+WILSON_Z = 1.96
+
+
+def calibration_plan(quantile: float) -> dict:
+    """Size a two-sided Wilson lower-limit check under nominal coverage."""
+    margin = min(0.02, quantile)
+    allowed_miss = quantile + margin
+    floor = 1 - allowed_miss
+    if not 0 < floor < 1:
+        raise ValueError("Unresolvable calibration tail")
+    minimum = math.ceil(WILSON_Z**2 * floor / allowed_miss)
+    required = max(1000, minimum)
+
+    # Invert the score test. With n paths, the lower limit clears floor
+    # iff misses <= n*(1-floor) - z*sqrt(n*floor*(1-floor)).
+    def power(n):
+        cutoff = math.floor(n * allowed_miss - WILSON_Z * math.sqrt(n * floor * allowed_miss))
+        # Sum the binomial lower tail in log space, even for rare misses.
+        log_mass = n * math.log1p(-quantile)
+        log_odds = math.log(quantile) - math.log1p(-quantile)
+        probability = math.exp(log_mass)
+        for k in range(1, cutoff + 1):
+            log_mass += math.log((n - k + 1) / k) + log_odds
+            probability += math.exp(log_mass)
+        return min(1.0, probability)
+
+    # Start with the normal approximation, then check discrete power.
+    scale = WILSON_Z * math.sqrt(floor * allowed_miss) + 0.842 * math.sqrt(
+        quantile * (1 - quantile)
+    )
+    recommended = max(required, math.ceil((scale / margin) ** 2))
+    while (probability := power(recommended)) < 0.80:
+        recommended = math.ceil(1.05 * recommended)
+    return {
+        "minimum_coverage": floor,
+        "minimum_feasible_replications": minimum,
+        "required_replications": required,
+        "recommended_replications": recommended,
+        "power_at_recommendation": probability,
+        "assumed_coverage": 1 - quantile,
+    }
+
+
 def validate_calibration(policy):
     spec = policy["calibration"]
     if (
@@ -567,6 +632,14 @@ def validate_calibration(policy):
     ):
         raise ValueError(
             "Invalid calibration. Use CAGR, lag >= 1, 0 <= rho < 1, seed >= 0, replications >= 1000"
+        )
+
+    plan = calibration_plan(tail(policy))
+    if spec["replications"] < plan["required_replications"]:
+        raise ValueError(
+            f"Infeasible calibration even with perfect coverage. Require at least "
+            f"{plan['required_replications']} replications, recommend "
+            f"{plan['recommended_replications']} for 80% power at nominal coverage"
         )
 
 
@@ -615,12 +688,13 @@ def calibrate(result, n, years, quantile, manifest):
     hits = reference_hits(json.dumps(policy, sort_keys=True), n, years, quantile)
     count = spec["replications"]
     p = hits / count
-    z = 1.96
+    z = WILSON_Z
     center = (p + z * z / (2 * count)) / (1 + z * z / count)
     half = z * math.sqrt((p * (1 - p) + z * z / (4 * count)) / count) / (1 + z * z / count)
     nominal = result["nominal_confidence"]
     # Never allow a two-point margin to swamp a small corrected tail.
-    floor = nominal - min(0.02, quantile)
+    plan = calibration_plan(quantile)
+    floor = plan["minimum_coverage"]
     status = (
         "insufficient_evidence"
         if center + half < floor
@@ -642,7 +716,7 @@ def calibrate(result, n, years, quantile, manifest):
         "hits": hits,
         "empirical_coverage": p,
         "interval_95": [max(0, center - half), min(1, center + half)],
-        "minimum_coverage": floor,
+        **plan,
         "status": status,
     }
     result["calibration_coverage"] = p
@@ -656,10 +730,87 @@ def calibrate(result, n, years, quantile, manifest):
         result["inference_status"] = status
 
 
+def edge_persistence(pair, frame, block):
+    """Fixed descriptive windows, independent of ranking, gates and fold choices."""
+    n = len(pair)
+    half = n // 2
+    width = n // 4
+    report = {"diagnostic_only": True, "benchmark": "baseline", "window_bars": width}
+    # Avoid overflow in the unscaled sum of squares for extreme Sharpe inputs.
+    if np.abs(pair).max() > 1e140:
+        return dict(report, unavailable="Returns outside diagnostic range")
+    spread = pair[:, 1] - pair[:, 0]
+    past, recent = spread[:half], spread[half:]
+    delta = recent.mean() - past.mean()
+    # Bartlett HAC for the fixed contrast of means. Overlapping sums of
+    # weighted residuals include covariance across the midpoint.
+    residual = np.r_[(past.mean() - past) / len(past), (recent - recent.mean()) / len(recent)]
+    sums = np.cumsum(np.pad(residual, (block, block - 1)))
+    se = np.linalg.norm(sums[block:] - sums[:-block]) / math.sqrt(block)
+    centered = np.cumsum(spread - spread.mean())
+    peak = width + int(np.argmax(np.abs(centered[width - 1 : n - width])))
+    market = score = None
+    regimes = {}
+    if "market_close" in frame.columns:
+        close = frame["market_close"].to_numpy()
+        market = np.diff(np.log(close))
+        if "decision_score" in frame.columns:
+            score = frame["decision_score"].to_numpy()
+        for name, values in (
+            ("absolute_log_move", np.abs(market)),
+            ("volume", frame["market_volume"].to_numpy()[1:]),
+        ):
+            median = np.median(values)
+            high = values > median
+            regimes[name] = {"median": float(median)}
+            for label, mask in (("above", high), ("at_or_below", ~high)):
+                kept = spread[1:][mask]
+                omitted = spread[1:][~mask]
+                regimes[name][label] = {
+                    "bars": len(kept),
+                    "mean_excess": float(kept.mean()) if len(kept) else None,
+                    "without_regime": float(omitted.mean()) if len(omitted) else None,
+                }
+    rolling = []
+    for end in np.unique(np.linspace(width, n, min(13, n - width + 1), dtype=int)):
+        start = end - width
+        ic = None
+        if score is not None:
+            x, y = score[start : end - 1], market[start : end - 1]
+            if len(x) >= 3 and np.isfinite(x).all() and x.max() != x.min() and y.max() != y.min():
+                value = np.corrcoef(_rescale(x), y)[0, 1]
+                if math.isfinite(value):
+                    ic = float(value)
+        rolling.append(
+            {
+                "end_exclusive": int(end),
+                "mean_excess": float(spread[start:end].mean()),
+                "next_bar_ic": ic,
+            }
+        )
+    return dict(
+        report,
+        rolling=rolling,
+        historical_mean_excess=float(past.mean()),
+        recent_mean_excess=float(recent.mean()),
+        recent_minus_historical=float(delta),
+        hac_block_bars=block,
+        hac_standard_error=float(se),
+        peak_cusum_split=peak if spread.max() != spread.min() else None,
+        peak_abs_cusum=float(abs(centered[peak - 1])) if spread.max() != spread.min() else 0.0,
+        regimes=regimes or None,
+    )
+
+
 def compare(
     base: tuple[dict, pl.DataFrame], trial: tuple[dict, pl.DataFrame], policy: dict
 ) -> dict:
-    report = _compare(base, trial, policy)
+    return _compare(base, trial, policy)
+
+
+def _compare(base, trial, policy, *, quantile=None):
+    """Qualify every calculation, including alternative trial denominators."""
+    report = _measure(base, trial, policy, quantile=quantile)
     if report["inference_status"] == "insufficient_evidence":
         report["eligibility"] = "blocked"
         if report["decision"] == "review":
@@ -679,7 +830,7 @@ def compare(
     return report
 
 
-def _compare(
+def _measure(
     base: tuple[dict, pl.DataFrame],
     trial: tuple[dict, pl.DataFrame],
     policy: dict,
@@ -784,6 +935,7 @@ def _compare(
         "blocks_per_draw_is_expectation": stationary,
         "bootstrap_method": policy.get("bootstrap_method", "circular"),
         "dependence_block_length": recommended,
+        "edge_persistence": edge_persistence(pair, b, max(lengths)),
         "nominal_confidence": 1 - quantile,
         "warnings": [
             f"Only {count:.3g} blocks per draw at length {b}. Check dependence and sample size."

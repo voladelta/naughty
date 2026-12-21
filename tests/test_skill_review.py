@@ -852,6 +852,11 @@ def test_pooled_sensitivity(case):
     adjusted = report.pop("effective_trials")
     assert report == c.compare(a, b, policy)
     assert adjusted["sensitivity_only"] and adjusted["pooled"] == 3
+    assert adjusted["eligibility"] == report["eligibility"]
+    persistence = report["edge_persistence"]
+    assert persistence == adjusted["edge_persistence"]
+    assert persistence["regimes"]["volume"]["above"]["bars"] >= 0
+    assert "decision_score" in b[1].columns
     assert adjusted["adjusted_denominator"] == pytest.approx(
         1
         + nt.validation.ReturnLedger.load(*paths).effective_trials(seed=policy["seed"]).n_effective
@@ -1718,7 +1723,41 @@ def test_bootstrap_calibration_veto(case):
     ):
         with pytest.raises(ValueError, match="calibration"):
             c.validate(dict(policy, calibration=bad))
-    report = c.compare(*runs, dict(policy, calibration=spec))
+    cmp = importlib.import_module("compare")
+    records = []
+    for i, (_, frame) in enumerate(runs):
+        records.append(
+            nt.validation.CandidateRecord(
+                run_order=i,
+                candidate_id=str(i),
+                source_kind="backtest",
+                strategy_name="synthetic",
+                params={},
+                params_json="{}",
+                timeframe="1d",
+                periods_per_year=365.25,
+                initial_capital=1,
+                sharpe=0,
+                total_return=0,
+                fee_drag_pct=0,
+                total_commissions=0,
+                total_funding_pnl=0,
+                data_fingerprint="same",
+                code_version="fixture",
+                recorded_at_utc="2026-01-01T00:00:00Z",
+                ts_event=frame["ts_event"].to_numpy(),
+                net_returns=frame["net_return"].to_numpy(),
+            )
+        )
+    meta["candidate_sha256"] = "fixture"
+    path = nt.validation.ReturnLedger(tuple(records)).save("pool.parquet")
+    report = cmp.compare_pooled(*runs, dict(policy, calibration=spec), [path])
+    adjusted = report.pop("effective_trials")
+    assert adjusted["sensitivity_only"] and adjusted["tail"] > report["tail"]
+    assert adjusted["inference_status"] == "insufficient_evidence"
+    assert adjusted["eligibility"] == "blocked"
+    assert adjusted["decision"] == "inconclusive"
+    assert report == c.compare(*runs, dict(policy, calibration=spec))
     assert report["inference_status"] == "insufficient_evidence"
     assert report["eligibility"] == "blocked"
     assert report["decision"] == "inconclusive"
@@ -1760,3 +1799,105 @@ def test_bootstrap_calibration_policy(case, monkeypatch, hits, expected, decisio
     cmp.calibrate(report, 256, 1, 0.025, {"sha256": "different"})
     with pytest.raises(ValueError, match="frozen comparison"):
         c.integrity.validate_inference(evidence, report)
+
+
+@pytest.mark.parametrize(("budget", "minimum"), [(25, 995), (26, 1034), (64, 2494), (100, 3877)])
+def test_calibration_preflight(case, budget, minimum):
+    c, _, _ = case
+    cmp = importlib.import_module("compare")
+    policy = json.loads(Path("gates.json").read_text())
+    del policy["min_sharpe"], policy["min_sharpe_gain"]
+    policy.update(
+        objective="maximize_cagr",
+        budget=budget,
+        draws=200000,
+        min_cagr_gain=0,
+        calibration={"lag": 21, "rho": 0.8, "seed": 1, "replications": 1000},
+    )
+    q = cmp.tail(policy)
+    plan = cmp.calibration_plan(q)
+    assert plan["minimum_feasible_replications"] == minimum
+    assert plan["required_replications"] == max(1000, minimum)
+    assert (
+        (minimum - 1) / (minimum - 1 + 1.96**2)
+        < plan["minimum_coverage"]
+        <= minimum / (minimum + 1.96**2)
+    )
+    n = plan["recommended_replications"]
+    # Independent enumeration of the Wilson acceptance region and binomial mass.
+    mass = (1 - q) ** n
+    power = 0.0
+    for misses in range(n):
+        p = 1 - misses / n
+        lower = (p + 1.96**2 / (2 * n) - 1.96 * np.sqrt((p * (1 - p) + 1.96**2 / (4 * n)) / n)) / (
+            1 + 1.96**2 / n
+        )
+        if lower < plan["minimum_coverage"]:
+            break
+        power += mass
+        mass *= (n - misses) / (misses + 1) * q / (1 - q)
+    assert power >= 0.80
+    assert power == pytest.approx(plan["power_at_recommendation"])
+    if minimum > 1000:
+        with pytest.raises(ValueError, match=f"Infeasible calibration.*{minimum}.*{n}"):
+            c.preflight_init(Path("missing.py"), policy)
+        policy["calibration"]["replications"] = minimum
+    c.validate(policy)
+    corrected = c.apply_cli_overrides(policy, extra_trials=50)
+    c.validate(corrected)
+    assert corrected["calibration"]["replications"] > policy["calibration"]["replications"]
+
+
+def test_frozen_edge_persistence(case):
+    cmp = importlib.import_module("compare")
+    n = 64
+    signal = np.tile([1.0, -1.0], n // 2)
+    close = np.exp(np.r_[0, np.cumsum(signal[:-1] * 0.01)])
+    frame = pl.DataFrame(
+        {"market_volume": np.arange(n), "market_close": close, "decision_score": signal}
+    )
+    spread = np.repeat([0.002, 0.0], n // 2) + signal * 0.0001
+    pair = np.column_stack([np.zeros(n), spread])
+    result = cmp.edge_persistence(pair, frame, 5)
+    assert result["diagnostic_only"]
+    assert result["peak_cusum_split"] == 32
+    assert result["recent_minus_historical"] == pytest.approx(-0.002)
+    assert result["rolling"][0]["mean_excess"] == pytest.approx(0.002)
+    assert result["rolling"][-1]["mean_excess"] == pytest.approx(0)
+    assert all(x["next_bar_ic"] == pytest.approx(1.0) for x in result["rolling"])
+    regimes = result["regimes"]["volume"]
+    assert regimes["above"]["without_regime"] == regimes["at_or_below"]["mean_excess"]
+    # Direct Bartlett covariance matrix for the fixed midpoint contrast.
+    weights = signal * 0.0001 / 32 * np.repeat([-1, 1], 32)
+    kernel = np.maximum(0, 1 - np.abs(np.subtract.outer(np.arange(n), np.arange(n))) / 5)
+    assert result["hac_standard_error"] == pytest.approx(np.sqrt(weights @ kernel @ weights))
+    flat = cmp.edge_persistence(np.zeros_like(pair), pl.DataFrame(), 5)
+    assert flat["peak_cusum_split"] is None and flat["regimes"] is None
+    assert all(x["next_bar_ic"] is None for x in flat["rolling"])
+
+
+def test_calibration_preflight_before_reservation(case, monkeypatch, capsys):
+    c, _, _ = case
+    path = Path("gates.json")
+    policy = json.loads(path.read_text())
+    del policy["min_sharpe"], policy["min_sharpe_gain"]
+    policy.update(
+        objective="maximize_cagr",
+        budget=64,
+        draws=65000,
+        min_cagr_gain=0,
+        calibration={"lag": 21, "rho": 0.8, "seed": 1, "replications": 1000},
+    )
+    monkeypatch.setattr(sys, "argv", ["campaign.py", "init", "ema10.py"])
+    path.write_text(json.dumps(policy))
+    with pytest.raises(ValueError, match="2494"):
+        c.main()
+    assert not Path("campaign.sqlite3").exists()
+    assert not Path("evidence/T000").exists()
+    policy["calibration"]["replications"] = 2494
+    path.write_text(json.dumps(policy))
+    c.main()
+    output = capsys.readouterr()
+    plan = json.loads(output.out)["initial_calibration_plan"]
+    assert plan["required_replications"] == 2494
+    assert str(plan["recommended_replications"]) in output.err

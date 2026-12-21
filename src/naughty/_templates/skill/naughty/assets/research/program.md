@@ -324,6 +324,36 @@ the trading session. Longest completed trough-to-recovery time excludes
 open drawdowns. `unrecovered_bars` counts consecutive bars below peak at
 the end. Inspect individual episodes with `result.drawdowns()`.
 
+### Edge persistence
+
+Inspect `comparison.edge_persistence` for each development candidate,
+including losers. The frozen comparison code fixes these diagnostics at
+initialization. They never change ranking, gates or holdout eligibility.
+Prespecify how to interpret deterioration in the research plan. Count any
+new searches prompted by these diagnostics.
+
+- Effect size is the per-bar mean of candidate minus T000 simple net returns.
+  Compare the first floor(n/2) bars with the remainder. Positive
+  `recent_minus_historical` means improvement. The Bartlett HAC standard
+  error uses the longest tested block span, including covariance across
+  the midpoint. It is descriptive and can be unreliable with few blocks
+  or dependence beyond that span.
+- Rolling windows span floor(n/4) bars at up to 13 evenly spaced endpoints.
+  End indices are exclusive. Windows overlap. The peak absolute cumulative
+  sum of demeaned excess returns locates a possible shift with at least a
+  quarter on each side. The peak is data-selected and has no p-value.
+- For a single traded instrument the evaluator saves aligned close and
+  volume in the checksummed equity file. Within each window, `next_bar_ic`
+  correlates signed entry flags (long minus short) or raw target weights
+  with next-bar close-to-close log returns. Null indicates unavailable,
+  constant, incomplete or too few paired observations.
+- Absolute log moves and volume proxy for volatility and trading activity.
+  Volume alone cannot establish liquidity or fill capacity. Each regime
+  compares values above the full-sample median with the rest, starting on
+  bar two. `without_regime` averages the complementary bars without rerunning
+  strategy state. These retrospective partitions must never drive trades.
+  Multi-asset runs omit market regimes and IC.
+
 ### Default Sharpe screen
 
 The statistical screen requires Sharpe above `min_sharpe` (unless `null`) and `T000 + min_sharpe_gain`,
@@ -357,6 +387,23 @@ For example, freeze the following field alongside the other policy fields.
 ```json
 "calibration": {"lag": 21, "rho": 0.8, "seed": 91200, "replications": 1000}
 ```
+
+Preflight prints a calibration plan before evaluating the baseline.
+For adjusted tail q, let f = 1 − q − min(0.02, q). Even perfect coverage
+requires ceil(1.96² × f / (1 − f)) replications to clear the Wilson floor.
+Initialization rejects counts below this minimum or 1,000, whichever is
+higher. Budget 64 with one baseline and alpha 0.05 requires 2,494 paths.
+The recommended 16,955 paths give about 83% probability of clearing the
+floor **if true coverage equals nominal**. The planner starts with a normal
+approximation and checks the binomial probability at the recommended count,
+increasing by 5% until it reaches 80%. Discrete power can vary between
+adjacent counts. This measures calibration precision, separate from power
+to detect an edge. More simulations cannot repair a biased interval.
+
+If extra trials tighten the tail after initialization, the frozen rule raises
+replications only as needed to preserve feasibility, alongside the existing
+draw correction. The comparison records actual counts and the revised plan.
+Estimate the computational cost before declaring the initial search budget.
 
 The null starts independent seasonal chains in stationarity at zero mean
 and 1% marginal per-bar log standard deviation. Choose a positive lag
@@ -409,6 +456,9 @@ uv run python compare.py evidence/T000 evidence/T001 --extra-trials 0 --effectiv
 The top-level bounds and decision still use raw Bonferroni. The nested
 `effective_trials` report uses the same draws and recomputes paired and
 standalone bounds at `alpha / (nominal - pooled + n_effective)`.
+Both reports apply identical qualification rules at their respective tails.
+A veto blocks either report even when its numerical gates clear. The nested
+result remains `sensitivity_only` and cannot authorize promotion.
 Constant paths, unpooled attempts and unused budget retain nominal weight.
 The estimate uses the ledger's return correlations under a Gaussian dependence
 model at confidence `1 - alpha`. This sensitivity analysis does not establish

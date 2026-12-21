@@ -246,6 +246,9 @@ def experiment(task):
             if "regime" in design and j == 0:
                 # Fixed signal vs passive, including losers. Never feed the
                 # synthetic change point into candidate selection.
+                row["recent_minus_historical"] = report["edge_persistence"][
+                    "recent_minus_historical"
+                ]
                 row["quarter_cagr_gain"] = [right - left for left, right in report["folds"]]
             history.append((report["cagr"][1] - report["cagr"][0], expression))
             if report["eligibility"] == "review":
@@ -352,6 +355,9 @@ def _rates(rows):
                 "mean_quarter_cagr_gain": np.mean(
                     [r["quarter_cagr_gain"] for r in rows], axis=0
                 ).tolist(),
+                "mean_recent_change_bps": float(
+                    np.mean([r["recent_minus_historical"] for r in rows]) * 1e4
+                ),
                 "lost_last_two_folds": sum(max(r["quarter_cagr_gain"][-2:]) <= 0 for r in rows),
                 "median_volatility_ratio": float(np.median([r["volatility_ratio"] for r in rows])),
                 "holdout_outperformance": sum(r["holdout_gain"] > 0 for r in selected),

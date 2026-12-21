@@ -999,6 +999,13 @@ def evaluate(
         stresses.append(run)
     ledger.save(output / "returns.parquet")
     trades.write_parquet(output / "trades.parquet")
+    if len(traded) == 1:
+        bars = scored.bars_by_symbol_tf[traded[0]][timeframe]
+        if not np.array_equal(equity["ts_event"].to_numpy(), bars.ts_event):
+            raise ValueError("Market and equity clocks differ")
+        equity = equity.with_columns(
+            pl.Series("market_close", bars.close), pl.Series("market_volume", bars.volume)
+        )
     equity.write_parquet(output / "equity.parquet")
     signals.write_parquet(output / "signals.parquet")
     aligned = bool(fields) and signal_clock_matches(signals, returns["ts_event"], traded)

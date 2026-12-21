@@ -16,12 +16,14 @@ import numpy as np
 import polars as pl
 from compare import (
     apply_cli_overrides,
+    calibration_plan,
     compare,
     fold_cuts,
     load_trial,
     meets_limits,
     ranking_value,
     sharpe,
+    tail,
     validate,
 )
 from evaluate import boundary_ns, digest, evaluate, preflight_holdout, scenarios
@@ -725,6 +727,9 @@ def update(
 
 def preflight_init(source: Path, policy: dict) -> None:
     """Validate frozen inputs and fold boundaries before creating campaign.sqlite3."""
+    validate(policy)
+    if "calibration" in policy:
+        print("Calibration plan " + json.dumps(calibration_plan(tail(policy))), file=sys.stderr)
     if not source.is_file():
         raise ValueError(f"Baseline strategy not found: {source}")
     log = Path("results.tsv")
@@ -951,6 +956,8 @@ def main() -> None:
                     raise fallback_exc from exc
                 raise
             status = export(db, policy["budget"])
+        if "calibration" in policy:
+            status["initial_calibration_plan"] = calibration_plan(tail(policy))
         print(json.dumps(status, indent=2))
 
 

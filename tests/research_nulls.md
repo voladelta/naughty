@@ -271,3 +271,23 @@ the floor. At coefficient 0.8, lag 5 covered 865 (84.24–88.48%) and lag
 21 covered 796 (76.99–81.98%). Both seasonal cells yielded
 `insufficient_evidence`. The raw counts measure the frozen reference
 rule before selection. Each campaign must justify its own null choice.
+
+### Persistence replay
+
+Run `python tests/research_nulls.py --stage breaks --seed 530000 --replicates 16 --budgets 1 4 --workers 3 --output breaks.json`.
+All 160 synthetic campaigns completed. These are paired seeds across cells.
+The change column measures the first candidate's second-half minus first-half
+mean excess net return per bar against passive, including failed selections.
+It is the same at both budgets because the first candidate is shared.
+
+| Regime | Mean change (bps) | Selected / promoted at budget 1 | Selected / promoted at budget 4 |
+|---|---:|---:|---:|
+| Stable | −0.19 | 8 / 8 | 5 / 5 |
+| Disappearing | −2.10 | 1 / 0 | 1 / 0 |
+| Reversing | −0.19 | 8 / 0 | 5 / 0 |
+| Volatility shock | −0.36 | 2 / 2 | 1 / 1 |
+| Intermittent | −0.14 | 2 / 2 | 1 / 1 |
+
+Reversal starts in holdout, so the development diagnostics match the stable
+case. No persistence statistic enters selection. Sixteen seeds per cell
+cannot establish false promotion rates or validate a rejection threshold.
