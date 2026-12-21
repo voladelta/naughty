@@ -505,7 +505,7 @@ def test_journal_sealed_holdout(tmp_path: Path) -> None:
         failure="matches development snapshot",
     )
 
-    # Malformed or warmup-short holdout fails preflight without sealing/bricking the campaign.
+    # Exposure survives a failed preflight until a documented decision.
     ho_bad_sym = tmp_path / "bad_sym_holdout.parquet"
     full.with_columns(symbol=pl.lit("ETH")).write_parquet(ho_bad_sym)
     cli(
@@ -516,6 +516,13 @@ def test_journal_sealed_holdout(tmp_path: Path) -> None:
         "0",
         failure="Unexpected symbol in holdout data",
     )
+    assert cli("status")["campaign_state"] == "exposed"
+    cli("run", "win1.py", "more research", failure="Campaign exposed")
+    cli("holdout", "T002", str(ho_path), "--extra-trials", "0", failure="Campaign exposed")
+    notes = camp / "exposure.txt"
+    notes.write_text("Fixture schema check only. No returns or results inspected.")
+    cli("adjudicate", "1", "resume", str(notes), "--reviewer", "fixture")
+    assert cli("status")["campaign_state"] == "development"
     ho_no_warmup = tmp_path / "no_warmup_holdout.parquet"
     full.slice(240).write_parquet(ho_no_warmup)
     cli(
@@ -528,6 +535,8 @@ def test_journal_sealed_holdout(tmp_path: Path) -> None:
     )
     assert cli("status")["holdout"] is None
 
+    assert cli("audit")["campaign_state"] == "exposed"
+    cli("adjudicate", "2", "resume", str(notes), "--reviewer", "fixture")
     root = camp / "holdout_eval"
     root.touch()
     cli("holdout", "T002", str(ho_path), "--extra-trials", "40", failure="real directory")

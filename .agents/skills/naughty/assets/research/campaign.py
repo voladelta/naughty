@@ -83,6 +83,7 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
         records = rows(db)
         ho_records = holdout_rows(db)
         integrity.attach(db, records, ho_records)
+        inspections = integrity.exposure_history(db)
         with TemporaryDirectory(dir=".") as tmp:
             temp = Path(tmp) / "results.tsv"
             with temp.open("w", newline="") as stream:
@@ -105,6 +106,8 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
     used = max(0, len(records) - 1)
     last = records[-1]
     return {
+        "campaign_state": integrity.state(inspections, ho_records),
+        "inspections": inspections,
         "reviews": {r["trial_id"]: r["reviews"] for r in records if r.get("reviews")},
         "holdout_reviews": {r["trial_id"]: r["reviews"] for r in ho_records if r.get("reviews")},
         "used": used,
@@ -557,17 +560,30 @@ def update(
         records = rows(db)
         ho_records = holdout_rows(db)
         integrity.attach(db, records, ho_records)
+        inspections = integrity.exposure_history(db)
         for r in records:
             if r["decision"] not in ("pending", "error", "invalid"):
                 verify(r)
         for h in ho_records:
             if h["decision"] not in ("pending", "error", "invalid"):
                 verify(h)
+        if args.action == "adjudicate":
+            integrity.adjudicate(db, args, inspections)
+            return None
+        if args.action in ("run", "rank", "recheck", "attest", "ledgers"):
+            integrity.check_exposure(inspections)
         if args.action == "attest":
             return integrity.attest(db, args, records, ho_records, load_trial)
         if args.action == "audit":
             return integrity.audit(
-                records, ho_records, manifest, policy, load_trial, meets_limits, args.registry
+                records,
+                ho_records,
+                manifest,
+                policy,
+                load_trial,
+                meets_limits,
+                args.registry,
+                inspections,
             )
         if args.action in ("init", "run"):
             if ho_records:
@@ -575,7 +591,15 @@ def update(
             return reserve(db, records, args, policy["budget"])
         if args.action == "holdout":
             check_count(db, args.extra_trials)
-            return reserve_holdout(
+            if (
+                not inspections
+                or inspections[-1]["decision"] is not None
+                or inspections[-1]["id"] != args.inspection
+                or inspections[-1]["trial"] != args.trial
+                or inspections[-1]["snapshot"] != expected_holdout_sha256
+            ):
+                raise ValueError("Holdout inspection is no longer current")
+            record = reserve_holdout(
                 db,
                 records,
                 ho_records,
@@ -584,6 +608,11 @@ def update(
                 policy,
                 expected_holdout_sha256=expected_holdout_sha256,
             )
+            db.execute(
+                "INSERT INTO resolutions(inspection,decision) VALUES(?, 'sealed')",
+                (args.inspection,),
+            )
+            return record
         if args.action == "recheck":
             if ho_records or records[-1]["decision"] == "pending":
                 raise ValueError("Recheck completed development trials before opening holdout")
@@ -743,6 +772,8 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
         records = rows(db)
         ho_records = holdout_rows(db)
         integrity.attach(db, records, ho_records)
+        inspections = integrity.exposure_history(db)
+        integrity.check_exposure(inspections)
         check_count(db, args.extra_trials)
     for r in records:
         if r["decision"] not in ("pending", "error", "invalid"):
@@ -756,11 +787,14 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
     # Persist exposure even if the snapshot later fails structural preflight.
     with closing(sqlite3.connect(journal, timeout=60)) as log, log:
         log.execute("BEGIN IMMEDIATE")
+        integrity.check_exposure(integrity.exposure_history(log))
+        if len(rows(log)) != len(records) or len(holdout_rows(log)) != len(ho_records):
+            raise ValueError("Campaign changed before holdout inspection")
         check_count(log, args.extra_trials)
-        log.execute(
+        args.inspection = log.execute(
             "INSERT INTO inspections(trial,snapshot,extra) VALUES(?,?,?)",
             (args.trial, expected, args.extra_trials),
-        )
+        ).lastrowid
     verify(target)
     saved = Path(target["parameters"])
     snapshot = preflight_holdout(saved, args.holdout, policy=policy)
@@ -809,6 +843,11 @@ def main() -> None:
     sub.add_parser(
         "rank", help="Rank constrained review candidates before opening holdout"
     ).add_argument("--extra-trials", type=int, required=True)
+    adjudicate = sub.add_parser("adjudicate", help="Resolve a holdout exposure after human review")
+    adjudicate.add_argument("inspection", type=int)
+    adjudicate.add_argument("decision", choices=["resume", "retire"])
+    adjudicate.add_argument("evidence", type=Path)
+    adjudicate.add_argument("--reviewer", required=True)
     recheck = sub.add_parser("recheck", help="Recheck a development trial with journal reviews")
     recheck.add_argument("trial")
     recheck.add_argument("--extra-trials", type=int, required=True)

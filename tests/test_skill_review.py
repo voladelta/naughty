@@ -1229,6 +1229,8 @@ def test_stress_policy_and_reporting(case):
     cell = {
         "score_start": start,
         "cost_multiplier": 3,
+        "effective_fees": {"maker": 0.0, "taker": 0.003, "stop_slip_offset": 0.0},
+        "returns_sha256": "stressed",
         "candidate_sha256": "x",
         "diagnostics": {"cagr": -0.9, "max_drawdown": 0.99, "trade_count": 0},
         "signal_check": {"status": "manual"},
@@ -1237,7 +1239,12 @@ def test_stress_policy_and_reporting(case):
         "candidate_sha256": "x",
         "evaluator_sha256": "e",
         "naughty": "v",
-        "manifest": {"score_start": start, "robustness": {"cost_multipliers": [3]}},
+        "manifest": {
+            "score_start": start,
+            "fees": {"taker": 0.001},
+            "robustness": {"cost_multipliers": [3]},
+        },
+        "returns_sha256": "normal",
         "scenarios": [cell],
         "diagnostics": {"cagr": 0.17, "max_drawdown": 0.1},
     }
@@ -1364,7 +1371,8 @@ def test_execution_stress():
         run(delay_bars=-1)
 
 
-def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("zero_fees", [False, True])
+def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys, zero_fees):
     c, _, raw = case
 
     def cli(*args):
@@ -1382,6 +1390,7 @@ def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys):
     freeze(
         bars.head(240),
         mechanism="test inventory",
+        fees={"maker": 0, "taker": 0 if zero_fees else 0.0005},
         compare_baseline=False,
         holdout_constraints={"max_drawdown": 0.2},
         robustness={"cost_multipliers": [2], "execution_models": ["no_touch", "partial"]},
@@ -1426,14 +1435,34 @@ def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys):
     with pytest.raises(sqlite3.IntegrityError, match="Immutable"):
         attest("T002", "signals")
     rank = cli("rank", "--extra-trials", "0")
-    assert rank["finalist"] == "T001"
     approved = cli("recheck", "T001", "--extra-trials", "0")
+    if zero_fees:
+        assert rank["finalist"] is None
+        assert approved["stress_status"] == "ineffective"
+        assert not approved["scenarios"][0]["passed"]
+        assert approved["scenarios"][0]["effect"] == "ineffective"
+        assert cli("audit")["promotion"] == "pending"
+        return
+    assert rank["finalist"] == "T001"
     assert approved["eligibility"] == "review"
     assert approved["signal_verification"] == "attested"
     assert approved["selection_bias"]["nominal"] == 4
     assert cli("recheck", "T003", "--extra-trials", "0")["eligibility"] == "blocked"
     assert c.load_trial(Path("evidence/T001"))[0]["signal_check"]["status"] == "manual"
+    bars.slice(180, 61).write_parquet("short.parquet")
     bars.slice(180).write_parquet("hold.parquet")
+    with pytest.raises(ValueError, match="Holdout requires"):
+        cli("holdout", "T001", "short.parquet", "--extra-trials", "0")
+    assert cli("audit")["campaign_state"] == "exposed"
+    with pytest.raises(ValueError, match="exposed"):
+        cli("run", "s3.py", "attempt after exposure")
+    with pytest.raises(ValueError, match="exposed"):
+        cli("holdout", "T001", "hold.parquet", "--extra-trials", "0")
+    assert len(cli("status")["inspections"]) == 1
+    cli("adjudicate", "1", "resume", "notes", "--reviewer", "fixture")
+    with pytest.raises(ValueError, match="unresolved"):
+        cli("adjudicate", "1", "retire", "notes", "--reviewer", "fixture")
+    cli("run", "s3.py", "permitted after adjudication")
     cli("holdout", "T001", "hold.parquet", "--extra-trials", "0")
     for topic in ("rationale", "control", "search", "robustness", "unseen", "holdout_signals"):
         if topic == "robustness":
@@ -1452,6 +1481,14 @@ def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys):
     refresh = runpy.run_path(str(SKILL / "scripts/research_registry.py"))["refresh"]
     refresh(tmp_path)
     report = cli("audit", "--registry", "registry.sqlite3")
+    robustness = report["questions"]["robustness"]
+    assert robustness["cost_shock"]
+    assert [r["decision"] for r in report["inspections"]] == ["resume", "sealed"]
+    assert [r["effect"] for r in robustness["shocks"]] == [
+        "applied",
+        "insensitive",
+        "insensitive",
+    ]
     assert report["promotion"] == "eligible", report["questions"]
     assert report["questions"]["control"]["review"]["evidence"] == "Fixture review of all checks"
     assert report["questions"]["robustness"]["execution_models"] == ["no_touch", "partial"]
@@ -1486,3 +1523,67 @@ def test_information_clocks_and_sample_reuse(case):
     meta["scenarios"][0]["scored_bars"] = 100
     with pytest.raises(ValueError, match="Duplicate"):
         c.integrity.diversity(meta)
+
+
+def test_inspection_retirement(case, monkeypatch, capsys):
+    c, _, _ = case
+
+    def cli(*args):
+        monkeypatch.setattr(sys, "argv", ["campaign.py", *args])
+        c.main()
+        return json.loads(capsys.readouterr().out)
+
+    cli("init", "ema10.py")
+    # A crash after logging exposure, before deciding whether to seal.
+    with sqlite3.connect("campaign.sqlite3") as db:
+        db.execute("INSERT INTO inspections(trial,snapshot,extra) VALUES('T001','abc',0)")
+    assert cli("status")["campaign_state"] == "exposed"
+    Path("reason").write_text(" ")
+    with pytest.raises(ValueError, match="written exposure"):
+        cli("adjudicate", "1", "resume", "reason", "--reviewer", "fixture")
+    Path("reason").write_text("Results viewed before registration")
+    cli("adjudicate", "1", "retire", "reason", "--reviewer", "fixture")
+    assert cli("status")["campaign_state"] == "retired"
+    assert cli("audit")["promotion"] == "blocked"
+    with pytest.raises(ValueError, match="retired"):
+        cli("run", "ema10.py", "should not run")
+    with (
+        sqlite3.connect("campaign.sqlite3") as db,
+        pytest.raises(sqlite3.IntegrityError, match="Immutable"),
+    ):
+        db.execute("DELETE FROM resolutions")
+
+
+@pytest.mark.usefixtures("case")
+def test_same_start_stress_reference():
+    cmp = importlib.import_module("compare")
+    manifest = {
+        "score_start": "2026-01-04T00:00:00Z",
+        "holdout_start": "2026-01-11T00:00:00Z",
+        "fees": {"maker": -0.0002, "taker": 0},
+        "robustness": {"cost_multipliers": [2], "start_dates": ["2026-01-05T00:00:00Z"]},
+    }
+    scenarios = [
+        {
+            "score_start": date,
+            "cost_multiplier": cost,
+            "candidate_sha256": "x",
+            "signal_check": {"status": "matched"},
+            "diagnostics": {"trade_count": 1, "max_drawdown": 0.01},
+            "effective_fees": {"maker": -0.0002 / cost, "taker": 0, "stop_slip_offset": 0},
+            "returns_sha256": "later",
+        }
+        for date, cost in cmp.scenarios(manifest)
+    ]
+    meta = {
+        "manifest": manifest,
+        "candidate_sha256": "x",
+        "scenarios": scenarios,
+        "returns_sha256": "original",
+    }
+    policy = {"constraints": {"max_drawdown": 0.2}}
+    checks = cmp.stress_checks(meta, policy)
+    assert checks[0]["effect"] == "applied"
+    assert checks[-1]["effect"] == "insensitive"
+    scenarios[-1]["effective_fees"]["maker"] = -0.0002
+    assert cmp.stress_checks(meta, policy)[-1]["status"] == "ineffective"

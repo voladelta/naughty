@@ -500,3 +500,44 @@ reached structural validation. Retain independent backups of both
 databases, frozen code, dependency lock and sidecars. Local SQLite
 protections cannot prevent an administrator from replacing both copies.
 Reviewer names are recorded declarations without identity authentication.
+
+### Holdout exposure
+
+After eligibility checks and hashing, the journal records an inspection
+before structural preflight. The campaign enters `exposed` until the
+reservation transaction seals that inspection. A failed preflight, changed
+file or interrupted process leaves the exposure open. Check
+`uv run python campaign.py status` for the inspection ID and snapshot hash.
+Development, ranking, rechecks and another inspection are blocked.
+
+A human reviewer must assess which data, errors, logs or performance
+information became visible and whether they could influence the search.
+If only structural checks were visible and the reviewer explicitly
+authorizes resumption, record that decision and their written assessment.
+
+```sh
+uv run python campaign.py adjudicate 1 resume assessment.md --reviewer "Reviewer name"
+```
+
+Use `retire` instead of `resume` when contamination occurred or cannot be
+ruled out. Retirement permanently blocks further research and promotion in
+this campaign. Decisions are append-only and apply to one inspection.
+An adjudication never reopens a sealed campaign. Refresh the shared
+registry after each decision and include the inspection history in the audit.
+
+### Stress evidence
+
+Every fee or execution shock is compared to the normal return hash for
+the same start date. Inspect the effective maker, taker and stop-slip
+rates and the engine fill model, alongside the survival gates.
+
+- `applied` means the adverse setting and net return path both changed.
+- `insensitive` means the setting changed but the return path was identical.
+  Check whether the relevant orders actually occurred.
+- `ineffective` means the changed assumption or comparison path could
+  not be established. Multiplying all-zero fees and slippage is one example.
+  Such a run cannot pass robustness or qualify a finalist.
+
+Only a verified cost change can satisfy the fee-shock requirement. A
+different execution model alone cannot supply cost evidence. Reducing a
+maker rebate counts as an adverse change.

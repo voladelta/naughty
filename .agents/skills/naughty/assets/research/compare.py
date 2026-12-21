@@ -16,6 +16,7 @@ from evaluate import (
     metadata_digest,
     scenarios,
     signal_clock_matches,
+    stress_config,
 )
 from integrity import diversity
 
@@ -83,6 +84,32 @@ def stress_limits(policy: dict) -> dict:
     return policy.get("stress_constraints", policy.get("constraints", {}))
 
 
+def stress_effect(manifest, run, reference):
+    """Compare assumptions and net paths at the same start, never across windows."""
+    start = run["score_start"]
+    multiplier = run["cost_multiplier"]
+    execution = run.get("execution")
+    if multiplier > 1:
+        baseline = manifest.get("fees", {})
+        actual = run.get("effective_fees", {})
+        expected = stress_config(manifest, (start, multiplier))["fees"] if baseline else {}
+        keys = ("maker", "taker", "stop_slip_offset")
+        changed = all(actual.get(k) == expected.get(k, 0) for k in keys) and any(
+            actual[k] > baseline.get(k, 0) for k in keys
+        )
+    elif execution:
+        models = {"no_touch": "DefaultFillModel", "partial": "LimitOrderPartialFillModel"}
+        changed = execution in models and run.get("fill_model") == models[execution]
+    else:
+        return {}
+    digest = run.get("returns_sha256")
+    if not changed or not reference or not digest:
+        effect = "ineffective"
+    else:
+        effect = "insensitive" if digest == reference else "applied"
+    return {"effect": effect, "reference_returns_sha256": reference}
+
+
 def stress_checks(meta: dict, policy: dict) -> list[dict]:
     runs = meta.get("scenarios", [])
     if "holdout_sha256" in meta:
@@ -100,6 +127,14 @@ def stress_checks(meta: dict, policy: dict) -> list[dict]:
         raise ValueError("Incomplete robustness grid")
     if policy.get("stress_constraints") and not runs:
         raise ValueError("Stress constraints require development scenarios")
+    references = {meta["manifest"].get("score_start"): meta.get("returns_sha256")}
+    references.update(
+        {
+            r["score_start"]: r.get("returns_sha256")
+            for r in runs
+            if r["cost_multiplier"] == 1 and not r.get("execution")
+        }
+    )
     criteria = stress_limits(policy)
     limits = criteria.copy()
     degradation = limits.pop("max_cagr_degradation", None)
@@ -109,7 +144,7 @@ def stress_checks(meta: dict, policy: dict) -> list[dict]:
             raise ValueError("Different stress candidate")
         diag = run["diagnostics"]
         gates = meets_limits(diag, {"constraints": limits})
-        details = {}
+        details = stress_effect(meta["manifest"], run, references.get(run["score_start"]))
         if degradation is not None:
             normal = meta["diagnostics"].get("cagr")
             stressed = diag.get("cagr")
@@ -131,6 +166,8 @@ def stress_checks(meta: dict, policy: dict) -> list[dict]:
             status = "failed"
         elif not criteria:
             status = "diagnostic_only"
+        elif details.get("effect") == "ineffective":
+            status = "ineffective"
         elif signal == "manual":
             status = "pending"
         else:
@@ -475,7 +512,10 @@ def compare(
     base: tuple[dict, pl.DataFrame], trial: tuple[dict, pl.DataFrame], policy: dict
 ) -> dict:
     report = _compare(base, trial, policy)
-    if report["signal_verification"] == "failed" or report.get("stress_status") == "failed":
+    if report["signal_verification"] == "failed" or report.get("stress_status") in (
+        "failed",
+        "ineffective",
+    ):
         report["eligibility"] = "blocked"
     elif report["signal_verification"] == "pending" or report.get("stress_status") == "pending":
         report["eligibility"] = (
@@ -590,7 +630,9 @@ def _compare(
             result["sample_diversity"] = diversity(new)
         statuses = {r["status"] for r in stresses}
         result["stress_status"] = next(
-            key for key in ("failed", "diagnostic_only", "pending", "passed") if key in statuses
+            key
+            for key in ("failed", "diagnostic_only", "ineffective", "pending", "passed")
+            if key in statuses
         )
     if "failed" in checks or any(r["verification"] == "failed" for r in stresses):
         return dict(result, decision="inconclusive", reason="Signal replay mismatch")
@@ -641,7 +683,7 @@ def _compare(
     if not constrained:
         gates["margin"] = cand_score > base_score + policy[f"min_{metric}_gain"]
         gates["drawdown"] = drawdowns[1] <= drawdowns[0] + policy.get("max_drawdown_increase", 0.0)
-    unresolved = result.get("stress_status") in ("pending", "diagnostic_only")
+    unresolved = result.get("stress_status") in ("pending", "diagnostic_only", "ineffective")
     point_pass = all(v for k, v in gates.items() if not (unresolved and k == "robustness"))
     gates["folds"] = wins >= policy["min_fold_wins"]
     if not constrained:

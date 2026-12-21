@@ -978,6 +978,10 @@ def evaluate(
             "score_start": _scenario[0],
             "cost_multiplier": _scenario[1],
             "execution": execution,
+            "fill_model": type(fill_model).__name__ if fill_model is not None else None,
+            "effective_fees": {
+                k: getattr(venue_spec.fees, k) for k in ("maker", "taker", "stop_slip_offset")
+            },
             "signal_check": replay,
             "scored_bars": scored_bars,
             "candidate_sha256": revision,

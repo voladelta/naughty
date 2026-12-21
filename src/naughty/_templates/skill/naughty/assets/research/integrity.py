@@ -21,7 +21,18 @@ def initialize(db: sqlite3.Connection) -> None:
         recorded TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(trial, topic))""")
     db.execute("""CREATE TABLE inspections(
         trial TEXT, snapshot TEXT, extra INTEGER, recorded TEXT DEFAULT CURRENT_TIMESTAMP)""")
-    for table in ("protocol", "trials", "holdout", "closing_counts", "reviews", "inspections"):
+    db.execute("""CREATE TABLE resolutions(
+        inspection INTEGER PRIMARY KEY, decision TEXT NOT NULL, reviewer TEXT, evidence TEXT,
+        recorded TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    for table in (
+        "resolutions",
+        "protocol",
+        "trials",
+        "holdout",
+        "closing_counts",
+        "reviews",
+        "inspections",
+    ):
         # Permit only the single pending -> terminal transition in reservation tables.
         condition = ""
         if table in ("trials", "holdout"):
@@ -55,6 +66,56 @@ def initialize(db: sqlite3.Connection) -> None:
         db.execute(f"""CREATE TRIGGER prevent_replace_{table} BEFORE INSERT ON {table}
             WHEN EXISTS(SELECT 1 FROM {table} {where})
             BEGIN SELECT RAISE(ABORT,'Immutable campaign history'); END""")
+
+
+def exposure_history(db):
+    return [
+        dict(
+            zip(
+                (
+                    "id",
+                    "trial",
+                    "snapshot",
+                    "extra",
+                    "inspected",
+                    "decision",
+                    "reviewer",
+                    "evidence",
+                    "resolved",
+                ),
+                row,
+                strict=True,
+            )
+        )
+        for row in db.execute("""SELECT i.rowid,i.*,r.decision,r.reviewer,r.evidence,r.recorded
+                FROM inspections i LEFT JOIN resolutions r ON i.rowid=r.inspection
+                ORDER BY i.rowid""")
+    ]
+
+
+def state(history, holds):
+    if any(item["decision"] == "retire" for item in history):
+        return "retired"
+    if any(item["decision"] is None for item in history):
+        return "exposed"
+    return "sealed" if holds else "development"
+
+
+def check_exposure(history):
+    if state(history, []) in ("exposed", "retired"):
+        raise ValueError("Campaign exposed or retired. Adjudicate unresolved inspections first")
+
+
+def adjudicate(db, args, history):
+    if not any(r["id"] == args.inspection and r["decision"] is None for r in history):
+        raise ValueError("Expected an unresolved inspection ID")
+    evidence = args.evidence.read_text()
+    if not args.reviewer.strip() or not evidence.strip():
+        raise ValueError("Provide the reviewer and written exposure assessment")
+    db.execute(
+        "INSERT INTO resolutions(inspection,decision,reviewer,evidence) VALUES(?,?,?,?)",
+        (args.inspection, args.decision, args.reviewer, evidence),
+    )
 
 
 def attach(db, records, holds):
@@ -174,6 +235,7 @@ def diagnostics(records, trial, total, policy, load):
         result["pbo"] = {
             "metric": metric,
             "probability": pbo.pbo,
+            "tie_frequency": pbo.tie_frequency,
             "partitions": pbo.n_partitions,
             "splits": pbo.n_combinations,
             "oos_loss": pbo.prob_oos_loss,
@@ -207,7 +269,7 @@ def diversity(meta):
     }
 
 
-def registry_check(registry, records, holds):
+def registry_check(registry, records, holds, inspections):
     finalist = holds[0] if holds else {}
     if not registry or not finalist or finalist["decision"] != "evaluated":
         return {"status": "pending"}
@@ -243,8 +305,19 @@ def registry_check(registry, records, holds):
                         review["recorded"],
                     ]
                 )
+        for item in inspections:
+            seq = item["id"]
+            expected[f"inspection/{seq}"] = fingerprint(
+                [seq, item["trial"], item["snapshot"], item["extra"], item["inspected"]]
+            )
+            if item["decision"]:
+                expected[f"resolution/{seq}"] = fingerprint(
+                    [seq, item["decision"], item["reviewer"], item["evidence"], item["resolved"]]
+                )
         archived = {
-            k: v for k, v in history.items() if k.startswith("review/") or k.endswith("/closed")
+            k: v
+            for k, v in history.items()
+            if k.startswith(("review/", "inspection/", "resolution/")) or k.endswith("/closed")
         }
         if expected != archived or len(completed) != len(records):
             return {"status": "pending", "reason": "Refresh the review and holdout registry"}
@@ -330,7 +403,7 @@ def plateau(grid, records, trial, policy):
     }
 
 
-def audit(records, holds, manifest, policy, load, meets_limits, registry):
+def audit(records, holds, manifest, policy, load, meets_limits, registry, inspections):
 
     finalist = holds[0] if holds else {}
     trial = next((r for r in records if r["trial_id"] == finalist.get("trial_id")), {})
@@ -383,15 +456,37 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry):
             stats = diagnostics(records, trial, total, policy, load)
     neighbors = plateau(manifest.get("parameter_grid"), records, trial, policy)
     scenarios = final.get("scenarios", [])
-    cost = any(r["cost_multiplier"] > 1 for r in scenarios)
+    shocks = [
+        {
+            k: r.get(k)
+            for k in (
+                "score_start",
+                "cost_multiplier",
+                "execution",
+                "effect",
+                "effective_fees",
+                "fill_model",
+                "reference_returns_sha256",
+                "returns_sha256",
+            )
+        }
+        for r in scenarios
+        if r["cost_multiplier"] > 1 or r.get("execution")
+    ]
+    cost = any(
+        r["cost_multiplier"] > 1 and r["effect"] in ("applied", "insensitive") for r in shocks
+    )
+    ineffective = any(r["effect"] not in ("applied", "insensitive") for r in shocks)
     answer(
         "robustness",
         cost
+        and not ineffective
         and final.get("stress_status") == "passed"
         and ("parameter_grid" not in manifest or neighbors["status"] == "passed"),
         final.get("stress_status") == "failed" or neighbors["status"] == "failed",
         parameter_stability=neighbors,
         cost_shock=cost,
+        shocks=shocks,
         sample_diversity=sample,
         execution_models=[r["execution"] for r in scenarios if r.get("execution")],
         human_checks=[
@@ -417,9 +512,12 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry):
             meta, _ = load(Path(h["evidence"]))
             gates = meets_limits(meta["diagnostics"], {"constraints": limits})
             gates["trades"] = meta["diagnostics"]["trade_count"] >= policy.get("min_trades", 0)
-    history = registry_check(registry, records, holds)
+    history = registry_check(registry, records, holds, inspections)
+    lifecycle = state(inspections, holds)
+    failed |= lifecycle == "retired"
     ready = (
-        history["status"] == "checked"
+        lifecycle == "sealed"
+        and history["status"] == "checked"
         and bool(limits)
         and len(signals) == (2 if manifest.get("compare_baseline", True) else 1)
         and all(v in ("matched", "accept") for v in signals.values())
@@ -436,6 +534,8 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry):
     )
     states = {q["status"] for q in checks.values()}
     return {
+        "campaign_state": lifecycle,
+        "inspections": inspections,
         "promotion": "blocked"
         if "failed" in states
         else "pending"

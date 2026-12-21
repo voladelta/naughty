@@ -540,6 +540,7 @@ class PBOResult:
     mean_oos_score: float
     degradation_slope: float
     logits: np.ndarray = field(repr=False)
+    tie_frequency: float = 0.0
 
     __hash__ = None  # type: ignore[assignment]
 
@@ -554,6 +555,7 @@ class PBOResult:
             hdr,
             (
                 ("PBO (P[OOS < med])", f"{self.pbo * 100.0:.2f}%"),
+                ("IS winner ties", f"{self.tie_frequency * 100.0:.2f}%"),
                 ("P(OOS Loss)", f"{self.prob_oos_loss * 100.0:.2f}%"),
                 (f"Mean IS {self.metric}", f"{self.mean_is_score:+.3f}"),
                 (f"Mean OOS {self.metric}", f"{self.mean_oos_score:+.3f}"),
@@ -1646,22 +1648,54 @@ def _score_cscv_sharpe(
     return np.where(std_r > 1e-15, (mean_r / np.where(std_r > 1e-15, std_r, 1.0)) * sqrt_ppy, 0.0)
 
 
-def _score_cscv_direction(
-    is_scores: np.ndarray,
-    oos_scores: np.ndarray,
-    *,
-    rows: np.ndarray,
-    n_vars: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    best_n = np.argmax(is_scores, axis=1)
-    best_is = is_scores[rows, best_n]
-    best_oos = oos_scores[rows, best_n]
-    # Mid-rank in [1, N] divided by (N + 1) keeps omega strictly in (0, 1).
-    less = np.sum(oos_scores < best_oos[:, None], axis=1)
-    equal = np.sum(oos_scores == best_oos[:, None], axis=1)
-    rank = less.astype(np.float64) + 0.5 * (equal.astype(np.float64) + 1.0)
-    omega = np.clip(rank / float(n_vars + 1), 1e-12, 1.0 - 1e-12)
-    return best_is, best_oos, np.log(omega / (1.0 - omega))
+def _score_cscv_direction(is_scores: np.ndarray, oos_scores: np.ndarray) -> tuple[np.ndarray, ...]:
+    """One vote per split, shared uniformly by its in-sample maximizers."""
+    best = is_scores.max(axis=1)
+    winners = is_scores == best[:, None]
+    counts = winners.sum(axis=1)
+    tied = counts > 1
+    n = is_scores.shape[1]
+    # Unique winners need just a linear scan. For ties, sort OOS observations
+    # once to find each winner's midrank without a quadratic comparison matrix.
+    selected = np.empty_like(best)
+    logits = np.empty_like(best)
+    below = np.empty_like(best)
+    loss = np.empty_like(best)
+    unique = ~tied
+    if unique.any():
+        scores = oos_scores[unique]
+        y = scores[winners[unique]]
+        less = (scores < y[:, None]).sum(axis=1)
+        equal = (scores == y[:, None]).sum(axis=1)
+        rank = less + 0.5 * (equal + 1)
+        selected[unique] = y
+        logits[unique] = np.log(rank / (n + 1 - rank))
+        below[unique] = (rank < (n + 1) / 2) + 0.5 * (rank == (n + 1) / 2)
+        loss[unique] = y < 0
+    if tied.any():
+        scores = oos_scores[tied]
+        order = np.argsort(scores, axis=1)
+        sorted_scores = np.take_along_axis(scores, order, axis=1)
+        mask = np.take_along_axis(winners[tied], order, axis=1)
+        ranks = np.arange(1, n + 1)
+        changes = sorted_scores[:, 1:] != sorted_scores[:, :-1]
+        first = np.maximum.accumulate(
+            np.where(np.c_[np.ones(len(scores), bool), changes], ranks, 0), axis=1
+        )
+        last = np.minimum.accumulate(
+            np.where(np.c_[changes, np.ones(len(scores), bool)], ranks, n)[:, ::-1], axis=1
+        )[:, ::-1]
+        rank = 0.5 * (first + last)
+        weights = mask / counts[tied, None]
+        selected[tied] = (weights * sorted_scores).sum(axis=1)
+        logits[tied] = (weights * np.log(rank / (n + 1 - rank))).sum(axis=1)
+        # Average indicators before aggregation: the sign of the average
+        # logit does not give the probability of finishing below the median.
+        below[tied] = ((rank < (n + 1) / 2) * weights + 0.5 * (rank == (n + 1) / 2) * weights).sum(
+            axis=1
+        )
+        loss[tied] = (weights * (sorted_scores < 0)).sum(axis=1)
+    return best, selected, logits, below, loss, tied
 
 
 def _build_cscv_combinations(
@@ -1675,7 +1709,7 @@ def _build_cscv_combinations(
     total_combos = math.comb(s_eff, half)
     if total_combos <= max_c:
         # First half of lexicographical combinations contains block 0; their complements form
-        # the exact disjoint second half, letting each BLAS pass score both IS->OOS & OOS->IS.
+        # the exact disjoint second half, letting each pass score both IS->OOS & OOS->IS.
         half_combos = total_combos // 2
         combos = list(itertools.islice(itertools.combinations(range(s_eff), half), half_combos))
         return np.asarray(combos, dtype=np.intp), True, total_combos
@@ -1702,8 +1736,10 @@ def cscv_pbo(
 ) -> PBOResult:
     """Compute CSCV Probability of Backtest Overfitting over a ``(T, N)`` variant return matrix.
 
+    Each split averages over all exact in-sample winners. Out-of-sample
+    midranks at the median receive half credit. Logits are split means.
     Uses exact per-partition sufficient statistics (mean-centered to avoid catastrophic
-    cancellation), BLAS indicator GEMM aggregation, and complement symmetry so evaluating all
+    cancellation), fixed-order indicator aggregation, and complement symmetry so evaluating all
     ``C(16, 8) = 12,870`` splits runs in milliseconds.
     """
     ppy = _validate_finite_float(periods_per_year, "periods_per_year", gt=0.0)
@@ -1729,6 +1765,8 @@ def cscv_pbo(
         )
 
     clean = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
+    # Normalize strides so permutations use the same reduction order.
+    clean = np.ascontiguousarray(clean)
     split_blocks = np.array_split(clean, s_eff, axis=0)
     blk_counts_f = np.asarray([b.shape[0] for b in split_blocks], dtype=np.float64)
     tot_count = float(t_len)
@@ -1747,8 +1785,8 @@ def cscv_pbo(
         col_mean_2d = col_mean[None, :]
 
         def _score_pair(ind_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            is_d = ind_b @ blk_sum_d
-            is_d2 = ind_b @ blk_sum_d2
+            is_d = np.einsum("ij,jk->ik", ind_b, blk_sum_d)
+            is_d2 = np.einsum("ij,jk->ik", ind_b, blk_sum_d2)
             is_cnt = (ind_b @ blk_counts_f)[:, None]
             return (
                 _score_cscv_sharpe(is_d, is_d2, is_cnt, col_mean=col_mean_2d, sqrt_ppy=sqrt_ppy),
@@ -1771,7 +1809,7 @@ def cscv_pbo(
         tot_sum_log1p = np.sum(blk_sum_log1p, axis=0)[None, :]
 
         def _score_pair(ind_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            is_log = ind_b @ blk_sum_log1p
+            is_log = np.einsum("ij,jk->ik", ind_b, blk_sum_log1p)
             oos_log = tot_sum_log1p - is_log
             if has_ruin:
                 is_ruined = ind_b @ ruined
@@ -1784,9 +1822,8 @@ def cscv_pbo(
 
     combos_arr, use_symmetry, n_combos = _build_cscv_combinations(s_eff, max_c=max_c, seed=seed)
     n_iter = int(combos_arr.shape[0])
-    logits, is_best_scores, oos_best_scores = (
-        np.empty(n_combos, dtype=np.float64) for _ in range(3)
-    )
+    results = np.empty((6, n_combos), dtype=np.float64)
+    is_best_scores, oos_best_scores, logits, below, losses, tied = results
     chunk_size = min(_CSCV_CHUNK_SIZE, max(1, n_iter))
     ind_buf = np.zeros((chunk_size, s_eff), dtype=np.float64)
 
@@ -1799,17 +1836,14 @@ def cscv_pbo(
         ind_b[rows[:, None], combos_arr[start_c:end_c]] = 1.0
 
         is_scores, oos_scores = _score_pair(ind_b)
-        is_best_scores[start_c:end_c], oos_best_scores[start_c:end_c], logits[start_c:end_c] = (
-            _score_cscv_direction(is_scores, oos_scores, rows=rows, n_vars=n_vars)
-        )
+        results[:, start_c:end_c] = _score_cscv_direction(is_scores, oos_scores)
         if use_symmetry:
-            m_start, m_end = n_iter + start_c, n_iter + end_c
-            is_best_scores[m_start:m_end], oos_best_scores[m_start:m_end], logits[m_start:m_end] = (
-                _score_cscv_direction(oos_scores, is_scores, rows=rows, n_vars=n_vars)
+            results[:, n_iter + start_c : n_iter + end_c] = _score_cscv_direction(
+                oos_scores, is_scores
             )
 
-    pbo_val = 0.5 * (float(np.mean(logits < 0.0)) + float(np.mean(logits <= 0.0)))
-    prob_loss = float(np.mean(oos_best_scores < 0.0))
+    pbo_val = float(np.mean(below))
+    prob_loss = float(np.mean(losses))
     mean_is = float(np.mean(is_best_scores))
     mean_oos = float(np.mean(oos_best_scores))
 
@@ -1819,6 +1853,7 @@ def cscv_pbo(
 
     return PBOResult(
         pbo=pbo_val,
+        tie_frequency=float(np.mean(tied)),
         prob_oos_loss=prob_loss,
         n_variants=n_vars,
         n_partitions=s_eff,

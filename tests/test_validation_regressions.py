@@ -3,6 +3,7 @@ import pytest
 
 import naughty as nt
 from naughty.validation.runner import _summarize_mcpt_scores
+from naughty.validation.stats import _score_cscv_direction
 
 
 @pytest.mark.parametrize(("loss", "risk"), [(19.99, 0.0), (20.0, 1.0), (20.01, 1.0)])
@@ -76,3 +77,49 @@ def test_violated_score_bound_is_not_reported_as_valid() -> None:
     assert result.kappa_satisfied is False
     assert result.best_lower_bound is None
     assert "(VIOLATED)" in result.summary()
+
+
+@pytest.mark.parametrize("metric", ["sharpe", "total_return"])
+def test_pbo_sparse_winners_share_each_split(metric):
+    paths = np.zeros((64, 2))
+    paths[0] = [0.01, -0.01]
+    for data in (paths, paths[:, ::-1], np.asfortranarray(paths)):
+        result = nt.validation.cscv_pbo(data, periods_per_year=252, metric=metric)
+        assert result.n_combinations == 12870
+        assert result.pbo == pytest.approx(0.5)
+        assert result.tie_frequency == result.to_dict()["tie_frequency"] == 0.5
+        assert result.prob_oos_loss == 0.25
+        assert result.mean_oos_score == pytest.approx(0, abs=1e-12)
+
+
+@pytest.mark.parametrize("metric", ["sharpe", "total_return"])
+@pytest.mark.parametrize("limit", [17, 13000])
+def test_pbo_permutations_and_memory_layout(metric, limit):
+    paths = np.zeros((64, 5))
+    paths[0, :2] = 0.02
+    paths[4, 2] = -0.03
+    paths[20, 3] = 0.01
+    paths[36, 4] = 0.04
+
+    def score(data):
+        return nt.validation.cscv_pbo(
+            data, periods_per_year=252, metric=metric, max_combinations=limit, seed=13
+        )
+
+    expected = score(paths)
+    assert expected.tie_frequency > 0
+    for perm in np.random.default_rng(42).permuted(np.tile(np.arange(5), (6, 1)), axis=1):
+        assert score(paths[:, perm]) == expected
+    duplicate = score(np.repeat(paths[:, :1], 3, axis=1))
+    assert duplicate.tie_frequency == 1 and duplicate.pbo == 0.5
+
+
+def test_pbo_average_indicators_before_aggregating():
+
+    # Two tied losers and one winner. One split still gets exactly one vote.
+    _, oos, _, pbo, loss, tied = _score_cscv_direction(
+        np.array([[1.0, 1.0, 0.0, 0.0, 1.0]]), np.array([[-2.0, -2.0, 0.0, 1.0, 10.0]])
+    )
+    assert tied[0]
+    assert oos[0] == pytest.approx(2)
+    assert pbo[0] == loss[0] == pytest.approx(2 / 3)
