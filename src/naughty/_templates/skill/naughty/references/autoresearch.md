@@ -103,8 +103,10 @@ For example, save the following as `cases.json`.
 Compare one change at a time as well as joint shocks. Annual cash yield
 compounds on prior free cash over elapsed close-to-close time. Market
 orders execute at the next open plus any delay in bars. The signed gap
-shifts that open only. Limits require penetration in quote points using
-the shifted open and observed extremes. Better opening prices apply.
+shifts that open only. Limits use the shifted open and observed extremes. Better opening prices
+apply. Specify either `penetration` in quote points or `penetration_rate`
+as a fraction of the limit price (0.005 requires 50 bps through the
+limit on either side). Both default to zero.
 Seeded misses and fractional fills apply to both sides. In default `mode="cash"`,
 buys are capped by cash including fees and sells by inventory.
 Inspect terminal inventory and close-mark drawdown.
@@ -112,14 +114,22 @@ Inspect terminal inventory and close-mark drawdown.
 For a perp grid, use signed base-unit changes (including reversals).
 Supply sparse decimal `funding_settlement` rates. Null and NaN skip a
 bar. Audit the schedule separately. Never forward-fill settlements.
-Positive rates debit carried longs and credit shorts before that bar's
-fills, using positive finite `mark_px` or the close. A nonnegative
+Positive rates debit longs and credit shorts using positive finite
+`mark_px` or the close. Default `funding_timing="before_fills"` uses the
+carried position, matching the engine's pre-settlement snapshot. Use
+`"after_fills"` when modeling settlement at the close after that bar's
+open and intrabar executions. This assumes every matched limit filled
+before settlement, which OHLC alone cannot establish. A nonnegative
 `funding_multiplier` scales both credits and debits (default 1, zero
 disables settlement and permits omitting the column). Try this grid.
 
 ```json
 {
   "base": {"mode": "perp", "capital": 100000, "fee": 0.0002, "taker_fee": 0.0005},
+  "depth_50bps": {"mode": "perp", "capital": 100000, "fee": 0.0002,
+    "taker_fee": 0.0005, "penetration_rate": 0.005},
+  "close_settlement": {"mode": "perp", "capital": 100000, "fee": 0.0002,
+    "taker_fee": 0.0005, "funding_timing": "after_fills"},
   "double_funding": {"mode": "perp", "capital": 100000, "fee": 0.0002,
     "taker_fee": 0.0005, "funding_multiplier": 2},
   "partial": {"mode": "perp", "capital": 100000, "fee": 0.0002,
@@ -138,6 +148,20 @@ A final-bar remainder stays in `pending_fallback_qty`. Limits use `fee`.
 Markets and fallbacks use `taker_fee` (defaults to `fee`) and adverse
 fractional `taker_slippage` (default zero). Inspect fill kinds, total
 `fees` and signed `funding_pnl` in quote currency.
+
+Compare `maker_fills` (modeled limit fills), `market_fills` and
+`fallback_fills` as execution counts. Only nonzero orders reaching their
+execution bar count toward `attempted_intents`. An intent with any fill,
+including fallback, counts once toward `fill_rate`. The rest count as
+`missed_intents`. Compare `qty_fill_rate` for the fraction of absolute
+requested units filled. Both rates are null without attempts.
+
+`sharpe` uses simple close-to-close equity returns, zero risk-free rate,
+sample standard deviation and average intervals per 365.25-day year
+over the observed span. Compare like clocks. It is null with fewer than
+two returns, zero volatility or a wipeout. `wiped_out` stays true after
+any nonpositive close equity, even if later marks recover. Drawdown
+can exceed 100%.
 
 Perp `terminal_cash` includes P&L marked through the last close. There
 is no cash yield, notional cap, margin check, liquidation, venue rounding

@@ -4,6 +4,8 @@ import argparse
 import json
 import math
 import random
+import statistics
+from collections import Counter
 from pathlib import Path
 from typing import TypeIs
 
@@ -21,11 +23,13 @@ def replay(
     fee: float,
     mode: str = "cash",
     funding_multiplier: float = 1,
+    funding_timing: str = "before_fills",
     taker_fallback: bool = False,
     taker_fee: float | None = None,
     taker_slippage: float = 0,
     cash_yield: float = 0,
     penetration: float = 0,
+    penetration_rate: float = 0,
     miss_probability: float = 0,
     fill_fraction: float = 1,
     opening_gap: float = 0,
@@ -44,6 +48,7 @@ def replay(
         fee,
         cash_yield,
         penetration,
+        penetration_rate,
         miss_probability,
         fill_fraction,
         opening_gap,
@@ -55,12 +60,15 @@ def replay(
         or not 0 <= taker_fee < 1
         or not 0 <= taker_slippage < 1
         or funding_multiplier < 0
-        or (not perp and funding_multiplier != 1)
+        or funding_timing not in ("before_fills", "after_fills")
+        or (not perp and (funding_multiplier != 1 or funding_timing != "before_fills"))
         or (perp and cash_yield != 0)
         or capital <= 0
         or not 0 <= fee < 1
         or cash_yield <= -1
         or penetration < 0
+        or not 0 <= penetration_rate < 1
+        or (penetration > 0 and penetration_rate > 0)
         or not 0 <= miss_probability <= 1
         or not 0 < fill_fraction <= 1
         or opening_gap <= -1
@@ -89,6 +97,10 @@ def replay(
     cash = peak = equity = capital
     shares = drawdown = 0.0
     fills = []
+    attempted = 0
+    requested_qty = 0.0
+    returns = []
+    wiped_out = False
     qtys, limits = bars["qty"].to_list(), bars["limit"].to_list()
     clocks = clock.to_list()
     prior = clocks[0]
@@ -142,16 +154,7 @@ def replay(
             if i:
                 cash += shares * (close - previous_close)
             previous_close = close
-            rate = rates[i] if rates is not None else None
-            if rate is not None and not (isinstance(rate, float) and math.isnan(rate)):
-                if not _is_finite_num(rate):
-                    raise ValueError(f"Invalid funding_settlement at {ts}")
-                mark = marks[i] if marks is not None else None
-                if not _is_finite_num(mark) or mark <= 0:
-                    mark = close
-                payment = -shares * mark * rate * funding_multiplier
-                funding_pnl += payment
-                cash += payment
+            carried = shares
         else:
             cash *= (1 + cash_yield) ** ((ts - prior) / (365.25 * 86400e9))
         prior = ts
@@ -162,16 +165,19 @@ def replay(
             pending = None
         j = i - 1 - delay_bars
         if j >= 0 and qtys[j]:
+            attempted += 1
+            requested_qty += abs(qtys[j])
             buy = qtys[j] > 0
             price = shifted_open
             limit = limits[j]
             touched = True
             if limit is not None:
+                depth = penetration + limit * penetration_rate
                 if buy:
-                    touched = min(price, lo) <= limit - penetration
+                    touched = min(price, lo) <= limit - depth
                     price = min(price, limit)
                 else:
-                    touched = max(price, hi) >= limit + penetration
+                    touched = max(price, hi) >= limit + depth
                     price = max(price, limit)
             # Draw once per intent to keep missed fills paired across scenarios.
             filled = 0.0
@@ -180,11 +186,45 @@ def replay(
                 filled = fill(j, ts, qtys[j] * fill_fraction, price, kind, close)
             if taker_fallback and limit is not None and filled != qtys[j]:
                 pending = (j, qtys[j] - filled)
+        if perp:
+            rate = rates[i] if rates is not None else None
+            if rate is not None and not (isinstance(rate, float) and math.isnan(rate)):
+                if not _is_finite_num(rate):
+                    raise ValueError(f"Invalid funding_settlement at {ts}")
+                mark = marks[i] if marks is not None else None
+                if not _is_finite_num(mark) or mark <= 0:
+                    mark = close
+                funded_qty = carried if funding_timing == "before_fills" else shares
+                payment = -funded_qty * mark * rate * funding_multiplier
+                funding_pnl += payment
+                cash += payment
+        previous_equity = equity
         equity = cash if perp else cash + shares * close
+        wiped_out |= equity <= 0
+        if i and not wiped_out:
+            returns.append(equity / previous_equity - 1)
         peak = max(peak, equity)
         drawdown = max(drawdown, 1 - equity / peak)
+    sharpe = None
+    if not wiped_out and len(returns) >= 2:
+        volatility = statistics.stdev(returns)
+        if volatility:
+            annual = len(returns) * (365.25 * 86400e9) / (clocks[-1] - clocks[0])
+            sharpe = statistics.fmean(returns) * math.sqrt(annual) / volatility
+    counts = Counter(f["kind"] for f in fills)
+    filled_qty = math.fsum(abs(f["qty"]) for f in fills)
+    filled_intents = len({f["intent_ns"] for f in fills})
     return {
         "status": "diagnostic_only",
+        "attempted_intents": attempted,
+        "missed_intents": attempted - filled_intents,
+        "fill_rate": filled_intents / attempted if attempted else None,
+        "qty_fill_rate": filled_qty / requested_qty if attempted else None,
+        "maker_fills": counts["limit"],
+        "market_fills": counts["market"],
+        "fallback_fills": counts["fallback"],
+        "sharpe": sharpe,
+        "wiped_out": wiped_out,
         "fills": fills,
         "terminal_qty": shares,
         "terminal_cash": cash,

@@ -1412,7 +1412,15 @@ def test_execution_stress():
     def run(**kwargs):
         return replay(bars, capital=1000, fee=0, **kwargs)
 
-    assert run()["net_return"] == pytest.approx(0.01)
+    result = run()
+    assert result["net_return"] == pytest.approx(0.01)
+    returns = np.array([0.004, 1010 / 1004 - 1])
+    assert result["sharpe"] == pytest.approx(returns.mean() / returns.std(ddof=1) * np.sqrt(365.25))
+    assert result["maker_fills"] == result["market_fills"] == 1
+    assert result["wiped_out"] is False
+    assert run(fill_fraction=0.5)["qty_fill_rate"] == 0.5
+    assert run(miss_probability=1)["sharpe"] is None
+    assert run(delay_bars=2)["fill_rate"] is None
     assert run(cash_yield=0.05)["net_return"] > run()["net_return"]
     assert run(penetration=0.01)["fills"] == []
     assert run(miss_probability=1)["fills"] == []
@@ -1427,6 +1435,42 @@ def test_execution_stress():
     assert run(delay_bars=1)["fills"][0]["bar_ns"] == bars["ts_event"][2]
     with pytest.raises(ValueError, match="Invalid execution"):
         run(delay_bars=-1)
+
+
+@pytest.mark.parametrize("limit", [10, 50])
+@pytest.mark.parametrize("side", [-1, 1])
+def test_execution_stress_penetration(limit, side):
+    replay = runpy.run_path(str(SKILL / "scripts/execution_stress.py"))["replay"]
+    bars = pl.DataFrame(
+        {
+            "ts_event": [0, 1],
+            "open": [limit] * 2,
+            "close": [limit] * 2,
+            "low": [limit * 0.995] * 2,
+            "high": [limit * 1.005] * 2,
+            "qty": [side, 0],
+            "limit": [limit, None],
+        }
+    )
+
+    def run(rate, **kwargs):
+        return replay(
+            bars,
+            capital=100,
+            fee=0,
+            mode="perp",
+            funding_multiplier=0,
+            penetration_rate=rate,
+            **kwargs,
+        )
+
+    assert run(0.004)["terminal_qty"] == side
+    assert run(0.006)["missed_intents"] == 1
+    with pytest.raises(ValueError, match="Invalid execution"):
+        run(0.004, penetration=0.01)
+    for rate in (-0.01, 1, float("nan")):
+        with pytest.raises(ValueError, match="Invalid execution"):
+            run(rate)
 
 
 def test_execution_stress_perp():
@@ -1453,6 +1497,16 @@ def test_execution_stress_perp():
     assert result["terminal_qty"] == 1
     assert result["funding_pnl"] == pytest.approx(1.6 - 2)
     assert result["terminal_cash"] == pytest.approx(129.6)
+    assert run(funding_timing="after_fills")["funding_pnl"] == pytest.approx(18 - 0.8 - 2)
+    with pytest.raises(ValueError, match="Invalid execution"):
+        run(funding_timing="open")
+    # The first close wipes out this leveraged long, even though it recovers.
+    for qty in (10, 11):
+        wiped = run(bars.with_columns(qty=pl.Series([qty, 0, 0, 0])), funding_multiplier=0)
+        assert wiped["wiped_out"] is True
+        assert wiped["sharpe"] is None
+        assert wiped["max_drawdown"] == pytest.approx(qty / 10)
+        assert wiped["terminal_cash"] == 100
     assert run(funding_multiplier=2)["net_return"] == pytest.approx(0.292)
     assert run(bars.with_columns(funding_settlement=-pl.col("funding_settlement")))[
         "funding_pnl"
@@ -1503,6 +1557,9 @@ def test_execution_stress_fallback(side):
         )
 
     result = run(fill_fraction=0.5)
+    assert result["maker_fills"] == result["fallback_fills"] == 1
+    assert result["attempted_intents"] == 1 and result["missed_intents"] == 0
+    assert result["fill_rate"] == result["qty_fill_rate"] == 1
     first, second = result["fills"]
     assert first["kind"] == "limit" and first["qty"] == side
     assert second["kind"] == "fallback" and second["qty"] == side
@@ -1518,6 +1575,7 @@ def test_execution_stress_fallback(side):
         assert fallback["kind"] == "fallback" and fallback["qty"] == 2 * side
     delayed = run(delay_bars=1, miss_probability=1)
     assert delayed["fills"] == []
+    assert delayed["missed_intents"] == 1
     assert delayed["pending_fallback_qty"] == 2 * side
 
 
