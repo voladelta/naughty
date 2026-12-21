@@ -11,6 +11,7 @@ import pytest
 
 import naughty as nt
 from naughty.cli._loader import _load_strategy_target
+from naughty.portfolio import BarSnapshot, PortfolioContext
 
 EXAMPLES = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "naughty" / "examples"
 
@@ -131,3 +132,41 @@ def test_dynamic_stop_missing_during_warmup() -> None:
     assert simulate(True, risk=False)["ts_closed"].to_list() == [None]
     assert simulate(False, risk=True).is_empty()
     assert simulate(True, risk=True).is_empty()
+
+
+def test_stateful_reserve_across_folds() -> None:
+
+    demo = runpy.run_path(str(EXAMPLES / "stateful_portfolio.py"), run_name="__main__")
+    result = demo["result"]
+    assert result.diagnose()["order_denials"] == result.diagnose()["order_rejections"] == 0
+    assert len(demo["endpoints"]) == 7
+    assert demo["endpoints"][-1] == result.final_equity
+
+    def context(equity: float, weight: float) -> PortfolioContext:
+        return PortfolioContext(
+            ts_event=1,
+            symbols=("RISK", "RESERVE"),
+            close={"RISK": 100.0, "RESERVE": 100.0},
+            volume={},
+            aux={},
+            positions={"RISK": equity * weight / 100},
+            actual_weights={},
+            equity=equity,
+            active_mask={"RISK": True, "RESERVE": True},
+        )
+
+    model = demo["ReserveModel"]()
+    for t in range(demo["FOLD"]):
+        model.on_bar(t, {"RISK": BarSnapshot(100, 100, 100, 100, 1)}, {})
+    model.target_weights(context(1000, 0.6))
+    assert model.target_weights(context(900, 0.6))["RISK"] == pytest.approx(0.5)
+    restored = demo["ReserveModel"]()
+    restored.load_state(model.save_state())
+    for strategy in (model, restored):
+        strategy.on_bar(20, {"RISK": BarSnapshot(100, 100, 100, 100, 1)}, {})
+        assert strategy.high == 1000 and strategy.reduced
+        reduced = strategy.target_weights(context(930, 0.4))
+        assert reduced["RISK"] == pytest.approx(0.35)
+        assert sum(reduced.values()) == pytest.approx(0.9)
+        assert strategy.target_weights(context(980, 0.35))["RISK"] == pytest.approx(0.45)
+    assert restored.save_state() == model.save_state()

@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import polars as pl
-from compare import apply_cli_overrides, compare, fold_cuts, load_trial, sharpe, validate
+from compare import SECONDARY, apply_cli_overrides, compare, fold_cuts, load_trial, sharpe, validate
 from evaluate import boundary_ns, digest, evaluate, preflight_holdout
 
 import naughty as nt
@@ -124,6 +124,7 @@ def initialize(db: sqlite3.Connection, frozen: dict) -> None:
     log = Path("results.tsv")
     if log.exists() and log.read_text().strip() != "\t".join(COLUMNS):
         raise ValueError("Existing results.tsv requires a separate campaign directory")
+    db.execute("CREATE TABLE closing_counts (extra INTEGER NOT NULL)")
     db.execute("CREATE TABLE protocol (config TEXT NOT NULL)")
     db.execute("INSERT INTO protocol VALUES (?)", (json.dumps(frozen),))
     db.execute("""CREATE TABLE trials (
@@ -196,6 +197,55 @@ def reserve(
     return record
 
 
+def check_count(db: sqlite3.Connection, extra: int | None) -> None:
+    if extra is not None:
+        prior = db.execute("SELECT max(extra) FROM closing_counts").fetchone()[0]
+        if prior is not None and extra < prior:
+            raise ValueError("Extra trial count cannot decrease after ranking")
+
+
+def rank_trials(records: list[dict], policy: dict, extra_trials: int) -> dict:
+    """Recheck provisional finalists with the closing denominator on verified evidence."""
+    if policy.get("selection") != "constrained":
+        raise ValueError("Ranking requires constrained selection")
+    if not records or records[0]["decision"] != "baseline" or records[-1]["decision"] == "pending":
+        raise ValueError("Complete the baseline and pending trials before ranking")
+    corrected = apply_cli_overrides(policy, extra_trials=extra_trials)
+    base = load_trial(Path(records[0]["evidence"]))
+    metric = policy.get("objective", "maximize_sharpe").removeprefix("maximize_")
+    ranked: list[dict] = []
+    excluded = {}
+    for r in records[1:]:
+        trial = r["trial_id"]
+        if r["decision"] != "review":
+            excluded[trial] = r["decision"]
+            continue
+        candidate = load_trial(Path(r["evidence"]))
+        report = compare(base, candidate, corrected)
+        if report["decision"] != "review":
+            excluded[trial] = report["decision"]
+            continue
+        secondary = {}
+        for key in policy.get("secondary_objectives", []):
+            value = candidate[0]["diagnostics"].get(SECONDARY[key])
+            if (
+                not isinstance(value, int | float)
+                or isinstance(value, bool)
+                or not math.isfinite(value)
+            ):
+                raise ValueError(f"Missing tie-breaker {key} for {trial}")
+            secondary[key] = value
+        ranked.append({"trial": trial, "score": report[metric][1], "secondary": secondary})
+    ranked.sort(key=lambda x: (-x["score"], *x["secondary"].values(), int(x["trial"][1:])))
+    return {
+        "metric": metric,
+        "extra_trials": extra_trials,
+        "ranked": ranked,
+        "excluded": excluded,
+        "finalist": ranked[0]["trial"] if ranked else None,
+    }
+
+
 def _check_holdout_reservation(
     records: list[dict],
     ho_records: list[dict],
@@ -242,6 +292,12 @@ def _check_holdout_reservation(
     if not ho_records:
         if extra_trials is None:
             raise ValueError("Declare --extra-trials for the finalist (use 0 if none)")
+        if policy.get("selection") == "constrained":
+            ranking = rank_trials(records, policy, extra_trials)
+            if ranking["finalist"] != trial_id:
+                raise ValueError(
+                    f"Only the top constrained finalist may open holdout: {ranking['finalist']}"
+                )
         corrected = apply_cli_overrides(policy, extra_trials=extra_trials)
         final = compare(
             load_trial(Path(records[0]["evidence"])),
@@ -357,7 +413,11 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
             )
     record["artifacts"] = {**meta["artifacts"], "result.json": digest(out / "result.json")}
     record["scores"] = json.dumps(
-        {k: meta["diagnostics"][k] for k in ("sharpe", "max_drawdown", "trade_count")}
+        {
+            k: meta["diagnostics"][k]
+            for k in ("sharpe", "cagr", "volatility", "max_drawdown", "trade_count")
+            if k in meta["diagnostics"]
+        }
     )
     record["signal_check"] = meta["signal_check"]
     record["decision"] = "baseline"
@@ -378,7 +438,8 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
 def complete_holdout(record: dict, frozen: dict) -> None:
     verify(record)
     out = Path(record["evidence"])
-    meta, _ = load_trial(out)
+    meta, frame = load_trial(out)
+    record["last_scored_ns"] = int(frame["ts_event"][-1])
     if (
         meta["manifest"] != json.loads(Path("manifest.json").read_text())
         or meta.get("holdout_sha256") != record["holdout_sha256"]
@@ -389,7 +450,11 @@ def complete_holdout(record: dict, frozen: dict) -> None:
         raise ValueError("Holdout result does not match reservation")
     record["artifacts"] = {**meta["artifacts"], "result.json": digest(out / "result.json")}
     record["scores"] = json.dumps(
-        {k: meta["diagnostics"][k] for k in ("sharpe", "max_drawdown", "trade_count")}
+        {
+            k: meta["diagnostics"][k]
+            for k in ("sharpe", "cagr", "volatility", "max_drawdown", "trade_count")
+            if k in meta["diagnostics"]
+        }
     )
     record["signal_check"] = meta["signal_check"]
     record["decision"] = "evaluated"
@@ -437,6 +502,7 @@ def update(
                 raise ValueError("Campaign closed after opening the sealed holdout")
             return reserve(db, records, args, policy["budget"])
         if args.action == "holdout":
+            check_count(db, args.extra_trials)
             return reserve_holdout(
                 db,
                 records,
@@ -446,6 +512,13 @@ def update(
                 policy,
                 expected_holdout_sha256=expected_holdout_sha256,
             )
+        if args.action == "rank":
+            if ho_records:
+                raise ValueError("Selection closed after opening the sealed holdout")
+            check_count(db, args.extra_trials)
+            ranking = rank_trials(records, policy, args.extra_trials)
+            db.execute("INSERT INTO closing_counts VALUES(?)", (args.extra_trials,))
+            return ranking
         if args.action == "ledgers":
             paths = {}
             excluded = {}
@@ -563,6 +636,7 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
             raise ValueError("Development snapshot changed")
         records = rows(db)
         ho_records = holdout_rows(db)
+        check_count(db, args.extra_trials)
     for r in records:
         if r["decision"] not in ("pending", "error", "invalid"):
             verify(r)
@@ -606,6 +680,9 @@ def main() -> None:
         type=int,
         help="Required for the finalist. Count mid-campaign screens and sweep cells, even if zero.",
     )
+    sub.add_parser(
+        "rank", help="Rank constrained review candidates before opening holdout"
+    ).add_argument("--extra-trials", type=int, required=True)
     sub.add_parser("ledgers", help="List verified development ledgers in trial order")
     sub.add_parser("status", help="Recover the export and display the remaining budget")
     sub.add_parser("finish", help="Recover completed evidence without scoring").add_argument(
@@ -632,7 +709,7 @@ def main() -> None:
     with closing(sqlite3.connect(journal, timeout=60)) as db:
         action = args.action
         record = update(db, args, policy, expected_holdout_sha256=expected_ho_sha)
-        if action == "ledgers":
+        if action in ("ledgers", "rank"):
             print(json.dumps(record, indent=2))
             return
         status = export(db, policy["budget"])

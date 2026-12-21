@@ -477,13 +477,104 @@ def _history(
     return history, available
 
 
+def path_quality(equity: pl.DataFrame, capital: float) -> dict:
+    """UTC close-to-close P&L. Use the last available close at each calendar cutoff."""
+    ts = equity["ts_event"].cast(pl.Datetime("ns"))
+    marks = equity["equity"].to_numpy()
+    dates = ts.dt.date()
+    last = np.r_[np.flatnonzero(np.diff(dates.to_numpy())), len(marks) - 1]
+    daily = marks[last]
+    changes = np.diff(daily, prepend=capital)
+    profit = float(daily[-1] - capital)
+    quality = {
+        "best_10_days_profit_share": float(np.sort(changes)[-10:].sum() / profit)
+        if profit > 0
+        else None,
+        "positive_day_fraction": float(np.mean(changes > 0)),
+    }
+    days = dates.gather(last)
+    for months in (3, 6):
+        cutoff = days.dt.offset_by(f"-{months}mo")
+        prior = np.searchsorted(days.to_numpy(), cutoff.to_numpy(), side="right") - 1
+        valid = (prior >= 0) & (daily[prior] > 0)
+        quality[f"worst_{months}m_return"] = (
+            float(np.min(daily[valid] / daily[prior[valid]] - 1)) if valid.any() else None
+        )
+    # Measure trough-to-recovery separately from peak-to-recovery, including initial capital.
+    underwater = marks < np.maximum.accumulate(np.r_[capital, marks])[1:]
+    changes_at = np.flatnonzero(np.diff(np.r_[False, underwater, False]))
+    recoveries = [
+        int(end - start - np.argmin(marks[start:end]))
+        for start, end in changes_at.reshape(-1, 2)
+        if end < len(marks)
+    ]
+    quality["longest_recovery_bars"] = max(recoveries, default=None)
+    quality["unrecovered_bars"] = int(len(marks) - changes_at[-2]) if underwater[-1] else 0
+    return quality
+
+
+def scenarios(config: dict) -> list[tuple[str, float]]:
+    """Additional development cells only. Cash earns zero in this evaluator."""
+    spec = config.get("robustness", {})
+    if not isinstance(spec, dict) or spec.keys() - {
+        "start_dates",
+        "cost_multipliers",
+        "zero_cash_yield",
+    }:
+        raise ValueError("Unknown robustness settings")
+    if spec.get("zero_cash_yield", True) is not True:
+        raise ValueError("Only zero cash yield is supported")
+    dates, costs = spec.get("start_dates", []), spec.get("cost_multipliers", [])
+    if not isinstance(dates, list) or not isinstance(costs, list):
+        raise TypeError("Expected lists of start_dates and cost_multipliers")
+    start = config["score_start"]
+    if any(
+        not isinstance(d, str)
+        or not boundary_ns(start) <= boundary_ns(d) < boundary_ns(config["holdout_start"])
+        for d in dates
+    ):
+        raise ValueError("Stress starts must be within development")
+    if any(type(c) not in (int, float) or not math.isfinite(c) or c < 1 for c in costs):
+        raise ValueError("Invalid cost multiplier")
+    starts = {boundary_ns(d): d for d in [*dates, start]}
+    return [
+        (d, c)
+        for _, d in sorted(starts.items())
+        for c in sorted({1, *costs})
+        if (d, c) != (start, 1)
+    ]
+
+
+def stress_config(config: dict, scenario: tuple[str, float]) -> dict:
+    start, multiplier = scenario
+    fees = config["fees"].copy()
+    for key in ("maker", "taker", "stop_slip_offset"):
+        if key in fees:
+            # A larger rebate would make the stress more favorable.
+            fees[key] = fees[key] * multiplier if fees[key] >= 0 else fees[key] / multiplier
+    return dict(config, score_start=start, fees=fees)
+
+
 def _prepare_inputs(
-    candidate: Path, *, holdout: Path | None = None, expected_holdout_sha256: str | None = None
+    candidate: Path,
+    *,
+    holdout: Path | None = None,
+    expected_holdout_sha256: str | None = None,
+    scenario: tuple[str, float] | None = None,
 ) -> _PreparedInputs:
     root = Path(__file__).parent
     config = json.loads((root / "manifest.json").read_text())
+    if scenario is not None:
+        if holdout is not None:
+            raise ValueError("Scenarios are development only")
+        config = stress_config(config, scenario)
     capital = config.get("capital")
-    if type(capital) not in (int, float) or not math.isfinite(capital) or capital <= 0:
+    if (
+        isinstance(capital, bool)
+        or not isinstance(capital, int | float)
+        or not math.isfinite(capital)
+        or capital <= 0
+    ):
         raise ValueError("capital must be positive and finite")
     if type(config.get("compare_baseline", True)) is not bool:
         raise ValueError("compare_baseline must be a JSON boolean")
@@ -734,6 +825,7 @@ def evaluate(
     holdout: Path | None = None,
     expected_holdout_sha256: str | None = None,
     quiet: bool = False,
+    _scenario: tuple[str, float] | None = None,
 ) -> dict[str, object] | None:
     if output is None and holdout is not None:
         raise ValueError("Do not inspect a sealed holdout with check-only")
@@ -755,10 +847,17 @@ def evaluate(
         coverage,
         funding_counts,
         missing_funding_symbols,
-    ) = _prepare_inputs(candidate, holdout=holdout, expected_holdout_sha256=expected_holdout_sha256)
+    ) = _prepare_inputs(
+        candidate,
+        holdout=holdout,
+        expected_holdout_sha256=expected_holdout_sha256,
+        scenario=_scenario,
+    )
+    grid = scenarios(config) if holdout is None and _scenario is None else []
     missing_funding = holdout is None and bool(missing_funding_symbols)
     if output is None:
         summary: dict[str, object] = {
+            "stress_runs": len(grid),
             "required_stream_finite_rows": coverage,
             "warmup_bars": warmup_bars,
             "scored_bars": scored_bars,
@@ -772,6 +871,10 @@ def evaluate(
                 "before scoring"
             ]
             summary["blocked"] = True
+        for cell in grid:
+            check = evaluate(candidate, None, quiet=True, _scenario=cell)
+            if check and check.get("blocked"):
+                raise ValueError(f"Blocked stress preflight: {cell}")
         if not quiet:
             print(json.dumps(summary))
         return summary
@@ -803,7 +906,8 @@ def evaluate(
     if strategy.weights_spec is not None:
         recorder = FillRecorder(dataset.instrument_id_strs, traded)
         compiled.naughty_set_observer(recorder)
-    output.mkdir(parents=True, exist_ok=False)
+    if _scenario is None:
+        output.mkdir(parents=True, exist_ok=False)
     result = execute_nautilus_backtest(
         compiled,
         strategy_name=strategy.name,
@@ -812,12 +916,34 @@ def evaluate(
         settle_funding=config["settle_funding"],
     )
     ledger = nt.validation.ReturnLedger.from_runs(result, code_version=revision)
-    ledger.save(output / "returns.parquet")
+
     trades, equity, signals = result.trades(), result.equity_curve(), result.watched()
+    returns = ledger.to_polars()
+    replay = verify_signals(strategy, signals, trades, returns["ts_event"])
+    diagnostics = result.diagnose()
+    if _scenario is not None:
+        return {
+            "score_start": _scenario[0],
+            "cost_multiplier": _scenario[1],
+            "signal_check": replay,
+            "scored_bars": scored_bars,
+            "candidate_sha256": revision,
+            "returns_sha256": fingerprint(returns, ["net_return"]),
+            "diagnostics": {
+                key: diagnostics[key]
+                for key in ("cagr", "sharpe", "volatility", "max_drawdown", "trade_count")
+            },
+        }
+    stresses = []
+    for cell in grid:
+        run = evaluate(candidate, output, _scenario=cell)
+        if not run or run["candidate_sha256"] != revision:
+            raise ValueError("Candidate changed during stress evaluation")
+        stresses.append(run)
+    ledger.save(output / "returns.parquet")
     trades.write_parquet(output / "trades.parquet")
     equity.write_parquet(output / "equity.parquet")
     signals.write_parquet(output / "signals.parquet")
-    returns = ledger.to_polars()
     aligned = bool(fields) and signal_clock_matches(signals, returns["ts_event"], traded)
     simple = (
         strategy.weights_spec is None
@@ -852,7 +978,7 @@ def evaluate(
         "signal_fields": fields,
         "funding_finite_rows": funding_counts,
         "required_stream_finite_rows": coverage,
-        "signal_check": verify_signals(strategy, signals, trades, returns["ts_event"]),
+        "signal_check": replay,
         "signals_sha256": fingerprint(signals, fields) if aligned else None,
         "returns_sha256": fingerprint(returns, ["net_return"]),
         "terminal_qty": terminal,
@@ -863,7 +989,9 @@ def evaluate(
         "manifest": config,
         "warmup_bars": warmup_bars,
         "scored_bars": scored_bars,
-        "diagnostics": result.diagnose(),
+        "diagnostics": diagnostics,
+        "quality": path_quality(equity, config["capital"]),
+        "scenarios": stresses,
     }
     if holdout is not None:
         evidence["holdout_sha256"] = source_sha

@@ -1,6 +1,9 @@
 # Research outcome
 
 - Decision, finalist tie-break rule and stopping reason, including whether any improvement was verified
+- Selection mode and objective, absolute limits, standalone bounds, ranked finalists and any underperformance relative to the benchmark
+- Development stress grid, failed cells and assumptions for idle cash, reserve assets, fees, spreads and impact
+- Ulcer Index, time underwater, completed and ongoing recoveries, worst rolling returns, profitable days and dependence on the best ten days
 - Baseline and selected revisions, fold scores (including recent-fold check), exposure-matched drift or beta attribution, skewness/leave-one-block-out stability, uncertainty and failed gates
 - Nominal attempts (including raw-forecast checks and unpooled screens), pooled ledger trials, distinct signals and return paths, search correction and gaps
 - Reconciliation, single-factor parsimony and trade counts, pretraining-cutoff overlap, execution assumptions and limitations

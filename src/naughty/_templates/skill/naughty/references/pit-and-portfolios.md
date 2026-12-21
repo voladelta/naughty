@@ -16,3 +16,20 @@ Use `nt.listing_age()` for elapsed days since the first finite bar. Wall-time `m
 Mode B uses weights for sizing. Keep dictionary legs fully symbol-bound and free of cross-sectional operators. Use vector weights for a ranked pool. Fixed dictionary legs bypass the universe membership check at rebalance, though stale-position checks still apply. Emergency stops support `pct=` or `offset=`, with a reference and cooldown. Keep Mode A targets, scale-outs, trailing stops and hold limits out of Mode B.
 
 See [PIT momentum](../examples/pit_momentum.py), [pair weights](../examples/mode_b.py) and [stage masks](dsl-and-streams.md).
+
+## Stateful portfolio research
+
+Run the [offline reserve example](../examples/stateful_portfolio.py) with
+`uv run python .agents/skills/naughty/examples/stateful_portfolio.py`.
+It fits the next risk budget from each completed 20-bar fold, preserves
+the equity high-water mark and moves from actual share inventory toward
+a reduced or restored target. A separate reserve leg leaves 10% target
+cash before costs. Verify realized cash after fills, fees and rounding.
+
+Use a continuous account to carry positions and cash across development
+folds. Model checkpoints preserve the decision state only. Restoring
+a model into a flat account changes the experiment. The example uses
+aligned daily synthetic data and a fixed refit schedule. In a campaign
+align refits to the intended dates including warmup, check availability,
+and preserve the separate flat start at holdout. Reconcile Mode B fills
+and independently replay target weights before interpreting results.

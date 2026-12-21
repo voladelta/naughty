@@ -955,3 +955,67 @@ def test_compare_and_campaign_audit_fixes(tmp_path: Path, monkeypatch: pytest.Mo
     swapped = cli("holdout", "T001", str(ho_path), "--extra-trials", "0", hook=swap_hook)
     assert swapped.returncode != 0 and "changed since preflight" in swapped.stderr
     assert json.loads(cli("status").stdout)["holdout"] is None
+
+
+def test_growth_mandate(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(TEMPLATE))
+    module = runpy.run_path(str(TEMPLATE / "compare.py"))
+    compare = module["compare"]
+    default = json.loads((TEMPLATE / "gates.json").read_text())
+    policy: dict = dict(
+        default,
+        objective="maximize_cagr",
+        min_cagr=0.1,
+        min_cagr_gain=0.01,
+        constraints={"max_drawdown": 0.2, "max_annualized_volatility": 0.14},
+        block_bars=[7],
+    )
+    del policy["min_sharpe"], policy["min_sharpe_gain"]
+    n = 65
+    days = np.arange(n) + 2 * (np.arange(n) // 5)
+    noise = np.random.default_rng(2).uniform(-0.001, 0.001, n)
+    pair = np.column_stack((0.0005 + noise / 10, 0.002 + noise))
+
+    def trial(x):
+        meta = {
+            "manifest": {"timeframe": "1d"},
+            "evaluator_sha256": "x",
+            "naughty": "x",
+            "diagnostics": {"max_drawdown": 0.2, "volatility": 0.14, "ulcer_index": 0.03},
+        }
+        return meta, pl.DataFrame(
+            {"net_return": x, "ts_event": days * 86400000000000, "periods_per_year": 252}
+        )
+
+    a, b = map(trial, pair.T)
+    report = compare(a, b, policy)
+    assert report["decision"] == "review" and report["wins"] == 4
+    assert report["path_metrics"][1]["ulcer_index"] == 0.03
+    assert report["sharpe"][1] < report["sharpe"][0]
+    assert compare(a, b, default)["decision"] == "reject"
+    assert compare(b, a, policy)["decision"] == "reject"
+    # Direct compounding includes weekends and truncates the last circular block.
+    exponent = 365.25 / (days[-1] + 1)
+    assert report["cagr"] == pytest.approx((1 + pair).prod(axis=0) ** exponent - 1)
+    starts = np.random.default_rng(policy["seed"]).integers(n, size=(policy["draws"], 10))
+    idx = (starts[:, :, None] + np.arange(7)).reshape(len(starts), -1)[:, :n] % n
+    draws = (1 + pair[idx]).prod(axis=1) ** exponent - 1
+    q = report["tail"]
+    assert report["lower"]["7"] == pytest.approx(np.quantile(draws[:, 1] - draws[:, 0], q))
+    assert report["cand_lower"]["7"] == pytest.approx(np.quantile(draws[:, 1], q))
+    uncertain = (report["cand_lower"]["7"] + report["cagr"][1]) / 2
+    assert compare(a, b, dict(policy, min_cagr=uncertain))["decision"] == "inconclusive"
+    for key in policy["constraints"]:
+        limited = compare(a, b, dict(policy, constraints={key: 0.1}))
+        assert limited["decision"] == "reject" and not limited["gates"][key]
+    for change in (
+        {"objective": "unknown"},
+        {"min_sharpe": 0},
+        {"min_cagr_gain": True},
+        {"constraints": {"max_drawdown": float("nan")}},
+        {"constraints": {"max_vol": 0.1}},
+    ):
+        with pytest.raises(ValueError, match=r"Invalid|Remove"):
+            module["validate"](dict(policy, **change))
+    with pytest.raises(ValueError, match="positive wealth"):
+        compare(a, trial(np.full(n, -1.0)), policy)

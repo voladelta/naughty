@@ -947,3 +947,190 @@ def test_staggered_portfolio_reconciliation(tmp_path):
         check(pl.concat([bars, bars.head(1).with_columns(timestamp=pl.lit(times[3] + 1))]))
     with pytest.raises(ValueError, match="clock mismatch"):
         check(bars.with_columns(ts_init=pl.col("timestamp") + 1))
+
+
+def test_cagr_matches_saved_engine_results(case):
+    c, ev, _ = case
+    policy = json.loads(Path("gates.json").read_text())
+    del policy["min_sharpe"], policy["min_sharpe_gain"]
+    policy.update(objective="maximize_cagr", min_cagr_gain=0.0, block_bars=[4])
+    runs = []
+    for n in (10, 50):
+        out = Path(f"growth{n}")
+        ev.evaluate(Path(f"ema{n}.py"), out)
+        runs.append(c.load_trial(out))
+    report = c.compare(*runs, policy)
+    assert report["cagr"] == pytest.approx([m["diagnostics"]["cagr"] for m, _ in runs])
+    for metrics in report["path_metrics"]:
+        assert metrics["volatility"] is not None and metrics["ulcer_index"] is not None
+        assert metrics["worst_3m_return"] is None and metrics["worst_6m_return"] is None
+
+
+def test_quality_calendar_and_recovery(case):
+    _, ev, _ = case
+    # A partial first UTC day, a completed recovery and an open drawdown.
+    hours = np.r_[0, 1, 24 * np.arange(1, 201)]
+    marks = np.r_[110.0, 100.0, 80.0, 90.0, 100.0, np.full(196, 120.0), 90.0]
+    frame = pl.DataFrame({"ts_event": hours * 3600_000_000_000, "equity": marks})
+    quality = ev.path_quality(frame, 100)
+    assert quality["longest_recovery_bars"] == 3
+    assert quality["unrecovered_bars"] == 1
+    assert quality["best_10_days_profit_share"] is None
+    assert quality["worst_3m_return"] == quality["worst_6m_return"] == -0.25
+    assert ev.path_quality(frame.head(201), 100)["best_10_days_profit_share"] == 2
+
+
+def test_constrained_campaign_and_registry(case, monkeypatch, capsys, tmp_path):
+    c, _, raw = case
+
+    def cli(*args):
+        monkeypatch.setattr(sys, "argv", ["campaign.py", *args])
+        c.main()
+        return json.loads(capsys.readouterr().out)
+
+    prices = 1000 + np.arange(raw.height) * 0.1
+    bars = raw.with_columns(
+        open=pl.Series(prices),
+        high=pl.Series(prices + 1),
+        low=pl.Series(prices - 1),
+        close=pl.Series(prices),
+    )
+    freeze(
+        bars.head(240),
+        mechanism="inventory",
+        parent_campaign="prototype",
+        robustness={
+            "start_dates": ["2026-01-05T00:00:00Z"],
+            "cost_multipliers": [1, 2, 3],
+            "zero_cash_yield": True,
+        },
+    )
+    gates = json.loads(Path("gates.json").read_text())
+    for k in ("min_sharpe", "min_sharpe_gain", "max_drawdown_increase"):
+        del gates[k]
+    gates.update(
+        selection="constrained",
+        objective="maximize_cagr",
+        min_cagr=0,
+        constraints={"min_cagr": 0.01, "max_annualized_volatility": 0.14, "max_drawdown": 0.2},
+        secondary_objectives=["minimize_ulcer_index", "minimize_time_underwater"],
+        block_bars=[4],
+        min_trades=1,
+    )
+    Path("gates.json").write_text(json.dumps(gates))
+    for i in (0, 1, 2, 3):
+        Path(f"s{i}.py").write_text(
+            "import naughty as nt\n"
+            f"strategy=nt.Strategy('s{i}').long(enter=nt.close>0).size(qty={i + 1})\n"
+        )
+    cli("init", "s3.py")
+    for i in (1, 2, 2):
+        out = cli("run", f"s{i}.py", "adjust size")
+        assert out["decision"] == "review"
+        assert out["comparison"]["lower"]["4"] < 0
+        assert "paired" not in out["comparison"]["gates"]
+    ranked = cli("rank", "--extra-trials", "2")
+    assert [r["trial"] for r in ranked["ranked"]] == ["T002", "T003", "T001"]
+    meta, _ = c.load_trial(Path("evidence/T001"))
+    cells = meta["scenarios"]
+    assert len(cells) == 5 and cells[-1]["scored_bars"] == 144
+    assert cells[0]["diagnostics"]["cagr"] > cells[1]["diagnostics"]["cagr"]
+    assert cells[0]["returns_sha256"] != meta["returns_sha256"]
+    baseline = c.load_trial(Path("evidence/T000"))
+    trial = c.load_trial(Path("evidence/T001"))
+    trial[0]["scenarios"][0]["diagnostics"]["max_drawdown"] = 0.21
+    assert c.compare(baseline, trial, gates)["decision"] == "reject"
+    trial[0]["scenarios"].pop()
+    with pytest.raises(ValueError, match="Incomplete robustness"):
+        c.compare(baseline, trial, gates)
+    with pytest.raises(ValueError, match="cannot decrease"):
+        cli("holdout", "T002", "unread.parquet", "--extra-trials", "1")
+    with pytest.raises(ValueError, match="top constrained"):
+        cli("holdout", "T001", "unread.parquet", "--extra-trials", "2")
+    bars.slice(220).write_parquet("hold.parquet")
+    cli("holdout", "T002", "hold.parquet", "--extra-trials", "2")
+    assert not c.load_trial(Path("holdout_eval/T002"))[0]["scenarios"]
+    with pytest.raises(ValueError, match="Selection closed"):
+        cli("rank", "--extra-trials", "2")
+    refresh = runpy.run_path(str(SKILL / "scripts/research_registry.py"))["refresh"]
+    report = refresh(tmp_path, ["inventory"])
+    assert report == refresh(tmp_path)
+    assert report["engine_attempts"] == 4 and report["declared_extra_trials"] == 2
+    assert report["openings"][0]["trial"] == "T002"
+    assert report["openings"][0]["last_scored_ns"] > 0
+    assert report["duplicate_paths"]
+    assert len(report["similarity"]) == 4 and report["exhausted"] == [{"mechanism": "inventory"}]
+    assert report["campaigns"][0]["parent"] == "prototype"
+
+
+def test_registry_retains_related_history(case, tmp_path, monkeypatch, capsys):
+    c, _, _ = case
+    refresh = runpy.run_path(str(SKILL / "scripts/research_registry.py"))["refresh"]
+    monkeypatch.setattr(sys, "argv", ["campaign.py", "init", "ema10.py"])
+    c.main()
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["campaign.py", "run", "ema10.py", "unchanged rule"])
+    c.main()
+    assert json.loads(capsys.readouterr().out)["decision"] == "reject"
+    root = tmp_path / "project"
+    for name in ("a", "b"):
+        folder = root / name
+        folder.mkdir(parents=True)
+        for file in ("manifest.json", "gates.json", "campaign.sqlite3"):
+            shutil.copyfile(file, folder / file)
+        shutil.copytree("evidence", folder / "evidence")
+    report = refresh(root)
+    assert report["engine_attempts"] == 4
+    assert len(report["rejected"]) == 2
+    assert all(r["correlation"] == pytest.approx(1) for r in report["similarity"])
+    (root / "a").rename(tmp_path / "archive")
+    assert refresh(root) == report
+    (root / "b/evidence/T001/returns.parquet").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Changed evidence"):
+        refresh(root)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"start_dates": ["2026-01-11T00:00:00Z"]},
+        {"start_dates": ["2026-01-02T00:00:00Z"]},
+        {"cost_multipliers": [True]},
+        {"zero_cash_yield": False},
+    ],
+)
+def test_scenario_bounds(case, change):
+    _, ev, _ = case
+    config = json.loads(Path("manifest.json").read_text())
+    with pytest.raises(ValueError, match=r"Stress starts|multiplier|cash yield"):
+        ev.scenarios(dict(config, robustness=change))
+
+
+def test_reserve_portfolio_evidence(case):
+    c, ev, _ = case
+    source = SKILL / "examples/stateful_portfolio.py"
+    frames = runpy.run_path(str(source))["synthetic_panel"]()
+    panel = pl.concat(
+        [frame.with_columns(symbol=pl.lit(symbol)) for symbol, frame in frames.items()]
+    )
+    freeze(
+        panel,
+        timeframe="1d",
+        venue="EQUITY",
+        score_start="2025-01-21T00:00:00Z",
+        holdout_start="2025-05-01T00:00:00Z",
+        symbols=list(frames),
+        price_precision=4,
+        robustness={"cost_multipliers": [2]},
+    )
+    path = Path("manifest.json")
+    config = json.loads(path.read_text())
+    del config["symbol"]
+    path.write_text(json.dumps(config))
+    out = Path("portfolio")
+    ev.evaluate(source, out)
+    meta, _ = c.load_trial(out)
+    assert meta["signal_check"]["status"] == "manual"
+    assert meta["fill_count"] > 2 and meta["scenarios"][0]["cost_multiplier"] == 2
+    check = runpy.run_path(str(SKILL / "scripts/reconcile_equity.py"))["check_trial"]
+    assert check(out, Path("development.parquet"), "0.01", strict=True)[0] == 100

@@ -1,4 +1,4 @@
-"""Compare two frozen development trials using a prespecified paired Sharpe test."""
+"""Compare two frozen development trials using a prespecified paired Sharpe or CAGR test."""
 
 import argparse
 import json
@@ -14,12 +14,62 @@ from evaluate import (
     digest,
     fingerprint,
     metadata_digest,
+    scenarios,
     signal_clock_matches,
 )
 
 import naughty as nt
+from naughty.expr import parse_timeframe_ns
 
 MIN_TAIL_SAMPLES = 50
+SECONDARY = {
+    "minimize_ulcer_index": "ulcer_index",
+    "minimize_downside_deviation": "downside_volatility",
+    "minimize_time_underwater": "time_underwater_pct",
+    "minimize_max_drawdown": "max_drawdown",
+    "minimize_volatility": "volatility",
+}
+LIMITS = {
+    "max_drawdown": "max_drawdown",
+    "max_annualized_volatility": "volatility",
+    "min_cagr": "cagr",
+}
+
+
+def meets_limits(diagnostics: dict, policy: dict) -> dict:
+    checks = {}
+    for name, limit in policy.get("constraints", {}).items():
+        key = LIMITS[name]
+        value = diagnostics.get(key)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(value)
+            or (value < 0 and name.startswith("max_"))
+        ):
+            raise ValueError(f"Undefined {key}")
+        checks[name] = value >= limit if name.startswith("min_") else value <= limit
+    return checks
+
+
+def stress_checks(meta: dict, policy: dict) -> list[dict]:
+    runs = meta.get("scenarios", [])
+    if "holdout_sha256" in meta or "robustness" not in meta["manifest"]:
+        if runs:
+            raise ValueError("Unexpected scenarios")
+        return []
+    if [(r["score_start"], r["cost_multiplier"]) for r in runs] != scenarios(meta["manifest"]):
+        raise ValueError("Incomplete robustness grid")
+    checks = []
+    for run in runs:
+        if run["candidate_sha256"] != meta["candidate_sha256"]:
+            raise ValueError("Different stress candidate")
+        diag = run["diagnostics"]
+        gates = meets_limits(diag, policy)
+        gates["trades"] = diag["trade_count"] >= policy.get("min_trades", 0)
+        gates["signals"] = run["signal_check"]["status"] != "failed"
+        checks.append({**run, "gates": gates, "passed": all(gates.values())})
+    return checks
 
 
 def validate(policy: dict) -> None:
@@ -35,19 +85,59 @@ def validate(policy: dict) -> None:
         raise ValueError("Choose positive block lengths")
     if not 0 < policy["alpha"] < 1 or policy["min_fold_wins"] > folds:
         raise ValueError("Invalid alpha or fold requirement")
-    gain = policy["min_sharpe_gain"]
+    objective = policy.get("objective", "maximize_sharpe")
+    if objective not in ("maximize_sharpe", "maximize_cagr"):
+        raise ValueError("Invalid objective")
+    metric = objective.removeprefix("maximize_")
+    other = "sharpe" if metric == "cagr" else "cagr"
+    if f"min_{other}" in policy or f"min_{other}_gain" in policy:
+        raise ValueError(f"Remove {other} gates for {objective}")
+    mode = policy.get("selection", "paired")
+    if mode not in ("paired", "constrained"):
+        raise ValueError("Invalid selection")
+    secondary = policy.get("secondary_objectives", [])
+    if (
+        not isinstance(secondary, list)
+        or any(not isinstance(k, str) or k not in SECONDARY for k in secondary)
+        or len(set(secondary)) != len(secondary)
+    ):
+        raise ValueError("Invalid secondary_objectives")
+    if mode == "constrained":
+        if f"min_{metric}_gain" in policy or "max_drawdown_increase" in policy:
+            raise ValueError(
+                "Remove paired gain and relative drawdown gates for constrained selection"
+            )
+        if policy.get(f"min_{metric}", 0.0) is None:
+            raise ValueError("Constrained selection needs a standalone floor")
+    elif secondary:
+        raise ValueError("Secondary objectives require constrained selection")
+    limits = policy.get("constraints", {})
+    if not isinstance(limits, dict) or limits.keys() - LIMITS.keys():
+        raise ValueError("Invalid constraints")
+    for name, value in limits.items():
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ValueError(f"Invalid {name}")
+    label = "Sharpe" if metric == "sharpe" else "CAGR"
+    gain = policy.get(f"min_{metric}_gain", 0 if mode == "constrained" else None)
     if (
         isinstance(gain, bool)
         or not isinstance(gain, int | float)
         or not math.isfinite(gain)
         or gain < 0
     ):
-        raise ValueError("Invalid Sharpe margin")
-    min_sr = policy.get("min_sharpe", 0.0)
-    if min_sr is not None and (
-        isinstance(min_sr, bool) or not isinstance(min_sr, int | float) or not math.isfinite(min_sr)
+        raise ValueError(f"Invalid {label} margin")
+    minimum = policy.get(f"min_{metric}", 0.0)
+    if minimum is not None and (
+        isinstance(minimum, bool)
+        or not isinstance(minimum, int | float)
+        or not math.isfinite(minimum)
     ):
-        raise ValueError("Invalid minimum Sharpe")
+        raise ValueError(f"Invalid minimum {label}")
     min_trades = policy.get("min_trades", 0)
     if type(min_trades) is not int or min_trades < 0:
         raise ValueError("Invalid minimum trade count")
@@ -116,21 +206,45 @@ def sharpe(x: np.ndarray, annual: float) -> float | None:
     return float(x.mean() * math.sqrt(annual) / sd) if sd > 0 else None
 
 
+def elapsed_years(clock: np.ndarray, bar_ns: int) -> float:
+    """Match engine CAGR over elapsed calendar time, including the first bar."""
+    return (int(clock[-1]) - int(clock[0]) + bar_ns) / (365.25 * 86400e9)
+
+
+def cagr_scores(pair: np.ndarray, years: float) -> np.ndarray:
+    return np.expm1(np.minimum(np.log1p(pair).sum(axis=0) / years, 700.0))
+
+
 def bootstrap_bounds(
-    pair: np.ndarray, block: int, annual: float, policy: dict, *, quantile: float | None = None
+    pair: np.ndarray,
+    block: int,
+    annual: float,
+    policy: dict,
+    *,
+    quantile: float | None = None,
+    years: float | None = None,
 ) -> tuple[float | None, float | None]:
     """Circular paired samples, truncated to original length. Batch to bound memory."""
     n = len(pair)
     sizes = np.full((n + block - 1) // block, block)
     sizes[-1] = n - (len(sizes) - 1) * block
     rng = np.random.default_rng(policy["seed"])
-    pair = _rescale(pair)
-    center = pair.mean(axis=0)
-    shifted = pair - center
-    raw_ext = np.concatenate((pair, pair[:block]))
-    extended = np.concatenate((shifted, shifted[:block]))
-    moments = np.column_stack((extended, extended**2, (raw_ext != 0.0).astype(np.float64)))
-    prefix = np.vstack((np.zeros(6), moments.cumsum(axis=0)))
+    if policy.get("objective") == "maximize_cagr":
+        if years is None or years <= 0 or np.any(pair <= -1):
+            raise ValueError("CAGR requires positive duration and positive wealth")
+        center = None
+        logs = np.log1p(pair)
+        extended = np.concatenate((logs, logs[:block]))
+        prefix = np.vstack((np.zeros(2), extended.cumsum(axis=0)))
+    else:
+        years = None
+        pair = _rescale(pair)
+        center = pair.mean(axis=0)
+        shifted = pair - center
+        raw_ext = np.concatenate((pair, pair[:block]))
+        extended = np.concatenate((shifted, shifted[:block]))
+        moments = np.column_stack((extended, extended**2, (raw_ext != 0.0).astype(np.float64)))
+        prefix = np.vstack((np.zeros(6), moments.cumsum(axis=0)))
     batch = max(1, 200_000 // len(sizes))
     draws = policy["draws"]
     gains = np.empty(draws, dtype=np.float64)
@@ -142,6 +256,12 @@ def bootstrap_bounds(
         count = min(batch, draws - start)
         idx = rng.integers(n, size=(count, len(sizes)))
         sums = (prefix[idx + sizes] - prefix[idx]).sum(axis=1)
+        if years is not None:
+            scores = np.expm1(np.minimum(sums / years, 700.0))
+            gains[start : start + count] = scores[:, 1] - scores[:, 0]
+            cand_scores[start : start + count] = scores[:, 1]
+            continue
+        assert center is not None
         dmeans = sums[:, :2] / n
         means = dmeans + center
         ss = sums[:, 2:4] - n * dmeans**2
@@ -246,8 +366,23 @@ def _compare(
     cuts = fold_cuts(a["ts_event"].to_numpy(), policy)
     pair = np.column_stack([f["net_return"].to_numpy() for f in (a, b)])
     folds = np.array_split(pair, cuts)
-    scores = [sharpe(x, annual) for x in pair.T]
-    splits = [[sharpe(x, annual) for x in fold.T] for fold in folds]
+    sharpes = [sharpe(x, annual) for x in pair.T]
+    metric = policy.get("objective", "maximize_sharpe").removeprefix("maximize_")
+    years = None
+    if metric == "cagr":
+        if np.any(pair <= -1):
+            raise ValueError("CAGR requires positive wealth")
+        clock = a["ts_event"].to_numpy()
+        bar_ns = parse_timeframe_ns(old["manifest"]["timeframe"])
+        years = elapsed_years(clock, bar_ns)
+        scores = cagr_scores(pair, years).tolist()
+        splits = [
+            cagr_scores(f, elapsed_years(t, bar_ns)).tolist()
+            for f, t in zip(folds, np.array_split(clock, cuts), strict=True)
+        ]
+    else:
+        scores = sharpes
+        splits = [[sharpe(x, annual) for x in fold.T] for fold in folds]
     drawdowns = [float(m["diagnostics"]["max_drawdown"]) for m in (old, new)]
     if not all(math.isfinite(x) for x in drawdowns):
         raise ValueError("Undefined drawdown")
@@ -261,7 +396,24 @@ def _compare(
             if count < 5
         ],
         "signal_checks": checks,
-        "sharpe": scores,
+        "objective": f"maximize_{metric}",
+        "selection": policy.get("selection", "paired"),
+        "sharpe": sharpes,
+        "path_metrics": [
+            {
+                key: m["diagnostics"].get(key)
+                for key in (
+                    "cagr",
+                    "volatility",
+                    "downside_volatility",
+                    "ulcer_index",
+                    "time_underwater_pct",
+                    "max_drawdown_duration_bars",
+                )
+            }
+            | m.get("quality", {})
+            for m in (old, new)
+        ],
         "folds": splits,
         "drawdown": drawdowns,
         "tail": quantile,
@@ -269,7 +421,12 @@ def _compare(
         "extra_trials": int(policy.get("extra_trials", 0)),
         "draws": policy["draws"],
     }
-    if "failed" in checks:
+    if metric == "cagr":
+        result["cagr"] = scores
+    stresses = stress_checks(new, policy)
+    if stresses:
+        result["scenarios"] = stresses
+    if "failed" in checks or any(not r["gates"]["signals"] for r in stresses):
         return dict(result, decision="inconclusive", reason="Signal replay mismatch")
     min_trades = policy.get("min_trades", 0)
     trades_ok = True
@@ -284,39 +441,48 @@ def _compare(
         ):
             raise ValueError("Undefined trade_count")
         trades_ok = int(raw_trades) >= min_trades
-    base_sharpe, cand_sharpe = scores
-    if cand_sharpe is None and not trades_ok:
+    base_score, cand_score = scores
+    if cand_score is None and not trades_ok:
         return dict(
             result,
             gates={"trades": False},
             decision="reject",
             reason="Insufficient trades",
         )
-    if base_sharpe is None or cand_sharpe is None:
+    if base_score is None or cand_score is None:
         return dict(result, decision="inconclusive", reason="Undefined Sharpe")
-    defined_folds = sum(left is not None for left, _ in splits)
-    wins = sum(right is not None and left is not None and right > left for left, right in splits)
+    constrained = result["selection"] == "constrained"
+    minimum = policy.get(f"min_{metric}", 0.0)
+    floor = None if minimum is None else float(minimum)
+    hurdles = [(floor if constrained else left, right) for left, right in splits]
+    defined_folds = sum(
+        left is not None and (not constrained or right is not None) for left, right in hurdles
+    )
+    wins = sum(right is not None and left is not None and right > left for left, right in hurdles)
     sampled = {
-        str(b): bootstrap_bounds(pair, b, annual, policy, quantile=quantile)
+        str(b): bootstrap_bounds(pair, b, annual, policy, quantile=quantile, years=years)
         for b in policy["block_bars"]
     }
     bounds = {k: v[0] for k, v in sampled.items()}
     cand_bounds = {k: v[1] for k, v in sampled.items()}
-    dd_slack = float(policy.get("max_drawdown_increase", 0.0))
-    min_sr = policy.get("min_sharpe", 0.0)
-    floor_sr = None if min_sr is None else float(min_sr)
     gates = {
-        "floor": True if floor_sr is None else cand_sharpe > floor_sr,
-        "margin": cand_sharpe > base_sharpe + policy["min_sharpe_gain"],
-        "drawdown": drawdowns[1] <= drawdowns[0] + dd_slack,
+        "floor": floor is None or cand_score > floor,
         "trades": trades_ok,
-        "folds": wins >= policy["min_fold_wins"],
+        **meets_limits(new["diagnostics"], policy),
     }
-    gates["paired"] = all(v is not None and v > 0 for v in bounds.values())
-    if floor_sr is not None:
-        gates["standalone"] = all(v is not None and v > floor_sr for v in cand_bounds.values())
+    if stresses:
+        gates["robustness"] = all(r["passed"] for r in stresses)
+    if not constrained:
+        gates["margin"] = cand_score > base_score + policy[f"min_{metric}_gain"]
+        gates["drawdown"] = drawdowns[1] <= drawdowns[0] + policy.get("max_drawdown_increase", 0.0)
+    point_pass = all(gates.values())
+    gates["folds"] = wins >= policy["min_fold_wins"]
+    if not constrained:
+        gates["paired"] = all(v is not None and v > 0 for v in bounds.values())
+    if floor is not None:
+        gates["standalone"] = all(v is not None and v > floor for v in cand_bounds.values())
     reason: str | None = None
-    if not (gates["floor"] and gates["margin"] and gates["drawdown"] and gates["trades"]):
+    if not point_pass:
         decision = "reject"
     elif not gates["folds"]:
         if defined_folds < policy["min_fold_wins"]:
@@ -324,19 +490,19 @@ def _compare(
             reason = "Insufficient active folds"
         else:
             decision = "reject"
-    elif not gates["paired"]:
+    elif not constrained and not gates["paired"]:
         decision = "inconclusive"
         reason = (
             "Zero-variance bootstrap draw"
             if any(v is None for v in bounds.values())
             else "Paired uncertainty overlaps zero"
         )
-    elif floor_sr is not None and not gates["standalone"]:
+    elif floor is not None and not gates["standalone"]:
         decision = "inconclusive"
         reason = (
             "Zero-variance bootstrap draw"
             if any(v is None for v in cand_bounds.values())
-            else "Standalone uncertainty overlaps min_sharpe"
+            else f"Standalone uncertainty overlaps min_{metric}"
         )
     else:
         decision = "review"

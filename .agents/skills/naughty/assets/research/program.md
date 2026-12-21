@@ -80,7 +80,7 @@ for subsequent revisions. Avoid rescoring outside the journal.
 ## Journal a fixed-baseline campaign
 
 Copy this entire directory into a new campaign folder. Set the mandate above,
-manifest.json and gates.json (including `min_sharpe`, default `0.0` or `null` for
+manifest.json and gates.json (by default including `min_sharpe`, default `0.0` or `null` for
 loss-reduction mandates; `max_drawdown_increase`, default `0.0`; and `min_trades`,
 default `0`—set positive on historical data to block low-sample filter stacking) before scoring.
 Choose block lengths for the dependence horizon. Count all pre-campaign alternatives—including the
@@ -141,6 +141,132 @@ It revalidates completed evidence, refuses to discard a valid result and
 records an invalid trial while preserving its files. Failed and invalid
 attempts consume budget. Restore altered frozen files from the original
 copies. If the baseline failed, keep the record and start a separate campaign.
+
+### Choosing a development objective
+
+The default is `maximize_sharpe`. For a growth mandate, replace both
+`min_sharpe` and `min_sharpe_gain` in `gates.json` before initialization
+with the following fields, retaining the budget, folds, relative drawdown
+limit, trade count and bootstrap settings. These numbers are examples.
+
+```json
+{
+  "objective": "maximize_cagr",
+  "min_cagr": 0.1639,
+  "min_cagr_gain": 0.01,
+  "constraints": {
+    "max_drawdown": 0.20,
+    "max_annualized_volatility": 0.14
+  }
+}
+```
+
+This is a paired superiority test. Choose a credible, active benchmark
+within the risk budget before searching. If the incumbent is too risky,
+also report it separately. A lower-growth candidate cannot beat it on
+CAGR just by meeting the risk limits. Freeze a ranking rule among
+`review` candidates, for example highest CAGR then lowest Ulcer Index.
+Paired mode leaves the choice among review candidates to the frozen ranking rule.
+
+The objective determines point margin, fold wins, paired bounds and
+standalone bounds. The example requires more than one percentage point
+of observed growth improvement, positive corrected improvement bounds,
+and both observed CAGR and every standalone lower bound strictly above
+16.39%. The floor defaults to zero. Use `null` only for a purely relative
+test. CAGR compounds net returns over elapsed calendar years including
+the first bar. Each paired draw spans the original duration. A loss of
+100% or more invalidates log compounding. The active Sharpe check on
+T000 still applies when recording the baseline.
+
+Optional constraints are inclusive point limits on candidate diagnostics.
+In paired mode both absolute and relative drawdown limits apply.
+
+### Constrained selection
+
+Use this mode when the mandate defines acceptable outcomes independently
+of T000. To adapt the default `gates.json`, remove `min_sharpe`,
+`min_sharpe_gain` and `max_drawdown_increase`, then merge these fields.
+
+```json
+{
+  "selection": "constrained",
+  "objective": "maximize_cagr",
+  "min_cagr": 0.0,
+  "constraints": {
+    "min_cagr": 0.1639,
+    "max_drawdown": 0.20,
+    "max_annualized_volatility": 0.14
+  },
+  "secondary_objectives": [
+    "minimize_ulcer_index",
+    "minimize_downside_deviation",
+    "minimize_time_underwater"
+  ]
+}
+```
+
+Here `constraints.min_cagr` sets the inclusive observed growth requirement.
+The top-level `min_cagr` sets a statistical hurdle. The point estimate, at least `min_fold_wins` fold scores and all
+multiplicity-corrected standalone lower bounds must exceed it.
+Set it to 0.1639 to require evidence above 16.39% too. For
+`maximize_sharpe`, use a numeric `min_sharpe` instead. A baseline is
+still required as a reference. Paired bounds are descriptive in this
+mode. Passing provides no evidence by itself of beating T000.
+
+At close run `uv run python campaign.py rank --extra-trials M` with the
+actual count of additional screens and sweeps, including zero. The journal
+remembers the highest declared count. Rank rechecks provisional review
+candidates against the full count and sorts by descending objective,
+then ascending secondary metrics in declared order for exact ties,
+then earliest trial. Other tie-breakers include `minimize_max_drawdown`
+and `minimize_volatility`. Only the first eligible trial can open holdout.
+If none qualify or a manual check fails, leave it sealed.
+
+### Stress runs and P&L quality
+
+For either selection mode, optionally add these fields to `manifest.json`
+before initialization. Replace the dates with actual development closes
+after the common warmup and before the holdout.
+
+```json
+{
+  "mechanism": "inventory rebalancing",
+  "parent_campaign": "rotation-v1",
+  "robustness": {
+    "start_dates": ["2026-01-08T00:00:00Z", "2026-01-12T00:00:00Z"],
+    "zero_cash_yield": true,
+    "cost_multipliers": [1, 2, 3]
+  }
+}
+```
+
+The evaluator crosses the original and additional starts with all cost
+multipliers, always including 1. Each cell reruns the same strategy from
+flat with warmup. This example costs nine runs per revision. Free cash
+earns zero throughout. Reserve assets still earn their own returns.
+Multipliers scale commissions and stop-slip offsets and divide maker
+rebates. Observed spreads and funding remain unchanged. Audit liquidity
+and market impact separately.
+
+All additional cells must meet absolute constraints and minimum trades.
+Failed signal replay makes the result inconclusive. Inspect manual checks
+and the checksummed scenario summaries in `result.json`. Only the primary
+path has full sidecars, fold and bootstrap tests. Count the grid as one
+fixed conjunction per revision only when all cells must pass. Count any
+separately selected variants as additional trials. Holdout runs never
+repeat the development grid.
+
+`path_metrics` uses the final mark of each observed UTC day for daily
+P&L, including the first change from initial capital. Positive-day
+fraction includes flat days. The best ten days' share of total net profit
+can exceed one and is null for nonpositive profit. Trailing three- and
+six-calendar-month returns use the last mark on or before the cutoff
+and are null without enough history. Check gaps and UTC alignment to
+the trading session. Longest completed trough-to-recovery time excludes
+open drawdowns. `unrecovered_bars` counts consecutive bars below peak at
+the end. Inspect individual episodes with `result.drawdowns()`.
+
+### Default Sharpe screen
 
 The statistical screen requires Sharpe above `min_sharpe` (unless `null`) and `T000 + min_sharpe_gain`,
 maximum drawdown within `max_drawdown_increase` of baseline, at least `min_trades` trades,

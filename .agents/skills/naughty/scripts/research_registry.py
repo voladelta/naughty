@@ -1,0 +1,208 @@
+"""Refresh a local, cross-campaign index without importing candidates or opening holdout files."""
+
+import argparse
+import hashlib
+import json
+import sqlite3
+import zlib
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+
+
+def checked(path: Path, expected: str) -> bytes:
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"Changed evidence: {path}")
+    return data
+
+
+def index_campaign(db: sqlite3.Connection, root: Path, journal: Path) -> None:
+    folder = journal.parent
+    name = folder.relative_to(root).as_posix()
+    with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as source:
+        source.execute("BEGIN")
+        frozen = json.loads(source.execute("SELECT config FROM protocol").fetchone()[0])
+        manifest = json.loads(checked(folder / "manifest.json", frozen["manifest.json"]))
+        gates = json.loads(checked(folder / "gates.json", frozen["gates.json"]))
+        records = [
+            json.loads(row[0]) for row in source.execute("SELECT record FROM trials ORDER BY rowid")
+        ]
+        ranked_extra = 0
+        if source.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='closing_counts'"
+        ).fetchone():
+            ranked_extra = source.execute(
+                "SELECT coalesce(max(extra),0) FROM closing_counts"
+            ).fetchone()[0]
+        holds = [
+            json.loads(row[0])
+            for row in source.execute("SELECT record FROM holdout ORDER BY rowid")
+        ]
+    if not records:
+        raise ValueError(f"Missing baseline in {name}")
+    # Refuse to overwrite prior history when a folder is recycled or a journal rolled back.
+    known = db.execute("SELECT trial,revision FROM trials WHERE campaign=?", (name,)).fetchall()
+    revisions = {r["trial_id"]: r["revision"] for r in records}
+    if any(revisions.get(t) != rev for t, rev in known):
+        raise ValueError(f"Campaign history changed: {name}")
+    previous = db.execute("SELECT snapshot FROM campaigns WHERE name=?", (name,)).fetchone()
+    if previous and previous[0] != manifest["sha256"]:
+        raise ValueError(f"Development data changed for {name}")
+    extra = max(
+        (h.get("final_comparison", {}).get("extra_trials", 0) for h in holds), default=ranked_extra
+    )
+    db.execute(
+        """INSERT OR REPLACE INTO campaigns VALUES(?,?,?,?,?,?,?,?)""",
+        (
+            name,
+            manifest.get("parent_campaign"),
+            manifest.get("mechanism"),
+            manifest["score_start"],
+            manifest["holdout_start"],
+            gates["prior_trials_including_baseline"],
+            extra,
+            manifest["sha256"],
+        ),
+    )
+    for h in holds:
+        db.execute(
+            "INSERT OR REPLACE INTO openings VALUES(?,?,?,?,?)",
+            (
+                name,
+                h["holdout_sha256"],
+                manifest["holdout_start"],
+                h["trial_id"],
+                h.get("last_scored_ns"),
+            ),
+        )
+    for r in records:
+        clock = vector = None
+        if r.get("returns_sha256") and r["decision"] in (
+            "baseline",
+            "review",
+            "reject",
+            "inconclusive",
+        ):
+            trial = r["trial_id"]
+            if not trial.startswith("T") or not trial[1:].isdigit():
+                raise ValueError(f"Invalid trial {trial}")
+            path = folder / "evidence" / trial / "returns.parquet"
+            frame = pl.read_parquet(checked(path, r["artifacts"]["returns.parquet"]))
+            if frame["code_version"].unique().to_list() != [r["revision"]]:
+                raise ValueError(f"Revision mismatch: {path}")
+            key = hashlib.sha256(frame["ts_event"].to_numpy().astype("<i8").tobytes())
+            key.update(frame["periods_per_year"].to_numpy().astype("<f8").tobytes())
+            clock = key.hexdigest()
+            values = frame["net_return"].to_numpy().astype("<f8")
+            if np.ptp(values) > 0:
+                vector = zlib.compress(values.tobytes())
+        db.execute(
+            """INSERT OR REPLACE INTO trials VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (
+                name,
+                r["trial_id"],
+                r["revision"],
+                r.get("parent_id"),
+                r.get("hypothesis"),
+                r["decision"],
+                r.get("signals_sha256"),
+                r.get("returns_sha256"),
+                clock,
+                vector,
+            ),
+        )
+
+
+def similarities(db: sqlite3.Connection) -> list[dict]:
+    """Nearest other path per trial on exactly matching clocks, in bounded row batches."""
+    matches = []
+    for (clock,) in db.execute("SELECT DISTINCT clock FROM trials WHERE vector IS NOT NULL"):
+        labels, vectors = [], []
+        for campaign, trial, blob in db.execute(
+            "SELECT campaign,trial,vector FROM trials WHERE clock=? "
+            "AND vector IS NOT NULL ORDER BY campaign,trial",
+            (clock,),
+        ):
+            labels.append(f"{campaign}/{trial}")
+            values = np.frombuffer(zlib.decompress(blob), dtype="<f8")
+            centered = values / np.max(np.abs(values))
+            centered -= centered.mean()
+            vectors.append(centered / np.linalg.norm(centered))
+        if len(labels) < 2:
+            continue
+        matrix = np.stack(vectors)
+        for i in range(0, len(labels), 128):
+            correlations = matrix[i : i + 128] @ matrix.T
+            for j, row in enumerate(correlations, i):
+                row[j] = -np.inf
+                k = int(row.argmax())
+                matches.append(
+                    {
+                        "trial": labels[j],
+                        "nearest": labels[k],
+                        "correlation": float(np.clip(row[k], -1, 1)),
+                    }
+                )
+    return matches
+
+
+def refresh(root: Path, exhausted: list[str] | None = None) -> dict:
+    root = root.resolve(strict=True)
+    with closing(sqlite3.connect(root / "registry.sqlite3")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS campaigns(name TEXT PRIMARY KEY,parent TEXT,mechanism TEXT,
+            score_start TEXT,holdout_start TEXT,prior_including_baseline INTEGER,
+            extra INTEGER,snapshot TEXT);
+        CREATE TABLE IF NOT EXISTS trials(campaign TEXT,trial TEXT,revision TEXT,parent TEXT,
+            hypothesis TEXT,decision TEXT,signals TEXT,returns_hash TEXT,clock TEXT,vector BLOB,
+            PRIMARY KEY(campaign,trial));
+        CREATE TABLE IF NOT EXISTS openings(campaign TEXT,snapshot TEXT,start TEXT,
+            trial TEXT,last_scored_ns INTEGER,
+            PRIMARY KEY(campaign,snapshot,trial));
+        CREATE TABLE IF NOT EXISTS exhausted(mechanism TEXT PRIMARY KEY);
+        """)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            for journal in sorted(root.rglob("campaign.sqlite3")):
+                index_campaign(db, root, journal)
+            db.executemany(
+                "INSERT OR IGNORE INTO exhausted VALUES(?)", [(m,) for m in exhausted or []]
+            )
+
+        def query(sql: str) -> list[dict]:
+            return [dict(row) for row in db.execute(sql)]
+
+        campaigns = query(
+            "SELECT campaigns.*, count(trial) AS attempts FROM campaigns "
+            "JOIN trials ON campaign=name GROUP BY name ORDER BY name"
+        )
+        return {
+            "campaigns": campaigns,
+            "engine_attempts": sum(c["attempts"] for c in campaigns),
+            "declared_extra_trials": sum(c["extra"] for c in campaigns),
+            "openings": query("SELECT * FROM openings ORDER BY start,campaign"),
+            "rejected": query(
+                "SELECT campaign,trial,hypothesis FROM trials "
+                "WHERE decision='reject' ORDER BY campaign,trial"
+            ),
+            "duplicate_paths": query(
+                "SELECT returns_hash,group_concat(campaign || '/' || trial) AS members "
+                "FROM trials WHERE returns_hash IS NOT NULL GROUP BY returns_hash HAVING count(*)>1"
+            ),
+            "exhausted": query("SELECT mechanism FROM exhausted ORDER BY mechanism"),
+            "similarity": similarities(db),
+        }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument(
+        "--exhausted", action="append", help="Record a reviewed mechanism as exhausted"
+    )
+    args = parser.parse_args()
+    print(json.dumps(refresh(args.root, args.exhausted), indent=2, allow_nan=False))
