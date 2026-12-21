@@ -11,7 +11,7 @@ import numpy as np
 
 from naughty.expr import InvalidExprError
 
-type BootstrapMethod = Literal["stationary", "circular"]
+type BootstrapMethod = Literal["stationary", "circular", "moving"]
 type CSCVMetric = Literal["sharpe", "total_return"]
 type EffectiveTrialsBound = Literal["alpha", "min", "nominal"]
 type RademacherMetric = Literal["sharpe", "mean_return"]
@@ -1322,18 +1322,51 @@ def _compute_path_stats_precomp(
     return sharpes, total_rets, cagrs, max_dds, gm_bps
 
 
+def dependence_block_length(returns: Sequence[float] | np.ndarray) -> int:
+    """Heuristic block length for short-memory returns, including volatility persistence.
+
+    Inflate the cube-root baseline by the estimated absolute correlation time
+    to the power 2/3. Stop after two quiet lags and retain at least four blocks.
+    This is a sensitivity design, not a calibrated coverage guarantee.
+    """
+    x = np.asarray(returns, dtype=np.float64)
+    if x.ndim != 1 or not x.size or not np.isfinite(x).all():
+        raise InvalidExprError("Expected a nonempty vector of finite returns")
+    n = len(x)
+    x = x / max(float(np.abs(x).max()), np.finfo(float).tiny)
+    centered = x - x.mean()
+    persistence = 1.0
+    for series in (centered, np.abs(centered) - np.abs(centered).mean()):
+        energy = float(series @ series)
+        if not energy:
+            continue
+        quiet = 0
+        mass = 0.0
+        for lag in range(1, min(n // 4, math.ceil(math.sqrt(n))) + 1):
+            corr = abs(float(series[:-lag] @ series[lag:]) / energy)
+            if corr <= 2 / math.sqrt(n):
+                quiet += 1
+                if quiet == 2:
+                    break
+            else:
+                quiet = 0
+                mass += corr
+        persistence = max(persistence, 1 + 2 * mass)
+    return min(max(1, n // 4), max(1, round((n * persistence**2) ** (1 / 3))))
+
+
 def block_bootstrap(
     returns: Sequence[float] | np.ndarray,
     *,
     periods_per_year: float,
     n_boot: int = 1000,
-    block_len: int | None = None,
+    block_len: int | Literal["auto"] | None = None,
     method: BootstrapMethod = "stationary",
     confidence: float = 0.95,
     kelly_frac: float = 0.5,
     seed: SeedInput = 42,
 ) -> BootstrapResult:
-    """Run Politis-Romano stationary or circular block bootstrap over period returns.
+    """Run stationary, moving or circular block bootstrap over period returns.
 
     Preserves autocorrelation and volatility clustering while reporting Sharpe/CAGR/MaxDD
     confidence intervals alongside Carver left-tail diagnostics.
@@ -1342,11 +1375,15 @@ def block_bootstrap(
     nb = _validate_int(n_boot, "n_boot", minimum=1)
     conf = _validate_open_unit_float(confidence, "confidence")
     kf = _validate_finite_float(kelly_frac, "kelly_frac", ge=0.05, le=2.0)
-    if method not in ("stationary", "circular"):
-        raise InvalidExprError(f"method must be 'stationary' or 'circular', got {method!r}.")
+    if method not in ("stationary", "circular", "moving"):
+        raise InvalidExprError(
+            f"method must be 'stationary', 'moving' or 'circular', got {method!r}."
+        )
 
     r = _clean_returns_1d(returns)
     n = int(r.size)
+    if block_len == "auto":
+        block_len = dependence_block_length(r)
     eff_block = (
         min(_validate_int(block_len, "block_len", minimum=1), max(1, n))
         if block_len is not None
@@ -1398,8 +1435,9 @@ def block_bootstrap(
 
         for start_b in range(0, nb, chunk_size):
             batch = min(chunk_size, nb - start_b)
-            if method == "circular":
-                starts = rng.integers(0, n, size=(batch, n_blocks), dtype=idx_dtype)
+            if method != "stationary":
+                stop = n if method == "circular" else n - eff_block + 1
+                starts = rng.integers(0, stop, size=(batch, n_blocks), dtype=idx_dtype)
                 boot_idx = ((starts[:, :, None] + offsets[None, None, :]) % n).reshape(
                     batch, n_blocks * eff_block
                 )[:, :n]
@@ -1630,28 +1668,17 @@ def stability_report(
     )
 
 
-def _score_cscv_sharpe(
-    sum_d: np.ndarray,
-    sum_d2: np.ndarray,
-    count: np.ndarray,
-    *,
-    col_mean: np.ndarray,
-    sqrt_ppy: float,
-) -> np.ndarray:
-    safe_cnt = np.where(count >= 2.0, count, 2.0)
-    mean_r = col_mean + (sum_d / safe_cnt)
-    raw_var = (sum_d2 - (sum_d * sum_d) / safe_cnt) / (safe_cnt - 1.0)
-    # Guard against float64 cancellation noise when all returns in the subset are identical.
-    noise_floor = 1e-13 * (sum_d2 / safe_cnt)
-    var_r = np.where((count >= 2.0) & (raw_var > noise_floor), raw_var, 0.0)
-    std_r = np.sqrt(var_r)
-    return np.where(std_r > 1e-15, (mean_r / np.where(std_r > 1e-15, std_r, 1.0)) * sqrt_ppy, 0.0)
+def _cscv_tie(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    # Allow roundoff from the two reductions and score transformation. The
+    # unit floor bounds absolute error near zero, with relative scaling above 1.
+    scale = np.maximum(1.0, np.maximum(np.abs(a), np.abs(b)))
+    return np.abs(a - b) <= 32 * np.finfo(np.float64).eps * scale
 
 
 def _score_cscv_direction(is_scores: np.ndarray, oos_scores: np.ndarray) -> tuple[np.ndarray, ...]:
     """One vote per split, shared uniformly by its in-sample maximizers."""
     best = is_scores.max(axis=1)
-    winners = is_scores == best[:, None]
+    winners = _cscv_tie(is_scores, best[:, None])
     counts = winners.sum(axis=1)
     tied = counts > 1
     n = is_scores.shape[1]
@@ -1665,8 +1692,9 @@ def _score_cscv_direction(is_scores: np.ndarray, oos_scores: np.ndarray) -> tupl
     if unique.any():
         scores = oos_scores[unique]
         y = scores[winners[unique]]
-        less = (scores < y[:, None]).sum(axis=1)
-        equal = (scores == y[:, None]).sum(axis=1)
+        same = _cscv_tie(scores, y[:, None])
+        less = ((scores < y[:, None]) & ~same).sum(axis=1)
+        equal = same.sum(axis=1)
         rank = less + 0.5 * (equal + 1)
         selected[unique] = y
         logits[unique] = np.log(rank / (n + 1 - rank))
@@ -1678,7 +1706,7 @@ def _score_cscv_direction(is_scores: np.ndarray, oos_scores: np.ndarray) -> tupl
         sorted_scores = np.take_along_axis(scores, order, axis=1)
         mask = np.take_along_axis(winners[tied], order, axis=1)
         ranks = np.arange(1, n + 1)
-        changes = sorted_scores[:, 1:] != sorted_scores[:, :-1]
+        changes = ~_cscv_tie(sorted_scores[:, 1:], sorted_scores[:, :-1])
         first = np.maximum.accumulate(
             np.where(np.c_[np.ones(len(scores), bool), changes], ranks, 0), axis=1
         )
@@ -1736,11 +1764,9 @@ def cscv_pbo(
 ) -> PBOResult:
     """Compute CSCV Probability of Backtest Overfitting over a ``(T, N)`` variant return matrix.
 
-    Each split averages over all exact in-sample winners. Out-of-sample
-    midranks at the median receive half credit. Logits are split means.
-    Uses exact per-partition sufficient statistics (mean-centered to avoid catastrophic
-    cancellation), fixed-order indicator aggregation, and complement symmetry so evaluating all
-    ``C(16, 8) = 12,870`` splits runs in milliseconds.
+    Each split shares one vote among winners within 32 float64 epsilons
+    at the score scale (floor one). OOS median midranks receive half credit.
+    Each side is computed solely from its own blocks. Logits are split means.
     """
     ppy = _validate_finite_float(periods_per_year, "periods_per_year", gt=0.0)
     s_req = _validate_int(n_partitions, "n_partitions", minimum=4)
@@ -1769,73 +1795,42 @@ def cscv_pbo(
     clean = np.ascontiguousarray(clean)
     split_blocks = np.array_split(clean, s_eff, axis=0)
     blk_counts_f = np.asarray([b.shape[0] for b in split_blocks], dtype=np.float64)
-    tot_count = float(t_len)
-    sqrt_ppy = math.sqrt(ppy)
-
     if metric == "sharpe":
-        col_mean = np.mean(clean, axis=0)
-        blk_sum_d = np.empty((s_eff, n_vars), dtype=np.float64)
-        blk_sum_d2 = np.empty((s_eff, n_vars), dtype=np.float64)
-        for b_idx, blk in enumerate(split_blocks):
-            centered = blk - col_mean
-            blk_sum_d[b_idx] = np.sum(centered, axis=0)
-            blk_sum_d2[b_idx] = np.sum(centered * centered, axis=0)
-        tot_sum_d = np.sum(blk_sum_d, axis=0)[None, :]
-        tot_sum_d2 = np.sum(blk_sum_d2, axis=0)[None, :]
-        col_mean_2d = col_mean[None, :]
-
-        def _score_pair(ind_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            is_d = np.einsum("ij,jk->ik", ind_b, blk_sum_d)
-            is_d2 = np.einsum("ij,jk->ik", ind_b, blk_sum_d2)
-            is_cnt = (ind_b @ blk_counts_f)[:, None]
-            return (
-                _score_cscv_sharpe(is_d, is_d2, is_cnt, col_mean=col_mean_2d, sqrt_ppy=sqrt_ppy),
-                _score_cscv_sharpe(
-                    tot_sum_d - is_d,
-                    tot_sum_d2 - is_d2,
-                    tot_count - is_cnt,
-                    col_mean=col_mean_2d,
-                    sqrt_ppy=sqrt_ppy,
-                ),
-            )
-    else:
-        # Keep losses separate: multiplying a zero split weight by -inf produces NaN.
-        ruined = np.asarray([np.any(blk <= -1.0, axis=0) for blk in split_blocks], dtype=float)
-        total_ruined = ruined.sum(axis=0)
-        has_ruin = bool(total_ruined.any())
-        blk_sum_log1p = np.asarray(
-            [np.sum(np.log1p(np.where(blk > -1.0, blk, 0.0)), axis=0) for blk in split_blocks]
+        # Within- and between-block sums of squares are nonnegative. Never
+        # subtract the training moments from full-sample moments to get OOS.
+        means = np.stack([blk.mean(axis=0) for blk in split_blocks])
+        within = np.stack(
+            [np.square(blk - mu).sum(axis=0) for blk, mu in zip(split_blocks, means, strict=True)]
         )
-        tot_sum_log1p = np.sum(blk_sum_log1p, axis=0)[None, :]
 
-        def _score_pair(ind_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            is_log = np.einsum("ij,jk->ik", ind_b, blk_sum_log1p)
-            oos_log = tot_sum_log1p - is_log
-            if has_ruin:
-                is_ruined = ind_b @ ruined
-                is_log[is_ruined > 0] = -np.inf
-                oos_log[is_ruined < total_ruined] = -np.inf
-            return (
-                np.expm1(np.clip(is_log, -700.0, 700.0)),
-                np.expm1(np.clip(oos_log, -700.0, 700.0)),
-            )
+        def _score(idx: np.ndarray) -> np.ndarray:
+            weights = blk_counts_f[idx, None]
+            count = weights.sum(axis=1)
+            local = means[idx]
+            mean = (weights * local).sum(axis=1) / count
+            ss = (within[idx] + weights * np.square(local - mean[:, None, :])).sum(axis=1)
+            sd = np.sqrt(ss / (count - 1))
+            return np.divide(mean, sd, out=np.zeros_like(mean), where=sd > 1e-15) * math.sqrt(ppy)
+
+    else:
+        # A ruined block contributes -inf only to subsets containing it.
+        logs = np.stack([_log_growth(blk).sum(axis=0) for blk in split_blocks])
+
+        def _score(idx: np.ndarray) -> np.ndarray:
+            return np.expm1(np.minimum(logs[idx].sum(axis=1), 700.0))
 
     combos_arr, use_symmetry, n_combos = _build_cscv_combinations(s_eff, max_c=max_c, seed=seed)
     n_iter = int(combos_arr.shape[0])
     results = np.empty((6, n_combos), dtype=np.float64)
     is_best_scores, oos_best_scores, logits, below, losses, tied = results
-    chunk_size = min(_CSCV_CHUNK_SIZE, max(1, n_iter))
-    ind_buf = np.zeros((chunk_size, s_eff), dtype=np.float64)
-
+    chunk_size = min(_CSCV_CHUNK_SIZE, max(1, 2_000_000 // (s_eff * n_vars)))
     for start_c in range(0, n_iter, chunk_size):
         end_c = min(n_iter, start_c + chunk_size)
-        batch = end_c - start_c
-        rows = np.arange(batch, dtype=np.intp)
-        ind_b = ind_buf[:batch]
-        ind_b.fill(0.0)
-        ind_b[rows[:, None], combos_arr[start_c:end_c]] = 1.0
-
-        is_scores, oos_scores = _score_pair(ind_b)
+        chosen = combos_arr[start_c:end_c]
+        mask = np.ones((len(chosen), s_eff), dtype=bool)
+        np.put_along_axis(mask, chosen, False, axis=1)
+        complement = np.nonzero(mask)[1].reshape(chosen.shape)
+        is_scores, oos_scores = _score(chosen), _score(complement)
         results[:, start_c:end_c] = _score_cscv_direction(is_scores, oos_scores)
         if use_symmetry:
             results[:, n_iter + start_c : n_iter + end_c] = _score_cscv_direction(
@@ -2148,6 +2143,7 @@ __all__ = [
     "block_bootstrap",
     "cscv_pbo",
     "deflated_sharpe_ratio",
+    "dependence_block_length",
     "effective_trials",
     "estimate_effective_trials",
     "parameter_plateau",

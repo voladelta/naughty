@@ -53,7 +53,7 @@
 | PSR, probabilistic Sharpe ratio | How likely is the Sharpe ratio to exceed a benchmark under the estimator's assumptions? |
 | MinTRL, minimum track record length | How many observations would support that level of confidence? |
 | DSR, deflated Sharpe ratio | How much evidence remains after accounting for selection across trials? |
-| CSCV and PBO | Combinatorially symmetric cross-validation estimates the probability of backtest overfitting from out-of-sample ranks of in-sample winners. Tied winners share the split equally. The result reports their split frequency in `tie_frequency`. |
+| CSCV and PBO | Combinatorially symmetric cross-validation estimates the probability of backtest overfitting from out-of-sample ranks of in-sample winners. Each subset uses its own blocks. Tied winners share the split equally within 32 float64 epsilons at the score scale (minimum scale 1). The result reports their split frequency in `tie_frequency`. |
 | LOBO, leave one block out | Does omitting a particular period materially alter the result? |
 | MCPT, Monte Carlo permutation test | How often does a permuted market produce a result at least as strong? |
 | WFA, walk-forward analysis | How does a rule selected on training data perform in later windows? |

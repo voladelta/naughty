@@ -759,13 +759,13 @@ class BacktestResult:
         self,
         *,
         n_boot: int = 1000,
-        block_len: int | None = None,
+        block_len: int | Literal["auto"] | None = None,
         method: _vstats.BootstrapMethod = "stationary",
         confidence: float = 0.95,
         kelly_frac: float = 0.5,
         seed: _vstats.SeedInput = 42,
     ) -> _vstats.BootstrapResult:
-        """Run stationary or circular block bootstrap CIs and Carver left-tail checks."""
+        """Run stationary, moving or circular block bootstrap CIs and Carver left-tail checks."""
         return _vstats.block_bootstrap(
             self._step_return_array(),
             periods_per_year=self._periods_per_year(),

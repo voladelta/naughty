@@ -1,3 +1,5 @@
+import itertools
+
 import numpy as np
 import pytest
 
@@ -123,3 +125,73 @@ def test_pbo_average_indicators_before_aggregating():
     assert tied[0]
     assert oos[0] == pytest.approx(2)
     assert pbo[0] == loss[0] == pytest.approx(2 / 3)
+
+
+def _exhaustive_reference(paths, partitions, metric):
+    # Direct observation-level oracle. No block moments or complement subtraction.
+    choices = np.array(list(itertools.combinations(range(partitions), partitions // 2)))
+    mask = np.zeros((len(choices), partitions), dtype=bool)
+    np.put_along_axis(mask, choices, True, axis=1)
+    blocks = np.array_split(np.arange(len(paths)), partitions)
+    scores = []
+    for side in (mask, ~mask):
+        # Test cases here have equal length blocks.
+        raw = paths[np.array(blocks)[np.nonzero(side)[1]].reshape(len(choices), -1)]
+        if metric == "sharpe":
+            scores.append(raw.mean(axis=1) / raw.std(axis=1, ddof=1) * np.sqrt(252.0))
+        else:
+            scores.append(np.prod(1 + raw, axis=1) - 1)
+    inside, outside = scores
+    winners = inside == inside.max(axis=1, keepdims=True)
+    # Compare each OOS score to all others. Equal counts on either side
+    # correspond to a central midrank even when several strategies tie.
+    other = outside[:, None, :]
+    score = outside[:, :, None]
+    above = (other > score).sum(axis=2)
+    below = (other < score).sum(axis=2)
+    penalty = (above > below) + 0.5 * (above == below)
+    return (
+        np.mean((winners * penalty).sum(axis=1) / winners.sum(axis=1)),
+        np.mean(winners.sum(axis=1) > 1),
+    )
+
+
+@pytest.mark.parametrize("metric", ["sharpe", "total_return"])
+def test_pbo_against_exhaustive_subsets_and_rotations(metric):
+    rng = np.random.default_rng(0)
+    x = np.repeat(rng.normal(0, 0.01, 64)[:, None], 2, axis=1)
+    x[0, 0] += 0.001
+    expected, ties = _exhaustive_reference(x, 16, metric)
+    assert expected == ties == 0.5
+    for rotation in range(0, 64, 4):
+        result = nt.validation.cscv_pbo(
+            np.roll(x, rotation, axis=0), metric=metric, periods_per_year=252
+        )
+        assert result.pbo == expected and result.tie_frequency == ties
+    x = rng.normal(0, 0.01, (64, 5))
+    expected, ties = _exhaustive_reference(x, 8, metric)
+    result = nt.validation.cscv_pbo(x, metric=metric, n_partitions=8, periods_per_year=252)
+    assert result.pbo == pytest.approx(expected)
+    assert result.tie_frequency == ties
+
+
+def test_cscv_tolerance_preserves_material_winner():
+    inside = np.array([[1.0, np.nextafter(1.0, 2.0)], [1.0, 1.0 + 1e-10]])
+    outside = np.array([[2.0, 1.0], [2.0, 1.0]])
+    *_, below, _, tied = _score_cscv_direction(inside, outside)
+    assert tied.tolist() == [True, False]
+    assert below.tolist() == [0.5, 1.0]
+
+
+def test_block_length_responds_to_serial_dependence():
+    raw = np.random.default_rng(9).normal(0, 0.001, 512)
+    persistent = raw.copy()
+    for i in range(1, len(raw)):
+        persistent[i] += 0.8 * persistent[i - 1]
+    length = nt.validation.dependence_block_length
+    assert length(raw) < length(persistent) == length(-persistent * 50)
+    report = nt.validation.block_bootstrap(
+        persistent, periods_per_year=252, method="moving", block_len="auto", n_boot=100
+    )
+    assert report.block_len == length(persistent)
+    assert report.method == "moving"

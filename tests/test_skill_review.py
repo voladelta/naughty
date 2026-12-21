@@ -841,6 +841,13 @@ def test_pooled_sensitivity(case):
     policy = json.loads(Path("gates.json").read_text())
     policy.update(block_bars=[4], draws=4000, budget=3)
     a, b = (c.load_trial(p.parent) for p in paths[:2])
+    for key, value in (("dependence_block", "false"), ("bootstrap_method", "unknown")):
+        with pytest.raises(ValueError, match=key):
+            cmp.validate({**policy, key: value})
+    extra = c.compare(a, b, dict(policy, dependence_block=True, bootstrap_method="stationary"))
+    assert set(extra["lower"]) == {"4", str(extra["dependence_block_length"])}
+    assert extra["blocks_per_draw"]["4"] == 1 + (len(a[1]) - 1) / 4
+    assert extra["nominal_confidence"] == 1 - extra["tail"]
     report = cmp.compare_pooled(a, b, policy, paths)
     adjusted = report.pop("effective_trials")
     assert report == c.compare(a, b, policy)
@@ -1130,6 +1137,7 @@ def test_constrained_campaign_and_registry(case, monkeypatch, capsys, tmp_path):
     assert audit["questions"]["control"]["status"] == "failed"
     assert audit["questions"]["search"]["nominal"] == 6
     assert audit["questions"]["unseen"]["history"]["status"] == "checked"
+    assert audit["selection_bias"]["benchmark_T000"]["r_squared"] > 0.9
     assert audit["selection_bias"]["excluded"]["T003"] == "duplicate"
     assert audit["selection_bias"]["pbo"]["metric"] == "total_return"
     assert 0 <= audit["selection_bias"]["dsr"] <= 1
@@ -1587,3 +1595,32 @@ def test_same_start_stress_reference():
     assert checks[-1]["effect"] == "insensitive"
     scenarios[-1]["effective_fees"]["maker"] = -0.0002
     assert cmp.stress_checks(meta, policy)[-1]["status"] == "ineffective"
+
+
+@pytest.mark.parametrize("method", ["moving", "circular", "stationary"])
+def test_paired_bootstrap_matches_raw_resampling(case, method):
+    cmp = importlib.import_module("compare")
+    n, block, draws = 37, 5, 100
+    pair = np.random.default_rng(9).normal(0, 0.01, (n, 2))
+    policy = {"bootstrap_method": method, "seed": 13, "draws": draws, "objective": "maximize_cagr"}
+    rng = np.random.default_rng(13)
+    if method == "stationary":
+        restart = rng.random((draws, n)) < 1 / block
+        restart[:, 0] = True
+        starts = iter(rng.integers(n, size=restart.sum()))
+        index = np.empty((draws, n), dtype=int)
+        for i, j in np.ndindex(index.shape):
+            index[i, j] = next(starts) if restart[i, j] else (index[i, j - 1] + 1) % n
+    else:
+        stop = n if method == "circular" else n - block + 1
+        starts = rng.integers(stop, size=(draws, (n + block - 1) // block))
+        index = (starts[:, :, None] + np.arange(block)).reshape(draws, -1)[:, :n] % n
+    raw = pair[index]
+    for objective, scores in (
+        ("maximize_cagr", (1 + raw).prod(axis=1) - 1),
+        ("maximize_sharpe", raw.mean(axis=1) / raw.std(axis=1, ddof=1) * np.sqrt(252)),
+    ):
+        policy["objective"] = objective
+        actual = cmp.bootstrap_bounds(pair, block, 252, policy, quantile=0.05, years=1)
+        expected = np.quantile([scores[:, 1] - scores[:, 0], scores[:, 1]], 0.05, axis=1)
+        np.testing.assert_allclose(actual, expected, atol=1e-12)

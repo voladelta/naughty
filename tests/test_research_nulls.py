@@ -1,9 +1,12 @@
 """Exercise the calibration runner at small scale, including parallel reproducibility."""
 
+import importlib
 import json
 import subprocess
 import sys
 from pathlib import Path
+
+import numpy as np
 
 
 def test_synthetic_campaign_replay(tmp_path):
@@ -15,6 +18,8 @@ def test_synthetic_campaign_replay(tmp_path):
             [
                 sys.executable,
                 str(runner),
+                "--seed",
+                "87562",
                 "--replicates",
                 "1",
                 "--budgets",
@@ -34,3 +39,58 @@ def test_synthetic_campaign_replay(tmp_path):
     assert summary["lookahead/1"]["leakage_rejected"] == 1
     assert summary["identical/1"]["selected"] == 0
     assert set(summary["ar/1"]["reference_coverage"]) == {"4", "16"}
+
+
+def test_arch_log_target_and_failed_replicate(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    lab = importlib.import_module("research_nulls")
+    bars, shocks = lab.market("cluster", 87562, 1)
+    assert bars["low"].min() > 0 and shocks.min() < -1
+    start = lab.WARM - 1
+    np.testing.assert_allclose(
+        np.diff(np.log(bars["close"].to_numpy()))[start : start + len(shocks)], shocks, atol=1e-14
+    )
+
+    def fail(task):
+        raise SystemExit("failed fixture")
+
+    monkeypatch.setattr(lab, "experiment", fail)
+    row = lab.attempt(("lookahead", 5, 1, {}))
+    assert row["seed"] == 5 and "failed fixture" in row["error"]
+    assert lab.summarize([row, {"case": "lookahead", "leakage_rejected": True}]) == {
+        "attempted": 2,
+        "failures": 1,
+        "n": 1,
+        "leakage_rejected": 1,
+    }
+
+
+def test_bootstrap_calibration_smoke(tmp_path):
+    output = tmp_path / "coverage.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("research_coverage.py")),
+            "--replicates",
+            "128",
+            "--draws",
+            "400",
+            "--workers",
+            "2",
+            "--output",
+            str(output),
+        ],
+        check=True,
+        timeout=120,
+    )
+    report = json.loads(output.read_text())
+    iid, ar = report["0.0"], report["0.6"]
+    assert ar["median_auto"] > iid["median_auto"]
+    assert len(output.with_suffix(".rows.jsonl").read_text().splitlines()) == 256
+    for summary in (iid, ar):
+        assert summary["failures"] == 0 and len(summary["cells"]) == 15
+        for method in ("moving", "stationary", "circular"):
+            cell = summary["cells"][method + "/auto"]
+            assert 0.84 <= cell["empirical"] < 1
+            assert cell["flag"] == (cell["empirical"] < 0.93 and cell["interval"][1] < 0.95)
+    assert iid["cells"]["circular/4"]["empirical"] >= 0.89

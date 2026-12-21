@@ -1,0 +1,22 @@
+name: Research calibration
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  calibration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      POLARS_MAX_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --locked pytest tests/test_validation_regressions.py tests/test_research_nulls.py tests/test_skill_review.py -k 'pbo or cscv or bootstrap or block_length or research_nulls or pooled_sensitivity'

@@ -186,12 +186,35 @@ def reviewed(record, load):
     return {**resolve(meta), "scenarios": [resolve(r) for r in meta["scenarios"]]}, frame
 
 
+def benchmark_attribution(returns, baseline, annual):
+    """Descriptive single-factor fit on aligned net returns, with an intercept."""
+    if len(returns) < 3 or np.ptp(baseline) == 0:
+        return {"reason": "Need a variable benchmark and at least three observations"}
+    x = baseline - baseline.mean()
+    y = returns - returns.mean()
+    energy = x @ x
+    if not energy:
+        return {"reason": "Negligible benchmark variation"}
+    beta = (x @ y) / energy
+    residual = y - beta * x
+    fit = {
+        "beta": float(beta),
+        "annual_arithmetic_intercept": float((returns.mean() - beta * baseline.mean()) * annual),
+        "annual_residual_volatility": float(residual.std(ddof=1) * math.sqrt(annual)),
+        "r_squared": float(1 - (residual @ residual) / (y @ y)) if y @ y else None,
+    }
+    if not all(v is None or math.isfinite(v) for v in fit.values()):
+        return {"reason": "Nonfinite benchmark fit"}
+    return fit
+
+
 def diagnostics(records, trial, total, policy, load):
     """Use actual attempts for DSR. PBO describes only aligned distinct development paths."""
     _, frame = load(Path(trial["evidence"]))
     annual = frame["periods_per_year"][0]
     x = frame["net_return"].to_numpy()
     result = {"nominal": total, "finalist": trial["trial_id"], "diagnostic_only": True}
+    result["benchmark_T000"] = {"reason": "No aligned baseline"}
     paths = {}
     excluded = {}
     for r in records:
@@ -205,7 +228,10 @@ def diagnostics(records, trial, total, policy, load):
             frame["periods_per_year"]
         ):
             excluded[key] = "unaligned"
-        elif np.ptp(values) == 0:
+            continue
+        if key == "T000":
+            result["benchmark_T000"] = benchmark_attribution(x, values, annual)
+        if np.ptp(values) == 0:
             excluded[key] = "constant"
         elif r["returns_sha256"] in paths:
             excluded[key] = "duplicate"

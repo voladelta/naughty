@@ -193,6 +193,8 @@ POLICY_KEYS = {
     "draws",
     "seed",
     "block_bars",
+    "bootstrap_method",
+    "dependence_block",
     "fold_starts",
     "alpha",
     "objective",
@@ -220,6 +222,10 @@ def validate(policy: dict) -> None:
     extra = policy.get("extra_trials", 0)
     if type(extra) is not int or not 0 <= extra < policy["prior_trials_including_baseline"]:
         raise ValueError("Invalid extra_trials within prior count")
+    if policy.get("bootstrap_method", "circular") not in ("circular", "stationary", "moving"):
+        raise ValueError("Invalid bootstrap_method")
+    if type(policy.get("dependence_block", False)) is not bool:
+        raise ValueError("Invalid dependence_block")
     blocks = policy["block_bars"]
     starts = policy["fold_starts"]
     if not isinstance(starts, list) or not all(isinstance(s, str) for s in starts):
@@ -400,8 +406,12 @@ def bootstrap_bounds(
     quantile: float | None = None,
     years: float | None = None,
 ) -> tuple[float | None, float | None]:
-    """Circular paired samples, truncated to original length. Batch to bound memory."""
+    """Paired block resampling with shared starts and lengths for both paths."""
     n = len(pair)
+    method = policy.get("bootstrap_method", "circular")
+    if method not in ("stationary", "moving", "circular") or not 1 <= block <= n:
+        raise ValueError("Invalid bootstrap method or length")
+    extension = n if method == "stationary" else block
     sizes = np.full((n + block - 1) // block, block)
     sizes[-1] = n - (len(sizes) - 1) * block
     rng = np.random.default_rng(policy["seed"])
@@ -410,18 +420,20 @@ def bootstrap_bounds(
             raise ValueError("CAGR requires positive duration and positive wealth")
         center = None
         logs = np.log1p(pair)
-        extended = np.concatenate((logs, logs[:block]))
+        extended = np.concatenate((logs, logs[:extension]))
         prefix = np.vstack((np.zeros(2), extended.cumsum(axis=0)))
     else:
         years = None
         pair = _rescale(pair)
         center = pair.mean(axis=0)
         shifted = pair - center
-        raw_ext = np.concatenate((pair, pair[:block]))
-        extended = np.concatenate((shifted, shifted[:block]))
+        raw_ext = np.concatenate((pair, pair[:extension]))
+        extended = np.concatenate((shifted, shifted[:extension]))
         moments = np.column_stack((extended, extended**2, (raw_ext != 0.0).astype(np.float64)))
         prefix = np.vstack((np.zeros(6), moments.cumsum(axis=0)))
     batch = max(1, 200_000 // len(sizes))
+    if method == "stationary":
+        batch = min(batch, max(1, 1_000_000 // n))
     draws = policy["draws"]
     gains = np.empty(draws, dtype=np.float64)
     cand_scores = np.empty(draws, dtype=np.float64)
@@ -430,8 +442,19 @@ def bootstrap_bounds(
     sqrt_annual = math.sqrt(annual)
     for start in range(0, draws, batch):
         count = min(batch, draws - start)
-        idx = rng.integers(n, size=(count, len(sizes)))
-        sums = (prefix[idx + sizes] - prefix[idx]).sum(axis=1)
+        if method == "stationary":
+            # A Bernoulli restart at each observation gives geometric runs.
+            jumps = rng.random((count, n)) < 1 / block
+            jumps[:, 0] = True
+            starts = np.flatnonzero(jumps)
+            lengths = np.diff(starts, append=count * n)
+            offsets = np.flatnonzero(starts % n == 0)
+            idx = rng.integers(n, size=len(starts))
+            sums = np.add.reduceat(prefix[idx + lengths] - prefix[idx], offsets, axis=0)
+        else:
+            stop = n if method == "circular" else n - block + 1
+            idx = rng.integers(stop, size=(count, len(sizes)))
+            sums = (prefix[idx + sizes] - prefix[idx]).sum(axis=1)
         if years is not None:
             scores = np.expm1(np.minimum(sums / years, 700.0))
             gains[start : start + count] = scores[:, 1] - scores[:, 0]
@@ -453,7 +476,13 @@ def bootstrap_bounds(
             if invalid:
                 continue
             for row in np.flatnonzero(bad[:, col]):
-                indices = (idx[row, :, None] + np.arange(block)).ravel()[:n] % n
+                if method == "stationary":
+                    begin = offsets[row]
+                    end = offsets[row + 1] if row + 1 < count else len(idx)
+                    displacement = idx[begin:end] - starts[begin:end]
+                    indices = (np.arange(n) + np.repeat(displacement, lengths[begin:end])) % n
+                else:
+                    indices = (idx[row, :, None] + np.arange(block)).ravel()[:n] % n
                 score = sharpe(pair[indices, col], annual)
                 if score is None:
                     scores[row, col] = np.nan
@@ -575,7 +604,21 @@ def _compare(
     if not all(math.isfinite(x) for x in drawdowns):
         raise ValueError("Undefined drawdown")
     checks = [(m.get("signal_check") or {}).get("status", "manual") for m in (old, new)]
-    blocks = {str(b): math.ceil(len(pair) / b) for b in policy["block_bars"]}
+    lengths = list(policy["block_bars"])
+    # Use one common binary scale so the spread cannot overflow.
+    sample = (
+        np.log1p(pair) if metric == "cagr" else np.ldexp(pair, -np.frexp(np.abs(pair).max())[1])
+    )
+    recommended = max(
+        nt.validation.dependence_block_length(series)
+        for series in (*sample.T, sample[:, 1] - sample[:, 0])
+    )
+    if policy.get("dependence_block") and recommended not in lengths:
+        lengths.append(recommended)
+    stationary = policy.get("bootstrap_method") == "stationary"
+    blocks = {
+        str(b): 1 + (len(pair) - 1) / b if stationary else math.ceil(len(pair) / b) for b in lengths
+    }
     result = {
         "constraints": policy.get("constraints", {}).copy(),
         "stress_constraints": stress_limits(policy).copy(),
@@ -590,8 +633,12 @@ def _compare(
         else "pending",
         "signal_reviews": [(m.get("signal_check") or {}).get("review") for m in (old, new)],
         "blocks_per_draw": blocks,
+        "blocks_per_draw_is_expectation": stationary,
+        "bootstrap_method": policy.get("bootstrap_method", "circular"),
+        "dependence_block_length": recommended,
+        "nominal_confidence": 1 - quantile,
         "warnings": [
-            f"Only {count} blocks per draw at length {b}. Check dependence and sample size."
+            f"Only {count:.3g} blocks per draw at length {b}. Check dependence and sample size."
             for b, count in blocks.items()
             if count < 5
         ],
@@ -621,6 +668,10 @@ def _compare(
         "extra_trials": int(policy.get("extra_trials", 0)),
         "draws": policy["draws"],
     }
+    if max(lengths) < recommended:
+        result["warnings"].append(
+            f"All blocks shorter than dependence estimate {recommended}. Check empirical coverage."
+        )
     if metric == "cagr":
         result["cagr"] = scores
     stresses = stress_checks(new, policy)
@@ -669,7 +720,7 @@ def _compare(
     wins = sum(right is not None and left is not None and right > left for left, right in hurdles)
     sampled = {
         str(b): bootstrap_bounds(pair, b, annual, policy, quantile=quantile, years=years)
-        for b in policy["block_bars"]
+        for b in lengths
     }
     bounds = {k: v[0] for k, v in sampled.items()}
     cand_bounds = {k: v[1] for k, v in sampled.items()}

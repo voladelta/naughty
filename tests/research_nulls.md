@@ -17,7 +17,7 @@ Each market uses 16 warmup, 256 development and 128 holdout daily bars. The two 
 | iid | Independent Gaussian simple returns with 1% daily standard deviation. No predictive signal. |
 | drift | Same innovations plus 6 basis points per day. Assess excess growth over passive exposure. |
 | ar | AR(1) with coefficient 0.6 and 1% innovation standard deviation. Candidate signals are independent of the process. |
-| cluster | Symmetric ARCH(1) with conditional variance 0.00001 + 0.9 times the previous squared return. |
+| cluster | ARCH(1) log returns with conditional variance 0.00001 + 0.9 times the previous squared log return. Prices compound exponentially. The population mean log return and geometric growth target are zero. Arithmetic drift can be positive. |
 | random_signal | Independent daily coin flips on an IID market, increasing turnover. |
 | identical | Every candidate reproduces the benchmark. Any qualifying candidate fails the experiment. |
 | weak_edge | Only the first signal predicts the following return, shifting its conditional mean by ±10 basis points. |
@@ -35,7 +35,9 @@ The harness runs the shipped campaign commands and engine with paired CAGR gates
 - Reference coverage is a separate check of the same bootstrap implementation. Feed the simulated shocks as log returns against flat cash and compare a one-sided 95% lower bound to the known population growth target, exp(365.25 × mean log return) − 1. This measures marginal coverage before selection, separately by block size. It does not establish simultaneous coverage, coverage for selected trading strategies or adequate power.
 - With 64 replicates, one observation changes a rate by 1.56 percentage points. Even zero observed events leaves a one-sided 95% binomial upper bound of about 4.6%. Increase the replicate count for precision. Report individual family results and investigate dependence sensitivity before making calibration claims.
 
-## Initial calibration run
+## Initial calibration run at `3ea3ca7`
+
+This historical run predates the switch from simple to log returns for the cluster family. New cluster counts can differ.
 
 The command above used seeds 81000–81063 with Python 3.15.2, Naughty 0.16.13 from this checkout, NumPy 2.5.5 and Polars 2.2.0. Each count below is out of 64. The table separates selection from promotion. Coverage columns give counts for the marginal 95% reference check at block lengths 4 and 16. Here the five stochastic nulls gave the same coverage counts at both budgets.
 
@@ -54,3 +56,60 @@ Both budgets rejected all 64 future-data fixtures before scoring. All selected w
 Across the five stochastic null families, 5/320 and 4/320 campaigns selected a false winner, respectively. Of those, 3 and 2 also cleared the fixture audit. The drift case at seed 81008 passed both budgets on the same market. At budget 4, the three drift selections lost an average of 5.59 percentage points of excess CAGR from development to holdout. The small number of selections makes this estimate noisy.
 
 These results show low sensitivity to the injected effect and occasional false promotions. They do not establish universal error control. In particular, the weakest reference coverage was 58/64 (90.6%). Check additional seeds, longer series and varying dependence lengths before drawing conclusions about block choice. The JSON includes each selected trial ID, paired development and holdout gains, discovery counts, false discovery proportions and reference lower bounds.
+
+## Coverage under dependence
+
+Run these separately from the engine experiments. Both use 256 observations and 2,000 draws per path. Each path supplies the same observations to all 15 method and length combinations. The first command reproduces the independent review design.
+
+```sh
+uv run python tests/research_coverage.py --seed 91200 --replicates 2000 --draws 2000 --rho 0 .6 --output coverage.json
+uv run python tests/research_coverage.py --seed 97000 --replicates 400 --draws 2000 --rho .2 .4 .8 --output horizons.json
+```
+
+The automatic rule starts at the cube root of sample size. For returns and absolute deviations separately, sum absolute sample autocorrelations above 2/√n until two consecutive quiet lags or √n lags. Multiply the starting length by (1 + twice the larger sum) to the power 2/3, round and cap at a quarter of the sample. The campaign takes the largest estimate across both paths and their spread. The flat reference path here contributes only the starting length.
+
+Each cell reports the empirical fraction of lower bounds covering zero, a marginal Wilson 95% interval across independent seeds and a warning flag. Flag coverage more than two percentage points below nominal when the upper endpoint is also below nominal. These are screening flags with no multiplicity correction. Use `--fail-on-flag` for a strict exit status after writing results. The smaller pytest regression checks catastrophic drift against fixed seeds and exercises all methods.
+
+| Process | Method | 4 | 16 | 32 | 64 | Automatic |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| IID | Circular | 94.65% | 94.25% | 92.50% | 90.10% | 94.65% |
+| IID | Stationary | 94.60% | 93.65% | 91.40% | 88.85% | 94.50% |
+| IID | Moving | 94.55% | 93.25% | 91.30% | 87.55% | 94.30% |
+| AR(0.6) | Circular | 88.80% | 92.15% | 91.55% | 88.75% | 92.20% |
+| AR(0.6) | Stationary | 89.80% | 91.40% | 90.45% | 87.95% | 91.65% |
+| AR(0.6) | Moving | 89.15% | 92.05% | 90.75% | 87.00% | 92.10% |
+
+The automatic median lengths were 6 and 14. All AR(0.6) cells were flagged. Longer blocks preserve more dependence but leave fewer independent blocks. Do not interpret any of these nominal levels as calibrated post-selection confidence.
+
+An additional 400 paths per coefficient gave the following marginal coverage. At ρ = 0.8, even the automatic circular bound missed zero on 47 of 400 paths.
+
+| AR coefficient | Median length | Circular 4 | Circular auto | Stationary auto | Moving auto |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.2 | 8 | 93.00% | 93.50% | 92.00% | 93.00% |
+| 0.4 | 10 | 91.00% | 92.00% | 90.75% | 91.75% |
+| 0.8 | 23 | 79.50% | 88.25% | 87.00% | 88.25% |
+
+## Staged power and search experiments
+
+```sh
+uv run python tests/research_nulls.py --stage power --seed 94000 --replicates 16 --workers 6 --output power.json
+uv run python tests/research_nulls.py --stage adaptive --seed 95000 --replicates 64 --budgets 4 --workers 4 --output adaptive.json
+uv run python tests/research_nulls.py --stage sensitivity --seed 96000 --replicates 1 --workers 2 --output sensitivity.json
+```
+
+Each runner writes a sibling `.rows.jsonl` file and flushes individual outcomes. An experiment exception records its seed and error, remaining jobs continue and the runner exits unsuccessfully after saving the summary. Denominators for estimated rates count completed jobs. Inspect failure counts before interpreting results. Reuse a seed to replay the same design. Reserve independent seeds for confirmatory studies.
+
+The power pilot fixes budget at one and holdout at 128 bars. Columns give the signed conditional daily return shift in basis points. Each cell shows **selections / promotions out of 16**. Zero is a null control. Cells reuse the same innovation and signal prefixes, with the holdout starting after each development window.
+
+| Development bars | 0 | 2 | 5 | 10 | 20 | 40 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 0/0 | 0/0 | 0/0 | 0/0 | 9/6 | 16/16 |
+| 512 | 0/0 | 0/0 | 0/0 | 2/2 | 14/13 | 16/16 |
+| 1,024 | 0/0 | 0/0 | 0/0 | 7/2 | 16/14 | 16/16 |
+| 2,048 | 0/0 | 0/0 | 2/0 | 15/9 | 16/16 | 16/16 |
+
+At 10 basis points the longer windows improved selection while promotion remained sensitive to the short holdout. One seed changes a cell by 6.25 percentage points. This pilot cannot establish a minimum sample size or an acceptable false discovery rate.
+
+The adaptive null pairs fixed and feedback-driven searches on identical IID paths. At each step after the first, take the previous leader by development CAGR gain, reverse its signal if that gain was negative and randomly splice in a new signal in eight-bar runs. The log records the zero-based parent and sign. Only a finalist can open the synthetic holdout. Across 64 seeds, fixed search selected 1 and promoted 1. Adaptive search selected 2 and promoted 1. These sparse counts leave differences in risk unresolved.
+
+The sensitivity stage changes one factor at a time. It exercises budgets 1/4/16/64, AR coefficients 0/0.2/0.4/0.6/0.8, persistence 1/5/20/60 bars and signal copying probabilities 0/0.5/0.9/0.99. Copy probability is the expected correlation to the first binary signal. Realized return correlations differ. Persistence uses the 10 bp effect. The other sweeps use null signals. One replicate checks execution only. Larger budgets also increase bootstrap draws to maintain tail resolution.

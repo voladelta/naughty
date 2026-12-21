@@ -328,8 +328,17 @@ the end. Inspect individual episodes with `result.drawdowns()`.
 
 The statistical screen requires Sharpe above `min_sharpe` (unless `null`) and `T000 + min_sharpe_gain`,
 maximum drawdown within `max_drawdown_increase` of baseline, at least `min_trades` trades,
-enough improved folds, positive paired lower bounds at every block length, and—whenever `min_sharpe` is not `null`—candidate standalone lower bounds above `min_sharpe` (set `min_sharpe` to `null` only for purely relative mandates such as defensive/loss-reduction rules or execution refinements of an already-vetted live incumbent). The circular
-bootstrap uses the same draws for each pair and divides alpha by prior trials plus budget.
+enough improved folds, positive paired lower bounds at every block length, and—whenever `min_sharpe` is not `null`—candidate standalone lower bounds above `min_sharpe` (set `min_sharpe` to `null` only for purely relative mandates such as defensive/loss-reduction rules or execution refinements of an already-vetted live incumbent). The paired bootstrap uses shared draws and divides alpha by prior trials plus budget.
+Freeze `bootstrap_method` as `circular` (default), `moving` (nonwrapping)
+or `stationary` (geometric runs, expected block count reported).
+Set `dependence_block` to true to require an additional length estimated
+from the baseline, candidate and spread. This preserves every configured
+`block_bars` gate. Inspect `dependence_block_length` even when disabled.
+The heuristic considers serial dependence in returns and absolute deviations.
+For CAGR it uses log returns. Treat `nominal_confidence` as a target.
+At 256 observations with AR(1) coefficient 0.6, automatic circular lengths
+covered zero in only 92.2% of 2,000 marginal 95% reference checks.
+Calibrate the frozen design on representative nulls before relying on its bounds.
 Increase draws for small tails. Inspect `blocks_per_draw` and `warnings` for every
 block length. Fewer than five blocks triggers a warning because draws may vary too
 little. Assess sample adequacy before freezing the protocol. A failed `signal_check` always marks the comparison
@@ -451,7 +460,10 @@ cannot decrease. Resolve development reviews before opening.
 
 Recheck reports the selected trial's nominal Deflated Sharpe Ratio using
 the engine's default variance estimate and the actual count including
-errors and external screens. CSCV PBO uses distinct nonconstant aligned
+errors and external screens. Inspect `benchmark_T000` for the finalist’s
+development beta, annualized arithmetic intercept, residual volatility and
+R² against aligned baseline net returns. The intercept is descriptive and
+does not establish alpha. CSCV PBO uses distinct nonconstant aligned
 development paths including losers. Inspect exclusions, metric, partition
 count and unpooled trials. Total return approximates growth selection over
 equal durations. PBO does not reproduce constrained selection, risk gates
