@@ -804,32 +804,36 @@ _PLAN_CACHE_BYTES = 64 * 1024**2
 
 def _build_null_cagr_plan(n: int, block: int, draws: int, seed: int, method: str, remaining: int):
     """Return a reusable plan and its index bytes, or defer to batched bootstrap."""
-    used = 0
-    sizes = np.full((n + block - 1) // block, block)
-    sizes[-1] = n - (len(sizes) - 1) * block
-    batch = max(1, 200_000 // len(sizes))
+    blocks = (n + block - 1) // block
+    batch = max(1, 200_000 // blocks)
+    index_bytes = np.dtype(np.intp).itemsize
     if method == "stationary":
-        batch = min(batch, max(1, 1_000_000 // n))
-        if draws * n > 4_000_000:
+        # Each draw needs at least one start, one end and one offset.
+        if draws * n > 4_000_000 or 3 * draws * index_bytes > remaining:
             return None, 0
+        batch = min(batch, max(1, 1_000_000 // n))
         rng = np.random.default_rng(seed)
         chunks = []
+        used = 0
         for start in range(0, draws, batch):
             count = min(batch, draws - start)
             jumps = rng.random((count, n)) < 1 / block
             jumps[:, 0] = True
             starts = np.flatnonzero(jumps)
-            lengths = np.diff(starts, append=count * n)
-            offsets = np.flatnonzero(starts % n == 0)
-            used += 2 * starts.nbytes + offsets.nbytes
+            used += (2 * len(starts) + count) * index_bytes
             if used > remaining:
                 return None, 0
-            idx = rng.integers(n, size=len(starts))
-            chunks.append((idx, idx + lengths, offsets))
+            lengths = np.diff(starts, append=count * n)
+            offsets = np.flatnonzero(starts % n == 0)
+            # Match bootstrap_bounds' RNG stream even on 32-bit platforms.
+            idx = rng.integers(n, size=len(starts)).astype(np.intp, copy=False)
+            chunks.append((idx, np.add(idx, lengths, dtype=np.intp), offsets))
         return ("stationary", chunks), used
-    used = 2 * draws * len(sizes) * np.dtype(np.intp).itemsize
-    if draws * len(sizes) > 4_000_000 or used > remaining:
+    used = 2 * draws * blocks * index_bytes
+    if draws * blocks > 4_000_000 or used > remaining:
         return None, 0
+    sizes = np.full(blocks, block, dtype=np.intp)
+    sizes[-1] = n - (blocks - 1) * block
     rng = np.random.default_rng(seed)
     stop = n if method == "circular" else n - block + 1
     idx = np.empty((draws, len(sizes)), dtype=np.intp)

@@ -120,6 +120,44 @@ def seed_review_pair(c, journal):
             )
 
 
+@pytest.mark.parametrize("fail_on", [1, 2])
+def test_holdout_calibration_recovery(case, monkeypatch, capsys, fail_on):
+    c, _, raw = case
+    freeze(raw.head(240), compare_baseline=False)
+    raw.slice(220).write_parquet("sealed hold.parquet")
+    journal = Path("campaign.sqlite3")
+    seed_review_pair(c, journal)
+    monkeypatch.setattr(c, "load_trial", lambda path: path)
+    calls = 0
+
+    def compare(*args):
+        nonlocal calls
+        calls += 1
+        if calls == fail_on:
+            raise c.CalibrationError("cache unavailable")
+        return {"decision": "review"}
+
+    monkeypatch.setattr(c, "compare", compare)
+    argv = ["campaign.py", "holdout", "T001", "sealed hold.parquet", "--extra-trials", "0"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(c.CalibrationError, match="cache unavailable"):
+        c.main()
+    message = capsys.readouterr().err
+    with sqlite3.connect(journal) as db:
+        assert not c.holdout_rows(db)
+        inspections = c.integrity.exposure_history(db)
+    if fail_on == 1:
+        assert not inspections
+        assert "campaign.py holdout T001 'sealed hold.parquet' --extra-trials 0" in message
+        assert "adjudicate" not in message
+    else:
+        assert len(inspections) == 1 and inspections[0]["decision"] is None
+        assert "campaign.py adjudicate 1" in message
+        assert "campaign.py holdout" not in message
+        with pytest.raises(ValueError, match="exposed"):
+            c.main()
+
+
 @pytest.mark.parametrize("compare_baseline", [True, False])
 def test_baseline_required_before_seal(case, compare_baseline, monkeypatch):
     c, ev, raw = case
@@ -2316,6 +2354,16 @@ def test_extra_trials_no_double_count_in_audit_and_registry(case, tmp_path, monk
     assert reg["declared_extra_trials"] == 3
 
 
+def test_stationary_plan_skips_rng_below_minimum_budget(case, monkeypatch):
+    cmp = importlib.import_module("compare")
+    draws = 400
+    minimum = 3 * draws * np.dtype(np.intp).itemsize
+    plan, used = cmp._build_null_cagr_plan(1, 1, draws, 17, "stationary", minimum)
+    assert plan is not None and used == minimum
+    monkeypatch.setattr(np.random, "default_rng", lambda *_: pytest.fail("unexpected RNG"))
+    assert cmp._build_null_cagr_plan(128, 4, draws, 17, "stationary", minimum - 1) == (None, 0)
+
+
 @pytest.mark.parametrize("method", ["circular", "moving", "stationary"])
 def test_adaptive_plan_budget(case, monkeypatch, method):
     cmp = importlib.import_module("compare")
@@ -2337,9 +2385,10 @@ def test_adaptive_plan_budget(case, monkeypatch, method):
         return cmp.reference_counts(json.dumps(policy), 128, 1.0, 0.05)
 
     expected = replay()
-    plan, _ = cmp._build_null_cagr_plan(128, 4, 400, 17, method, cmp._PLAN_CACHE_BYTES)
+    plan, used = cmp._build_null_cagr_plan(128, 4, 400, 17, method, cmp._PLAN_CACHE_BYTES)
     chunks = plan[1] if method == "stationary" else [plan[1:]]
-    monkeypatch.setattr(cmp, "_PLAN_CACHE_BYTES", sum(a.nbytes for chunk in chunks for a in chunk))
+    assert used == sum(a.nbytes for chunk in chunks for a in chunk)
+    monkeypatch.setattr(cmp, "_PLAN_CACHE_BYTES", used)
     fallback = []
     bootstrap = cmp.bootstrap_bounds
 

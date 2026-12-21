@@ -980,6 +980,7 @@ def main() -> None:
     ho = sub.add_parser(
         "holdout", help="Evaluate one qualified review finalist once on the sealed holdout"
     )
+    ho.set_defaults(inspection=None)
     ho.add_argument("trial")
     ho.add_argument("holdout", type=Path)
     ho.add_argument(
@@ -1030,16 +1031,26 @@ def main() -> None:
         initial_plan = preflight_init(args.source, policy)
     elif not journal.is_file():
         parser.error("Initialize a new campaign or restore the missing journal")
-    elif args.action == "holdout":
-        expected_ho_sha = preflight_holdout_action(journal, args, policy)
     with closing(sqlite3.connect(journal, timeout=60)) as db:
         action = args.action
         try:
+            if action == "holdout":
+                expected_ho_sha = preflight_holdout_action(journal, args, policy)
             record = update(db, args, policy, expected_holdout_sha256=expected_ho_sha)
         except CalibrationError:
-            export(db, policy["budget"])
-            retry = shlex.join(["campaign.py", *sys.argv[1:]])
-            print(f"Restore calibration and run {retry}", file=sys.stderr)
+            inspected = action == "holdout" and args.inspection is not None
+            if action != "holdout" or inspected:
+                export(db, policy["budget"])
+            if inspected:
+                print(
+                    f"Restore calibration and have a reviewer assess inspection {args.inspection}. "
+                    f"Use campaign.py adjudicate {args.inspection} with the decision and evidence. "
+                    "Retry holdout only if the reviewer approves resuming.",
+                    file=sys.stderr,
+                )
+            else:
+                retry = shlex.join(["campaign.py", *sys.argv[1:]])
+                print(f"Restore calibration and run {retry}", file=sys.stderr)
             raise
         if action in ("ledgers", "rank", "attest", "audit", "recheck"):
             print(json.dumps(record, indent=2, allow_nan=False))
