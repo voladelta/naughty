@@ -30,7 +30,7 @@ Declare the research contract in `manifest.json` before initialization. The bloc
 - Version `2` with profile `bar_returns.v1` requires an explicit non-empty `venue` in the manifest (for example `BINANCE_PERP`). Do not rely on a default venue for versioned campaigns.
 - Use an explicit `research.context` when the profile needs market, universe or mandate scoping beyond `venue` and symbols; otherwise the registry derives context from profile, venue and universe.
 - `screen_budget` is the pre-registered cap on cheap screens. Zero disables screening for version 2. Legacy manifests without a contract have no journal cap. Journaled screens are recorded through `campaign.py screen reserve`, `campaign.py screen finish` and inspected with `campaign.py screens`; `sum(alternatives)` over `screens` is added automatically to closing `rank`, `recheck` and `holdout` denominators. Pass `--extra-trials` only for external or unjournaled trials; legacy journals without a `screens` table contribute zero.
-- The universal protocol separates **discovery, screening, falsification, refinement, validation and promotion** as soft evidence gates. `bar_returns.v1` specifics below—bar closes, return ledgers, `price_precision`, funding columns and the default Sharpe/CAGR comparisons—apply only when that profile is selected. Other profiles may index in the registry without return ledgers or bar clocks; `similarities()` compares only trials with the same profile and exact clock/annualization.
+- The universal protocol separates **discovery, screening, falsification, refinement, validation and promotion** as soft evidence gates. `bar_returns.v1` specifics below—bar closes, return ledgers, `price_precision`, funding columns and the default Sharpe/CAGR comparisons—apply only when that profile is selected. The campaign runner accepts only `bar_returns.v1`. The registry also accepts `event_probability.v1` journals without return ledgers or bar clocks. `similarities()` compares only trials with the same profile and exact clock/annualization.
 
 ## Development harness
 
@@ -136,10 +136,10 @@ defined benchmark Sharpe overall and on at least `min_fold_wins` folds.
 CAGR and constrained screens accept a flat cash benchmark. Candidate trade,
 fold and standalone requirements still apply. Each `run` reserves one slot before
 evaluation; change one causal component per attempt relative to `--parent` (`--parent T001`
-for lineage). All `campaign.py` comparisons stay relative
+for lineage). Selection comparisons stay relative
 to `T000`; to compare a child against a passing parent (`T001`), run
 `uv run python compare.py evidence/T001 evidence/T002` explicitly and disclose selection
-effects. Use one writer. Preserve campaign.sqlite3, revisions/ and evidence/ together.
+effects. Use one writer. Preserve `campaign.sqlite3`, `revisions/`, `evidence/` and `screen_evidence/` together.
 The journal regenerates results.tsv, so never hand-edit results.tsv: record research
 notes, raw-forecast checks, external screens, `nt.sweep` cells and final decisions in separate logs
 (such as `screens.tsv`, `progress.md` and `report.md`), and save compatible vectorized screen net
@@ -222,9 +222,12 @@ the proposed mechanism. Set `--prediction minimize_max_drawdown`, for
 example, if the change should reduce drawdown. Other choices are
 `maximize_cagr`, `maximize_sharpe`, `minimize_volatility` and
 `minimize_ulcer_index`. The default is the frozen statistical objective.
-The comparison records both observations in `falsification`. A tie or
-worse result falsifies the prediction. An undefined result leaves it
-unresolved. When `--parent` has an undefined metric (such as Sharpe on a
+The comparison records both observations in `falsification`. The candidate
+must strictly improve on the control. Set `--control-min-effect` to a finite,
+nonnegative threshold in the metric’s own units to require at least that
+much improvement. A tie, worse result or smaller gain falsifies the prediction.
+An undefined candidate result leaves it unresolved. When the selected control
+has an undefined metric (such as Sharpe on a
 zero-yield cash benchmark), pass an explicit defined `--prediction`
 (for example `--prediction maximize_cagr`). This is a descriptive control
 experiment, separate from the
@@ -658,8 +661,8 @@ Provide a separate evidence file for each topic.
 | Topic | Required evidence |
 | --- | --- |
 | `rationale` | Economic mechanism, counterparties, time horizon and conditions for decay |
-| `control` | Prespecified competing explanation, control revision, directional prediction, effect and uncertainty. A failed parent prediction blocks promotion. |
-| `search` | Reconciled prior, actual and unjournaled trials including losers and errors. Explain the statistical diagnostics. |
+| `control` | Prespecified competing explanation, control revision, directional prediction, effect and uncertainty. A falsified control prediction blocks promotion. |
+| `search` | Reconciled prior trials, engine attempts, journaled screen alternatives and unjournaled trials including losers and errors. Explain the statistical diagnostics. |
 | `robustness` | JSON with four nonempty text fields named `parameters`, `alternative_samples`, `execution`, `point_in_time` and the structured `inference` object below. Cite evidence and results for each. A passing fee shock above 1× is required. |
 | `unseen` | Independent custody, dates, prior access, overlapping samples, power and prespecified holdout results including the benchmark when required |
 
