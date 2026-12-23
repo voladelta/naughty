@@ -9,7 +9,7 @@ lazy from importlib.metadata import version as _pkg_version
 if TYPE_CHECKING:
     __version__: str
 
-lazy from naughty import adapters, cs, portfolio, streams, ta, validation
+lazy from naughty import adapters, cs, policy, portfolio, streams, ta, validation
 lazy from naughty.adapters import (
     Binance,
     BinanceSymbolFilter,
@@ -56,6 +56,7 @@ lazy from naughty.live import (
     signal_feed,
     verify_parity,
 )
+lazy from naughty.policy import Action, Ladder, OrderPlan, PolicyExpr, Slot, StateVar
 lazy from naughty.portfolio import (
     CausalBarRollup,
     CompositePortfolioModel,
@@ -154,6 +155,7 @@ def __getattr__(name: str) -> object:
 
 
 __all__ = [
+    "Action",
     "BacktestResult",
     "Binance",
     "BinanceSymbolFilter",
@@ -168,19 +170,24 @@ __all__ = [
     "Fees",
     "Hyperliquid",
     "InvalidExprError",
+    "Ladder",
     "LiveResult",
     "MCPTResult",
     "NaughtyError",
     "Order",
+    "OrderPlan",
     "OxArchive",
     "ParityReport",
     "ParquetTradFi",
+    "PolicyExpr",
     "PortfolioModel",
     "PriceRule",
     "Range",
     "RiskLimits",
     "SleeveSpec",
+    "Slot",
     "StaleFeedError",
+    "StateVar",
     "Strategy",
     "StrategyPlan",
     "StrategyTemplate",
@@ -233,6 +240,7 @@ __all__ = [
     "oracle_px",
     "paper",
     "permute_bars",
+    "policy",
     "portfolio",
     "premium",
     "run",

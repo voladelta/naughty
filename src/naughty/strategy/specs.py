@@ -818,6 +818,7 @@ class StrategyMode(StrEnum):
 
     MODE_A = "mode_a"
     MODE_B = "mode_b"
+    MODE_POLICY = "policy"
 
 
 class ScheduleOrigin(StrEnum):

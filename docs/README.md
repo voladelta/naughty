@@ -29,6 +29,7 @@ Contributors can find the implementation in the [package map](./1.2-package-layo
   - [3.2 Point-in-Time Universe and Portfolio Models](./3.2-pit-universe-and-portfolio-models.md)
   - [3.3 Strategy Plan and Static Inspection](./3.3-strategy-plan-and-static-inspection.md)
   - [3.4 Parameterized Templates (`@nt.strategy`)](./3.4-parameterized-templates.md)
+  - [3.5 Position-Policy DSL (Mode C)](./3.5-position-policy-dsl.md)
 
 ### 4. Compiler & Execution Engine
 - [4. Compiler and Execution Engine](./4-compiler-and-execution-engine.md)

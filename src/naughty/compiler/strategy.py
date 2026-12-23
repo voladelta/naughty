@@ -747,7 +747,7 @@ class NaughtyStrategy(NautilusStrategy):
                         self._cancel_order_safe(order, reason=reason)
                 lctx.entry_order_id = None
                 lctx.oco_entry_order_id = None
-        else:
+        elif self._plan.mode is StrategyMode.MODE_B:
             if self._rebalancer.ctx.phase is RebalancePhase.PHASE2_INCREASING:
                 self._mode_b._abort_active_rebalance()
             else:
@@ -1116,6 +1116,11 @@ class NaughtyStrategy(NautilusStrategy):
         fslots.update(plan.leg_weight_slots.values())
         for _, sid, is_bool in self._watch_items:
             (bslots if is_bool else fslots).add(sid)
+        for sid in plan.policy_market_slots:
+            if plan.slots[sid].dtype is ExprDType.BOOL:
+                bslots.add(sid)
+            else:
+                fslots.add(sid)
         return fslots, bslots
 
     def naughty_precompute_backtest_tape(
@@ -1595,6 +1600,22 @@ class NaughtyStrategy(NautilusStrategy):
             actual_weights=actual_weights,
         )
 
+    def naughty_policy_step(self, ts_event: int, *, allow_orders: bool) -> None:
+        """Mode C hook: evaluate and reconcile a declarative position policy."""
+        return
+
+    def naughty_policy_reset(self) -> None:
+        """Mode C hook: reset policy runtime state."""
+        return
+
+    def naughty_policy_save_state(self) -> bytes:
+        """Mode C hook: serialize policy runtime state."""
+        return b""
+
+    def naughty_policy_load_state(self, payload: bytes) -> None:
+        """Mode C hook: restore policy runtime state."""
+        return
+
     def naughty_finalize_base_step(self, ts_event: int, *, allow_orders: bool) -> None:
         precomp = self._precomp
         val = self._valuation
@@ -1642,6 +1663,8 @@ class NaughtyStrategy(NautilusStrategy):
                 self.naughty_evaluate_risk_equity(pre_eq, ts_event)
             if self._plan.mode is StrategyMode.MODE_A:
                 self._mode_a.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
+            elif self._plan.mode is StrategyMode.MODE_POLICY:
+                self.naughty_policy_step(ts_event, allow_orders=allow_orders)
             else:
                 self._mode_b.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
 
@@ -1853,9 +1876,11 @@ class NaughtyStrategy(NautilusStrategy):
         self._last_model_bars = frozendict()
         self._last_model_aux = frozendict()
         self._precomp.reset_cursors()
+        if self._plan.mode is StrategyMode.MODE_POLICY:
+            self.naughty_policy_reset()
 
     def on_save(self) -> dict[str, bytes]:
-        return save_strategy_state(
+        state = save_strategy_state(
             strategy_name=self._plan.strategy_name,
             plan=self._plan,
             tape=self._tape,
@@ -1873,6 +1898,9 @@ class NaughtyStrategy(NautilusStrategy):
             halted=self.is_halted,
             halt_reason=self._halt_reason,
         )
+        if self._plan.mode is StrategyMode.MODE_POLICY:
+            state["policy_state"] = self.naughty_policy_save_state()
+        return state
 
     def on_load(self, state: dict[str, bytes]) -> None:
         loaded_ok, last_ts, mb_flat_ns, halted, halt_reason = load_strategy_state(
@@ -1899,6 +1927,8 @@ class NaughtyStrategy(NautilusStrategy):
         self._precomp.disable()
         self._valuation.invalidate_equity()
         self._warmup_source = _WarmupSource.CHECKPOINT
+        if self._plan.mode is StrategyMode.MODE_POLICY and "policy_state" in state:
+            self.naughty_policy_load_state(state["policy_state"])
 
     # --- Bar Ingestion & Barrier Dispatch ---
 
@@ -2367,5 +2397,12 @@ def compile_strategy(
         manage_contingent_orders=True,
         manage_gtd_expiry=True,
     )
-    runtime_cls = strategy.runtime_cls if strategy.runtime_cls is not None else NaughtyStrategy
+    if strategy.runtime_cls is not None:
+        runtime_cls = strategy.runtime_cls
+    elif plan.mode is StrategyMode.MODE_POLICY:
+        from naughty.compiler.policy import PolicyStrategy  # noqa: PLC0415
+
+        runtime_cls = PolicyStrategy
+    else:
+        runtime_cls = NaughtyStrategy
     return runtime_cls(config=cfg, strategy_spec=strategy, plan=plan)
