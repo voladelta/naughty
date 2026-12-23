@@ -192,7 +192,8 @@ def compute_plan_fingerprint(
     }
     roots_payload["leg_weight_slots"] = sorted(plan.leg_weight_slots.items())
     roots_payload["watch_slots"] = sorted(plan.watch_slots.items())
-    roots_payload["policy_market_slots"] = list(plan.policy_market_slots)
+    if plan.policy_market_slots:
+        roots_payload["policy_market_slots"] = list(plan.policy_market_slots)
 
     model_sig: Any = None
     if portfolio_model is not None:

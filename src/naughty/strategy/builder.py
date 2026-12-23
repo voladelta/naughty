@@ -184,14 +184,38 @@ class Strategy:
             raise InvalidExprError(
                 f"Strategy.policy() expects an OrderPlan, got {type(plan).__name__!r}."
             )
-        if (
-            self.long_rule is not None
-            or self.short_rule is not None
-            or self.weights_spec is not None
-            or self.long_limit_levels
-        ):
+        incompatible = [
+            attr
+            for attr in (
+                "long_rule",
+                "short_rule",
+                "size_spec",
+                "weights_spec",
+                "stop_loss_spec",
+                "long_stop_loss_spec",
+                "short_stop_loss_spec",
+                "take_profit_rule",
+                "long_take_profit_rule",
+                "short_take_profit_rule",
+                "trailing_stop_rule",
+                "max_hold_spec",
+                "long_max_hold_spec",
+                "short_max_hold_spec",
+                "session_flatten_spec",
+                "scale_out_spec",
+            )
+            if getattr(self, attr) is not None
+        ]
+        if self.long_limit_levels:
+            incompatible.append("long_limit_levels")
+        if self.take_profit_dynamic:
+            incompatible.append("take_profit_dynamic")
+        if self.watched:
+            incompatible.append("watched")
+        if incompatible:
             raise InvalidExprError(
-                f"Strategy {self.name!r} cannot combine policy mode with Mode A/B rules."
+                f"Strategy {self.name!r} cannot combine policy mode with "
+                f"Mode A/B/risk modifiers: {', '.join(incompatible)}."
             )
         return replace(self, policy_spec=plan)
 

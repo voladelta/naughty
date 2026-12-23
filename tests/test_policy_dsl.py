@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import types
+from typing import Any
+from unittest.mock import PropertyMock, patch
 
 import polars as pl
 import pytest
@@ -383,3 +386,325 @@ def test_policy_resting_limit_entry_and_base_checkpoint_roundtrip() -> None:
     state = compiled.on_save()
     clone.on_load(state)
     assert clone._policy_values["tr.max_since_open"] == 111.0
+
+
+def test_policy_resting_buy_and_reduce_only_exit_coexist_and_flatten_invalidates_grid() -> None:
+    p = nt.policy
+    plan = p.order_plan(
+        state=[],
+        slots=[
+            p.Slot.limit_or_market(
+                "entry",
+                side="buy",
+                when=p.pos.is_flat & (p.bar.close > 0.0),
+                price=p.bar.close * 1.01,
+                qty=1.0,
+                min_notional=1.0,
+            ),
+            p.Slot.limit_or_market(
+                "grid",
+                side="buy",
+                when=p.pos.is_long,
+                price=90.0,
+                qty=1.0,
+                min_notional=1.0,
+            ),
+            p.Slot.limit_or_market(
+                "tp",
+                side="sell",
+                reduce_only=True,
+                when=p.pos.is_long,
+                price=105.0,
+                qty=p.pos.qty,
+                min_notional=1.0,
+            ),
+        ],
+    )
+
+    class Obs:
+        def __init__(self) -> None:
+            self.fills: list[tuple[bool, float]] = []
+
+        def on_order_filled(self, event: Any, *, strategy: Any) -> None:
+            del strategy
+            self.fills.append(
+                (bool(event.is_buy), float(event.last_px.as_double()))
+            )
+
+        def on_position_opened(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def on_position_changed(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def on_position_closed(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+    strat = nt.Strategy("policy_coexist").policy(plan)
+    df = _bars([100.0, 100.0, 100.0])
+    df = df.with_columns(
+        pl.when(pl.int_range(pl.len()) == 2)
+        .then(pl.lit(106.0))
+        .otherwise(pl.col("high"))
+        .alias("high")
+    )
+    df = pl.concat(
+        [
+            df,
+            pl.DataFrame(
+                [
+                    {
+                        "ts_event": int(df["ts_event"][-1]) + HOUR_NS,
+                        "open": 50.0,
+                        "high": 50.0,
+                        "low": 50.0,
+                        "close": 50.0,
+                        "volume": 1000.0,
+                    }
+                ]
+            ),
+        ]
+    )
+    obs = Obs()
+    res = nt.run(
+        strat,
+        data={"BTC": df},
+        symbol="BTC",
+        timeframe="1h",
+        venue="HYPERLIQUID_PERP",
+        capital=100_000.0,
+        observer=obs,
+    )
+    del res
+    assert any((not is_buy and px == pytest.approx(105.0)) for is_buy, px in obs.fills)
+    assert not any(is_buy and px == pytest.approx(90.0) for is_buy, px in obs.fills)
+
+
+def test_policy_risk_limits_block_increasing_orders() -> None:
+    p = nt.policy
+    plan = p.order_plan(
+        slots=[
+            p.Slot.limit_or_market(
+                "entry",
+                side="buy",
+                when=p.pos.is_flat,
+                price=p.bar.close * 1.01,
+                qty=100.0,
+                min_notional=1.0,
+            )
+        ]
+    )
+    strat = nt.Strategy("policy_risk").policy(plan)
+    compiled = strat.compile(
+        timeframe="1h",
+        instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"},
+        risk_limits=nt.RiskLimits(max_order_notional_usd=50.0),
+    )
+    assert isinstance(compiled, PolicyStrategy)
+    compiled._policy_initial_balance = 100_000.0
+    compiled._policy_qty = 0.0
+    assert compiled._policy_risk_ok(100.0, 100.0, reduce_only=False) is False
+    assert compiled.naughty_diagnostics()["risk_blocks"] == 1
+    assert compiled._policy_risk_ok(0.1, 100.0, reduce_only=False) is True
+
+
+def test_policy_action_min_notional_and_noop_blocks() -> None:
+    p = nt.policy
+    plan = p.order_plan(
+        min_notional=100.0,
+        slots=[
+            p.Action.once(
+                "tiny",
+                side="buy",
+                when=p.pos.is_flat,
+                qty=0.01,
+                blocks=("entry",),
+            ),
+            p.Action.once(
+                "zero",
+                side="buy",
+                when=p.pos.is_long,
+                qty=0.0,
+                blocks=("entry2",),
+            ),
+            p.Slot.limit_or_market(
+                "entry",
+                side="buy",
+                when=p.pos.is_flat,
+                price=p.bar.close * 1.01,
+                qty=10.0,
+                min_notional=1.0,
+            ),
+            p.Slot.limit_or_market(
+                "entry2",
+                side="buy",
+                when=p.pos.is_flat,
+                price=p.bar.close * 1.02,
+                qty=10.0,
+                min_notional=1.0,
+            ),
+        ],
+    )
+    strat = nt.Strategy("policy_action_min").policy(plan)
+    res = nt.run(
+        strat,
+        data={"BTC": _bars([100.0, 100.0, 100.0])},
+        symbol="BTC",
+        timeframe="1h",
+        venue="HYPERLIQUID_PERP",
+        capital=100_000.0,
+    )
+    trades = res.trades()
+    assert len(trades) == 1
+    assert float(trades["qty"][0]) == pytest.approx(20.0)
+
+
+def test_policy_fingerprint_distinguishes_swapped_market_leaves() -> None:
+    p = nt.policy
+    e_a = close.ema(10) + 1.0
+    e_b = close.ema(20) + 1.0
+
+    def make(a, b):
+        return nt.Strategy("fp").policy(
+            p.order_plan(
+                slots=[
+                    p.Slot.limit_or_market(
+                        "s0", side="buy", when=p.pos.is_flat, price=a, qty=1.0
+                    ),
+                    p.Slot.limit_or_market(
+                        "s1", side="buy", when=p.pos.is_flat, price=b, qty=1.0
+                    ),
+                ]
+            )
+        )
+
+    fp1 = make(e_a, e_b).compile(
+        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
+    ).naughty_plan_fingerprint()
+    fp2 = make(e_b, e_a).compile(
+        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
+    ).naughty_plan_fingerprint()
+    assert fp1 != fp2
+
+
+def test_policy_expr_and_spec_structural_equality_and_fill_scope() -> None:
+    p = nt.policy
+    s1 = p.Slot.limit_or_market("e", side="buy", when=p.pos.is_flat, price=100.0, qty=1.0)
+    s2 = p.Slot.limit_or_market("e", side="buy", when=p.pos.is_flat, price=100.0, qty=1.0)
+    assert s1 == s2
+    env = PolicyEvalContext()
+    assert evaluate(p.fill.is_sell, env) is False
+    with pytest.raises(nt.InvalidExprError, match="fill facts are only valid"):
+        p.Slot.limit_or_market(
+            "bad", side="buy", when=p.fill.is_buy, price=100.0, qty=1.0
+        )
+    with pytest.raises(nt.InvalidExprError, match="only block later-priority"):
+        p.order_plan(
+            slots=[
+                p.Slot.limit_or_market("early", side="buy", when=p.pos.is_flat, price=1.0, qty=1.0),
+                p.Action.once(
+                    "a",
+                    side="sell",
+                    reduce_only=True,
+                    when=p.pos.is_long,
+                    qty=1.0,
+                    blocks=("early",),
+                ),
+            ]
+        )
+
+
+def test_policy_checkpoint_restore_rebinds_instrument_even_when_initialized() -> None:
+    p = nt.policy
+    plan = p.order_plan(
+        slots=[
+            p.Slot.limit_or_market(
+                "entry", side="buy", when=p.pos.is_flat, price=100.0, qty=1.0
+            )
+        ]
+    )
+    compiled = nt.Strategy("policy_rebind").policy(plan).compile(
+        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
+    )
+    fake_inst = types.SimpleNamespace(price_increment=0.01, min_notional=10.0)
+
+    class FakeCache:
+        def instrument(self, instrument_id: Any) -> Any:
+            del instrument_id
+            return fake_inst
+
+        def orders_open(self, **kwargs: Any) -> list[Any]:
+            del kwargs
+            return []
+
+    assert isinstance(compiled, PolicyStrategy)
+    compiled._policy_initialized = True
+    compiled._policy_loaded_from_checkpoint = True
+    compiled._policy_inst = None
+    compiled._policy_tick = 0.0
+    with patch.object(PolicyStrategy, "cache", new_callable=PropertyMock, return_value=FakeCache()):
+        assert compiled._policy_ensure_initialized() is True
+    assert compiled._policy_inst is fake_inst
+    assert compiled._policy_tick == pytest.approx(0.01)
+    assert compiled._policy_min_notional == pytest.approx(10.0)
+
+
+def test_policy_moving_limit_replaces_after_cancel_ack() -> None:
+    p = nt.policy
+    plan = p.order_plan(
+        min_notional=1.0,
+        slots=[
+            p.Slot.limit_or_market(
+                "entry",
+                side="buy",
+                when=p.pos.is_flat,
+                price=p.bar.close - 5.0,
+                qty=1.0,
+            )
+        ],
+    )
+    strat = nt.Strategy("policy_moving_limit").policy(plan)
+
+    class Obs:
+        def __init__(self) -> None:
+            self.fills: list[tuple[bool, float]] = []
+
+        def on_order_filled(self, event: Any, *, strategy: Any) -> None:
+            del strategy
+            self.fills.append((bool(event.is_buy), float(event.last_px.as_double())))
+
+        def on_position_opened(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def on_position_changed(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def on_position_closed(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+    base = 1_704_067_200_000_000_000
+    rows = []
+    for i, (o, h, low, c) in enumerate(
+        [(100.0, 101.0, 99.0, 100.0), (97.0, 98.0, 96.0, 97.0), (94.0, 96.0, 91.0, 94.0)]
+    ):
+        rows.append(
+            {
+                "ts_event": base + (i + 1) * HOUR_NS,
+                "open": o,
+                "high": h,
+                "low": low,
+                "close": c,
+                "volume": 1000.0,
+            }
+        )
+    obs = Obs()
+    nt.run(
+        strat,
+        data={"BTC": pl.DataFrame(rows)},
+        symbol="BTC",
+        timeframe="1h",
+        venue="HYPERLIQUID_PERP",
+        capital=100_000.0,
+        observer=obs,
+    )
+    assert obs.fills == [(True, 92.0)]

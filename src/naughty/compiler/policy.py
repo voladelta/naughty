@@ -7,6 +7,7 @@ through a small non-reentrant slot reconciler.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -79,6 +80,7 @@ class _ActionIntent:
     side: str
     qty: float
     reduce_only: bool
+    ref_price: float = 0.0
 
 
 class PolicyStrategy(NaughtyStrategy):
@@ -125,6 +127,7 @@ class PolicyStrategy(NaughtyStrategy):
         self._policy_qty = 0.0
         self._policy_avg_px = 0.0
         self._policy_last_fill_ts = 0
+        self._policy_last_flatten_ts = 0
         self._policy_active: dict[Any, _PolicyOrder] = {}
         self._policy_last_action_bar: dict[str, int] = {}
         self._policy_env = PolicyEvalContext()
@@ -132,6 +135,10 @@ class PolicyStrategy(NaughtyStrategy):
         self._policy_reconciling = False
         self._policy_in_bar_step = False
         self._policy_fill_during_reconcile = False
+        self._policy_pending_reconcile = False
+        self._policy_loaded_from_checkpoint = False
+        self._policy_ledger_error: str | None = None
+        self._policy_last_blocked: set[str] = set()
         self._policy_bar_ts_ns = int(self._tape.sub_tapes[self._tape.base_tf_idx].tf_ns)
 
     # ------------------------------------------------------------ lifecycle
@@ -152,49 +159,116 @@ class PolicyStrategy(NaughtyStrategy):
         self._policy_qty = 0.0
         self._policy_avg_px = 0.0
         self._policy_last_fill_ts = 0
+        self._policy_last_flatten_ts = 0
         self._policy_active.clear()
         self._policy_last_action_bar.clear()
         self._policy_last_bar = None
         self._policy_reconciling = False
         self._policy_in_bar_step = False
         self._policy_fill_during_reconcile = False
+        self._policy_pending_reconcile = False
+        self._policy_loaded_from_checkpoint = False
+        self._policy_ledger_error = None
+        self._policy_last_blocked.clear()
+
+    def _bind_policy_instrument(self) -> bool:
+        if self._policy_inst is not None:
+            return True
+        try:
+            inst = self.cache.instrument(self._policy_iid)
+        except RuntimeError:
+            return False
+        if inst is None:
+            return False
+        self._policy_inst = inst
+        price_inc = getattr(inst, "price_increment", None)
+        tick = _as_float(price_inc, 0.0)
+        if tick <= 0.0:
+            tick = _as_float(getattr(inst, "tick_size", None), 0.0)
+        self._policy_tick = tick
+        self._policy_min_notional = _as_float(getattr(inst, "min_notional", None), 0.0)
+        return True
+
+    def _policy_reconcile_loaded_state(self) -> None:
+        try:
+            open_orders = self.cache.orders_open(instrument_id=self._policy_iid)
+        except Exception:
+            open_orders = None
+        if open_orders is not None:
+            open_map = {str(o.client_order_id): o for o in open_orders}
+            for cid in list(self._policy_active):
+                if str(cid) not in open_map:
+                    self._policy_active.pop(cid, None)
+            known = {str(cid) for cid in self._policy_active}
+            strategy_id = str(self.strategy_id)
+            for cid_str, order in open_map.items():
+                if cid_str in known or str(getattr(order, "strategy_id", "")) != strategy_id:
+                    continue
+                with contextlib.suppress(Exception):
+                    self.cancel_order(order.client_order_id)
+        # Fail closed on authoritative live/paper position mismatch.
+        is_live = bool(getattr(self._barrier, "is_live", False))
+        if not is_live:
+            return
+        try:
+            net = float(self.portfolio.net_position(self._policy_iid))
+        except RuntimeError:
+            return
+        if net < -_QTY_EPS:
+            self._policy_ledger_error = (
+                f"policy v1 is long-only but broker position is short ({net:.8f})"
+            )
+            logger.error(self._policy_ledger_error)
+            return
+        if abs(abs(net) - self._policy_qty) > 1e-8:
+            self._policy_ledger_error = (
+                "policy checkpoint position does not reconcile to broker position: "
+                f"ledger={self._policy_qty:.8f}, broker={net:.8f}"
+            )
+            logger.error(self._policy_ledger_error)
 
     def _policy_ensure_initialized(self) -> bool:
-        if self._policy_initialized:
-            return True
-        if self._policy_inst is None:
-            try:
-                self._policy_inst = self.cache.instrument(self._policy_iid)
-            except RuntimeError:
-                return False
-        if self._policy_inst is None:
+        if not self._bind_policy_instrument():
             return False
-        price_inc = getattr(self._policy_inst, "price_increment", None)
-        self._policy_tick = _as_float(price_inc, 0.0)
-        mn = getattr(self._policy_inst, "min_notional", None)
-        self._policy_min_notional = _as_float(mn, 0.0)
+        if self._policy_initialized:
+            if self._policy_loaded_from_checkpoint:
+                self._policy_loaded_from_checkpoint = False
+                self._policy_reconcile_loaded_state()
+            return self._policy_ledger_error is None
         eq = float(self.naughty_current_equity())
         if not math.isfinite(eq) or eq <= 0.0:
             return False
-        self._policy_initial_balance = eq
-        # Recover a pre-existing position only when no checkpoint supplied one. Fresh
-        # backtests are flat; this keeps the ledger auditable on a cold live start.
         try:
             net = float(self.portfolio.net_position(self._policy_iid))
         except RuntimeError:
             net = 0.0
+        if net < -_QTY_EPS:
+            self._policy_ledger_error = (
+                f"policy v1 is long-only but pre-existing position is short ({net:.8f})"
+            )
+            logger.error(self._policy_ledger_error)
+            return False
+        avg = 0.0
         if abs(net) > _QTY_EPS:
-            avg = 0.0
             try:
                 open_pos = self.cache.positions_open(
                     instrument_id=self._policy_iid, strategy_id=self.strategy_id
                 )
+                if not open_pos:
+                    open_pos = self.cache.positions_open(instrument_id=self._policy_iid)
                 if open_pos:
                     avg = float(open_pos[0].avg_px_open)
             except RuntimeError:
                 pass
-            self._policy_qty = abs(net)
-            self._policy_avg_px = avg
+        unreal = 0.0
+        if abs(net) > _QTY_EPS:
+            try:
+                unreal = sum(_as_float(m) for m in self.portfolio.unrealized_pnls())
+            except Exception:
+                unreal = 0.0
+        self._policy_initial_balance = eq - unreal
+        self._policy_qty = abs(net)
+        self._policy_avg_px = avg if abs(net) > _QTY_EPS else 0.0
         self._policy_initialized = True
         return True
 
@@ -207,6 +281,9 @@ class PolicyStrategy(NaughtyStrategy):
             "qty": self._policy_qty,
             "avg_px": self._policy_avg_px,
             "last_fill_ts": self._policy_last_fill_ts,
+            "last_flatten_ts": self._policy_last_flatten_ts,
+            "last_action_bar": dict(self._policy_last_action_bar),
+            "last_bar": list(self._policy_last_bar) if self._policy_last_bar is not None else None,
             "state": self._policy_values,
             "orders": [
                 {
@@ -225,6 +302,9 @@ class PolicyStrategy(NaughtyStrategy):
         }
         return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
 
+    def naughty_policy_values(self) -> dict[str, float | bool]:
+        return dict(self._policy_values)
+
     def naughty_policy_save_state(self) -> bytes:
         return self._policy_save_state()
 
@@ -233,17 +313,35 @@ class PolicyStrategy(NaughtyStrategy):
             return
         data = json.loads(payload.decode())
         self._policy_initialized = bool(data.get("initialized", False))
+        self._policy_loaded_from_checkpoint = bool(self._policy_initialized)
         self._policy_initial_balance = float(data.get("initial_balance", 0.0))
         self._policy_realized = float(data.get("realized", 0.0))
         self._policy_fees = float(data.get("fees", 0.0))
         self._policy_qty = float(data.get("qty", 0.0))
         self._policy_avg_px = float(data.get("avg_px", 0.0))
         self._policy_last_fill_ts = int(data.get("last_fill_ts", 0))
+        self._policy_last_flatten_ts = int(data.get("last_flatten_ts", 0))
+        self._policy_last_action_bar = {
+            str(k): int(v) for k, v in dict(data.get("last_action_bar", {})).items()
+        }
+        raw_last_bar = data.get("last_bar")
+        self._policy_last_bar = (
+            (float(raw_last_bar[0]), float(raw_last_bar[1]), float(raw_last_bar[2]),
+             float(raw_last_bar[3]), int(raw_last_bar[4]))
+            if isinstance(raw_last_bar, list) and len(raw_last_bar) == 5
+            else None
+        )
         raw_state = data.get("state", {})
         if isinstance(raw_state, dict):
-            for name in self._policy_state_names:
-                if name in raw_state:
-                    self._policy_values[name] = raw_state[name]
+            for var in self._policy_state_vars:
+                if var.name not in raw_state:
+                    continue
+                raw_val = raw_state[var.name]
+                if var.dtype is _BOOL_DT:
+                    if isinstance(raw_val, bool):
+                        self._policy_values[var.name] = raw_val
+                elif isinstance(raw_val, int | float) and not isinstance(raw_val, bool):
+                    self._policy_values[var.name] = float(raw_val)
         self._policy_active.clear()
         for raw in data.get("orders", []):
             cid = ClientOrderId(str(raw["cid"]))
@@ -298,6 +396,82 @@ class PolicyStrategy(NaughtyStrategy):
                     self._precomp.read_float(self._tape, sid, self._policy_sym_idx)
                 )
         return vals
+
+    def _prepare_fill_env(self) -> PolicyEvalContext:
+        env = self._policy_env
+        env.market = self._market_values() if self._policy_last_bar is not None else {}
+        env.qty = self._policy_qty
+        env.avg_px = self._policy_avg_px
+        env.entry_notional = self._policy_qty * self._policy_avg_px
+        env.last_fill_ts = self._policy_last_fill_ts
+        env.wallet_initial = self._policy_initial_balance
+        env.wallet_realized = self._policy_realized
+        env.wallet_fees = self._policy_fees
+        env.wallet_funding = 0.0
+        if self._policy_last_bar is not None:
+            o, h, low, c, ts = self._policy_last_bar
+            env.bar_open = o
+            env.bar_high = h
+            env.bar_low = low
+            env.bar_close = c
+            env.bar_close_ts = ts
+            env.bar_open_ts = ts - self._policy_bar_ts_ns
+        else:
+            env.bar_open = math.nan
+            env.bar_high = math.nan
+            env.bar_low = math.nan
+            env.bar_close = math.nan
+            env.bar_close_ts = 0
+            env.bar_open_ts = 0
+        env.after_last_fill = False
+        env.fill_qty = 0.0
+        env.fill_px = 0.0
+        env.fill_is_buy = False
+        env.fill_commission = 0.0
+        env.fill_ts = 0
+        env.tick_size = self._policy_tick
+        env.state = self._policy_values
+        env.projected_qty = self._policy_qty
+        env.projected_avg = self._policy_avg_px
+        env.projected_entry_notional = env.entry_notional
+        env.projected_price = 0.0
+        return env
+
+    def _policy_wallet_balance(self) -> float:
+        return self._policy_initial_balance + self._policy_realized - self._policy_fees
+
+    def _policy_gross_notional(self, ref_price: float) -> float:
+        mark = ref_price
+        if not math.isfinite(mark) or mark <= 0.0:
+            mark = self._policy_last_bar[3] if self._policy_last_bar is not None else 0.0
+        if not math.isfinite(mark) or mark <= 0.0:
+            mark = self._policy_avg_px
+        gross = abs(self._policy_qty) * mark
+        for order in self._policy_active.values():
+            if order.reduce_only:
+                continue
+            o_price = order.price if order.price > 0.0 else mark
+            gross += order.remaining * o_price
+        return gross
+
+    def _policy_risk_ok(
+        self, qty: float, ref_price: float, *, reduce_only: bool
+    ) -> bool:
+        if reduce_only:
+            return self.naughty_check_new_order(
+                self._policy_symbol,
+                order_notional=qty * ref_price,
+                current_gross_notional=self._policy_gross_notional(ref_price),
+                equity=max(self._policy_wallet_balance(), 0.0),
+                is_reduce_only=True,
+            )
+        return self.naughty_check_new_order(
+            self._policy_symbol,
+            order_notional=qty * ref_price,
+            current_gross_notional=self._policy_gross_notional(ref_price),
+            equity=max(self._policy_wallet_balance(), 0.0),
+            is_reduce_only=False,
+        )
 
     def _prepare_base_env(
         self, *, o: float, h: float, low: float, c: float, ts_event: int
@@ -394,114 +568,127 @@ class PolicyStrategy(NaughtyStrategy):
         return close <= limit_price if side == "buy" else close >= limit_price
 
     def _evaluate_plan(
-        self, env: PolicyEvalContext
+        self,
+        env: PolicyEvalContext,
+        *,
+        include_actions: bool = True,
+        blocked_override: set[str] | None = None,
     ) -> tuple[dict[str, _RestingIntent], dict[str, _ActionIntent]]:
         plan = self._policy_plan
-        blocked: set[str] = set()
-        action_hits: set[str] = set()
-        for item in plan.slots:
-            if isinstance(item, ActionSpec):
-                if item.name in blocked:
-                    continue
-                if bool(evaluate(item.when, env)):
-                    action_hits.add(item.name)
-                    blocked.update(item.blocks)
-
-        resting: dict[str, _RestingIntent] = {}
+        blocked: set[str] = set(blocked_override) if blocked_override else set()
         actions: dict[str, _ActionIntent] = {}
         close = env.bar_close
-        for item in plan.slots:
-            if isinstance(item, ActionSpec):
-                if item.name not in action_hits:
+        ref_close = close if math.isfinite(close) and close > 0.0 else 0.0
+        entry_blocked = (
+            self._policy_last_flatten_ts > 0
+            and env.bar_close_ts > 0
+            and env.bar_close_ts <= self._policy_last_flatten_ts
+        )
+        if include_actions:
+            for item in plan.slots:
+                if not isinstance(item, ActionSpec):
+                    continue
+                if entry_blocked and not item.reduce_only:
+                    continue
+                if item.name in blocked or not bool(evaluate(item.when, env)):
                     continue
                 qty_raw = float(evaluate(item.qty, env))
+                if item.reduce_only and item.side == "sell":
+                    qty_raw = min(qty_raw, self._policy_qty)
                 qty = self._quantize_qty(qty_raw)
                 if qty is None:
                     continue
-                if item.reduce_only and item.side == "sell":
-                    qty = min(qty, self._policy_qty)
-                    if qty <= _QTY_EPS:
-                        continue
+                ref_price = ref_close if ref_close > 0.0 else (env.avg_px or 1.0)
+                if not self._passes_min(qty, ref_price, None):
+                    continue
                 actions[item.name] = _ActionIntent(
-                    item.name, item.side, qty, item.reduce_only
+                    item.name, item.side, qty, item.reduce_only, ref_price
                 )
+                blocked.update(item.blocks)
+
+        resting: dict[str, _RestingIntent] = {}
+        for item in plan.slots:
+            if isinstance(item, ActionSpec):
                 continue
             if isinstance(item, SlotSpec):
+                if entry_blocked and not item.reduce_only:
+                    continue
                 if item.name in blocked or not bool(evaluate(item.when, env)):
                     continue
                 price = self._quantize_price(float(evaluate(item.price, env)))
-                qty = self._quantize_qty(float(evaluate(item.qty, env)))
+                qty_raw = float(evaluate(item.qty, env))
+                if item.reduce_only and item.side == "sell":
+                    qty_raw = min(qty_raw, self._policy_qty)
+                qty = self._quantize_qty(qty_raw)
                 if price is None or qty is None:
                     continue
-                if item.reduce_only and item.side == "sell":
-                    qty = min(qty, self._policy_qty)
-                    if qty <= _QTY_EPS:
-                        continue
                 if not self._passes_min(qty, price, item.min_notional):
                     continue
                 if self._is_crossed(item.side, price, close):
-                    actions[item.name] = _ActionIntent(
-                        item.name, item.side, qty, item.reduce_only
-                    )
+                    if include_actions:
+                        actions[item.name] = _ActionIntent(
+                            item.name,
+                            item.side,
+                            qty,
+                            item.reduce_only,
+                            price,
+                        )
                 else:
                     resting[item.name] = _RestingIntent(
                         item.name, item.side, price, qty, item.reduce_only
                     )
                 continue
-            else:  # noqa: RET507 - remaining static item alternative is LadderSpec
-                if item.name in blocked or not bool(evaluate(item.when, env)):
-                    continue
-                proj_qty = self._policy_qty
-                proj_notional = self._policy_qty * self._policy_avg_px
-                proj_avg = self._policy_avg_px if proj_qty > _QTY_EPS else 0.0
-                for level in range(item.max_levels):
-                    slot_name = item.slot_names()[level]
-                    if slot_name in blocked:
-                        continue
-                    env.projected_qty = proj_qty
-                    env.projected_entry_notional = proj_notional
-                    env.projected_avg = proj_avg
-                    env.projected_price = 0.0
-                    if bool(evaluate(item.stop_when[level], env)):
-                        break
-                    price = self._quantize_price(
-                        float(evaluate(item.price[level], env))
-                    )
-                    if price is None:
-                        break
-                    env.projected_price = price
-                    qty = self._quantize_qty(float(evaluate(item.qty[level], env)))
-                    if qty is None or not self._passes_min(qty, price, item.min_notional):
-                        break
-                    if item.reduce_only and item.side == "sell":
-                        qty = min(qty, proj_qty)
-                        if qty <= _QTY_EPS:
-                            break
-                    if self._is_crossed(item.side, price, close):
-                        actions[slot_name] = _ActionIntent(
-                            slot_name, item.side, qty, item.reduce_only
-                        )
-                    else:
-                        resting[slot_name] = _RestingIntent(
-                            slot_name, item.side, price, qty, item.reduce_only
-                        )
-                    if item.side == "buy":
-                        proj_qty += qty
-                        proj_notional += qty * price
-                        proj_avg = proj_notional / proj_qty if proj_qty > _QTY_EPS else 0.0
-                    else:
-                        proj_qty = max(0.0, proj_qty - qty)
-                        if proj_qty <= _QTY_EPS:
-                            proj_qty = 0.0
-                            proj_notional = 0.0
-                            proj_avg = 0.0
-                        else:
-                            proj_notional = proj_qty * proj_avg
+            # LadderSpec
+            if entry_blocked and not item.reduce_only:
                 continue
+            if item.name in blocked or not bool(evaluate(item.when, env)):
+                continue
+            proj_qty = self._policy_qty
+            proj_notional = self._policy_qty * self._policy_avg_px
+            proj_avg = self._policy_avg_px if proj_qty > _QTY_EPS else 0.0
+            for level in range(item.max_levels):
+                slot_name = item.slot_names()[level]
+                if slot_name in blocked:
+                    continue
+                env.projected_qty = proj_qty
+                env.projected_entry_notional = proj_notional
+                env.projected_avg = proj_avg
+                env.projected_price = 0.0
+                if bool(evaluate(item.stop_when[level], env)):
+                    break
+                price = self._quantize_price(float(evaluate(item.price[level], env)))
+                if price is None:
+                    break
+                env.projected_price = price
+                qty_raw = float(evaluate(item.qty[level], env))
+                if item.reduce_only and item.side == "sell":
+                    qty_raw = min(qty_raw, proj_qty)
+                qty = self._quantize_qty(qty_raw)
+                if qty is None or not self._passes_min(qty, price, item.min_notional):
+                    break
+                # Ladder levels remain explicit limit orders at the projected price;
+                # they are not converted into market actions when the projected price is
+                # crossed. That preserves the intended limit-price execution semantics.
+                resting[slot_name] = _RestingIntent(
+                    slot_name, item.side, price, qty, item.reduce_only
+                )
+                if item.side == "buy":
+                    proj_qty += qty
+                    proj_notional += qty * price
+                    proj_avg = proj_notional / proj_qty if proj_qty > _QTY_EPS else 0.0
+                else:
+                    proj_qty = max(0.0, proj_qty - qty)
+                    if proj_qty <= _QTY_EPS:
+                        proj_qty = 0.0
+                        proj_notional = 0.0
+                        proj_avg = 0.0
+                    else:
+                        proj_notional = proj_qty * proj_avg
         env.projected_qty = self._policy_qty
         env.projected_avg = self._policy_avg_px
         env.projected_entry_notional = self._policy_qty * self._policy_avg_px
         env.projected_price = 0.0
+        self._policy_last_blocked = set(blocked)
         return resting, actions
 
     # ----------------------------------------------------------- reconciler
@@ -534,13 +721,12 @@ class PolicyStrategy(NaughtyStrategy):
         )
 
     def _cancel_reduce_only_for_increase(self) -> bool:
-        """Cancel working reduce-only limits before an increase; return True if still live."""
+        """Cancel working reduce-only limits before an increase; return True if any remain."""
         for order in list(self._policy_active.values()):
             if order.reduce_only and order.kind == "limit" and not order.pending_cancel:
                 self._request_cancel(order)
         return any(
-            o.reduce_only and o.kind == "limit" and o.cid in self._policy_active
-            for o in list(self._policy_active.values())
+            o.reduce_only and o.kind == "limit" for o in self._policy_active.values()
         )
 
     def _submit_limit(self, intent: _RestingIntent) -> bool:
@@ -549,14 +735,14 @@ class PolicyStrategy(NaughtyStrategy):
         active = self._active_for_slot(intent.slot)
         if active is not None:
             return False
-        if not intent.reduce_only and not self.naughty_can_open_positions():
-            return False
         if intent.side == "sell" and intent.reduce_only:
             qty = min(intent.qty, self._policy_qty)
             if qty <= _QTY_EPS:
                 return False
         else:
             qty = intent.qty
+        if not self._policy_risk_ok(qty, intent.price, reduce_only=bool(intent.reduce_only)):
+            return False
         try:
             q_obj = self._policy_inst.make_qty(qty)
             p_obj = self._policy_inst.make_price(intent.price)
@@ -565,6 +751,10 @@ class PolicyStrategy(NaughtyStrategy):
         q_f = float(q_obj.as_double())
         p_f = float(p_obj.as_double())
         if q_f <= _QTY_EPS or p_f <= 0.0:
+            return False
+        if not self._passes_min(q_f, p_f, None):
+            return False
+        if intent.reduce_only and intent.side == "sell" and q_f > self._policy_qty + _QTY_EPS:
             return False
         order = self.order_factory.limit(
             instrument_id=self._policy_iid,
@@ -584,6 +774,13 @@ class PolicyStrategy(NaughtyStrategy):
             qty=q_f,
             reduce_only=bool(intent.reduce_only),
         )
+        self.naughty_track_order_tca(
+            cid,
+            decision_px=p_f,
+            reduce_only=bool(intent.reduce_only),
+            order_context=intent.slot,
+            ts_submitted=int(self.clock.timestamp_ns()),
+        )
         self.submit_order(order)
         return True
 
@@ -594,12 +791,19 @@ class PolicyStrategy(NaughtyStrategy):
             return False
         if self._policy_last_action_bar.get(intent.slot) == bar_ts:
             return False
-        if not intent.reduce_only and not self.naughty_can_open_positions():
-            return False
         qty = intent.qty
         if intent.side == "sell" and intent.reduce_only:
             qty = min(qty, self._policy_qty)
         if qty <= _QTY_EPS:
+            return False
+        ref_price = intent.ref_price
+        if not math.isfinite(ref_price) or ref_price <= 0.0:
+            ref_price = self._policy_last_bar[3] if self._policy_last_bar is not None else 0.0
+        if not math.isfinite(ref_price) or ref_price <= 0.0:
+            ref_price = self._policy_avg_px
+        if not self._passes_min(qty, ref_price, None):
+            return False
+        if not self._policy_risk_ok(qty, ref_price, reduce_only=bool(intent.reduce_only)):
             return False
         try:
             q_obj = self._policy_inst.make_qty(qty)
@@ -625,6 +829,13 @@ class PolicyStrategy(NaughtyStrategy):
             reduce_only=bool(intent.reduce_only),
         )
         self._policy_last_action_bar[intent.slot] = bar_ts
+        self.naughty_track_order_tca(
+            cid,
+            decision_px=ref_price,
+            reduce_only=bool(intent.reduce_only),
+            order_context=intent.slot,
+            ts_submitted=int(self.clock.timestamp_ns()),
+        )
         self.submit_order(order)
         return True
 
@@ -634,9 +845,10 @@ class PolicyStrategy(NaughtyStrategy):
         actions: dict[str, _ActionIntent],
         *,
         bar_ts: int,
+        suppress_increases: bool = False,
     ) -> None:
-        # Phase 1: cancel stale or economically changed resting orders. A slot with an
-        # unconfirmed cancel is not replaced in the same cycle (explicit barrier).
+        # Phase 1: cancel stale or economically changed resting orders. An unconfirmed
+        # cancel is a barrier: never replace the same slot in the same cycle.
         cancelled_slots: set[str] = set()
         for order in list(self._policy_active.values()):
             if order.kind != "limit" or order.pending_cancel:
@@ -646,55 +858,104 @@ class PolicyStrategy(NaughtyStrategy):
                 cancelled_slots.add(order.slot)
                 self._request_cancel(order)
 
-        # Phase 2: exposure-reducing market actions first.
         reduce_rest = [v for v in resting.values() if v.reduce_only]
         reduce_actions = [v for v in actions.values() if v.reduce_only]
+        inc_rest = [v for v in resting.values() if not v.reduce_only]
+        inc_actions = [v for v in actions.values() if not v.reduce_only]
+
+        # Phase 2: exposure-reducing market actions first. Any accepted reduce action
+        # suppresses opposing increases in the same reconciliation cycle.
+        submitted_reduce_action = False
         for intent in reduce_actions:
             if intent.slot in cancelled_slots:
                 continue
-            if self._submit_action(intent, bar_ts) and self._policy_fill_during_reconcile:
-                return
+            if (
+                self._active_for_slot(intent.slot) is None
+                and self._submit_action(intent, bar_ts)
+            ):
+                submitted_reduce_action = True
 
-        # Phase 3: exposure-increasing orders. Issue cancellation requests for
-        # working reduce-only limits before submitting an increase, and suppress
-        # reduce-only resting re-submission while the increase is being dispatched.
-        # Pending-cancel generations remain tracked for late fills.
-        inc_rest = [v for v in resting.values() if not v.reduce_only]
-        inc_actions = [v for v in actions.values() if not v.reduce_only]
-        has_inc = bool(inc_rest or inc_actions)
-        if has_inc:
-            self._cancel_reduce_only_for_increase()
-        if not has_inc:
+        if suppress_increases:
+            for order in list(self._policy_active.values()):
+                if not order.reduce_only and order.kind == "limit" and not order.pending_cancel:
+                    self._request_cancel(order)
             for intent in reduce_rest:
                 if intent.slot in cancelled_slots:
                     continue
                 if self._active_for_slot(intent.slot) is None:
                     self._submit_limit(intent)
+            return
+
+        new_inc_actions = [
+            v
+            for v in inc_actions
+            if v.slot not in cancelled_slots
+            and self._active_for_slot(v.slot) is None
+            and self._policy_last_action_bar.get(v.slot) != bar_ts
+        ]
+
+        # Market increases require an explicit cancel barrier for working reduce-only
+        # limits. Defer until cancellation terminals are acknowledged.
+        if new_inc_actions:
+            if submitted_reduce_action or self._cancel_reduce_only_for_increase():
+                self._policy_pending_reconcile = True
+                return
+            for intent in new_inc_actions:
+                self._submit_action(intent, bar_ts)
+            return
+
+        if submitted_reduce_action:
+            self._policy_pending_reconcile = True
+            return
+
+        # Resting increases do not conflict with resting reduce-only limits; allow both.
         for intent in inc_rest:
             if intent.slot in cancelled_slots:
                 continue
             if self._active_for_slot(intent.slot) is None:
                 self._submit_limit(intent)
-        for intent in inc_actions:
+        for intent in reduce_rest:
             if intent.slot in cancelled_slots:
                 continue
-            if self._submit_action(intent, bar_ts) and self._policy_fill_during_reconcile:
-                return
+            if self._active_for_slot(intent.slot) is None:
+                self._submit_limit(intent)
 
-    def _policy_cycle_ready(self, cycle: int) -> bool:
-        if cycle == 0:
-            return True
-        return bool(
-            self._policy_fill_during_reconcile
-            and self._policy_plan.fill_reconcile == "after_bar_action"
+    def _policy_run_event_reconcile(
+        self,
+        *,
+        include_actions: bool,
+        suppress_increases: bool = False,
+    ) -> None:
+        if (
+            self._policy_reconciling
+            or self._policy_last_bar is None
+            or self._policy_ledger_error is not None
+            or not self._policy_ensure_initialized()
+        ):
+            return
+        o, h, low, c, ts = self._policy_last_bar
+        env = self._prepare_base_env(o=o, h=h, low=low, c=c, ts_event=ts)
+        blocked = None if include_actions else self._policy_last_blocked
+        resting, actions = self._evaluate_plan(
+            env, include_actions=include_actions, blocked_override=blocked
         )
-
-    def _policy_has_pending_fill_feedback(self) -> bool:
-        return bool(self._policy_fill_during_reconcile)
+        self._policy_reconciling = True
+        try:
+            self._policy_pending_reconcile = False
+            self._reconcile(
+                resting,
+                actions,
+                bar_ts=ts,
+                suppress_increases=suppress_increases,
+            )
+        finally:
+            self._policy_reconciling = False
 
     # -------------------------------------------------------------- bar step
     def naughty_policy_step(self, ts_event: int, *, allow_orders: bool) -> None:
         if not self._policy_ensure_initialized():
+            return
+        if self._policy_ledger_error is not None:
             return
         o, h, low, c, _ = self._current_ohlcv()
         if not math.isfinite(c):
@@ -706,20 +967,17 @@ class PolicyStrategy(NaughtyStrategy):
             return
         self._policy_in_bar_step = True
         try:
-            for cycle in range(2):
-                if not self._policy_cycle_ready(cycle):
-                    break
-                self._policy_fill_during_reconcile = False
-                env = self._prepare_base_env(o=o, h=h, low=low, c=c, ts_event=ts_event)
-                resting, actions = self._evaluate_plan(env)
-                self._policy_reconciling = True
-                try:
-                    self._reconcile(resting, actions, bar_ts=ts_event)
-                finally:
-                    self._policy_reconciling = False
-                if not self._policy_has_pending_fill_feedback():
-                    break
-            self._policy_fill_during_reconcile = False
+            env = self._prepare_base_env(o=o, h=h, low=low, c=c, ts_event=ts_event)
+            resting, actions = self._evaluate_plan(env, include_actions=True)
+            self._policy_reconciling = True
+            try:
+                self._policy_pending_reconcile = False
+                self._reconcile(resting, actions, bar_ts=ts_event)
+            finally:
+                self._policy_reconciling = False
+            if self._policy_pending_reconcile:
+                # A synchronous fill or barrier request occurred while reconciling.
+                self._policy_run_event_reconcile(include_actions=False)
         finally:
             self._policy_in_bar_step = False
 
@@ -733,12 +991,15 @@ class PolicyStrategy(NaughtyStrategy):
         self._handle_policy_fill(event)
 
     def _handle_policy_fill(self, event: Any) -> None:
+        event_iid = getattr(event, "instrument_id", None)
+        if event_iid is not None and str(event_iid) != str(self._policy_iid):
+            return
         fill_qty = _as_float(getattr(event, "last_qty", None), 0.0)
         fill_px = _as_float(getattr(event, "last_px", None), 0.0)
         if fill_qty <= 0.0 or fill_px <= 0.0:
             return
         is_buy = bool(getattr(event, "is_buy", False))
-        commission = abs(_as_float(getattr(event, "commission", None), 0.0))
+        commission = _as_float(getattr(event, "commission", None), 0.0)
         cid = getattr(event, "client_order_id", None)
         meta = self._policy_active.get(cid)
         prev_qty = self._policy_qty
@@ -763,24 +1024,39 @@ class PolicyStrategy(NaughtyStrategy):
             meta.filled += fill_qty
             if meta.remaining <= _QTY_EPS:
                 self._policy_active.pop(cid, None)
-        # A long increase invalidates any working reduce-only leaves before Nautilus
-        # can resize them upward; they will be re-evaluated on a later event.
+        # Position increases invalidate working reduce-only leaves before Nautilus can
+        # resize them upward; they will be re-evaluated on a later event/bar.
         if is_buy and self._policy_qty > prev_qty + _QTY_EPS:
             for order in list(self._policy_active.values()):
                 if order.reduce_only and not order.pending_cancel:
                     self._request_cancel(order)
-        env = self._policy_env
-        if self._policy_last_bar is not None:
-            o, h, low_px, c, ts = self._policy_last_bar
-            self._prepare_base_env(o=o, h=h, low=low_px, c=c, ts_event=ts)
+        flattened = prev_qty > _QTY_EPS and self._policy_qty <= _QTY_EPS
+        if flattened:
+            self._policy_last_flatten_ts = int(getattr(event, "ts_event", 0))
+            # Never let a resting buy ladder reopen a position that just went flat.
+            for order in list(self._policy_active.values()):
+                if not order.reduce_only and not order.pending_cancel:
+                    self._request_cancel(order)
+        env = self._prepare_fill_env()
         env.fill_qty = fill_qty
         env.fill_px = fill_px
         env.fill_is_buy = is_buy
         env.fill_commission = commission
         env.fill_ts = self._policy_last_fill_ts
         self._apply_state("fill", env)
-        if self._policy_reconciling and self._policy_in_bar_step:
+        if self._policy_reconciling:
             self._policy_fill_during_reconcile = True
+            self._policy_pending_reconcile = True
+            return
+        if (
+            self._policy_plan.fill_reconcile == "after_bar_action"
+            and self._policy_last_bar is not None
+        ):
+            self._policy_run_event_reconcile(
+                include_actions=False, suppress_increases=flattened
+            )
+        else:
+            self._policy_pending_reconcile = True
 
     def _handle_terminal_nonfill_order(
         self,
@@ -794,6 +1070,12 @@ class PolicyStrategy(NaughtyStrategy):
         super()._handle_terminal_nonfill_order(
             cid, inst_id, is_rejected=is_rejected, reason=reason
         )
+        if (
+            hasattr(self, "_policy_plan")
+            and not self._policy_reconciling
+            and self._policy_ledger_error is None
+        ):
+            self._policy_run_event_reconcile(include_actions=True)
 
     def on_order_cancel_rejected(self, event: Any) -> None:
         cid = getattr(event, "client_order_id", None)
@@ -801,6 +1083,34 @@ class PolicyStrategy(NaughtyStrategy):
         if meta is not None:
             meta.pending_cancel = False
         super().on_order_cancel_rejected(event)
+
+    def on_order_updated(self, event: Any) -> None:
+        super().on_order_updated(event)
+        if not hasattr(self, "_policy_plan"):
+            return
+        cid = getattr(event, "client_order_id", None)
+        if cid is None:
+            return
+        meta = self._policy_active.get(cid)
+        if meta is None:
+            return
+        try:
+            order = self.cache.order(cid)
+        except RuntimeError:
+            order = None
+        if order is None:
+            return
+        try:
+            qty = float(order.quantity.as_double())
+            filled = float(order.filled_qty.as_double())
+            if qty > _QTY_EPS:
+                meta.qty = qty
+            meta.filled = filled
+            leaves = getattr(order, "leaves_qty", None)
+            if leaves is not None and float(leaves.as_double()) <= _QTY_EPS:
+                self._policy_active.pop(cid, None)
+        except Exception:
+            return
 
     def _submit_emergency_close(
         self,

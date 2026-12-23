@@ -1663,10 +1663,11 @@ class NaughtyStrategy(NautilusStrategy):
                 self.naughty_evaluate_risk_equity(pre_eq, ts_event)
             if self._plan.mode is StrategyMode.MODE_A:
                 self._mode_a.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
-            elif self._plan.mode is StrategyMode.MODE_POLICY:
-                self.naughty_policy_step(ts_event, allow_orders=allow_orders)
-            else:
+            elif self._plan.mode is StrategyMode.MODE_B:
                 self._mode_b.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
+
+        if self._plan.mode is StrategyMode.MODE_POLICY:
+            self.naughty_policy_step(ts_event, allow_orders=allow_orders)
 
         eq = (
             val.step_equity_val

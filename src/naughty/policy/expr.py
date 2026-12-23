@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import builtins
+import dataclasses
 import math
+from collections.abc import Mapping
 from typing import Any, Final, overload
 
 from naughty.expr.ast import Expr, ExprDType, ExprKey
@@ -49,8 +51,11 @@ class PolicyExpr:
             "use policy.when/all_of/any_of or explicit comparisons."
         )
 
+    def structural_eq(self, other: Any) -> bool:
+        return isinstance(other, PolicyExpr) and _policy_key(self) == _policy_key(other)
+
     def __hash__(self) -> int:
-        return hash((self.op, self.dtype, tuple(_hashable_arg(a) for a in self.args)))
+        return hash(_policy_key(self))
 
     # --- arithmetic -------------------------------------------------------
     def __add__(self, other: Any) -> PolicyExpr:
@@ -139,14 +144,64 @@ class PolicyExpr:
             )
 
 
-def _hashable_arg(arg: Any) -> Any:
+def _expr_canonical(expr: Expr[Any]) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    if dataclasses.is_dataclass(expr):
+        for f in dataclasses.fields(expr):
+            if not f.compare:
+                continue
+            val = getattr(expr, f.name)
+            params[f.name] = _canonical_arg(val)
+    return {
+        "op": f"{type(expr).__module__}.{type(expr).__qualname__}",
+        "params": params,
+    }
+
+
+def _canonical_arg(arg: Any) -> Any:
     if isinstance(arg, PolicyExpr):
-        return id(arg)
+        return canonical_policy_value(arg)
     if isinstance(arg, Expr):
-        return arg.cse_key()
+        return _expr_canonical(arg)
+    if isinstance(arg, Mapping):
+        return {
+            str(k): _canonical_arg(v)
+            for k, v in sorted(arg.items(), key=lambda kv: str(kv[0]))
+        }
     if isinstance(arg, (tuple, list)):
-        return tuple(_hashable_arg(a) for a in arg)
-    return arg
+        return [_canonical_arg(v) for v in arg]
+    if isinstance(arg, float):
+        if math.isnan(arg):
+            return "__NaN__"
+        if math.isinf(arg):
+            return "__Inf__" if arg > 0 else "__-Inf__"
+        return arg
+    if isinstance(arg, bool | int | str) or arg is None:
+        return arg
+    if hasattr(arg, "value"):
+        return str(arg.value)
+    if dataclasses.is_dataclass(arg) and not isinstance(arg, type):
+        return {
+            "__type__": f"{type(arg).__module__}.{type(arg).__qualname__}",
+            **{
+                f.name: _canonical_arg(getattr(arg, f.name))
+                for f in dataclasses.fields(arg)
+                if f.compare
+            },
+        }
+    return f"{type(arg).__module__}.{type(arg).__qualname__}:{arg!r}"
+
+
+def _policy_key(node: PolicyExpr) -> Any:
+    return (
+        node.op,
+        node.dtype.value,
+        tuple(_canonical_arg(a) for a in node.args),
+    )
+
+
+def _hashable_arg(arg: Any) -> Any:
+    return _canonical_arg(arg)
 
 
 def literal(value: float | bool) -> PolicyExpr:
@@ -309,6 +364,22 @@ def ceil_tick(value: Any) -> PolicyExpr:
     v = _as_policy(value)
     _require_numeric(v, "ceil_tick")
     return PolicyExpr("ceil_tick", (v,), _FLOAT)
+
+
+def floor(value: Any) -> PolicyExpr:
+    v = _as_policy(value)
+    _require_numeric(v, "floor")
+    return PolicyExpr("floor", (v,), _FLOAT)
+
+
+def ceil(value: Any) -> PolicyExpr:
+    v = _as_policy(value)
+    _require_numeric(v, "ceil")
+    return PolicyExpr("ceil", (v,), _FLOAT)
+
+
+def tick_size() -> PolicyExpr:
+    return PolicyExpr("tick_size", (), _FLOAT)
 
 
 def _fact(op: str, field: str, dtypes: dict[str, ExprDType]) -> PolicyExpr:
@@ -504,7 +575,7 @@ def evaluate(expr: PolicyExpr, env: PolicyEvalContext) -> float | bool:
     if op == "literal":
         return args[0]
     if op == "market":
-        return env.market[args[1]]
+        return env.market.get(args[1], math.nan)
     if op == "state":
         return env.state[args[0]]
     if op == "pos":
@@ -564,7 +635,7 @@ def evaluate(expr: PolicyExpr, env: PolicyEvalContext) -> float | bool:
         if field == "is_buy":
             return env.fill_is_buy
         if field == "is_sell":
-            return not env.fill_is_buy
+            return env.fill_qty > 0.0 and not env.fill_is_buy
         if field == "commission":
             return env.fill_commission
     if op == "projected":
@@ -577,6 +648,14 @@ def evaluate(expr: PolicyExpr, env: PolicyEvalContext) -> float | bool:
             return env.projected_entry_notional
         if field == "price":
             return env.projected_price
+    if op == "floor":
+        v = float(evaluate(args[0], env))
+        return math.floor(v) if math.isfinite(v) else v
+    if op == "ceil":
+        v = float(evaluate(args[0], env))
+        return math.ceil(v) if math.isfinite(v) else v
+    if op == "tick_size":
+        return env.tick_size
     if op == "neg":
         return -float(evaluate(args[0], env))
     if op == "abs":
@@ -647,24 +726,22 @@ def canonical_policy_value(value: Any) -> Any:
         return {
             "policy_op": value.op,
             "dtype": value.dtype.value,
-            "args": [canonical_policy_value(a) for a in value.args],
+            "args": [_canonical_arg(a) for a in value.args],
         }
     if isinstance(value, Expr):
-        from naughty.compiler.persistence import _canonicalize_expr_shallow  # noqa: PLC0415
-
-        return _canonicalize_expr_shallow(value)
+        return _expr_canonical(value)
     if isinstance(value, ExprKey):
         return canonical_policy_value(value.expr)
-    if isinstance(value, (tuple, list)):
+    if isinstance(value, tuple | list):
         return [canonical_policy_value(v) for v in value]
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {
             str(k): canonical_policy_value(v)
             for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
         }
     if isinstance(value, ExprDType):
         return value.value
-    if value is None or isinstance(value, (bool, int, str)):
+    if isinstance(value, bool | int | str) or value is None:
         return value
     if isinstance(value, float):
         if math.isnan(value):
@@ -672,4 +749,18 @@ def canonical_policy_value(value: Any) -> Any:
         if math.isinf(value):
             return "__Inf__" if value > 0 else "__-Inf__"
         return value
-    return f"{type(value).__qualname__}:{value!r}"
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            "__type__": f"{type(value).__module__}.{type(value).__qualname__}",
+            **{
+                f.name: canonical_policy_value(getattr(value, f.name))
+                for f in dataclasses.fields(value)
+                if f.compare
+            },
+        }
+    if isinstance(value, Mapping):
+        return {
+            str(k): canonical_policy_value(v)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+        }
+    return f"{type(value).__module__}.{type(value).__qualname__}:{value!r}"

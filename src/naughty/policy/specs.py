@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
@@ -11,6 +12,7 @@ from naughty.policy.expr import (
     PolicyExpr,
     ProjectedPosition,
     _as_policy,
+    canonical_policy_value,
     collect_market_exprs,
     collect_state_refs,
     literal,
@@ -66,8 +68,64 @@ def _validate_side(side: str, reduce_only: bool, context: str) -> SideLiteral:
     return side
 
 
-@dataclass(frozen=True, slots=True)
-class StateVar:
+class _SpecEq:
+    def __eq__(self, other: Any) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return canonical_policy_value(self) == canonical_policy_value(other)
+
+    def __hash__(self) -> int:
+        return hash(json.dumps(canonical_policy_value(self), sort_keys=True))
+
+
+class _SpecEqPlain:
+    pass
+
+
+def _validate_expr_scope(
+    expr: PolicyExpr,
+    *,
+    context: str,
+    allow_fill: bool = False,
+    allow_projected: bool = False,
+    allow_prev_state: bool = False,
+) -> None:
+    for node in pe.walk_exprs(expr):
+        if node.op == "fill" and not allow_fill:
+            raise InvalidExprError(
+                f"{context}: fill facts are only valid in StateVar.on_fill reducers."
+            )
+        if node.op == "projected" and not allow_projected:
+            raise InvalidExprError(
+                f"{context}: projected facts are only valid inside Ladder expressions."
+            )
+        if node.op == "state" and bool(node.args[1]) and not allow_prev_state:
+            raise InvalidExprError(
+                f"{context}: previous-state references are only valid in StateVar reducers."
+            )
+
+
+def _validate_state_refs(
+    expr: PolicyExpr,
+    state_dtypes: dict[str, ExprDType],
+    context: str,
+) -> None:
+    for node in pe.walk_exprs(expr):
+        if node.op != "state":
+            continue
+        name = node.args[0]
+        if name not in state_dtypes:
+            raise InvalidExprError(f"{context}: undeclared state reference {name!r}.")
+        expected = state_dtypes[name]
+        if node.dtype is not expected:
+            raise InvalidExprError(
+                f"{context}: state reference {name!r} has dtype {node.dtype.value}, "
+                f"expected {expected.value}."
+            )
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class StateVar(_SpecEq):
     """Explicit typed strategy state with pure bar/fill reducers."""
 
     name: str
@@ -108,10 +166,17 @@ class StateVar:
                         "(state_ref(..., prev=True)), found current refs "
                         f"{sorted(set(current_refs))}."
                     )
+                _validate_expr_scope(
+                    expr,
+                    context=f"StateVar {self.name!r}.{attr}",
+                    allow_fill=(attr == "on_fill"),
+                    allow_projected=False,
+                    allow_prev_state=True,
+                )
 
 
-@dataclass(frozen=True, slots=True)
-class StateBundle:
+@dataclass(frozen=True, slots=True, eq=False)
+class StateBundle(_SpecEq):
     """Named collection of declared state vars and their current-value expressions."""
 
     declarations: tuple[StateVar, ...]
@@ -248,8 +313,8 @@ def running_peak(
     return StateBundle((var,), {"value": state_ref(name, _FLOAT)})
 
 
-@dataclass(frozen=True, slots=True)
-class SlotSpec:
+@dataclass(frozen=True, slots=True, eq=False)
+class SlotSpec(_SpecEq):
     """Level-triggered resting order slot; becomes marketable when its price crosses."""
 
     name: str
@@ -273,10 +338,13 @@ class SlotSpec:
             or self.min_notional < 0.0
         ):
             raise InvalidExprError("Slot.min_notional must be a non-negative number.")
+        _validate_expr_scope(self.when, context=f"Slot {self.name!r}.when")
+        _validate_expr_scope(self.price, context=f"Slot {self.name!r}.price")
+        _validate_expr_scope(self.qty, context=f"Slot {self.name!r}.qty")
 
 
-@dataclass(frozen=True, slots=True)
-class ActionSpec:
+@dataclass(frozen=True, slots=True, eq=False)
+class ActionSpec(_SpecEq):
     """Edge-triggered one-shot bar action (market order at most once per bar)."""
 
     name: str
@@ -292,14 +360,16 @@ class ActionSpec:
         _validate_side(self.side, self.reduce_only, "Action")
         if self.when.dtype is not _BOOL or self.qty.dtype is not _FLOAT:
             raise InvalidExprError("Action.when must be bool and Action.qty must be float.")
+        _validate_expr_scope(self.when, context=f"Action {self.name!r}.when")
+        _validate_expr_scope(self.qty, context=f"Action {self.name!r}.qty")
         if self.on != "bar":
             raise InvalidExprError("Policy v1 Action.once supports on='bar' only.")
         if not all(isinstance(x, str) and x for x in self.blocks):
             raise InvalidExprError("Action.blocks must be slot names (non-empty strings).")
 
 
-@dataclass(frozen=True, slots=True)
-class LadderSpec:
+@dataclass(frozen=True, slots=True, eq=False)
+class LadderSpec(_SpecEq):
     """Bounded pure projected-position ladder (static level slots)."""
 
     name: str
@@ -331,13 +401,47 @@ class LadderSpec:
                 raise InvalidExprError(f"Ladder.{label} entries must have dtype {dtype.value}.")
         if self.when.dtype is not _BOOL:
             raise InvalidExprError("Ladder.when must be bool.")
+        if self.min_notional is not None and (
+            isinstance(self.min_notional, bool)
+            or not isinstance(self.min_notional, int | float)
+            or not (self.min_notional >= 0.0)
+        ):
+            raise InvalidExprError("Ladder.min_notional must be a non-negative number.")
+        _validate_expr_scope(self.when, context=f"Ladder {self.name!r}.when")
+        for i in range(n):
+            _validate_expr_scope(
+                self.stop_when[i],
+                context=f"Ladder {self.name!r}.stop_when[{i + 1}]",
+                allow_projected=True,
+            )
+            for label, seq in (("price", self.price), ("qty", self.qty)):
+                _validate_expr_scope(
+                    seq[i],
+                    context=f"Ladder {self.name!r}.{label}[{i + 1}]",
+                    allow_projected=True,
+                )
 
     def slot_names(self) -> tuple[str, ...]:
         return tuple(f"{self.name}[{i}]" for i in range(1, self.max_levels + 1))
 
 
-@dataclass(frozen=True, slots=True)
-class OrderPlan:
+def _item_exprs(item: SlotSpec | ActionSpec | LadderSpec):
+    if isinstance(item, SlotSpec):
+        yield item.when
+        yield item.price
+        yield item.qty
+    elif isinstance(item, ActionSpec):
+        yield item.when
+        yield item.qty
+    else:
+        yield item.when
+        yield from item.stop_when
+        yield from item.price
+        yield from item.qty
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class OrderPlan(_SpecEq):
     """Declarative position-policy specification attached to ``Strategy.policy(...)``."""
 
     state: tuple[StateVar, ...] = ()
@@ -361,7 +465,8 @@ class OrderPlan:
         if not self.slots:
             raise InvalidExprError("OrderPlan requires at least one order slot/action.")
         names: set[str] = set()
-        for item in self.slots:
+        group_order: dict[str, int] = {}
+        for group_idx, item in enumerate(self.slots):
             if not isinstance(item, (SlotSpec, ActionSpec, LadderSpec)):
                 raise InvalidExprError(
                     "OrderPlan.slots entries must be Slot, Action, or Ladder specs."
@@ -369,33 +474,48 @@ class OrderPlan:
             item_names = (
                 (item.name,)
                 if isinstance(item, (SlotSpec, ActionSpec))
-                else item.slot_names()
+                else (item.name, *item.slot_names())
             )
             for nm in item_names:
                 if nm in names:
                     raise InvalidExprError(f"Duplicate policy slot name {nm!r}.")
                 names.add(nm)
+                group_order[nm] = group_idx
         state_names: set[str] = set()
+        state_dtypes: dict[str, ExprDType] = {}
         for var in self.state:
             if not isinstance(var, StateVar):
                 raise InvalidExprError("OrderPlan.state entries must be StateVar objects.")
             if var.name in state_names:
                 raise InvalidExprError(f"Duplicate StateVar name {var.name!r}.")
             state_names.add(var.name)
-        # Validate all state references and declared state names.
-        all_exprs = list(self._all_exprs())
-        refs = collect_state_refs(*all_exprs)
-        referenced = {name for name, _ in refs}
-        unknown = sorted(referenced - state_names)
-        if unknown:
-            raise InvalidExprError(f"Policy references undeclared state variable(s) {unknown}.")
-        # Validate action block targets resolve to later/known slots.
+            state_dtypes[var.name] = var.dtype
+        # Validate all state references/types and expression scopes.
+        for var in self.state:
+            if var.on_bar is not None:
+                _validate_state_refs(
+                    var.on_bar, state_dtypes, f"StateVar {var.name!r}.on_bar"
+                )
+            if var.on_fill is not None:
+                _validate_state_refs(
+                    var.on_fill, state_dtypes, f"StateVar {var.name!r}.on_fill"
+                )
         for item in self.slots:
-            if isinstance(item, ActionSpec):
-                missing = [b for b in item.blocks if b not in names]
-                if missing:
+            for expr in _item_exprs(item):
+                _validate_state_refs(expr, state_dtypes, f"Policy item {item.name!r}")
+        # Validate action block target names and explicit forward priority.
+        for group_idx, item in enumerate(self.slots):
+            if not isinstance(item, ActionSpec):
+                continue
+            for target in item.blocks:
+                if target not in names:
                     raise InvalidExprError(
-                        f"Action {item.name!r} blocks unknown slot(s) {missing}."
+                        f"Action {item.name!r} blocks unknown slot(s) {[target]}."
+                    )
+                if group_order[target] <= group_idx:
+                    raise InvalidExprError(
+                        f"Action {item.name!r} may only block later-priority slots, "
+                        f"got {target!r}."
                     )
 
     def _all_exprs(self):

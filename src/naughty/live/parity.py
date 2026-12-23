@@ -17,6 +17,7 @@ lazy from naughty.expr import (
     BarStateExpr,
     BarStateKind,
     CompilationError,
+    ExprDType,
     FfillLimitInput,
     parse_timeframe_ns,
     resolve_ffill_limit,
@@ -233,6 +234,23 @@ def _capture_step_snapshot(
                     sym: float(fbuf[plan.weights_slot, idx])
                     for idx, sym in enumerate(tradable_syms)
                 }
+    elif plan.mode is StrategyMode.MODE_POLICY:
+        sym = tradable_syms[0]
+        sig: dict[str, float | bool] = {}
+        for slot_i, sid in enumerate(plan.policy_market_slots):
+            slot = plan.slots[sid]
+            if slot.dtype is ExprDType.BOOL:
+                sig[f"market[{slot_i}]"] = bool(bbuf[sid, 0])
+            else:
+                sig[f"market[{slot_i}]"] = float(fbuf[sid, 0])
+        policy_values = getattr(compiled, "naughty_policy_values", dict)()
+        for name, value in policy_values.items():
+            sig[f"state.{name}"] = value
+        sig["pos.qty"] = float(getattr(compiled, "_policy_qty", 0.0))
+        sig["pos.avg_px"] = float(getattr(compiled, "_policy_avg_px", 0.0))
+        wb = getattr(compiled, "_policy_wallet_balance", lambda: 0.0)()
+        sig["wallet.balance"] = float(wb)
+        signals = {sym: sig}
     else:
         bool_slots, float_slots = plan._active_mode_a_slots()
         signals = {
@@ -763,6 +781,16 @@ def verify_parity(
             strategy.name,
             warmup_trades,
         )
+
+    if pre_plan.mode is StrategyMode.MODE_POLICY:
+        try:
+            c_blob = comp_c1.on_save()
+            c_fresh = _compile_fresh()
+            c_fresh.on_load(c_blob)
+            if c_fresh.naughty_policy_save_state() != comp_c1.naughty_policy_save_state():
+                mismatches.append("checkpoint policy state roundtrip mismatch")
+        except Exception as exc:
+            mismatches.append(f"checkpoint policy roundtrip failed: {exc}")
 
     if pre_plan.mode is StrategyMode.MODE_A:
         pre_restart_post_w_dataset = _slice_prepared_dataset(
