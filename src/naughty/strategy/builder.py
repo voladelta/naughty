@@ -129,6 +129,7 @@ class Strategy:
         require_bool_flag(self.take_profit_dynamic, "Strategy.take_profit_dynamic")
         if self.policy_spec is not None:
             _require_type(self.policy_spec, OrderPlan, "Strategy.policy_spec")
+            self._validate_policy_modifiers()
         for attr, cls in (
             ("long_rule", SideRule),
             ("short_rule", SideRule),
@@ -184,6 +185,9 @@ class Strategy:
             raise InvalidExprError(
                 f"Strategy.policy() expects an OrderPlan, got {type(plan).__name__!r}."
             )
+        return replace(self, policy_spec=plan)
+
+    def _validate_policy_modifiers(self) -> None:
         incompatible = [
             attr
             for attr in (
@@ -212,12 +216,17 @@ class Strategy:
             incompatible.append("take_profit_dynamic")
         if self.watched:
             incompatible.append("watched")
+        if self.universe_spec != UniverseSpec():
+            incompatible.append("universe")
+        if self.entry_conflict_policy is not EntryConflictPolicy.SKIP:
+            incompatible.append("entry_conflict")
+        if self.runtime_cls is not None:
+            incompatible.append("with_runtime")
         if incompatible:
             raise InvalidExprError(
                 f"Strategy {self.name!r} cannot combine policy mode with "
                 f"Mode A/B/risk modifiers: {', '.join(incompatible)}."
             )
-        return replace(self, policy_spec=plan)
 
     def long_limit_ladder(self, *levels: Expr[float] | float) -> Strategy:
         """Use independent, per-level working buys with one shared limit exit in backtests.

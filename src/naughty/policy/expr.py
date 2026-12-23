@@ -23,6 +23,7 @@ def _coerce_dtype(value: Any, context: str) -> ExprDType:
     raise InvalidExprError(f"{context}: dtype must be 'float' or 'bool', got {value!r}.")
 
 
+@dataclasses.dataclass(frozen=True, slots=True, eq=False, repr=False)
 class PolicyExpr:
     """Immutable policy expression node.
 
@@ -31,16 +32,18 @@ class PolicyExpr:
     Market expressions are lifted in as pure tape leaves by :func:`market`.
     """
 
-    __slots__ = ("args", "dtype", "op")
+    op: str
+    args: tuple[Any, ...]
+    dtype: ExprDType
 
     def __init__(self, op: str, args: tuple[Any, ...], dtype: ExprDType) -> None:
         if not isinstance(op, str) or not op:
             raise InvalidExprError("PolicyExpr op must be a non-empty string.")
         if not isinstance(args, tuple):
             raise InvalidExprError("PolicyExpr args must be a tuple.")
-        self.op = op
-        self.args = args
-        self.dtype = _coerce_dtype(dtype, "PolicyExpr")
+        object.__setattr__(self, "op", op)
+        object.__setattr__(self, "args", args)
+        object.__setattr__(self, "dtype", _coerce_dtype(dtype, "PolicyExpr"))
 
     def __repr__(self) -> str:
         return f"PolicyExpr({self.op!r}, {self.args!r}, {self.dtype.value!r})"
@@ -196,12 +199,16 @@ def _policy_key(node: PolicyExpr) -> Any:
     return (
         node.op,
         node.dtype.value,
-        tuple(_canonical_arg(a) for a in node.args),
+        tuple(_hashable_arg(_canonical_arg(a)) for a in node.args),
     )
 
 
 def _hashable_arg(arg: Any) -> Any:
-    return _canonical_arg(arg)
+    if isinstance(arg, dict):
+        return tuple((k, _hashable_arg(v)) for k, v in sorted(arg.items()))
+    if isinstance(arg, list):
+        return tuple(_hashable_arg(v) for v in arg)
+    return arg
 
 
 def literal(value: float | bool) -> PolicyExpr:

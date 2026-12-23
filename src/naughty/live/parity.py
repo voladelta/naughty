@@ -4,8 +4,9 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 lazy import copy
+lazy import hashlib
 lazy import math
-lazy from collections.abc import Mapping, Sequence
+lazy from collections.abc import Callable, Mapping, Sequence
 lazy from dataclasses import replace
 
 lazy import numpy as np
@@ -243,13 +244,8 @@ def _capture_step_snapshot(
                 sig[f"market[{slot_i}]"] = bool(bbuf[sid, 0])
             else:
                 sig[f"market[{slot_i}]"] = float(fbuf[sid, 0])
-        policy_values = getattr(compiled, "naughty_policy_values", dict)()
-        for name, value in policy_values.items():
-            sig[f"state.{name}"] = value
-        sig["pos.qty"] = float(getattr(compiled, "_policy_qty", 0.0))
-        sig["pos.avg_px"] = float(getattr(compiled, "_policy_avg_px", 0.0))
-        wb = getattr(compiled, "_policy_wallet_balance", lambda: 0.0)()
-        sig["wallet.balance"] = float(wb)
+        # This pass only drives the tape. The engine recorder below checks
+        # reducers, orders, positions and fills with the real broker attached.
         signals = {sym: sig}
     else:
         bool_slots, float_slots = plan._active_mode_a_slots()
@@ -364,6 +360,78 @@ def _attach_lifecycle_recorder(
 
     compiled.naughty_finalize_base_step = _wrapped_finalize
     return recorded
+
+
+@dataclass(slots=True)
+class _PolicyTrace:
+    checkpoints: dict[int, bytes]
+    fills: list[tuple[int, str, bool, float, float, float]]
+    restored: bool = False
+
+
+def _record_policy_execution(
+    compiled: Any,
+    *,
+    record_from_ts: int,
+    restart_at: int | None = None,
+    compile_fresh: Callable[[], NaughtyStrategy],
+) -> _PolicyTrace:
+    """Exercise actual fills and restart the policy while retaining the simulated venue."""
+    trace = _PolicyTrace({}, [])
+    step = compiled.naughty_policy_step
+    fill = compiled._handle_policy_fill
+
+    def record_fill(event: Any) -> None:
+        order = compiled._policy_active.get(event.client_order_id)
+        trace.fills.append(
+            (
+                int(event.ts_event),
+                order.slot if order else "",
+                bool(event.is_buy),
+                float(event.last_qty.as_double()),
+                float(event.last_px.as_double()),
+                float(event.commission.as_double()) if event.commission is not None else 0.0,
+            )
+        )
+        fill(event)
+
+    def record_step(ts_event: int, *, allow_orders: bool) -> None:
+        if restart_at is not None and not trace.restored and ts_event >= restart_at:
+            # Keep the broker cache and pending venue orders in the running engine.
+            # Use a new policy instance to decode the checkpoint, then replace
+            # the running policy's state before processing the next decision.
+            fresh = compile_fresh()
+            fresh.on_load(compiled.on_save())
+            restored = fresh.naughty_policy_save_state()
+            if restored != compiled.naughty_policy_save_state():
+                raise CompilationError("Policy checkpoint changed during restore.")
+            compiled.naughty_policy_reset()
+            compiled.naughty_policy_load_state(restored)
+            trace.restored = True
+        step(ts_event, allow_orders=allow_orders)
+        if ts_event >= record_from_ts:
+            # Keep a fixed-size comparison key even for a book of many orders.
+            state = compiled.naughty_policy_save_state()
+            trace.checkpoints[ts_event] = hashlib.sha256(state).digest()
+
+    compiled.naughty_policy_step = record_step
+    compiled._handle_policy_fill = record_fill
+    return trace
+
+
+def _compare_policy_execution(
+    label: str, expected: _PolicyTrace, actual: _PolicyTrace, mismatches: list[str]
+) -> None:
+    for ts in sorted(expected.checkpoints.keys() | actual.checkpoints.keys()):
+        if expected.checkpoints.get(ts) != actual.checkpoints.get(ts):
+            mismatches.append(f"{label} ts={ts} policy state, ledger or working orders differ")
+            break
+    if len(expected.fills) != len(actual.fills):
+        mismatches.append(f"{label} policy fills {len(expected.fills)} != {len(actual.fills)}")
+    for index, (a, b) in enumerate(zip(expected.fills, actual.fills, strict=False)):
+        if a != b:
+            mismatches.append(f"{label} policy fill[{index}] ref={a} != {b}")
+            break
 
 
 def _compare_numeric_or_bool(
@@ -639,9 +707,13 @@ def verify_parity(
         if tradable_ts_parts
         else np.empty(0, dtype=np.int64)
     )
+    plan_warmup = int(pre_plan.warmup_by_tf.get(timeframe, 0))
+    if pre_plan.mode is StrategyMode.MODE_POLICY and plan_warmup > 1:
+        # The final observation in a policy leaf's warmup can place an order.
+        plan_warmup -= 1
     w_idx, r_idx = _resolve_parity_indices(
         int(all_ts.size),
-        plan_warmup=int(pre_plan.warmup_by_tf.get(timeframe, 0)),
+        plan_warmup=plan_warmup,
         warmup_bars=warmup_bars,
         restart_bar=restart_bar,
     )
@@ -695,11 +767,14 @@ def verify_parity(
             reference_only=ref_tuple,
         )
 
+    policy_traces: list[_PolicyTrace] = []
+
     def _run_bt(
         dataset: _PreparedDataset,
         *,
         warmup_frames: dict[str, pl.DataFrame] | None = None,
         record_lifecycles: bool = False,
+        restart_at: int | None = None,
     ) -> tuple[NaughtyStrategy, Any, dict[int, dict[str, tuple[object, ...]]]]:
         comp = _compile_fresh()
         if warmup_frames is not None:
@@ -709,6 +784,12 @@ def verify_parity(
             if record_lifecycles and pre_plan.mode is StrategyMode.MODE_A
             else {}
         )
+        if pre_plan.mode is StrategyMode.MODE_POLICY:
+            policy_traces.append(
+                _record_policy_execution(
+                    comp, record_from_ts=ts_w, restart_at=restart_at, compile_fresh=_compile_fresh
+                )
+            )
         res = execute_nautilus_backtest(
             comp, dataset=dataset, capital=capital, strategy_name=strategy.name
         )
@@ -784,13 +865,14 @@ def verify_parity(
 
     if pre_plan.mode is StrategyMode.MODE_POLICY:
         try:
-            c_blob = comp_c1.on_save()
-            c_fresh = _compile_fresh()
-            c_fresh.on_load(c_blob)
-            if c_fresh.naughty_policy_save_state() != comp_c1.naughty_policy_save_state():
-                mismatches.append("checkpoint policy state roundtrip mismatch")
+            _run_bt(post_warmup_dataset, warmup_frames=frames_0_w, restart_at=ts_r)
+            batch, hydrated, restarted = policy_traces
+            _compare_policy_execution("hydrated", batch, hydrated, mismatches)
+            _compare_policy_execution("checkpoint", hydrated, restarted, mismatches)
+            if not restarted.restored:
+                mismatches.append("policy restart boundary was never reached")
         except Exception as exc:
-            mismatches.append(f"checkpoint policy roundtrip failed: {exc}")
+            mismatches.append(f"checkpoint policy replay failed: {exc}")
 
     if pre_plan.mode is StrategyMode.MODE_A:
         pre_restart_post_w_dataset = _slice_prepared_dataset(

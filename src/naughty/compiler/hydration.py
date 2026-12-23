@@ -355,6 +355,7 @@ def hydrate_frames(
     pre_hydrated_bar_types: set[BarType],
     has_portfolio_model: bool,
     notify_model_cb: Callable[[int], None],
+    policy_bar_cb: Callable[[int], None] | None = None,
 ) -> int:
     if not frames:
         return 0
@@ -460,11 +461,13 @@ def hydrate_frames(
             tape.fbuf, tape.bbuf, tape.ohlcv[tf_idx], tape.step_active[tf_idx]
         )
         if (
-            has_portfolio_model
-            and tf_idx == tape.base_tf_idx
+            tf_idx == tape.base_tf_idx
             and (not loaded_from_state or ts_ev > loaded_last_flushed_ts)
         ):
-            notify_model_cb(ts_ev)
+            if has_portfolio_model:
+                notify_model_cb(ts_ev)
+            if policy_bar_cb is not None:
+                policy_bar_cb(ts_ev)
 
     replay = _WarmupReplay(tape, loaded_from_state, loaded_last_flushed_ts)
     try:
@@ -619,6 +622,7 @@ def ingest_historical_warmup_bars(
     bar_history: dict[str, deque[BarHistoryEntry]],
     model_history_window: int,
     bar_ts_resolver: Callable[[Bar, int], int] | None = None,
+    policy_bar_cb: Callable[[int], None] | None = None,
 ) -> None:
     if not bars:
         return
@@ -681,6 +685,13 @@ def ingest_historical_warmup_bars(
                 live_aux_by_tf_sym=live_aux_by_tf_sym,
                 last_ref_bar_ts=last_ref_bar_ts,
             )
+            if (
+                policy_bar_cb is not None
+                and tf_idx == tape.base_tf_idx
+                and sym_idx < tape.num_tradable
+                and (not loaded_from_state or bar_ts > loaded_last_flushed_ts)
+            ):
+                policy_bar_cb(bar_ts)
             if portfolio_model is not None and tf_idx == tape.base_tf_idx:
                 pending_model_ts = bar_ts
                 sym = tape.all_symbols[sym_idx]

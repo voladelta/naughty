@@ -1409,6 +1409,10 @@ class NaughtyStrategy(NautilusStrategy):
             if col_i is not None:
                 slot_map[col_i] = float(raw_v)
 
+    @property
+    def _policy_warmup_callback(self) -> Callable[[int], None] | None:
+        return None
+
     def _hydrate(
         self, frames: Mapping[str, pl.DataFrame], *, base_timeframe: str, cross_sectional: bool
     ) -> int:
@@ -1428,6 +1432,7 @@ class NaughtyStrategy(NautilusStrategy):
             pre_hydrated_bar_types=self._pre_hydrated_bar_types,
             has_portfolio_model=self._portfolio_model is not None,
             notify_model_cb=self.naughty_notify_portfolio_bar,
+            policy_bar_cb=self._policy_warmup_callback,
         )
 
     def naughty_hydrate_warmup_frame(
@@ -1811,6 +1816,7 @@ class NaughtyStrategy(NautilusStrategy):
             bar_history=self._bar_history,
             model_history_window=self._model_history_window,
             bar_ts_resolver=self._resolve_bar_ts_ns if self._normalize_bar_ts else None,
+            policy_bar_cb=self._policy_warmup_callback,
         )
 
     def on_historical_data(self, data: Any) -> None:
@@ -1928,8 +1934,6 @@ class NaughtyStrategy(NautilusStrategy):
         self._precomp.disable()
         self._valuation.invalidate_equity()
         self._warmup_source = _WarmupSource.CHECKPOINT
-        if self._plan.mode is StrategyMode.MODE_POLICY and "policy_state" in state:
-            self.naughty_policy_load_state(state["policy_state"])
 
     # --- Bar Ingestion & Barrier Dispatch ---
 
@@ -2197,22 +2201,28 @@ class NaughtyStrategy(NautilusStrategy):
             self._handle_risk_trip(trip)
 
     def on_order_rejected(self, event: OrderRejected) -> None:
+        if self._plan.mode is StrategyMode.MODE_POLICY:
+            self._record_order_rejection(event, event_name="order_rejected")
         self._handle_terminal_nonfill_order(
             event.client_order_id,
             event.instrument_id,
             is_rejected=True,
             reason=str(getattr(event, "reason", "")),
         )
-        self._record_order_rejection(event, event_name="order_rejected")
+        if self._plan.mode is not StrategyMode.MODE_POLICY:
+            self._record_order_rejection(event, event_name="order_rejected")
 
     def on_order_denied(self, event: OrderDenied) -> None:
+        if self._plan.mode is StrategyMode.MODE_POLICY:
+            self._record_order_rejection(event, event_name="order_denied")
         self._handle_terminal_nonfill_order(
             event.client_order_id,
             event.instrument_id,
             is_rejected=True,
             reason=str(getattr(event, "reason", "")),
         )
-        self._record_order_rejection(event, event_name="order_denied")
+        if self._plan.mode is not StrategyMode.MODE_POLICY:
+            self._record_order_rejection(event, event_name="order_denied")
 
     def _handle_modify_failed(
         self, event: OrderModifyRejected | OrderModifyDenied, *, event_name: str

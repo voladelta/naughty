@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
@@ -27,6 +28,7 @@ from naughty.policy.expr import (
     min as _min,
 )
 
+_LATE_FILL_CLOSE: Final = "__late_fill_close__"
 _FLOAT: Final = ExprDType.FLOAT
 _BOOL: Final = ExprDType.BOOL
 SideLiteral = Literal["buy", "sell"]
@@ -65,6 +67,8 @@ def _validate_side(side: str, reduce_only: bool, context: str) -> SideLiteral:
             f"{context}: policy v1 supports long-only opening orders; "
             "non-reduce-only orders must have side='buy'."
         )
+    if reduce_only and side != "sell":
+        raise InvalidExprError(f"{context}: reduce-only orders must have side='sell'.")
     return side
 
 
@@ -335,9 +339,10 @@ class SlotSpec(_SpecEq):
         if self.min_notional is not None and (
             isinstance(self.min_notional, bool)
             or not isinstance(self.min_notional, int | float)
+            or not math.isfinite(self.min_notional)
             or self.min_notional < 0.0
         ):
-            raise InvalidExprError("Slot.min_notional must be a non-negative number.")
+            raise InvalidExprError("Slot.min_notional must be a finite non-negative number.")
         _validate_expr_scope(self.when, context=f"Slot {self.name!r}.when")
         _validate_expr_scope(self.price, context=f"Slot {self.name!r}.price")
         _validate_expr_scope(self.qty, context=f"Slot {self.name!r}.qty")
@@ -404,9 +409,10 @@ class LadderSpec(_SpecEq):
         if self.min_notional is not None and (
             isinstance(self.min_notional, bool)
             or not isinstance(self.min_notional, int | float)
-            or not (self.min_notional >= 0.0)
+            or not math.isfinite(self.min_notional)
+            or self.min_notional < 0.0
         ):
-            raise InvalidExprError("Ladder.min_notional must be a non-negative number.")
+            raise InvalidExprError("Ladder.min_notional must be a finite non-negative number.")
         _validate_expr_scope(self.when, context=f"Ladder {self.name!r}.when")
         for i in range(n):
             _validate_expr_scope(
@@ -457,9 +463,10 @@ class OrderPlan(_SpecEq):
         if (
             isinstance(self.min_notional, bool)
             or not isinstance(self.min_notional, int | float)
+            or not math.isfinite(self.min_notional)
             or self.min_notional < 0.0
         ):
-            raise InvalidExprError("OrderPlan.min_notional must be a non-negative number.")
+            raise InvalidExprError("OrderPlan.min_notional must be a finite non-negative number.")
         object.__setattr__(self, "state", tuple(self.state))
         object.__setattr__(self, "slots", tuple(self.slots))
         if not self.slots:
@@ -477,6 +484,8 @@ class OrderPlan(_SpecEq):
                 else (item.name, *item.slot_names())
             )
             for nm in item_names:
+                if nm == _LATE_FILL_CLOSE:
+                    raise InvalidExprError(f"Policy slot {nm!r} is reserved for late fills.")
                 if nm in names:
                     raise InvalidExprError(f"Duplicate policy slot name {nm!r}.")
                 names.add(nm)

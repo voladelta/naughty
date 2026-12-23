@@ -142,6 +142,9 @@ def _canonicalize_spec_value(val: Any) -> Any:
         type_name = type(val).__qualname__
         out: dict[str, Any] = {"__type__": type_name}
         for f in dataclasses.fields(val):
+            # Preserve pre-policy Mode A/B fingerprints.
+            if f.name == "policy_spec" and getattr(val, f.name) is None:
+                continue
             if f.name == "portfolio_model":
                 continue
             out[f.name] = _canonicalize_spec_value(getattr(val, f.name))
