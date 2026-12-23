@@ -27,9 +27,9 @@ Declare the research contract in `manifest.json` before initialization. The bloc
 
 - `version` identifies the contract revision. Manifests without a `research` block remain valid and are treated as version `1`, profile `bar_returns.v1`.
 - `profile` names the evaluation boundary. The universal fields (`claim`, `observation_unit`, `independence_unit`, `benchmark`, `screen_budget`) describe the question, sample unit, dependence unit, reference and search cap independently of the asset class. Profile-specific behavior belongs to the named profile; `bar_returns.v1` supplies the default bar-return ledger, clock-hash similarity and annualization assumptions.
-- Version `2` or later with profile `bar_returns.v1` requires an explicit non-empty `venue` in the manifest (for example `BINANCE_PERP`). Do not rely on a default venue for versioned campaigns.
+- Version `2` with profile `bar_returns.v1` requires an explicit non-empty `venue` in the manifest (for example `BINANCE_PERP`). Do not rely on a default venue for versioned campaigns.
 - Use an explicit `research.context` when the profile needs market, universe or mandate scoping beyond `venue` and symbols; otherwise the registry derives context from profile, venue and universe.
-- `screen_budget` is the pre-registered cap on cheap screens. Journaled screens are recorded through `campaign.py screen reserve`, `campaign.py screen finish` and inspected with `campaign.py screens`; `sum(alternatives)` over `screens` is added automatically to closing `rank`, `recheck` and `holdout` denominators. Pass `--extra-trials` only for external or unjournaled trials; legacy journals without a `screens` table contribute zero.
+- `screen_budget` is the pre-registered cap on cheap screens. Zero disables screening for version 2. Legacy manifests without a contract have no journal cap. Journaled screens are recorded through `campaign.py screen reserve`, `campaign.py screen finish` and inspected with `campaign.py screens`; `sum(alternatives)` over `screens` is added automatically to closing `rank`, `recheck` and `holdout` denominators. Pass `--extra-trials` only for external or unjournaled trials; legacy journals without a `screens` table contribute zero.
 - The universal protocol separates **discovery, screening, falsification, refinement, validation and promotion** as soft evidence gates. `bar_returns.v1` specifics below—bar closes, return ledgers, `price_precision`, funding columns and the default Sharpe/CAGR comparisons—apply only when that profile is selected. Other profiles may index in the registry without return ledgers or bar clocks; `similarities()` compares only trials with the same profile and exact clock/annualization.
 
 ## Development harness
@@ -212,8 +212,12 @@ In paired mode both absolute and relative drawdown limits apply.
 
 ### Falsification against a control
 
-Each journaled candidate tests a directional prediction against its
-`--parent` on the same development snapshot. Choose a parent that omits
+Each journaled candidate tests a directional prediction against `--control-ref`,
+which defaults to its lineage parent. Use `--control-rival` to name the
+competing explanation. The journal resolves `--control-metric` and
+`--control-direction` before reservation and rejects conflicts with
+`--prediction`. Drawdown, volatility and ulcer index default to minimization.
+Choose a control that omits
 the proposed mechanism. Set `--prediction minimize_max_drawdown`, for
 example, if the change should reduce drawdown. Other choices are
 `maximize_cagr`, `maximize_sharpe`, `minimize_volatility` and
@@ -259,8 +263,8 @@ Set it to 0.1639 to require evidence above 16.39% too. For
 still required as a reference. Paired bounds are descriptive in this
 mode. Passing provides no evidence by itself of beating T000.
 
-At close run `uv run python campaign.py rank --extra-trials M` with the
-actual count of additional screens and sweeps, including zero. The journal
+At close run `uv run python campaign.py rank --extra-trials E` with the
+cumulative unjournaled count E, including zero. The journal
 remembers the highest declared count. Rank rechecks provisional review
 candidates against the full count. Freeze `objective_tie_tolerance` in
 `gates.json` before starting. It defaults to zero (exact ties). A positive
@@ -511,7 +515,10 @@ stress, OMS, signal timing, accounting, pre-registered tie-breaking and full-fam
 promotes a strategy automatically.
 
 At close, run `uv run python compare.py evidence/T000 evidence/Txxx --extra-trials M --validate N`.
-M is the number of mid-campaign screens and sweep cells. Use 0 if none.
+M is the sum of journaled alternatives and unjournaled trials E, including
+mid-campaign screens and sweep cells. Standalone `compare.py` cannot read
+the journal. Use 0 if none. For journal commands, pass only E. Its declared
+value cannot decrease as new screens are added.
 N counts all alternatives including prior trials, T000, attempts and unpooled checks.
 Save the JSON. Check its decision even if the command succeeds. The validation bundle
 uses the scored ledger and closed trades without another engine run. Use the pooled
@@ -538,8 +545,13 @@ model at confidence `1 - alpha`. This sensitivity analysis does not establish
 equivalent family-wise error control or change holdout eligibility.
 
 To evaluate the selected finalist once on the sealed holdout, run
-`uv run python campaign.py holdout Txxx /path/to/sealed_holdout.parquet --extra-trials M`
-using the same M. The journal checks the corrected decision before reading the holdout and again at reservation, blocks any result other
+`uv run python campaign.py holdout Txxx /path/to/sealed_holdout.parquet --extra-trials E`
+using only the unjournaled count. Resolve every pending screen first.
+A completed screen requires a summary or ledger. The journal archives
+specifications and evidence in `screen_evidence/` and checks their digests
+on subsequent reads. A rejected or failed screen still consumes its budget.
+Use optional `--signals-sha256` and `--returns-sha256` on `screen finish`
+to record comparable path fingerprints for collision checks. The journal checks the corrected decision before reading the holdout and again at reservation, blocks any result other
 than `review`, and records `final_comparison` in holdout status. Omit `--extra-trials`
 for the subsequent T000 run. The command preflights holdout schema, UTC timestamps, warmup and streams before committing the seal,
 locks the campaign against further development `run`s or second-candidate retries,

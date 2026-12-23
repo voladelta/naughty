@@ -8,6 +8,7 @@ import json
 import math
 import re
 from pathlib import Path
+from typing import TypeGuard
 
 import numpy as np
 import polars as pl
@@ -39,7 +40,7 @@ LEGACY_CONTRACT = {
 }
 
 
-def _nonempty_string(value: object) -> bool:
+def _nonempty_string(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
 
@@ -88,20 +89,20 @@ def _parse_json(value: object, default):
     return default
 
 
-def _finite(value: object) -> bool:
+def _finite(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _trial_meta(record: dict, trial: tuple[dict, pl.DataFrame] | None) -> dict:
     if trial is not None:
-        return trial[0] if isinstance(trial[0], dict) else {}
+        return trial[0]
     path = record.get("evidence")
     if _nonempty_string(path):
         result = Path(path) / "result.json"
         if result.is_file():
             try:
                 meta = json.loads(result.read_text())
-            except (OSError, json.JSONDecodeError):
+            except OSError, json.JSONDecodeError:
                 return {}
             return meta if isinstance(meta, dict) else {}
     return {}
@@ -138,7 +139,7 @@ def _signal_check_status(record: dict, meta: dict) -> tuple[str, list[str]]:
 
 
 def _control_check(record: dict, report: dict) -> tuple[str, list[str]]:
-    falsification = report.get("falsification") if isinstance(report, dict) else None
+    falsification = report.get("falsification")
     if not isinstance(falsification, dict) or not falsification:
         if record.get("decision") == "baseline" or record.get("kind") == "baseline":
             return "not_applicable", ["Baseline trial has no explicit control comparison"]
@@ -162,7 +163,7 @@ def _control_check(record: dict, report: dict) -> tuple[str, list[str]]:
 
 def _gates_check(record: dict, report: dict) -> tuple[str, list[str]]:
     decision = record.get("decision")
-    gates = report.get("gates") if isinstance(report, dict) else None
+    gates = report.get("gates")
     if decision == "baseline":
         return "not_applicable", ["Baseline trial has no comparison gates"]
     if decision in (None, "pending", "calibration_pending"):
@@ -182,8 +183,8 @@ def _gates_check(record: dict, report: dict) -> tuple[str, list[str]]:
 def _stress_check(
     record: dict, report: dict, policy: dict, manifest: dict
 ) -> tuple[str, list[str]]:
-    status = report.get("stress_status") if isinstance(report, dict) else None
-    scenarios = report.get("scenarios") if isinstance(report, dict) else None
+    status = report.get("stress_status")
+    scenarios = report.get("scenarios")
     configured = bool(
         isinstance(manifest.get("robustness"), dict)
         or manifest.get("robustness")
@@ -243,7 +244,7 @@ def common_evidence_summary(
         value = None
 
     observations = 0
-    if trial is not None and isinstance(trial[1], pl.DataFrame):
+    if trial is not None:
         observations = len(trial[1])
     elif type(record.get("scored_bars")) is int:
         observations = record["scored_bars"]
@@ -328,7 +329,7 @@ def _record_artifacts_unverified(record: dict) -> str | None:
 def _diagnostics(record: dict, meta: dict) -> dict:
     diag = record.get("diagnostics")
     if not isinstance(diag, dict):
-        diag = meta.get("diagnostics") if isinstance(meta.get("diagnostics"), dict) else {}
+        diag = meta["diagnostics"] if isinstance(meta.get("diagnostics"), dict) else {}
     return diag
 
 
@@ -357,13 +358,17 @@ def _normalized_ast(source: str) -> str | None:
 
     class Normalize(ast.NodeTransformer):
         def visit_Constant(self, node: ast.Constant) -> ast.AST:
-            return ast.copy_location(ast.Constant(value="__CONST__"), node)
+            if type(node.value) in (int, float, complex):
+                return ast.copy_location(ast.Constant(value=0), node)
+            return node
 
         def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
-            if isinstance(node.operand, ast.Constant) and isinstance(
-                node.operand.value, (int, float, complex)
+            if (
+                isinstance(node.op, (ast.USub, ast.UAdd))
+                and isinstance(node.operand, ast.Constant)
+                and type(node.operand.value) in (int, float, complex)
             ):
-                return ast.copy_location(ast.Constant(value="__CONST__"), node)
+                return ast.copy_location(ast.Constant(value=0), node)
             return self.generic_visit(node)
 
     tree = Normalize().visit(tree)
@@ -394,8 +399,30 @@ def _tokens(text: object) -> set[str]:
     if not isinstance(text, str):
         return set()
     stop = {
-        "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "it",
-        "of", "on", "or", "that", "the", "to", "with", "vs", "using", "when", "if",
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "in",
+        "is",
+        "it",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "to",
+        "with",
+        "vs",
+        "using",
+        "when",
+        "if",
     }
     return {
         token
@@ -412,11 +439,7 @@ def diagnose_routing_flags(
     manifest: dict,
 ) -> list[dict]:
     """Return deterministic, profile-driven protocol diagnostics."""
-    records = [r for r in records if isinstance(r, dict)]
-    screens = [s for s in screens if isinstance(s, dict)]
-    manifest_mechanism = manifest.get("mechanism") if isinstance(manifest, dict) else None
-    policy = policy if isinstance(policy, dict) else {}
-    contract = resolve_research_contract(manifest if isinstance(manifest, dict) else {})
+    contract = resolve_research_contract(manifest)
     scope = [target] if isinstance(target, dict) else records
     flags: list[dict] = []
 
@@ -424,14 +447,6 @@ def diagnose_routing_flags(
         flags.append(
             {"flag": flag, "trial_id": trial_id, "reason": reason, "related_trial": related}
         )
-
-    def mechanism_of(record: dict) -> str | None:
-        value = record.get("mechanism_id")
-        if _nonempty_string(value):
-            return value
-        if _nonempty_string(record.get("mechanism")):
-            return record["mechanism"]
-        return manifest_mechanism if _nonempty_string(manifest_mechanism) else None
 
     for record in scope:
         trial_id = record.get("trial_id")
@@ -453,9 +468,7 @@ def diagnose_routing_flags(
                 (
                     r
                     for r in records
-                    if r is not record
-                    and r.get("trial_id") != trial_id
-                    and r.get(key) == value
+                    if r is not record and r.get("trial_id") != trial_id and r.get(key) == value
                 ),
                 None,
             )
@@ -475,7 +488,7 @@ def diagnose_routing_flags(
         if decision != "baseline" and record.get("kind") != "baseline":
             raw_control = record.get("control")
             control_spec = raw_control if isinstance(raw_control, dict) else None
-            falsification = report.get("falsification") if isinstance(report, dict) else None
+            falsification = report.get("falsification")
             control_ref = (
                 (control_spec or {}).get("ref")
                 or (falsification or {}).get("control")
@@ -525,10 +538,10 @@ def diagnose_routing_flags(
                     unclear.append(f"signal replay {raw_status or 'pending'}")
         elif completed and decision != "baseline":
             unclear.append("signal replay evidence missing")
-        stress_status = report.get("stress_status") if isinstance(report, dict) else None
+        stress_status = report.get("stress_status")
         if stress_status in ("failed", "pending", "ineffective", "diagnostic_only"):
             unclear.append(f"stress {stress_status}")
-        verification = report.get("signal_verification") if isinstance(report, dict) else None
+        verification = report.get("signal_verification")
         if verification in ("failed", "pending"):
             unclear.append(f"comparison signal verification {verification}")
         if unclear:
@@ -541,7 +554,7 @@ def diagnose_routing_flags(
 
         # Low independent sample.
         diag = _diagnostics(record, meta)
-        trade_count = diag.get("trade_count") if isinstance(diag, dict) else None
+        trade_count = diag.get("trade_count")
         if trade_count is None and isinstance(meta.get("trade_count"), (int, float)):
             trade_count = meta["trade_count"]
         low_reasons = []
@@ -554,7 +567,7 @@ def diagnose_routing_flags(
         trade_floor = max(5, min_trades_int)
         if _finite(trade_count) and trade_count < trade_floor:
             low_reasons.append(f"trade_count={trade_count} below {trade_floor}")
-        folds = report.get("folds") if isinstance(report, dict) else None
+        folds = report.get("folds")
         min_folds = policy.get("min_fold_wins", 3)
         if isinstance(folds, list) and isinstance(min_folds, int) and len(folds) < min_folds:
             low_reasons.append(f"fold_count={len(folds)} below {min_folds}")
@@ -665,7 +678,7 @@ def synthesize_fixture(
     if not development_path.is_file():
         raise ValueError(f"Development snapshot not found: {development_path}")
     schema = pl.read_parquet_schema(development_path)
-    names = schema.names()
+    names = list(schema)
     lower_names = {name.lower(): name for name in names}
 
     timestamp_name = next(
@@ -717,7 +730,7 @@ def synthesize_fixture(
                     spacing_ns = int(np.median(positive)) * 86_400_000_000_000
     if spacing_ns <= 0:
         spacing_ns = 3_600_000_000_000
-    price_precision = manifest.get("price_precision", 8) if isinstance(manifest, dict) else 8
+    price_precision = manifest.get("price_precision", 8)
     if type(price_precision) is not int or price_precision < 0 or price_precision > 12:
         price_precision = 8
     tick = 10.0 ** (-price_precision) if price_precision else 1.0
@@ -727,7 +740,7 @@ def synthesize_fixture(
         return np.random.default_rng(seed + offset)
 
     # Per-symbol synthetic OHLC in time-major flattening order.
-    price_by_symbol: dict[str, np.ndarray] = {}
+    price_by_symbol: dict[object, np.ndarray] = {}
     for sym_index, symbol in enumerate(symbols):
         rng = rng_for("ohlc", sym_index)
         returns = rng.normal(0.0, 0.01, rows)
@@ -751,10 +764,6 @@ def synthesize_fixture(
         low = np.maximum(low, tick)
         price_by_symbol[symbol] = np.stack([open_, high, low, close], axis=1)  # (rows, 4)
 
-    def flatten_symbol(matrix: np.ndarray) -> np.ndarray:
-        # matrix shape (rows, n_symbols) -> time-major (rows*n_symbols,)
-        return matrix.reshape(total_rows)
-
     columns: dict[str, pl.Series] = {}
     ts_values: pl.Series | None = None
     for name in names:
@@ -768,9 +777,9 @@ def synthesize_fixture(
                 raw = ts_values.cast(pl.Int64).to_numpy()
                 series = pl.Series(name, np.repeat(raw, n_symbols)).cast(dtype)
             else:
-                series = pl.Series(
-                    name, [ts_values[i % rows] for i in range(total_rows)]
-                ).cast(dtype)
+                series = pl.Series(name, [ts_values[i % rows] for i in range(total_rows)]).cast(
+                    dtype
+                )
             columns[name] = series
             continue
         if name == symbol_name:
@@ -925,6 +934,7 @@ def synthesize_fixture(
         "columns": column_meta,
         "column_names": names,
         "schema": [{"name": name, "dtype": column_meta[name]} for name in names],
+        "start_ns": start_ns,
         "spacing_ns": spacing_ns,
         "seed": seed,
         "price_precision": price_precision,

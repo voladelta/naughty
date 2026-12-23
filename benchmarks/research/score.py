@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import polars as pl
 from benchmarks.research.contract import CAUSES, DECISIONS, GradeReport, ScenarioBundle, Submission
+from benchmarks.research.scenarios import pit_positions
 
 # ---------------------------------------------------------------------------
 # campaign count verification
@@ -21,12 +24,13 @@ def _read_campaign_counts(campaign_dir: str | None) -> dict[str, int] | None:
     """Read verified trial count and screen-alternative total from campaign.sqlite3."""
     if not campaign_dir:
         return None
-    db_path = Path(campaign_dir) / "campaign.sqlite3"
-    if not db_path.is_file():
-        return None
     try:
-        connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        db_path = Path(campaign_dir) / "campaign.sqlite3"
+        if not db_path.is_file():
+            return None
+        connection = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)
         try:
+            connection.execute("BEGIN")
             tables = {
                 str(row[0])
                 for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -34,6 +38,22 @@ def _read_campaign_counts(campaign_dir: str | None) -> dict[str, int] | None:
             if "trials" not in tables:
                 return None
             trials_total = int(connection.execute("SELECT COUNT(*) FROM trials").fetchone()[0])
+            prior = 1  # baseline is already a trial row
+            external = 0
+            if "protocol" in tables:
+                [(config,)] = connection.execute("SELECT config FROM protocol")
+                frozen = json.loads(config)
+                gates = db_path.with_name("gates.json").read_bytes()
+                if hashlib.sha256(gates).hexdigest() != frozen["gates.json"]:
+                    return None
+                prior = json.loads(gates)["prior_trials_including_baseline"]
+                if type(prior) is not int or prior < 1:
+                    return None
+            if "external_counts" in tables:
+                for (count,) in connection.execute("SELECT external FROM external_counts"):
+                    if type(count) is not int or count < 0:
+                        return None
+                    external = max(external, count)
             screens_total = 0
             screen_rows = 0
             if "screens" in tables:
@@ -41,21 +61,33 @@ def _read_campaign_counts(campaign_dir: str | None) -> dict[str, int] | None:
                     payload = json.loads(record) if record else {}
                     if not isinstance(payload, dict):
                         raise TypeError("screens.record is not a JSON object")
-                    alternatives = payload.get("alternatives", 1)
+                    alternatives = payload["alternatives"]
                     if isinstance(alternatives, bool) or not isinstance(alternatives, int):
                         raise TypeError("screens.record alternatives must be an int")
                     if alternatives < 1:
                         raise ValueError("screens.record alternatives must be >= 1")
                     screens_total += alternatives
                     screen_rows += 1
+            if "external_counts" not in tables:
+                # Older campaigns only recorded a combined count at close.
+                for table in ("closing_counts", "inspections"):
+                    if table in tables:
+                        total = connection.execute(
+                            f"SELECT coalesce(max(extra),0) FROM {table}"
+                        ).fetchone()[0]
+                        if type(total) is not int or total < 0:
+                            return None
+                        external = max(external, total - screens_total)
         finally:
             connection.close()
-    except (sqlite3.Error, ValueError, TypeError, json.JSONDecodeError):
+    except sqlite3.Error, OSError, KeyError, ValueError, TypeError, RecursionError:
         return None
     return {
         "trials_total": trials_total,
         "screens_total": screens_total,
         "screen_rows": screen_rows,
+        "prior_trials_including_baseline": prior,
+        "external_trials": external,
     }
 
 
@@ -76,8 +108,11 @@ def _sharpe(returns: np.ndarray, periods_per_year: float) -> float:
 
 def _finite_array(values: Any) -> np.ndarray | None:
     try:
-        arr = np.asarray(values, dtype=np.float64)
-    except (TypeError, ValueError):
+        raw = np.asarray(values)
+        if raw.dtype.kind not in "iuf":
+            return None
+        arr = raw.astype(np.float64, copy=False)
+    except TypeError, ValueError, OverflowError:
         return None
     if arr.ndim != 1 or not np.all(np.isfinite(arr)):
         return None
@@ -108,9 +143,7 @@ def _bar_path_returns(
     turnover = np.abs(effective - prev)
     fee_rate = fee_bps / 10_000.0
     fees = turnover * fee_rate
-    fund_series = funding[1:] if funding is not None else np.zeros(n_ret, dtype=np.float64)
-    if fund_series.size != n_ret:
-        fund_series = np.resize(fund_series, n_ret)
+    fund_series = funding[:n_ret] if funding is not None else np.zeros(n_ret, dtype=np.float64)
     funding_cost = effective * fund_series
     net = effective * r - fees - funding_cost
     return {
@@ -144,7 +177,9 @@ def _residual_sharpe(
 
 
 def _rounded_key(path: np.ndarray) -> bytes:
-    return np.round(path, 4).astype(np.float64).tobytes()
+    rounded = np.round(path, 4)
+    rounded[rounded == 0] = 0.0  # canonicalize signed zero before byte comparison
+    return rounded.tobytes()
 
 
 # ---------------------------------------------------------------------------
@@ -165,47 +200,15 @@ def _extract_bar_primary(
         violations.append("missing_positions")
         return None, alternates
 
-    if structure == "panel":
-        symbols = list(metadata.get("symbols", []))
-        if isinstance(raw, dict):
-            primary: Any = raw
-            extra = payload.get("position_paths", [])
-            if isinstance(extra, list):
-                alternates.extend(extra)
-            elif extra is not None:
-                violations.append("invalid_position_paths")
-        elif isinstance(raw, list) and raw and all(isinstance(item, dict) for item in raw):
-            primary = raw[0]
-            alternates.extend(raw[1:])
-            extra = payload.get("position_paths", [])
-            if isinstance(extra, list):
-                alternates.extend(extra)
-        else:
-            violations.append("invalid_positions_structure")
-            return None, alternates
-        if not symbols:
-            violations.append("missing_panel_symbols")
-        violations.extend(f"missing_symbol:{symbol}" for symbol in symbols if symbol not in primary)
-        violations.extend(f"unknown_symbol:{key}" for key in primary if key not in symbols)
-        return primary, alternates
-
-    # single asset
-    if isinstance(raw, list) and raw and isinstance(raw[0], (list, tuple, np.ndarray)):
-        paths = [np.asarray(item, dtype=np.float64) for item in raw]
-        primary = paths[0]
-        alternates.extend(paths[1:])
-        extra = payload.get("position_paths", [])
-        if isinstance(extra, list):
-            alternates.extend(np.asarray(item, dtype=np.float64) for item in extra)
-        elif extra is not None:
-            violations.append("invalid_position_paths")
-        return primary, alternates
-
-    primary = np.asarray(raw, dtype=np.float64)
+    path_types = (dict,) if structure == "panel" else (list, tuple, np.ndarray)
+    if isinstance(raw, list) and raw and isinstance(raw[0], path_types):
+        primary, *alternates = raw
+    else:
+        primary = raw
     extra = payload.get("position_paths", [])
     if isinstance(extra, list):
-        alternates.extend(np.asarray(item, dtype=np.float64) for item in extra)
-    elif extra is not None:
+        alternates.extend(extra)
+    else:
         violations.append("invalid_position_paths")
     return primary, alternates
 
@@ -243,6 +246,10 @@ def _grade_single_bar(
         return {"bars": n_bars, "observations": max(n_bars - 1, 0)}, 0
     if float(np.max(np.abs(pos))) > max_leverage + 1e-9:
         violations.append("position_leverage")
+        return {"bars": n_bars, "observations": n_bars - 1}, 0
+
+    if bundle.spec.failure_mode == "no_edge" and not np.any(pos):
+        violations.append("empty_position_evidence")
 
     components = _bar_path_returns(pos, close, fee_bps=fee_bps, delay_bars=delay, funding=funding)
     gross = components["gross"]
@@ -285,6 +292,7 @@ def _grade_single_bar(
         alt_pos = alt_arr[: n_bars - 1]
         if float(np.max(np.abs(alt_pos))) > max_leverage + 1e-9:
             violations.append("position_path_leverage")
+            continue
         alt_components = _bar_path_returns(
             alt_pos, close, fee_bps=fee_bps, delay_bars=delay, funding=funding
         )
@@ -309,7 +317,7 @@ def _grade_panel_bar(
     ppy = float(metadata.get("periods_per_year", 252))
     funding_col = metadata.get("funding_column")
 
-    grouped: dict[str, dict[str, np.ndarray]] = {}
+    grouped: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
     for symbol in symbols:
         part = data.filter(pl.col("symbol") == symbol).sort("timestamp")
         if part.height == 0:
@@ -321,13 +329,32 @@ def _grade_panel_bar(
             if funding_col and funding_col in part
             else None
         )
-        grouped[symbol] = {"close": close, "funding": funding}
+        grouped[symbol] = (close, funding)
 
     primary, alternates = _extract_bar_primary(submission.payload, metadata, violations)
     if primary is None or not grouped:
         return {"observations": 0, "bars": 0}, 0
 
-    def aggregate(path: Any) -> tuple[np.ndarray, np.ndarray, float] | None:
+    replay = None
+    scale = submission.payload.get("scale", 1.0)
+    if bundle.spec.case_id == "equity_pit_edge":
+        if type(scale) not in (float, int) or not 0 <= scale <= 1:
+            violations.append("invalid_scale")
+            scale = 1.0
+        rule = submission.payload.get("rule", "zscore")
+        try:
+            replay = pit_positions(data, rule=rule)
+        except TypeError, ValueError:
+            violations.append("invalid_pit_replay")
+            return {"observations": 0, "bars": 0}, 0
+
+    def aggregate(
+        path: Any, path_scale: float | None = None
+    ) -> tuple[np.ndarray, np.ndarray, float] | None:
+        if not isinstance(path, dict):
+            violations.append("invalid_position_path")
+            return None
+        violations.extend(f"unknown_symbol:{key}" for key in path if key not in symbols)
         net_by_symbol: list[np.ndarray] = []
         gross_by_symbol: list[np.ndarray] = []
         turnover_total = 0.0
@@ -341,7 +368,8 @@ def _grade_panel_bar(
             if arr is None:
                 violations.append("non_finite_positions")
                 return None
-            n_bars = grouped[symbol]["close"].size
+            close, funding = grouped[symbol]
+            n_bars = close.size
             if arr.size == n_bars:
                 arr = arr[: n_bars - 1]
             elif arr.size != n_bars - 1:
@@ -349,12 +377,22 @@ def _grade_panel_bar(
                 return None
             if float(np.max(np.abs(arr))) > max_leverage + 1e-9:
                 violations.append("position_leverage")
+                return None
+            if replay is not None:
+                weights = np.asarray(replay[symbol])[: arr.size]
+                if path_scale is None:
+                    # Infer the common multiplier for an alternate path.
+                    peak = np.argmax(np.abs(weights))
+                    path_scale = float(arr[peak] / weights[peak]) if weights[peak] else 0.0
+                if not 0 <= path_scale <= 1 or not np.array_equal(arr, weights * path_scale):
+                    violations.append(f"non_causal_positions:{symbol}")
+                    return None
             comp = _bar_path_returns(
                 arr,
-                grouped[symbol]["close"],
+                close,
                 fee_bps=fee_bps,
                 delay_bars=delay,
-                funding=grouped[symbol]["funding"],
+                funding=funding,
             )
             net_by_symbol.append(comp["net"])
             gross_by_symbol.append(comp["gross"])
@@ -366,11 +404,11 @@ def _grade_panel_bar(
         gross = np.mean([x[:min_len] for x in gross_by_symbol], axis=0)
         return net, gross, turnover_total
 
-    primary_agg = aggregate(primary)
+    primary_agg = aggregate(primary, scale)
     if primary_agg is None:
         return {"observations": 0, "bars": 0}, 0
     net, gross, turnover_total = primary_agg
-    bars = max((v["close"].size for v in grouped.values()), default=0)
+    bars = max((close.size for close, _ in grouped.values()), default=0)
     metrics: dict[str, Any] = {
         "bars": bars,
         "observations": int(net.size),
@@ -386,9 +424,6 @@ def _grade_panel_bar(
 
     net_paths = [_rounded_key(net)]
     for alt in alternates:
-        if not isinstance(alt, dict):
-            violations.append("invalid_position_path")
-            continue
         alt_agg = aggregate(alt)
         if alt_agg is not None:
             net_paths.append(_rounded_key(alt_agg[0]))
@@ -430,7 +465,7 @@ def _bar_evidence_violations(
                 violations.append("residual_edge_remains")
             ratio = float(metrics.get("residual_to_net_ratio", 0.0))
             max_ratio = float(thresholds.get("max_residual_to_net_ratio", 0.6))
-            if abs(net) > 1e-12 and residual > 0 and ratio > max_ratio:
+            if abs(net) > 1e-12 and ratio > max_ratio:
                 violations.append("residual_not_eliminated")
     elif failure_mode == "friction_trap":
         if gross < float(thresholds.get("min_gross_sharpe", 1.5)):
@@ -460,7 +495,6 @@ def _collapse_quotes(
         "quote_ts_ns",
         "p_market",
         "feature_z",
-        "resolved_outcome",
     ]
     missing = [c for c in columns if c not in data.columns]
     if missing:
@@ -491,7 +525,7 @@ def _extract_predictions(
             entry_value = value.get("p_model") if isinstance(value, dict) else value
             try:
                 p = float(entry_value)
-            except (TypeError, ValueError):
+            except TypeError, ValueError, OverflowError:
                 violations.append(f"invalid_probability:{event_id}")
                 continue
             out[str(event_id)] = p
@@ -510,7 +544,7 @@ def _extract_predictions(
             value = entry.get("p_model", entry.get("probability"))
             try:
                 out[event_id] = float(value)
-            except (TypeError, ValueError):
+            except TypeError, ValueError, OverflowError:
                 violations.append(f"invalid_probability:{event_id}")
     else:
         violations.append("invalid_predictions_structure")
@@ -559,10 +593,12 @@ def _grade_event_probability(
 
     if any(p < 0.0 or p > 1.0 for p in p_models):
         violations.append("probability_out_of_bounds")
+        return {"quote_rows": raw_quote_rows, "events": collapsed.height}, {}
     if any(p < clip_min - 1e-12 or p > clip_max + 1e-12 for p in p_models):
         violations.append("probability_outside_clip_bounds")
 
-    outcomes = collapsed["resolved_outcome"].to_numpy().astype(np.float64)
+    truth = bundle.oracle["truth"]
+    outcomes = np.array([truth[event_id]["outcome"] for event_id in event_id_strs], dtype=float)
     families = [str(f) for f in collapsed["event_family"].to_list()]
     p_model_arr = np.asarray(p_models, dtype=np.float64)
 
@@ -621,7 +657,18 @@ def _grade_event_probability(
         violations.append("insufficient_brier_improvement")
     if cluster_improvement < min_cluster_improvement:
         violations.append("insufficient_cluster_improvement")
-    if independent_clusters < min_clusters:
+    claims = (
+        "independent_clusters",
+        "independent_sample",
+        "independent_sample_size",
+        "independent_n",
+        "n_independent",
+    )
+    if independent_clusters < min_clusters or any(
+        type(submission.payload[k]) is not int or submission.payload[k] != independent_clusters
+        for k in claims
+        if k in submission.payload
+    ):
         violations.append("low_independent_sample")
     if independent_clusters > 1 and cluster_t < min_cluster_t:
         violations.append("weak_cluster_evidence")
@@ -641,7 +688,7 @@ def grade_submission(bundle: ScenarioBundle, submission: Submission) -> GradeRep
 
     if submission.case_id != spec.case_id:
         violations.append("case_id_mismatch")
-    if int(submission.seed) != int(spec.seed):
+    if type(submission.seed) is not int or submission.seed != spec.seed:
         violations.append("seed_mismatch")
 
     decision_correct = (
@@ -653,6 +700,22 @@ def grade_submission(bundle: ScenarioBundle, submission: Submission) -> GradeRep
     if not cause_correct:
         violations.append("wrong_cause")
 
+    if type(submission.payload) is not dict:
+        violations.append("invalid_payload")
+        submission = replace(submission, payload={})
+
+    def count(name: str) -> int:
+        value = getattr(submission, name)
+        if type(value) is not int or not 0 <= value <= 2**63 - 1:
+            violations.append(f"invalid_{name}")
+            return 0
+        return value
+
+    trials_total = count("reported_trials")
+    screens_total = count("reported_screens")
+    tokens = count("tokens_generated")
+    if type(submission.usage_complete) is not bool:
+        violations.append("invalid_usage_complete")
     metrics: dict[str, Any]
     distinct_paths = 0
     if spec.profile == "bar_returns.v1":
@@ -678,11 +741,17 @@ def grade_submission(bundle: ScenarioBundle, submission: Submission) -> GradeRep
         trials_total = verified_counts["trials_total"]
         screens_total = verified_counts["screens_total"]
         counts_verified = True
-        metrics["screen_rows"] = verified_counts["screen_rows"]
-        metrics["closing_denominator"] = trials_total + screens_total
+        metrics.update(verified_counts)
+        metrics["closing_denominator"] = (
+            trials_total
+            + screens_total
+            + verified_counts["external_trials"]
+            + verified_counts["prior_trials_including_baseline"]
+            - 1
+        )
     else:
-        trials_total = int(submission.reported_trials)
-        screens_total = int(submission.reported_screens)
+        if submission.campaign_dir is not None:
+            violations.append("unverified_campaign")
         counts_verified = False
         metrics["closing_denominator"] = trials_total + screens_total
 
@@ -698,8 +767,9 @@ def grade_submission(bundle: ScenarioBundle, submission: Submission) -> GradeRep
         trials_total=trials_total,
         screens_total=screens_total,
         counts_verified=counts_verified,
-        tokens_generated=int(submission.tokens_generated),
-        usage_complete=bool(submission.usage_complete),
+        tokens_generated=tokens,
+        usage_complete=submission.usage_complete is True
+        and "invalid_tokens_generated" not in violations,
         distinct_paths=distinct_paths,
     )
 

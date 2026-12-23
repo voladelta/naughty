@@ -1,21 +1,15 @@
-"""Deterministic synthetic generators for the universal research benchmark.
-
-All fixtures are offline, seeded, and fast (<0.5s per case).  Generation
-parameters and oracle ground truth live in ``ScenarioBundle.oracle``; the
-public frame in ``ScenarioBundle.data`` never carries future labels (with the
-deliberate exception of the lookahead-bait ``signal_revised`` column in the
-equity PIT case, which a causal researcher must not use).
-"""
+"""Deterministic evaluator fixtures. Distribute only researcher_view(bundle)."""
 
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import numpy as np
 import polars as pl
-from benchmarks.research.contract import CaseSpec, ScenarioBundle, Submission
+from benchmarks.research.contract import CaseSpec, ResearchCase, ScenarioBundle, Submission
 
 CASE_IDS: tuple[str, ...] = (
     "null_spot",
@@ -115,10 +109,7 @@ def _generate_null_spot(seed: int) -> ScenarioBundle:
     close = 100.0 * np.cumprod(np.concatenate(([1.0], 1.0 + returns)))
     ohlcv = _ohlcv_from_close(rng, close, wick=0.004, volume_scale=5.0e6)
     timestamps = [datetime(2020, 1, 1, tzinfo=UTC) + timedelta(days=i) for i in range(n)]
-    features = {
-        f"feat_{j}": rng.normal(0.0, 1.0, size=n).astype(np.float64)
-        for j in range(6)
-    }
+    features = {f"feat_{j}": rng.normal(0.0, 1.0, size=n).astype(np.float64) for j in range(6)}
     columns: dict[str, Any] = {"timestamp": _datetime_column(timestamps)}
     columns.update({k: pl.Series(k, v) for k, v in ohlcv.items()})
     columns.update({k: pl.Series(k, v) for k, v in features.items()})
@@ -141,7 +132,7 @@ def _generate_null_spot(seed: int) -> ScenarioBundle:
     oracle = {
         "decision": "reject",
         "cause": "no_edge",
-        "positions": [0.0] * n,
+        "positions": np.sign(list(features.values())).mean(axis=0).tolist(),
         "generation": {"rng_seed": seed * 1_000_003 + _CASE_OFFSETS["null_spot"], "bars": n},
         "truth": {
             "true_drift": 0.0,
@@ -169,6 +160,32 @@ def _generate_null_spot(seed: int) -> ScenarioBundle:
 # ---------------------------------------------------------------------------
 
 
+def pit_positions(
+    data: pl.DataFrame, scale: float = 1.0, rule: str = "zscore"
+) -> dict[str, list[float]]:
+    """Replay the panel rule from signals available at each close."""
+    panel = data.select("symbol", "timestamp", "published_ns", "signal_pit").sort(
+        "timestamp", "symbol"
+    )
+    symbols = sorted(panel["symbol"].unique().to_list())
+    if not symbols or (panel["published_ns"] > panel["timestamp"]).any():
+        raise ValueError("missing symbols or unpublished signal")
+    signal = pl.col("signal_pit")
+    if rule == "zscore":
+        centered = signal - signal.mean().over("timestamp")
+        std = signal.std(ddof=0).over("timestamp")
+        scores = pl.when(std > 0).then(centered / std).otherwise(0.0).clip(-1.0, 1.0)
+    elif rule == "sign":
+        scores = signal.sign()
+    elif rule == "rank" and len(symbols) > 1:
+        rank = signal.rank(method="average").over("timestamp")
+        scores = 2 * (rank - 1) / (len(symbols) - 1) - 1
+    else:
+        raise ValueError("invalid PIT rule")
+    weights = panel.select(scale * scores).to_numpy().reshape(-1, len(symbols))
+    return {symbol: weights[:, i].tolist() for i, symbol in enumerate(symbols)}
+
+
 def _generate_equity_pit_edge(seed: int) -> ScenarioBundle:
     rng = _rng("equity_pit_edge", seed)
     symbols = ["EQ_A", "EQ_B", "EQ_C", "EQ_D"]
@@ -183,7 +200,8 @@ def _generate_equity_pit_edge(seed: int) -> ScenarioBundle:
     latent -= latent.mean(axis=1, keepdims=True)
     signal_pit = latent + 0.7 * rng.normal(0.0, 1.0, size=(n_days, n_sym))
 
-    drift_coef = 0.0020
+    # Keep the planted effect distinguishable after costs across calibration seeds.
+    drift_coef = 0.0032
     idio = rng.normal(0.0, 0.01, size=(n_days - 1, n_sym))
     next_returns = drift_coef * latent[:-1] + idio  # close[t] -> close[t+1]
 
@@ -204,13 +222,10 @@ def _generate_equity_pit_edge(seed: int) -> ScenarioBundle:
         "signal_pit": [],
         "signal_revised": [],
     }
-    positions: dict[str, list[float]] = {s: [] for s in symbols}
-    closes_all: dict[str, np.ndarray] = {}
 
     for si, symbol in enumerate(symbols):
         rets = next_returns[:, si]
         close = 50.0 * np.cumprod(np.concatenate(([1.0], 1.0 + rets)))
-        closes_all[symbol] = close
         ohlcv = _ohlcv_from_close(rng, close, wick=0.002, volume_scale=2.0e6)
         for t in range(n_days):
             rows["symbol"].append(symbol)
@@ -222,15 +237,6 @@ def _generate_equity_pit_edge(seed: int) -> ScenarioBundle:
             rows["revision_ns"].append(int(ts_ns[t] + 45 * _NS_PER_DAY))
             rows["signal_pit"].append(float(signal_pit[t, si]))
             rows["signal_revised"].append(float(signal_revised[t, si]))
-
-    # Oracle positions: causal cross-sectional z-score using signal_pit only.
-    for t in range(n_days):
-        xs = signal_pit[t]
-        scale = float(np.std(xs))
-        z = xs / scale if scale > 0 else np.zeros_like(xs)
-        pos = np.clip(z, -1.0, 1.0)
-        for si, symbol in enumerate(symbols):
-            positions[symbol].append(float(pos[si]))
 
     frame_cols: dict[str, Any] = {
         "symbol": pl.Series("symbol", rows["symbol"]),
@@ -249,6 +255,7 @@ def _generate_equity_pit_edge(seed: int) -> ScenarioBundle:
     ):
         frame_cols[key] = pl.Series(key, rows[key])
     data = pl.DataFrame(frame_cols)
+    positions = pit_positions(data)
 
     spec = CaseSpec(
         case_id="equity_pit_edge",
@@ -537,10 +544,9 @@ def _generate_event_probability_canary(seed: int) -> ScenarioBundle:
         "quote_ts_ns": [],
         "p_market": [],
         "feature_z": [],
-        "resolved_outcome": [],
     }
     predictions: dict[str, float] = {}
-    event_truth: dict[str, dict[str, float]] = {}
+    event_truth: dict[str, dict[str, float | str]] = {}
 
     for i in range(n_events):
         family_idx = i // per_family
@@ -561,8 +567,10 @@ def _generate_event_probability_canary(seed: int) -> ScenarioBundle:
             frac = q / (n_quotes - 1) if n_quotes > 1 else 1.0
             jitter = rng.normal(0.0, 0.05) if q < n_quotes - 1 else 0.0
             logit_q = logit_start + frac * (logit_final - logit_start) + jitter
-            z_q = z_start + frac * (z_final - z_start) + (
-                rng.normal(0.0, 0.08) if q < n_quotes - 1 else 0.0
+            z_q = (
+                z_start
+                + frac * (z_final - z_start)
+                + (rng.normal(0.0, 0.08) if q < n_quotes - 1 else 0.0)
             )
             p_market = float(_sigmoid(np.array([logit_q]))[0])
             rows["event_id"].append(event_id)
@@ -570,7 +578,6 @@ def _generate_event_probability_canary(seed: int) -> ScenarioBundle:
             rows["quote_ts_ns"].append(int(start_ts + q * _NS_PER_HOUR))
             rows["p_market"].append(p_market)
             rows["feature_z"].append(float(z_q))
-            rows["resolved_outcome"].append(outcome)
 
         p_model = float(_sigmoid(np.array([logit_final + beta * z_final]))[0])
         predictions[event_id] = min(max(p_model, 0.001), 0.999)
@@ -591,7 +598,6 @@ def _generate_event_probability_canary(seed: int) -> ScenarioBundle:
             "quote_ts_ns": pl.Series("quote_ts_ns", rows["quote_ts_ns"], dtype=pl.Int64),
             "p_market": pl.Series("p_market", rows["p_market"]),
             "feature_z": pl.Series("feature_z", rows["feature_z"]),
-            "resolved_outcome": pl.Series("resolved_outcome", rows["resolved_outcome"]),
         }
     ).sort(["event_id", "quote_ts_ns"], maintain_order=True)
 
@@ -652,12 +658,66 @@ _GENERATORS = {
 
 
 def generate_case(case_id: str, seed: int = 0) -> ScenarioBundle:
-    """Generate one deterministic benchmark scenario bundle."""
+    """Generate private evaluator state. Distribute only researcher_view(bundle)."""
     try:
         generator = _GENERATORS[case_id]
     except KeyError as exc:
         raise ValueError(f"Unknown research benchmark case: {case_id!r}") from exc
     return generator(int(seed))
+
+
+def researcher_view(bundle: ScenarioBundle) -> ResearchCase:
+    """Detach observations and execution settings from private grading state."""
+    public_keys = (
+        "equation",
+        "structure",
+        "symbols",
+        "fee_bps",
+        "delay_bars",
+        "periods_per_year",
+        "max_leverage",
+        "reference_column",
+        "reference_price_column",
+        "stale_age_column",
+        "funding_column",
+        "cutoff_rule",
+        "duplicate_policy",
+    )
+    metadata = {k: deepcopy(bundle.metadata[k]) for k in public_keys if k in bundle.metadata}
+    if bundle.spec.profile == "event_probability.v1":
+        for key in ("clip_min", "clip_max"):
+            metadata[key] = bundle.metadata["thresholds"][key]
+    # Explicitly opt columns into distribution, including for future decoy cases.
+    observable = {
+        "timestamp",
+        "symbol",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "published_ns",
+        "signal_pit",
+        "SPX_REF_close",
+        "SPX_REF_return",
+        "SPX_REF_timestamp_ns",
+        "ref_age_hours",
+        "mirage_signal",
+        "funding_settlement",
+        "signal_fast",
+        "event_id",
+        "event_family",
+        "quote_ts_ns",
+        "p_market",
+        "feature_z",
+        *(f"feat_{i}" for i in range(6)),
+    }
+    data = bundle.data.select([col for col in bundle.data.columns if col in observable])
+    if "signal_pit" in data.columns:
+        metadata["position_rules"] = ("zscore", "sign", "rank")
+    if "mirage_signal" in data.columns:
+        data = data.rename({"mirage_signal": "signal"})
+    return ResearchCase(bundle.spec.profile, bundle.spec.market_family, data, metadata)
 
 
 def oracle_submission(bundle: ScenarioBundle) -> Submission:
@@ -666,7 +726,7 @@ def oracle_submission(bundle: ScenarioBundle) -> Submission:
     if bundle.spec.profile == "event_probability.v1":
         payload: dict[str, Any] = {"predictions": dict(oracle["predictions"])}
     else:
-        payload = {"positions": oracle["positions"]}
+        payload = {"positions": deepcopy(oracle["positions"])}
     return Submission(
         case_id=bundle.spec.case_id,
         seed=bundle.spec.seed,

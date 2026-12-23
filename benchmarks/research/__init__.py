@@ -5,10 +5,17 @@ from benchmarks.research.contract import (
     DECISIONS,
     CaseSpec,
     GradeReport,
+    ResearchCase,
     ScenarioBundle,
     Submission,
 )
-from benchmarks.research.scenarios import CASE_IDS, generate_case, oracle_submission
+from benchmarks.research.scenarios import (
+    CASE_IDS,
+    generate_case,
+    oracle_submission,
+    pit_positions,
+    researcher_view,
+)
 from benchmarks.research.score import grade_submission, summarize_efficiency
 
 __all__ = [
@@ -17,10 +24,13 @@ __all__ = [
     "DECISIONS",
     "CaseSpec",
     "GradeReport",
+    "ResearchCase",
     "ScenarioBundle",
     "Submission",
     "generate_case",
     "grade_submission",
     "oracle_submission",
+    "pit_positions",
+    "researcher_view",
     "summarize_efficiency",
 ]

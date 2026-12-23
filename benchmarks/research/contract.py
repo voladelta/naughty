@@ -32,11 +32,21 @@ class CaseSpec:
 
 @dataclass(frozen=True, slots=True)
 class ScenarioBundle:
-    """Public fixture data plus a sealed oracle used only by calibration/tests."""
+    """Private evaluator state. Only distribute researcher_view(bundle)."""
 
     spec: CaseSpec
     data: Any
     oracle: dict[str, Any]
+    metadata: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchCase:
+    """Observable data and execution conventions for a blind research run."""
+
+    profile: str
+    market_family: str
+    data: Any
     metadata: dict[str, Any]
 
 

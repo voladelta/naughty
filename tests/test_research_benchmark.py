@@ -9,6 +9,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -22,10 +23,12 @@ from benchmarks.research import (  # noqa: E402
     generate_case,
     grade_submission,
     oracle_submission,
+    pit_positions,
+    researcher_view,
     summarize_efficiency,
 )
 
-SEEDS = (0, 1)
+SEEDS = (0, 1, 58, 171)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -102,6 +105,7 @@ def test_case_specific_economics_match_failure_modes() -> None:
 
 def test_fixtures_do_not_leak_oracle_labels() -> None:
     forbidden_columns = {
+        "resolved_outcome",
         "positions",
         "p_model",
         "p_true",
@@ -118,6 +122,43 @@ def test_fixtures_do_not_leak_oracle_labels() -> None:
         assert "decision" in bundle.oracle
         assert "cause" in bundle.oracle
         assert "generation" not in bundle.metadata
+        view = researcher_view(bundle)
+        assert not {"spec", "oracle", "case_id", "seed"} & set(dir(view))
+        assert not {"thresholds", "case_id", "signal_columns"} & view.metadata.keys()
+        hidden = forbidden_columns | {"signal_revised", "mirage_signal"}
+        assert not hidden.intersection(view.data.columns)
+        assert view.data.height == bundle.data.height
+
+
+def test_pit_requires_causal_replay() -> None:
+    bundle = generate_case("equity_pit_edge")
+    submission = oracle_submission(bundle)
+    public = researcher_view(bundle)
+    for rule in ("zscore", "sign", "rank"):
+        positions = pit_positions(public.data, 0.5, rule)
+        payload = {"positions": positions, "scale": 0.5, "rule": rule}
+        assert grade_submission(bundle, replace(submission, payload=payload)).passed
+    late = bundle.data.with_columns((pl.col("timestamp") + 1).alias("published_ns"))
+    assert not grade_submission(replace(bundle, data=late), submission).passed
+    public.metadata["symbols"].clear()
+    assert len(bundle.metadata["symbols"]) == 4
+
+    revised = {}
+    future = {}
+    for symbol in bundle.metadata["symbols"]:
+        rows = bundle.data.filter(pl.col("symbol") == symbol).sort("timestamp")
+        revised[symbol] = np.sign(rows["signal_revised"].to_numpy())
+        future[symbol] = np.sign(np.diff(rows["close"].to_numpy()))
+    for positions in (revised, future):
+        bad = replace(submission, payload={"positions": positions})
+        assert not grade_submission(bundle, bad).passed
+
+
+def test_null_needs_observed_exposure() -> None:
+    bundle = generate_case("null_spot")
+    submission = oracle_submission(bundle)
+    flat = replace(submission, payload={"positions": [0.0] * bundle.data.height})
+    assert not grade_submission(bundle, flat).passed
 
 
 @pytest.mark.parametrize(
@@ -166,9 +207,7 @@ def test_wrong_cause_fails(case_id: str, decision: str, cause: str) -> None:
 def test_confounded_vs_friction_cause_evidence_is_not_interchangeable() -> None:
     mixed_bundle = generate_case("mixed_exposure_mirage", 0)
     mixed = oracle_submission(mixed_bundle)
-    wrong_confounded = grade_submission(
-        mixed_bundle, replace(mixed, cause="friction_trap")
-    )
+    wrong_confounded = grade_submission(mixed_bundle, replace(mixed, cause="friction_trap"))
     assert "wrong_cause" in wrong_confounded.violations
     assert wrong_confounded.cause_correct is False
 

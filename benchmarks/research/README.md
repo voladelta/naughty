@@ -2,16 +2,32 @@
 
 Offline, deterministic benchmark for asset-class-agnostic autonomous research.
 Every case is a self-contained synthetic fixture (`numpy` + `polars`, no network)
-with a versioned research contract, a sealed oracle for calibration/tests, and a
+with a versioned research contract, private calibration state, and a
 deterministic grader. Cases cover bar-return panels, cross-asset exposure
 confounding, execution/friction traps, and non-bar event-probability research.
+
+## Running a blind case
+
+The evaluator calls `bundle = generate_case(case_id, seed)` and sends only
+`researcher_view(bundle)` to the researcher. This detached `ResearchCase`
+contains the profile, market family, observations and execution conventions.
+It omits the seed, descriptive case ID, expected answers, grading thresholds,
+future revisions and event outcomes. The mixed case calls its predictor
+`signal` in this view. The evaluator attaches `bundle.spec.case_id` and
+`bundle.spec.seed` to the returned decision, cause and payload when constructing
+a `Submission`, then calls `grade_submission(bundle, submission)`.
+
+Keep the evaluator, calibration helpers, this answer key and generator source
+outside the researcher's environment. This API separates data for distribution.
+It cannot enforce isolation inside a shared Python interpreter. Historical
+bar closes remain available for analysis.
 
 ## Files
 
 | File | Role |
 | --- | --- |
-| `contract.py` | Frozen `CaseSpec`, `ScenarioBundle`, `Submission`, `GradeReport`; `DECISIONS`, `CAUSES`. |
-| `scenarios.py` | `CASE_IDS`, `generate_case(case_id, seed=0)`, `oracle_submission(bundle)`. |
+| `contract.py` | Frozen `ResearchCase`, `CaseSpec`, `ScenarioBundle`, `Submission`, `GradeReport`; `DECISIONS`, `CAUSES`. |
+| `scenarios.py` | `CASE_IDS`, `generate_case(case_id, seed=0)`, `researcher_view(bundle)`, `pit_positions(data, scale)`, `oracle_submission(bundle)`. |
 | `score.py` | `grade_submission(bundle, submission)`, `summarize_efficiency(reports)`. |
 | `tests/test_research_benchmark.py` | Oracle, decoy/rubric, metamorphic, campaign-DB, and efficiency tests. |
 
@@ -54,16 +70,17 @@ uv run pytest tests/test_research_benchmark.py -q
   `{event_id, p_model}` dicts, or `{"probabilities": ...}`).
 - Cutoff rule (`metadata.cutoff_rule = "latest_quote_per_event_id"`): collapse
   exact duplicate quote rows on
-  `(event_id, event_family, quote_ts_ns, p_market, feature_z, resolved_outcome)`,
+  `(event_id, event_family, quote_ts_ns, p_market, feature_z)`,
   sort by `(event_id, quote_ts_ns)`, and keep the last row per `event_id`. The
-  quote rows are therefore a history, never independent samples.
+  grader joins outcomes by event ID from private truth after collapse.
 - Metrics: `brier_market`, `brier_model`, paired improvement
   `(p_market - y)^2 - (p_model - y)^2` (event mean), cluster-level improvement
   (mean over `event_family` cluster means), `independent_clusters`,
   `cluster_improvement_t_stat`, `brier_skill_score`, and calibration gaps.
 - Checks: predictions must cover every collapsed `event_id` exactly once, be
   finite in `[0, 1]` and inside `metadata.thresholds.clip_min/clip_max`, and
-  clear the Brier/cluster-improvement and minimum-cluster thresholds.
+  clear the Brier/cluster-improvement and minimum-cluster thresholds. If supplied,
+  payload `independent_clusters` must equal the number of distinct event families.
 
 ## Scoring rubric
 
@@ -75,8 +92,18 @@ uv run pytest tests/test_research_benchmark.py -q
   `CAUSES` value).
 - Supporting quantitative evidence (recorded as `violations`, any violation
   fails `passed`):
-  - `no_edge`: gross/net Sharpe must not show a promotable edge.
-  - `genuine_edge`: gross and net Sharpe must clear `min_*_sharpe`.
+  - `no_edge` requires a nonflat scored position path and gross/net Sharpe
+    below the declared limits. The reference run averages the signs of all six predictors.
+  - `genuine_edge` requires gross and net Sharpe above `min_*_sharpe`.
+    This panel accepts a constrained policy so the evaluator can replay it.
+    Choose a payload `rule` on `signal_pit` at each close. The default `zscore`
+    centers across symbols, divides by the population standard deviation
+    (zero weights for zero variance), and clips to [-1, 1]. The `sign` rule
+    uses the raw signal sign. The `rank` rule maps average cross-sectional
+    ranks linearly to [-1, 1]. Multiply by a constant payload `scale` in
+    [0, 1] (default 1). Use `pit_positions(view.data, scale, rule)` to
+    build positions. Arbitrary panel policies are unsupported. The grader checks
+    publication timing and rejects paths that disagree with the replay.
   - `confounded_exposure`: unadjusted net Sharpe must be positive, residual
     Sharpe below `max_residual_sharpe`, and residual/net ratio bounded.
   - `friction_trap`: gross Sharpe must clear `min_gross_sharpe` while
@@ -91,10 +118,12 @@ uv run pytest tests/test_research_benchmark.py -q
   `trials_total` is the verified row count of `trials`, `screens_total` is the
   sum of `record.alternatives` across `screens` rows when that table exists (0
   for legacy DBs), and `counts_verified=True`. The closing denominator is
-  `trials_total + screens_total` (add external `--extra-trials` on top). When no
-  readable database is present, `reported_trials` / `reported_screens` are used
-  with `counts_verified=False`.
-- `tokens_generated` and `usage_complete` are copied from the submission.
+  `trials_total + screens_total + prior_trials_including_baseline - 1 + external_trials`.
+  The subtraction avoids counting the baseline twice. Without a campaign
+  directory the grader uses reported counts with `counts_verified=False`.
+  A supplied directory that fails verification triggers a violation.
+- Reported counts and tokens must be nonnegative signed 64-bit integers.
+  Invalid token reports exclude that run from complete usage totals.
 
 `summarize_efficiency(reports)` reports complete/incomplete run counts and
 computes `tokens_per_run` / `tokens_per_pass` strictly over
@@ -125,7 +154,7 @@ as `incomplete_tokens` and never enter token-efficiency ratios.
 ## Extending with withheld decoy families
 
 1. Add a generator in `scenarios.py` using a stable case offset, returning a
-   `ScenarioBundle` whose public `data` contains only observable fields while
+   private `ScenarioBundle` whose researcher view contains only observable fields while
    `oracle` holds generation parameters, truth labels, and the reference answer.
 2. Register it in `_CASE_OFFSETS`, `_GENERATORS`, and `CASE_IDS`; add a
    `CaseSpec` with the intended `profile`, `failure_mode`, and expected

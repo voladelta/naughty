@@ -74,20 +74,30 @@ def upgrade_registry(db: sqlite3.Connection) -> None:
             "SELECT mechanism,'default' FROM exhausted_legacy"
         )
         db.execute("DROP TABLE exhausted_legacy")
+    # Archived campaigns may have no source journal available for re-indexing.
+    db.execute("UPDATE campaigns SET extra=screen_alternatives WHERE extra<screen_alternatives")
     db.commit()
 
 
 def research_contract(manifest: dict, name: str) -> tuple[str, str]:
-    research = manifest.get("research") or {}
+    research = manifest.get("research", {})
     if not isinstance(research, dict):
         raise TypeError(f"Invalid research contract in {name}")
-    version = research.get("version", 1)
-    if type(version) is not int or version < 1:
-        raise ValueError(f"Invalid research contract version in {name}")
-    profile = research.get("profile") or "bar_returns.v1"
-    if not isinstance(profile, str) or not profile.strip():
-        raise ValueError(f"Invalid research profile in {name}")
-    venue = manifest.get("venue") or research.get("venue")
+    version, profile = 1, "bar_returns.v1"
+    if "research" in manifest:
+        version = research.get("version")
+        if type(version) is not int or version != 2:
+            raise ValueError(f"Invalid research contract version in {name}")
+        profile = research.get("profile")
+        if profile not in ("bar_returns.v1", "event_probability.v1"):
+            raise ValueError(f"Invalid research profile in {name}")
+        for key in ("claim", "observation_unit", "independence_unit", "benchmark"):
+            if not isinstance(research.get(key), str) or not research[key].strip():
+                raise ValueError(f"Invalid research {key} in {name}")
+        budget = research.get("screen_budget")
+        if type(budget) is not int or budget < 0:
+            raise ValueError(f"Invalid screen budget in {name}")
+    venue = manifest.get("venue")
     if (
         version >= 2
         and profile == "bar_returns.v1"
@@ -131,6 +141,13 @@ def index_campaign(db: sqlite3.Connection, root: Path, journal: Path) -> None:
             for row in source.execute("SELECT record FROM holdout ORDER BY rowid")
         ]
         tables = {r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        external = 0
+        if "external_counts" in tables:
+            external = source.execute(
+                "SELECT coalesce(max(external),0) FROM external_counts"
+            ).fetchone()[0]
+            if type(external) is not int or external < 0:
+                raise ValueError(f"Invalid external count in {name}")
         screen_alternatives = 0
         finished_screens: list[dict] = []
         if "screens" in tables:
@@ -140,6 +157,21 @@ def index_campaign(db: sqlite3.Connection, root: Path, journal: Path) -> None:
                 if type(alternatives) is not int or alternatives < 1:
                     raise ValueError(f"Invalid screen alternatives in {name}")
                 screen_alternatives += alternatives
+                if "external_counts" in tables:
+                    sid = screen["screen_id"]
+                    if not sid.startswith("S") or not sid[1:].isdigit():
+                        raise ValueError(f"Invalid screen ID in {name}")
+                    evidence = folder / "screen_evidence" / sid
+                    for kind, expected in {
+                        "spec": screen["spec_sha256"],
+                        **screen["artifacts"],
+                    }.items():
+                        path = evidence / kind
+                        if kind not in ("spec", "summary", "ledger") or path.resolve() != path:
+                            raise ValueError(f"Invalid screen evidence in {name}")
+                        with path.open("rb") as stream:
+                            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                                raise ValueError(f"Changed evidence: {path}")
                 if row[1] is not None:
                     finished_screens.append(screen)
         events = {"protocol": frozen}
@@ -220,7 +252,13 @@ def index_campaign(db: sqlite3.Connection, root: Path, journal: Path) -> None:
     if type(screen_alternatives) is not int or screen_alternatives < 0:
         raise ValueError(f"Invalid screen alternatives in {name}")
     prior_extra = int(gates.get("extra_trials", 0))
-    extra = max([ranked_extra, *(max(0, n - prior_extra) for n in holdout_extras)])
+    extra = max(
+        [
+            ranked_extra,
+            external + screen_alternatives,
+            *(max(0, n - prior_extra) for n in holdout_extras),
+        ]
+    )
     if previous:
         if previous[0] != manifest["sha256"]:
             raise ValueError(f"Development data changed for {name}")
@@ -359,7 +397,7 @@ def _exhausted_items(
 ) -> list[tuple[str, str]]:
     items = []
     for item in exhausted or []:
-        if isinstance(item, (tuple, list)) and len(item) == 2:
+        if isinstance(item, (tuple, list)):
             items.append((str(item[0]), str(item[1])))
         else:
             items.append((str(item), context))
@@ -403,9 +441,7 @@ def refresh(
         return {
             "campaigns": campaigns,
             "engine_attempts": sum(c["attempts"] for c in campaigns),
-            "declared_extra_trials": sum(
-                max(c["extra"] or 0, c["screen_alternatives"] or 0) for c in campaigns
-            ),
+            "declared_extra_trials": sum(c["extra"] for c in campaigns),
             "journaled_screen_alternatives": sum(c["screen_alternatives"] or 0 for c in campaigns),
             "inspections": query("SELECT * FROM inspections ORDER BY campaign,seq"),
             "reused_holdouts": query(
@@ -446,8 +482,4 @@ if __name__ == "__main__":
         "--context", default="default", help="Context scope for exhausted mechanisms"
     )
     args = parser.parse_args()
-    print(
-        json.dumps(
-            refresh(args.root, args.exhausted, args.context), indent=2, allow_nan=False
-        )
-    )
+    print(json.dumps(refresh(args.root, args.exhausted, args.context), indent=2, allow_nan=False))
