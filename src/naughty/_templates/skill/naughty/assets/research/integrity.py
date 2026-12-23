@@ -536,10 +536,17 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
             status = "passed"
         checks[topic] = {"status": status, "review": review, **details}
 
-    mechanism = manifest.get("mechanism", "")
+    record_mechanism = trial.get("mechanism_id")
+    mechanism = (
+        record_mechanism
+        if isinstance(record_mechanism, str) and record_mechanism.strip()
+        else manifest.get("mechanism", "")
+    )
     answer("rationale", bool(isinstance(mechanism, str) and mechanism.strip()), mechanism=mechanism)
     experiment = json.loads(trial.get("gates") or "{}").get("falsification", {})
-    control = next((r for r in records if r["trial_id"] == experiment.get("control")), {})
+    control_spec = trial.get("control") if isinstance(trial.get("control"), dict) else {}
+    control_ref = experiment.get("control") or control_spec.get("ref")
+    control = next((r for r in records if r["trial_id"] == control_ref), {})
     answer(
         "control",
         experiment.get("outcome") == "supported"
@@ -549,6 +556,7 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
         experiment.get("outcome") == "falsified" or verification(control) == "failed",
         verification=verification(control),
         experiment=experiment,
+        control_spec=control_spec or None,
         hypothesis=trial.get("hypothesis"),
     )
     answer(

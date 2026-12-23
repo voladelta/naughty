@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 import integrity
 import numpy as np
 import polars as pl
+import research_profile as profile
 from compare import (
     CalibrationError,
     Decision,
@@ -71,6 +72,7 @@ FROZEN = (
     "evaluate.py",
     "evaluate_pit.py",
     "integrity.py",
+    "research_profile.py",
 )
 
 
@@ -105,6 +107,32 @@ def holdout_rows(db: sqlite3.Connection) -> list[dict]:
     if not exists:
         return []
     return [json.loads(row[0]) for row in db.execute("SELECT record FROM holdout ORDER BY rowid")]
+
+
+def screen_rows(db: sqlite3.Connection) -> list[dict]:
+    exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='screens'"
+    ).fetchone()
+    if not exists:
+        return []
+    result = []
+    for record, reserved, finished in db.execute(
+        "SELECT record,reserved,finished FROM screens ORDER BY rowid"
+    ):
+        data = json.loads(record)
+        if not isinstance(data, dict):
+            raise TypeError("Invalid screen record")
+        result.append({**data, "reserved": reserved, "finished": finished})
+    return result
+
+
+def journaled_screen_alternatives(db: sqlite3.Connection) -> int:
+    total = 0
+    for screen in screen_rows(db):
+        alternatives = screen.get("alternatives")
+        if type(alternatives) is int and alternatives > 0:
+            total += alternatives
+    return total
 
 
 def export(db: sqlite3.Connection, budget: int) -> dict:
@@ -156,6 +184,8 @@ def export(db: sqlite3.Connection, budget: int) -> dict:
         "comparison": comparison,
         "duplicate_of": json.loads(last.get("duplicate_of") or "{}"),
         "error": last.get("error"),
+        "screens_used": len(screen_rows(db)),
+        "screen_alternatives": journaled_screen_alternatives(db),
         "holdout": [
             {
                 "trial": h["trial_id"],
@@ -188,6 +218,15 @@ def initialize(db: sqlite3.Connection, frozen: dict) -> None:
         trial_id TEXT PRIMARY KEY, holdout_sha256 TEXT NOT NULL, record TEXT NOT NULL,
         opened TEXT DEFAULT CURRENT_TIMESTAMP, finished TEXT
     )""")
+    db.execute("""CREATE TABLE screens (
+        id TEXT PRIMARY KEY, record TEXT NOT NULL,
+        reserved TEXT DEFAULT CURRENT_TIMESTAMP, finished TEXT
+    )""")
+    db.execute("""CREATE TRIGGER protect_screens_delete BEFORE DELETE ON screens
+        BEGIN SELECT RAISE(ABORT,'Immutable campaign history'); END""")
+    db.execute("""CREATE TRIGGER protect_screens_update BEFORE UPDATE ON screens
+        WHEN OLD.finished IS NOT NULL
+        BEGIN SELECT RAISE(ABORT,'Immutable campaign history'); END""")
     integrity.initialize(db)
 
 
@@ -233,9 +272,10 @@ def reserve(
         raise ValueError("Resolve the pending trial or failed baseline before continuing")
     if len(records) > budget:
         raise ValueError("Budget exhausted")
+    manifest = json.loads(Path("manifest.json").read_text())
     trial = f"T{len(records):03}"
-    parent = args.parent if records else ""
     if records:
+        parent = args.parent
         parent_record = next(
             (
                 r
@@ -247,26 +287,75 @@ def reserve(
         )
         if parent_record is None:
             raise ValueError("Unknown or failed parent")
-        prediction = args.prediction or policy.get("objective", "maximize_sharpe")
+        control_ref = getattr(args, "control_ref", None) or parent
+        control_record = next(
+            (
+                r
+                for r in records
+                if r["trial_id"] == control_ref
+                and r["decision"]
+                not in (
+                    Decision.ERROR,
+                    Decision.INVALID,
+                    Decision.PENDING,
+                    Decision.CALIBRATION_PENDING,
+                )
+            ),
+            None,
+        )
+        if control_record is None:
+            raise ValueError("Unknown or failed control")
+        control_metric = getattr(args, "control_metric", None)
+        control_direction = getattr(args, "control_direction", None)
+        prediction = args.prediction
+        if prediction is None and control_metric:
+            prediction = f"{control_direction or 'maximize'}_{control_metric}"
+        prediction = prediction or policy.get("objective", "maximize_sharpe")
         _, field = prediction.split("_", 1)
-        parent_value = trial_metric(load_trial(Path(parent_record["evidence"])), field)
-        if parent_value is None:
+        control_value = trial_metric(load_trial(Path(control_record["evidence"])), field)
+        if control_value is None:
             raise ValueError(
-                f"Control {parent} has undefined {field}; "
+                f"Control {control_ref} has undefined {field}; "
                 "pass an explicit --prediction such as maximize_cagr"
             )
+        minimum_effect = getattr(args, "control_min_effect", None)
+        if minimum_effect is not None and not (
+            isinstance(minimum_effect, (int, float))
+            and not isinstance(minimum_effect, bool)
+            and math.isfinite(minimum_effect)
+            and minimum_effect >= 0
+        ):
+            raise ValueError("Control minimum effect must be a finite non-negative number")
+        mechanism_id = getattr(args, "mechanism", None) or manifest.get("mechanism")
+        kind = getattr(args, "kind", None) or "discovery"
+        control = {
+            "ref": control_ref,
+            "rival": getattr(args, "control_rival", None),
+            "metric": control_metric,
+            "direction": control_direction,
+            "minimum_effect": minimum_effect,
+        }
+    else:
+        parent = ""
+        prediction = None
+        mechanism_id = manifest.get("mechanism")
+        kind = "baseline"
+        control = None
     source = args.source.read_bytes()
     saved, out = trial_paths(trial)
     record = {
         "trial_id": trial,
         "parent_id": parent,
-        "prediction": args.prediction if records else None,
+        "prediction": getattr(args, "prediction", None) if records else None,
         "hypothesis": args.hypothesis,
         "revision": hashlib.sha256(source).hexdigest(),
         "parameters": saved.as_posix(),
         "command": f"uv run python evaluate.py {saved.as_posix()} {out.as_posix()}",
         "decision": str(Decision.PENDING),
         "evidence": out.as_posix(),
+        "mechanism_id": mechanism_id,
+        "kind": kind,
+        "control": control,
     }
     db.execute(
         "INSERT INTO trials(id,source,record) VALUES(?,?,?)", (trial, source, json.dumps(record))
@@ -490,7 +579,9 @@ def reserve_holdout(
     policy: dict,
     *,
     expected_holdout_sha256: str | None = None,
+    extra_trials: object = ...,
 ) -> dict:
+    effective_extra = args.extra_trials if extra_trials is ... else extra_trials
     target, ho_sha, final = _check_holdout_reservation(
         records,
         ho_records,
@@ -498,7 +589,7 @@ def reserve_holdout(
         args.holdout,
         manifest,
         policy,
-        args.extra_trials,
+        effective_extra,
         expected_holdout_sha256=expected_holdout_sha256,
     )
     out = Path("holdout_eval") / args.trial
@@ -571,6 +662,9 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
     record["duplicate_of"] = json.dumps(duplicates) if duplicates else ""
     if len(records) == 1:
         record["decision"] = str(Decision.BASELINE)
+        record["evidence_summary"] = profile.common_evidence_summary(
+            record, trial, policy, meta["manifest"]
+        )
         return
     if "calibration" in policy:
         years = cagr_duration(
@@ -586,16 +680,29 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
         record["calibration_design"] = design
     report = compare(load_trial(Path(records[0]["evidence"])), trial, policy)
     record.pop("error", None)
-    control = next(r for r in records if r["trial_id"] == record["parent_id"])
+    control_spec = record.get("control") if isinstance(record.get("control"), dict) else {}
+    control_ref = control_spec.get("ref") or record["parent_id"]
+    control = next(r for r in records if r["trial_id"] == control_ref)
     parent_trial = load_trial(Path(control["evidence"]))
-    prediction = record.get("prediction") or policy.get("objective", "maximize_sharpe")
+    prediction = record.get("prediction")
+    if not prediction and control_spec.get("metric"):
+        prediction = f"{control_spec.get('direction') or 'maximize'}_{control_spec['metric']}"
+    prediction = prediction or policy.get("objective", "maximize_sharpe")
     direction, field = prediction.split("_", 1)
     left, right = (trial_metric(t, field) for t in (parent_trial, trial))
     outcome = "undefined"
+    minimum_effect = control_spec.get("minimum_effect")
     if is_finite_number(left) and is_finite_number(right):
         improved = (
             float(right) > float(left) if direction == "maximize" else float(right) < float(left)
         )
+        if improved and minimum_effect is not None:
+            improvement = (
+                float(right) - float(left)
+                if direction == "maximize"
+                else float(left) - float(right)
+            )
+            improved = improvement >= float(minimum_effect)
         outcome = "supported" if improved else "falsified"
     report["falsification"] = {
         "control": control["trial_id"],
@@ -604,8 +711,13 @@ def complete(record: dict, records: list[dict], policy: dict, frozen: dict) -> N
         "candidate_value": right,
         "outcome": outcome,
     }
+    if minimum_effect is not None:
+        report["falsification"]["minimum_effect"] = minimum_effect
     record["decision"] = report["decision"]
     record["gates"] = json.dumps(report, allow_nan=False)
+    record["evidence_summary"] = profile.common_evidence_summary(
+        record, trial, policy, meta["manifest"]
+    )
 
 
 def complete_holdout(record: dict, frozen: dict) -> None:
@@ -637,6 +749,7 @@ def _load_verified_campaign(db: sqlite3.Connection) -> _CampaignState:
     if original != frozen:
         raise ValueError("Frozen campaign files changed")
     manifest = json.loads(Path("manifest.json").read_text())
+    profile.resolve_research_contract(manifest)
     if digest(Path(manifest["development"])) != manifest["sha256"]:
         raise ValueError("Development snapshot changed")
     records = rows(db)
@@ -732,8 +845,9 @@ def _recheck_trial(
     target = next((r for r in state.records[1:] if r["trial_id"] == args.trial), None)
     if not target or not target.get("artifacts"):
         raise ValueError("Expected a completed candidate")
-    check_count(db, args.extra_trials)
-    corrected = apply_cli_overrides(policy, extra_trials=args.extra_trials)
+    effective_extra = journaled_screen_alternatives(db) + args.extra_trials
+    check_count(db, effective_extra)
+    corrected = apply_cli_overrides(policy, extra_trials=effective_extra)
     report = compare(
         integrity.reviewed(state.records[0], load_trial),
         integrity.reviewed(target, load_trial),
@@ -744,7 +858,7 @@ def _recheck_trial(
         state.records, target, total, policy, load_trial
     )
     report["falsification"] = json.loads(target["gates"])["falsification"]
-    db.execute("INSERT INTO closing_counts VALUES(?)", (args.extra_trials,))
+    db.execute("INSERT INTO closing_counts VALUES(?)", (effective_extra,))
     return report
 
 
@@ -781,6 +895,7 @@ def update(
             frozen["engine"] = nt.__version__
             initialize(db, frozen)
             manifest = json.loads(Path("manifest.json").read_text())
+            profile.resolve_research_contract(manifest)
             if digest(Path(manifest["development"])) != manifest["sha256"]:
                 raise ValueError("Development snapshot changed")
             return reserve(db, [], args, policy)
@@ -790,6 +905,8 @@ def update(
         if args.action == "holdout" and nt.__version__ != state.frozen["engine"]:
             raise ValueError(f"Restore naughty {state.frozen['engine']} before holdout evaluation")
         if args.action in ("run", "rank", "recheck", "attest", "ledgers"):
+            integrity.check_exposure(state.inspections)
+        if args.action == "screen" and args.screen_action == "reserve":
             integrity.check_exposure(state.inspections)
         match args.action:
             case "adjudicate":
@@ -815,7 +932,12 @@ def update(
                     raise ValueError("Campaign closed after opening the sealed holdout")
                 return reserve(db, state.records, args, policy)
             case "holdout":
-                check_count(db, args.extra_trials)
+                effective_extra = (
+                    journaled_screen_alternatives(db) + args.extra_trials
+                    if args.extra_trials is not None
+                    else None
+                )
+                check_count(db, effective_extra)
                 if (
                     not state.inspections
                     or state.inspections[-1]["decision"] is not None
@@ -832,6 +954,7 @@ def update(
                     state.manifest,
                     policy,
                     expected_holdout_sha256=expected_holdout_sha256,
+                    extra_trials=effective_extra,
                 )
                 db.execute(
                     "INSERT INTO resolutions(inspection,decision) VALUES(?, 'sealed')",
@@ -843,10 +966,29 @@ def update(
             case "rank":
                 if state.ho_records:
                     raise ValueError("Selection closed after opening the sealed holdout")
-                check_count(db, args.extra_trials)
-                ranking = rank_trials(state.records, policy, args.extra_trials)
-                db.execute("INSERT INTO closing_counts VALUES(?)", (args.extra_trials,))
+                effective_extra = journaled_screen_alternatives(db) + args.extra_trials
+                check_count(db, effective_extra)
+                ranking = rank_trials(state.records, policy, effective_extra)
+                db.execute("INSERT INTO closing_counts VALUES(?)", (effective_extra,))
                 return ranking
+            case "screen":
+                if args.screen_action == "reserve":
+                    return _screen_reserve(db, args, state)
+                return _screen_finish(db, args)
+            case "screens":
+                return _screens_summary(state.manifest, screen_rows(db))
+            case "brief":
+                return build_brief(
+                    args.role,
+                    state.records,
+                    screen_rows(db),
+                    policy,
+                    state.manifest,
+                    state.frozen,
+                    trial_id=args.trial,
+                )
+            case "collision":
+                return _collision(state.records, screen_rows(db), args, state.manifest)
             case "ledgers":
                 return _list_ledgers(state)
             case "status":
@@ -863,6 +1005,713 @@ def update(
                 raise ValueError("Expected the pending trial ID")
             case _:
                 raise ValueError(f"Unknown action: {args.action}")
+
+
+
+def _screen_next_id(screens: list[dict]) -> str:
+    numbers = []
+    for screen in screens:
+        sid = str(screen.get("screen_id") or "")
+        if sid.startswith("S") and sid[1:].isdigit():
+            numbers.append(int(sid[1:]))
+    return f"S{(max(numbers) + 1 if numbers else 1):03d}"
+
+
+def _screen_reserve(
+    db: sqlite3.Connection, args: argparse.Namespace, state: _CampaignState
+) -> dict:
+    contract = profile.resolve_research_contract(state.manifest)
+    mechanism_id = args.mechanism_id.strip() if isinstance(args.mechanism_id, str) else ""
+    kind = args.kind.strip() if isinstance(args.kind, str) else ""
+    if not mechanism_id:
+        raise ValueError("Provide a mechanism ID for the screen")
+    if not kind:
+        raise ValueError("Provide a kind for the screen")
+    alternatives = args.alternatives
+    if type(alternatives) is not int or alternatives < 1:
+        raise ValueError("Screen alternatives must be a positive integer")
+    spec = Path(args.spec)
+    if not spec.is_file():
+        raise ValueError(f"Screen specification not found: {spec}")
+    if state.ho_records:
+        if state.ho_records[-1]["decision"] == "pending":
+            raise ValueError("Resolve the pending holdout before registering screens")
+        raise ValueError("Campaign closed after opening the sealed holdout")
+    used = journaled_screen_alternatives(db)
+    budget = contract["screen_budget"]
+    if budget > 0 and used + alternatives > budget:
+        raise ValueError(
+            f"Screen budget exceeded: {used} used + {alternatives} > {budget}"
+        )
+    screens = screen_rows(db)
+    screen_id = _screen_next_id(screens)
+    record = {
+        "screen_id": screen_id,
+        "mechanism_id": mechanism_id,
+        "kind": kind,
+        "hypothesis": args.hypothesis or "",
+        "spec_path": spec.as_posix(),
+        "spec_sha256": digest(spec),
+        "development_sha256": digest(Path(state.manifest["development"])),
+        "alternatives": alternatives,
+        "status": "pending",
+        "artifacts": {},
+        "ledger": None,
+        "note": None,
+    }
+    db.execute(
+        "INSERT INTO screens(id,record) VALUES(?,?)", (screen_id, json.dumps(record))
+    )
+    return record
+
+
+def _screen_finish(db: sqlite3.Connection, args: argparse.Namespace) -> dict:
+    row = db.execute(
+        "SELECT record,reserved,finished FROM screens WHERE id=?", (args.screen_id,)
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"Unknown screen: {args.screen_id}")
+    record = json.loads(row[0])
+    if not isinstance(record, dict):
+        raise TypeError("Invalid screen record")
+    if row[2] is not None:
+        raise ValueError(f"Screen already finished: {args.screen_id}")
+    artifacts = dict(record.get("artifacts") or {})
+    if args.summary is not None:
+        summary = Path(args.summary)
+        if not summary.is_file():
+            raise ValueError(f"Screen summary not found: {summary}")
+        artifacts["summary"] = digest(summary)
+    if args.ledger is not None:
+        ledger = Path(args.ledger)
+        if not ledger.is_file():
+            raise ValueError(f"Screen ledger not found: {ledger}")
+        artifacts["ledger"] = digest(ledger)
+        record["ledger"] = ledger.as_posix()
+    record["status"] = args.status
+    record["artifacts"] = artifacts
+    if args.note is not None:
+        record["note"] = args.note
+    db.execute(
+        "UPDATE screens SET record=?,finished=CURRENT_TIMESTAMP WHERE id=? AND finished IS NULL",
+        (json.dumps(record), args.screen_id),
+    )
+    updated = db.execute(
+        "SELECT reserved,finished FROM screens WHERE id=?", (args.screen_id,)
+    ).fetchone()
+    return {**record, "reserved": updated[0], "finished": updated[1]}
+
+
+def _screens_summary(manifest: dict, screens: list[dict]) -> dict:
+    contract = profile.resolve_research_contract(manifest)
+    used = sum(
+        screen["alternatives"]
+        for screen in screens
+        if type(screen.get("alternatives")) is int and screen["alternatives"] > 0
+    )
+    budget = contract["screen_budget"]
+    remaining = max(0, budget - used) if budget > 0 else None
+    pending = [s for s in screens if s.get("status") == "pending"]
+    return {
+        "screens": screens,
+        "used_alternatives": used,
+        "screen_budget": budget,
+        "remaining_alternatives": remaining,
+        "pending": pending,
+    }
+
+
+def _record_digest(record: object) -> str:
+    payload = json.dumps(record, sort_keys=True, default=str).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _snapshot_stamp(records: list[dict], screens: list[dict], frozen: dict) -> dict:
+    protocol_sha256 = hashlib.sha256(
+        json.dumps(frozen, sort_keys=True, default=str).encode()
+    ).hexdigest()
+    state_payload = json.dumps(
+        {
+            "protocol": protocol_sha256,
+            "trials": [_record_digest(record) for record in records],
+            "screens": [_record_digest(screen) for screen in screens],
+        },
+        sort_keys=True,
+    ).encode()
+    return {
+        "protocol_sha256": protocol_sha256,
+        "latest_trial_id": records[-1].get("trial_id") if records else None,
+        "trial_count": len(records),
+        "latest_screen_id": (
+            (screens[-1].get("screen_id") or screens[-1].get("id")) if screens else None
+        ),
+        "screen_count": len(screens),
+        "state_sha256": hashlib.sha256(state_payload).hexdigest(),
+    }
+
+
+def _parse_report(record: dict) -> dict:
+    value = record.get("gates")
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _parse_scores(record: dict) -> dict:
+    value = record.get("scores")
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _budget_info(
+    policy: dict, records: list[dict], screens: list[dict], contract: dict
+) -> dict:
+    used = max(0, len(records) - 1)
+    budget = policy.get("budget", 0)
+    if type(budget) is not int or budget < 0:
+        budget = 0
+    used_alternatives = sum(
+        screen["alternatives"]
+        for screen in screens
+        if type(screen.get("alternatives")) is int and screen["alternatives"] > 0
+    )
+    screen_budget = contract["screen_budget"]
+    screen_remaining = max(0, screen_budget - used_alternatives) if screen_budget > 0 else None
+    return {
+        "engine_budget": budget,
+        "engine_used": used,
+        "engine_remaining": max(0, budget - used),
+        "screen_budget": screen_budget,
+        "screen_used_alternatives": used_alternatives,
+        "screen_remaining_alternatives": screen_remaining,
+        "screen_count": len(screens),
+    }
+
+
+def _manifest_brief(manifest: dict, contract: dict) -> dict:
+    symbols = manifest.get("symbols")
+    if not isinstance(symbols, list):
+        symbols = []
+        if manifest.get("symbol") is not None:
+            symbols.append(manifest["symbol"])
+        references = manifest.get("reference_symbols")
+        if isinstance(references, list):
+            symbols.extend(references)
+    return {
+        "research": contract,
+        "venue": manifest.get("venue"),
+        "timeframe": manifest.get("timeframe"),
+        "fees": manifest.get("fees"),
+        "symbols": symbols,
+        "reference_symbols": manifest.get("reference_symbols", []),
+        "capital": manifest.get("capital"),
+        "price_precision": manifest.get("price_precision"),
+        "settle_funding": manifest.get("settle_funding"),
+        "score_start": manifest.get("score_start"),
+        "holdout_start": manifest.get("holdout_start"),
+        "compare_baseline": manifest.get("compare_baseline"),
+    }
+
+
+def _gates_brief(policy: dict, budget: dict) -> dict:
+    keys = (
+        "objective",
+        "selection",
+        "constraints",
+        "stress_constraints",
+        "min_trades",
+        "min_fold_wins",
+        "min_sharpe",
+        "min_sharpe_gain",
+        "min_cagr",
+        "min_cagr_gain",
+        "max_drawdown_increase",
+        "block_bars",
+        "draws",
+        "seed",
+        "calibration",
+    )
+    return {
+        **{key: policy[key] for key in keys if key in policy},
+        "budget": budget,
+    }
+
+
+def _brief_target(records: list[dict], trial_id: str | None) -> dict:
+    if trial_id is not None:
+        target = next((r for r in records if r.get("trial_id") == trial_id), None)
+        if target is None:
+            raise ValueError(f"Unknown trial: {trial_id}")
+        return target
+    completed = [
+        record
+        for record in records
+        if record.get("decision")
+        not in (str(Decision.PENDING), str(Decision.CALIBRATION_PENDING), "error", "invalid")
+    ]
+    if not completed:
+        raise ValueError("No completed trial available for brief")
+    return completed[-1]
+
+
+def _brief_lineage(records: list[dict], target: dict) -> list[dict]:
+    by_id = {r.get("trial_id"): r for r in records}
+    chain = []
+    seen = set()
+    current = target
+    while current is not None and current.get("trial_id") not in seen:
+        tid = current.get("trial_id")
+        seen.add(tid)
+        chain.append(
+            {
+                "trial_id": tid,
+                "parent_id": current.get("parent_id"),
+                "mechanism_id": current.get("mechanism_id"),
+                "kind": current.get("kind"),
+                "hypothesis": current.get("hypothesis"),
+                "decision": current.get("decision"),
+            }
+        )
+        parent_id = current.get("parent_id")
+        current = by_id.get(parent_id) if parent_id else None
+    chain.reverse()
+    return chain
+
+
+def _brief_evidence_summary(target: dict, policy: dict, manifest: dict) -> dict:
+    existing = target.get("evidence_summary")
+    if isinstance(existing, dict):
+        return existing
+    trial = None
+    evidence = target.get("evidence")
+    if isinstance(evidence, str):
+        try:
+            path = Path(evidence)
+            if (path / "result.json").is_file():
+                trial = load_trial(path)
+        except Exception:
+            trial = None
+    return profile.common_evidence_summary(target, trial, policy, manifest)
+
+
+def _brief_diagnostics(target: dict) -> dict:
+    report = _parse_report(target)
+    meta = {}
+    evidence = target.get("evidence")
+    if isinstance(evidence, str):
+        result = Path(evidence) / "result.json"
+        if result.is_file():
+            try:
+                loaded = json.loads(result.read_text())
+            except (OSError, json.JSONDecodeError):
+                loaded = {}
+            if isinstance(loaded, dict):
+                meta = loaded
+    return {
+        "decision": target.get("decision"),
+        "reason": report.get("reason"),
+        "scores": _parse_scores(target),
+        "gates": report.get("gates"),
+        "folds": report.get("folds"),
+        "stress": {
+            "status": report.get("stress_status"),
+            "scenarios": report.get("scenarios"),
+        },
+        "control": {
+            "spec": target.get("control"),
+            "falsification": report.get("falsification"),
+        },
+        "metrics": meta.get("diagnostics"),
+        "quality": meta.get("quality"),
+    }
+
+
+def _mechanism_summary(
+    records: list[dict], screens: list[dict], manifest: dict
+) -> dict:
+    fallback = manifest.get("mechanism") if isinstance(manifest.get("mechanism"), str) else None
+    summary: dict[str, dict] = {}
+
+    def entry(mechanism: str) -> dict:
+        return summary.setdefault(
+            mechanism,
+            {
+                "mechanism_id": mechanism,
+                "trials": [],
+                "screens": [],
+                "kinds": [],
+                "decisions": {},
+                "screen_statuses": {},
+                "screen_alternatives": 0,
+                "hypotheses": [],
+            },
+        )
+
+    for record in records:
+        mechanism = record.get("mechanism_id") or fallback or "<unspecified>"
+        item = entry(mechanism)
+        tid = record.get("trial_id")
+        if tid is not None:
+            item["trials"].append(tid)
+        kind = record.get("kind")
+        if isinstance(kind, str) and kind not in item["kinds"]:
+            item["kinds"].append(kind)
+        decision = record.get("decision")
+        if isinstance(decision, str):
+            item["decisions"][decision] = item["decisions"].get(decision, 0) + 1
+        hypothesis = record.get("hypothesis")
+        if isinstance(hypothesis, str) and hypothesis not in item["hypotheses"]:
+            item["hypotheses"].append(hypothesis)
+    for screen in screens:
+        mechanism = screen.get("mechanism_id") or "<unspecified>"
+        item = entry(mechanism)
+        sid = screen.get("screen_id") or screen.get("id")
+        if sid is not None:
+            item["screens"].append(sid)
+        kind = screen.get("kind")
+        if isinstance(kind, str) and kind not in item["kinds"]:
+            item["kinds"].append(kind)
+        status = screen.get("status")
+        if isinstance(status, str):
+            item["screen_statuses"][status] = item["screen_statuses"].get(status, 0) + 1
+        alternatives = screen.get("alternatives")
+        if type(alternatives) is int and alternatives > 0:
+            item["screen_alternatives"] += alternatives
+        hypothesis = screen.get("hypothesis")
+        if isinstance(hypothesis, str) and hypothesis not in item["hypotheses"]:
+            item["hypotheses"].append(hypothesis)
+    return summary
+
+
+def _duplicate_links(records: list[dict]) -> list[dict]:
+    links = []
+    for index, record in enumerate(records):
+        for key in ("signals_sha256", "returns_sha256"):
+            value = record.get(key)
+            if not isinstance(value, str) or not value:
+                continue
+            earlier = next(
+                (
+                    prior
+                    for prior in records[:index]
+                    if prior.get(key) == value and prior.get("trial_id") != record.get("trial_id")
+                ),
+                None,
+            )
+            if earlier is not None:
+                links.append(
+                    {
+                        "trial_id": record.get("trial_id"),
+                        "related_trial": earlier.get("trial_id"),
+                        "field": key,
+                        "sha256": value,
+                    }
+                )
+    return links
+
+
+def build_brief(
+    role: str,
+    records: list[dict],
+    screens: list[dict],
+    policy: dict,
+    manifest: dict,
+    frozen: dict,
+    *,
+    trial_id: str | None = None,
+) -> dict:
+    contract = profile.resolve_research_contract(manifest)
+    snapshot = _snapshot_stamp(records, screens, frozen)
+    budget = _budget_info(policy, records, screens, contract)
+    if role == "discovery":
+        mandate_path = Path("program.md")
+        mandate = {
+            "path": "program.md",
+            "sha256": digest(mandate_path) if mandate_path.is_file() else None,
+        }
+        if mandate_path.is_file():
+            mandate["text"] = mandate_path.read_text()
+        return {
+            "role": "discovery",
+            "snapshot": snapshot,
+            "mandate": mandate,
+            "manifest": _manifest_brief(manifest, contract),
+            "gates": _gates_brief(policy, budget),
+            "profile": {
+                "profile": contract["profile"],
+                "profiles": list(profile.PROFILES),
+                "routing_flags": list(profile.ROUTING_FLAGS),
+                "claim": contract["claim"],
+                "observation_unit": contract["observation_unit"],
+                "independence_unit": contract["independence_unit"],
+                "benchmark": contract["benchmark"],
+            },
+            "budget": budget,
+        }
+    target = _brief_target(records, trial_id)
+    target_id = target.get("trial_id")
+    if role == "refinement":
+        return {
+            "role": "refinement",
+            "snapshot": snapshot,
+            "trial": target_id,
+            "lineage": _brief_lineage(records, target),
+            "evidence_summary": _brief_evidence_summary(target, policy, manifest),
+            "diagnostics": _brief_diagnostics(target),
+            "budget": budget,
+        }
+    if role == "falsification":
+        report = _parse_report(target)
+        return {
+            "role": "falsification",
+            "snapshot": snapshot,
+            "trial": target_id,
+            "mechanism_id": target.get("mechanism_id") or manifest.get("mechanism"),
+            "hypothesis": target.get("hypothesis"),
+            "control": target.get("control"),
+            "falsification": report.get("falsification"),
+            "routing_diagnostics": profile.diagnose_routing_flags(
+                records, screens, target, policy, manifest
+            ),
+            "decision": target.get("decision"),
+            "budget": budget,
+        }
+    if role == "review":
+        return {
+            "role": "review",
+            "snapshot": snapshot,
+            "mechanisms": _mechanism_summary(records, screens, manifest),
+            "duplicates": _duplicate_links(records),
+            "routing_flags": profile.diagnose_routing_flags(
+                records, screens, None, policy, manifest
+            ),
+            "budget": {
+                **budget,
+                "trials_used": max(0, len(records) - 1),
+                "screens_used_alternatives": budget["screen_used_alternatives"],
+                "total_counted_trials": max(0, len(records) - 1)
+                + budget["screen_used_alternatives"],
+            },
+        }
+    raise ValueError(f"Unknown brief role: {role}")
+
+
+def _brief_markdown(brief: dict) -> str:
+    lines = [f"# {str(brief.get('role', 'research')).capitalize()} brief", ""]
+    snapshot = brief.get("snapshot")
+    if isinstance(snapshot, dict):
+        lines.append("## Snapshot")
+        for key, value in snapshot.items():
+            lines.append(f"- **{key}**: `{value}`")
+        lines.append("")
+    for key, value in brief.items():
+        if key in ("role", "snapshot"):
+            continue
+        lines.append(f"## {key}")
+        lines.append("```json")
+        lines.append(json.dumps(value, indent=2, sort_keys=True, default=str))
+        lines.append("```")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _token_overlap(candidate: str, existing: object) -> bool:
+    if not isinstance(existing, str):
+        return False
+    a = profile._tokens(candidate)
+    b = profile._tokens(existing)
+    if not a or not b:
+        return False
+    shared = a & b
+    if not shared:
+        return False
+    jaccard = len(shared) / len(a | b)
+    return (
+        len(shared) >= 2
+        or jaccard >= 0.5
+        or candidate.strip().lower() == existing.strip().lower()
+    )
+
+
+def _collision(
+    records: list[dict], screens: list[dict], args: argparse.Namespace, manifest: dict
+) -> dict:
+    mechanism = args.mechanism.strip() if isinstance(args.mechanism, str) else ""
+    if not mechanism:
+        raise ValueError("Provide a mechanism ID to check")
+    fallback = manifest.get("mechanism") if isinstance(manifest.get("mechanism"), str) else None
+    matches = []
+    for record in records:
+        mid = record.get("mechanism_id") or fallback
+        matched = []
+        if mid == mechanism:
+            matched.append("mechanism_id")
+        if args.signals_sha256 and record.get("signals_sha256") == args.signals_sha256:
+            matched.append("signals_sha256")
+        if args.returns_sha256 and record.get("returns_sha256") == args.returns_sha256:
+            matched.append("returns_sha256")
+        if args.hypothesis and _token_overlap(args.hypothesis, record.get("hypothesis")):
+            matched.append("hypothesis")
+        if not matched:
+            continue
+        report = _parse_report(record)
+        matches.append(
+            {
+                "kind": "trial",
+                "id": record.get("trial_id"),
+                "trial_id": record.get("trial_id"),
+                "mechanism_id": mid,
+                "hypothesis": record.get("hypothesis"),
+                "decision": record.get("decision"),
+                "status": None,
+                "matched_on": matched,
+                "scores": _parse_scores(record),
+                "falsification": report.get("falsification"),
+                "revision": record.get("revision"),
+            }
+        )
+    for screen in screens:
+        mid = screen.get("mechanism_id")
+        matched = []
+        if mid == mechanism:
+            matched.append("mechanism_id")
+        if args.signals_sha256 and screen.get("signals_sha256") == args.signals_sha256:
+            matched.append("signals_sha256")
+        if args.returns_sha256 and screen.get("returns_sha256") == args.returns_sha256:
+            matched.append("returns_sha256")
+        if args.hypothesis and _token_overlap(args.hypothesis, screen.get("hypothesis")):
+            matched.append("hypothesis")
+        if not matched:
+            continue
+        matches.append(
+            {
+                "kind": "screen",
+                "id": screen.get("screen_id") or screen.get("id"),
+                "screen_id": screen.get("screen_id") or screen.get("id"),
+                "mechanism_id": mid,
+                "hypothesis": screen.get("hypothesis"),
+                "decision": None,
+                "status": screen.get("status"),
+                "matched_on": matched,
+                "alternatives": screen.get("alternatives"),
+                "artifacts": screen.get("artifacts"),
+                "note": screen.get("note"),
+            }
+        )
+    lines = []
+    if matches:
+        lines.append("Targeted prior evidence for matched mechanisms/trials:")
+        for match in matches:
+            if match["kind"] == "trial":
+                detail = (
+                    f"- {match['id']} (trial, decision={match['decision']}, "
+                    f"mechanism={match['mechanism_id']}, matched_on={match['matched_on']})"
+                )
+                if match.get("hypothesis"):
+                    detail += f" hypothesis={match['hypothesis']!r}"
+                if match.get("scores"):
+                    detail += f" scores={json.dumps(match['scores'], sort_keys=True)}"
+                if match.get("falsification"):
+                    detail += f" falsification={json.dumps(match['falsification'], sort_keys=True)}"
+                lines.append(detail)
+            else:
+                lines.append(
+                    f"- {match['id']} (screen, status={match['status']}, "
+                    f"mechanism={match['mechanism_id']}, matched_on={match['matched_on']}, "
+                    f"alternatives={match.get('alternatives')})"
+                    + (f" hypothesis={match['hypothesis']!r}" if match.get("hypothesis") else "")
+                )
+    return {
+        "collision": bool(matches),
+        "matches": matches,
+        "targeted_feedback": "\n".join(lines),
+    }
+
+
+def _verified_journal_records(journal: Path) -> tuple[list[dict], list[dict], dict, dict]:
+    ro_uri = f"{journal.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(ro_uri, uri=True, timeout=60)) as db:
+        state = _load_verified_campaign(db)
+        return state.records, screen_rows(db), state.frozen, state.manifest
+
+
+def fixture_command(args: argparse.Namespace, policy: dict) -> dict:
+    journal = Path("campaign.sqlite3")
+    if journal.is_file():
+        records, screens, frozen, manifest = _verified_journal_records(journal)
+    else:
+        manifest = json.loads(Path("manifest.json").read_text())
+        profile.resolve_research_contract(manifest)
+        records, screens = [], []
+        frozen = {name: digest(Path(name)) for name in FROZEN}
+        frozen["engine"] = nt.__version__
+    out_dir = Path(args.out_dir)
+    if out_dir.exists():
+        if not out_dir.is_dir() or out_dir.is_symlink():
+            raise ValueError("Fixture output path must be a directory")
+        if any(out_dir.iterdir()):
+            raise ValueError("Fixture output directory is not empty")
+    else:
+        out_dir.mkdir(parents=True)
+    brief = build_brief(
+        args.role,
+        records,
+        screens,
+        policy,
+        manifest,
+        frozen,
+        trial_id=args.trial,
+    )
+    (out_dir / "brief.json").write_text(
+        json.dumps(brief, indent=2, allow_nan=False, sort_keys=False) + "\n"
+    )
+    (out_dir / "brief.md").write_text(_brief_markdown(brief))
+    (out_dir / "gates.json").write_bytes(Path("gates.json").read_bytes())
+    (out_dir / "program.md").write_bytes(Path("program.md").read_bytes())
+    fixture_meta = profile.synthesize_fixture(
+        Path(manifest["development"]), out_dir / "fixture.parquet", manifest, rows=args.rows, seed=0
+    )
+    fixture_manifest = dict(manifest)
+    fixture_manifest["development"] = "fixture.parquet"
+    fixture_manifest["sha256"] = fixture_meta["sha256"]
+    if args.role == "discovery":
+        fixture_manifest.pop("mechanism", None)
+    (out_dir / "manifest.fixture.json").write_text(
+        json.dumps(fixture_manifest, indent=2, allow_nan=False) + "\n"
+    )
+    staged = [
+        "brief.json",
+        "brief.md",
+        "gates.json",
+        "program.md",
+        "fixture.parquet",
+        "manifest.fixture.json",
+    ]
+    record = {
+        "role": args.role,
+        "snapshot": brief["snapshot"],
+        "files": {name: digest(out_dir / name) for name in staged},
+        "fixture": {
+            key: value for key, value in fixture_meta.items() if key != "path"
+        },
+    }
+    (out_dir / "fixture_manifest.json").write_text(
+        json.dumps(record, indent=2, allow_nan=False) + "\n"
+    )
+    return record
 
 
 def preflight_init(source: Path, policy: dict) -> dict | None:
@@ -886,6 +1735,7 @@ def preflight_init(source: Path, policy: dict) -> dict | None:
             for warning in warnings:
                 print(f"warning: {warning}", file=sys.stderr)
     manifest = json.loads(Path("manifest.json").read_text())
+    profile.resolve_research_contract(manifest)
     if "parameter_grid" in manifest:
         integrity.validate_grid(manifest["parameter_grid"])
     if "holdout_constraints" in manifest:
@@ -921,7 +1771,12 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
         if nt.__version__ != state.frozen["engine"]:
             raise ValueError(f"Restore naughty {state.frozen['engine']} before holdout evaluation")
         integrity.check_exposure(state.inspections)
-        check_count(db, args.extra_trials)
+        effective_extra = (
+            journaled_screen_alternatives(db) + args.extra_trials
+            if args.extra_trials is not None
+            else None
+        )
+        check_count(db, effective_extra)
     target, expected, _ = _check_holdout_reservation(
         state.records,
         state.ho_records,
@@ -929,7 +1784,7 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
         args.holdout,
         state.manifest,
         policy,
-        args.extra_trials,
+        effective_extra,
     )
     # Persist exposure even if the snapshot later fails structural preflight.
     with closing(sqlite3.connect(journal, timeout=60)) as log, log:
@@ -937,10 +1792,15 @@ def preflight_holdout_action(journal: Path, args: argparse.Namespace, policy: di
         integrity.check_exposure(integrity.exposure_history(log))
         if len(rows(log)) != len(state.records) or len(holdout_rows(log)) != len(state.ho_records):
             raise ValueError("Campaign changed before holdout inspection")
-        check_count(log, args.extra_trials)
+        effective_log = (
+            journaled_screen_alternatives(log) + args.extra_trials
+            if args.extra_trials is not None
+            else None
+        )
+        check_count(log, effective_log)
         args.inspection = log.execute(
             "INSERT INTO inspections(trial,snapshot,extra) VALUES(?,?,?)",
-            (args.trial, expected, args.extra_trials),
+            (args.trial, expected, effective_log),
         ).lastrowid
     verify(target)
     saved = Path(target["parameters"])
@@ -976,6 +1836,25 @@ def main() -> None:
             "minimize_ulcer_index",
         ],
         help="Prediction to test against the parent, defaults to the frozen objective",
+    )
+    run.add_argument("--mechanism", help="Claimed economic mechanism ID")
+    run.add_argument(
+        "--kind",
+        choices=["discovery", "refinement", "control", "replication"],
+        help="Trial kind, defaults to discovery",
+    )
+    run.add_argument("--control-ref", help="Control trial ID, defaults to parent")
+    run.add_argument("--control-rival", help="Rival control trial ID")
+    run.add_argument("--control-metric", help="Control comparison metric name")
+    run.add_argument(
+        "--control-direction",
+        choices=["maximize", "minimize"],
+        help="Direction of the control comparison metric",
+    )
+    run.add_argument(
+        "--control-min-effect",
+        type=float,
+        help="Minimum improvement over the control required for support",
     )
     ho = sub.add_parser(
         "holdout", help="Evaluate one qualified review finalist once on the sealed holdout"
@@ -1017,6 +1896,45 @@ def main() -> None:
     fail = sub.add_parser("error", help="Close a failed or interrupted attempt")
     fail.add_argument("trial")
     fail.add_argument("reason")
+    screen = sub.add_parser("screen", help="Journal a pre-specified external screen")
+    screen_actions = screen.add_subparsers(dest="screen_action", required=True)
+    screen_reserve = screen_actions.add_parser("reserve", help="Reserve one screen")
+    screen_reserve.add_argument("mechanism_id")
+    screen_reserve.add_argument("kind")
+    screen_reserve.add_argument("spec", type=Path)
+    screen_reserve.add_argument("--alternatives", type=int, required=True)
+    screen_reserve.add_argument("--hypothesis", default="")
+    screen_finish = screen_actions.add_parser("finish", help="Close a pending screen")
+    screen_finish.add_argument("screen_id")
+    screen_finish.add_argument(
+        "--status", choices=["completed", "rejected", "error"], required=True
+    )
+    screen_finish.add_argument("--summary", type=Path)
+    screen_finish.add_argument("--ledger", type=Path)
+    screen_finish.add_argument("--note")
+    sub.add_parser("screens", help="List journaled screens and the screen budget")
+    brief = sub.add_parser("brief", help="Build a deterministic role-specific brief")
+    brief.add_argument(
+        "--role",
+        choices=["discovery", "refinement", "falsification", "review"],
+        required=True,
+    )
+    brief.add_argument("--trial")
+    brief.add_argument("--format", choices=["json", "md"], default="json")
+    collision = sub.add_parser("collision", help="Check a mechanism against prior evidence")
+    collision.add_argument("--mechanism", required=True)
+    collision.add_argument("--hypothesis")
+    collision.add_argument("--signals-sha256", dest="signals_sha256")
+    collision.add_argument("--returns-sha256", dest="returns_sha256")
+    fixture = sub.add_parser("fixture", help="Stage an allowlisted synthetic research fixture")
+    fixture.add_argument("out_dir", type=Path)
+    fixture.add_argument(
+        "--role",
+        choices=["discovery", "refinement", "falsification", "review"],
+        required=True,
+    )
+    fixture.add_argument("--trial")
+    fixture.add_argument("--rows", type=int, default=64)
     args = parser.parse_args()
     if Path.cwd().resolve() != Path(__file__).resolve().parent:
         parser.error("Run inside the copied campaign directory")
@@ -1025,11 +1943,41 @@ def main() -> None:
     journal = Path("campaign.sqlite3")
     initial_plan = None
     expected_ho_sha: str | None = None
+    if args.action == "fixture":
+        result = fixture_command(args, policy)
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
     if args.action == "init":
         if journal.exists():
             parser.error("Campaign journal already exists")
         initial_plan = preflight_init(args.source, policy)
     elif not journal.is_file():
+        if args.action in ("brief", "collision", "screens"):
+            manifest = json.loads(Path("manifest.json").read_text())
+            profile.resolve_research_contract(manifest)
+            frozen = {name: digest(Path(name)) for name in FROZEN}
+            frozen["engine"] = nt.__version__
+            records: list[dict] = []
+            screens: list[dict] = []
+            if args.action == "screens":
+                result = _screens_summary(manifest, screens)
+            elif args.action == "brief":
+                result = build_brief(
+                    args.role,
+                    records,
+                    screens,
+                    policy,
+                    manifest,
+                    frozen,
+                    trial_id=args.trial,
+                )
+            else:
+                result = _collision(records, screens, args, manifest)
+            if args.action == "brief" and args.format == "md":
+                print(_brief_markdown(result))
+            else:
+                print(json.dumps(result, indent=2, allow_nan=False))
+            return
         parser.error("Initialize a new campaign or restore the missing journal")
     with closing(sqlite3.connect(journal, timeout=60)) as db:
         action = args.action
@@ -1052,7 +2000,22 @@ def main() -> None:
                 retry = shlex.join(["campaign.py", *sys.argv[1:]])
                 print(f"Restore calibration and run {retry}", file=sys.stderr)
             raise
-        if action in ("ledgers", "rank", "attest", "audit", "recheck"):
+        if action == "brief":
+            if args.format == "md":
+                print(_brief_markdown(record))
+            else:
+                print(json.dumps(record, indent=2, allow_nan=False))
+            return
+        if action in (
+            "ledgers",
+            "rank",
+            "attest",
+            "audit",
+            "recheck",
+            "screen",
+            "screens",
+            "collision",
+        ):
             print(json.dumps(record, indent=2, allow_nan=False))
             return
         status = export(db, policy["budget"])

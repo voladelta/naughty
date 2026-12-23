@@ -11,5 +11,14 @@
   "price_precision": 8,
   "capital": 100000,
   "fees": {"maker": 0.0002, "taker": 0.0005},
-  "settle_funding": true
+  "settle_funding": true,
+  "research": {
+    "version": 2,
+    "profile": "bar_returns.v1",
+    "claim": "net_performance",
+    "observation_unit": "portfolio_mark",
+    "independence_unit": "time_block",
+    "benchmark": "T000",
+    "screen_budget": 0
+  }
 }

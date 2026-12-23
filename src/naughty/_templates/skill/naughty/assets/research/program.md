@@ -9,6 +9,29 @@
 - Prior searches, sealed holdout boundary, custodian, pre-committed holdout acceptance criteria (calibrated to holdout duration) and one-time release rule
 - Engine and screen/forecast/sweep budget caps, single-factor revision rule, stop conditions and error accounting
 
+## Research contract
+
+Declare the research contract in `manifest.json` before initialization. The block is versioned and profile-based so one protocol can cover crypto spot and perpetuals, TradFi equities, futures and FX, point-in-time panels, mixed cross-asset work and non-bar event or prediction-market boundaries.
+
+```json
+"research": {
+  "version": 2,
+  "profile": "bar_returns.v1",
+  "claim": "net_performance",
+  "observation_unit": "portfolio_mark",
+  "independence_unit": "time_block",
+  "benchmark": "T000",
+  "screen_budget": 0
+}
+```
+
+- `version` identifies the contract revision. Manifests without a `research` block remain valid and are treated as version `1`, profile `bar_returns.v1`.
+- `profile` names the evaluation boundary. The universal fields (`claim`, `observation_unit`, `independence_unit`, `benchmark`, `screen_budget`) describe the question, sample unit, dependence unit, reference and search cap independently of the asset class. Profile-specific behavior belongs to the named profile; `bar_returns.v1` supplies the default bar-return ledger, clock-hash similarity and annualization assumptions.
+- Version `2` or later with profile `bar_returns.v1` requires an explicit non-empty `venue` in the manifest (for example `BINANCE_PERP`). Do not rely on a default venue for versioned campaigns.
+- Use an explicit `research.context` when the profile needs market, universe or mandate scoping beyond `venue` and symbols; otherwise the registry derives context from profile, venue and universe.
+- `screen_budget` is the pre-registered cap on cheap screens. Journaled screens are recorded through `campaign.py screen reserve`, `campaign.py screen finish` and inspected with `campaign.py screens`; `sum(alternatives)` over `screens` is added automatically to closing `rank`, `recheck` and `holdout` denominators. Pass `--extra-trials` only for external or unjournaled trials; legacy journals without a `screens` table contribute zero.
+- The universal protocol separates **discovery, screening, falsification, refinement, validation and promotion** as soft evidence gates. `bar_returns.v1` specifics below—bar closes, return ledgers, `price_precision`, funding columns and the default Sharpe/CAGR comparisons—apply only when that profile is selected. Other profiles may index in the registry without return ledgers or bar clocks; `similarities()` compares only trials with the same profile and exact clock/annualization.
+
 ## Development harness
 
 Set `price_precision` to the instrument’s fixed number of decimal places (0–8) before initialization. The default 8 is a template value. Use positive finite capital and a JSON boolean for `settle_funding`. Use numeric OHLCV values whose prices remain positive at the selected precision. Store enabled cost columns in lowercase numeric form. With `include_spread=true`, every scored bar needs a finite nonnegative spread. Resolve gaps causally under the frozen protocol before creating either snapshot. Supply holdout warmup covering the required history and matching the development tail wherever they overlap. By default both the finalist and T000 must pass preflight on identical bytes before sealing. Freeze `compare_baseline` as false only if the mandate excludes the holdout baseline. That also disables the subsequent T000 run.
