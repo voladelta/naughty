@@ -6,6 +6,22 @@ For a new architecture, give a fresh researcher the objective, available data, c
 
 Track cumulative generated tokens (reasoning plus output when exposed) separately from cached input and cost. If unavailable, record elapsed time and experiments. Honor all user limits.
 
+## Blind discovery and collision recovery
+
+Run hypothesis discovery in two stages so independent proposals do not inherit the incumbent design. Stage one asks `uv run python campaign.py brief --role discovery` for the objective, data boundary, constraints, budget and record summary, then a fresh researcher returns its own mechanism, falsifying control and cheapest discriminating test without seeing incumbent code or prior verdicts. Stage two checks the result against the full record with `uv run python campaign.py collision`; only when the proposal collides with an existing trial, mechanism or control does the lead send targeted feedback (the exact overlapping mechanism, trial or control) and request a substitute. The first proposal in a clean slate receives no collision feedback. Count every proposal and screen, even abandoned ones, against the shared budget.
+
+## Fixture-only worker staging
+
+Give a worker only the fixture files it needs, not the campaign's live journal or frozen evidence. Stage them with `uv run python campaign.py fixture`, which writes a bounded workspace containing the declared inputs. Workers run tool calls with `workspace={files={...}}`, declare expected outputs in `artifacts={...}`, and declare a finite resource envelope in `allowance={requests, output_tokens, seconds}` (or the host's equivalent). Inspect `result.kind` before trusting output: a missing, malformed or rejected result is not a completed experiment. Whenever `result.usage.complete` is false, retain the full budget reservation for that attempt and record it as an error or incomplete attempt; never recycle a truncated attempt as if it were free. The lead copies verified worker artifacts into the campaign and evaluates them through `campaign.py run`, so worker-side compute cannot bypass the journal.
+
+## Snapshot-bound parallel proposals
+
+When parallel work is authorized, freeze one development snapshot and one record snapshot for the batch. Have workers propose mechanisms or candidate revisions independently against that fixed snapshot, then batch the proposals back to the lead. The lead evaluates them sequentially with `campaign.py run` in a single writer, preserving unique `T000..Tnnn` IDs and counting every proposal, failed candidate and screen. If the snapshot must change, start a new batch and do not mix proposals across snapshots.
+
+## Reviewer routing vocabulary
+
+Use a narrow universal reviewer vocabulary for routing the next test: `possible_duplicate`, `parameter_only`, `missing_control`, `confounded_exposure`, `unclear_execution`, `incomplete_provenance`, `low_independent_sample` and `ok`. A reviewer routes the next test by naming the flagged label and the cheapest discriminating action; the reviewer does not change frozen objectives, gates or protocol, does not promote candidates and does not open or inspect a sealed holdout. Record reviewer flags and responses in `progress.md` alongside the budget consumed, and treat `ok` as routing permission to proceed under the frozen gates rather than as a promotion decision.
+
 ## Diagnose a plateau
 
 Choose an intervention from the evidence. There is no fixed turn count for a restart.
