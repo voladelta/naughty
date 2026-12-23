@@ -966,12 +966,10 @@ def update(
             raise ValueError(f"Restore naughty {state.frozen['engine']} before reserving a trial")
         if args.action == "holdout" and nt.__version__ != state.frozen["engine"]:
             raise ValueError(f"Restore naughty {state.frozen['engine']} before holdout evaluation")
-        if args.action in ("run", "rank", "recheck", "attest", "ledgers"):
+        if args.action in ("run", "rank", "recheck", "attest", "ledgers", "screen"):
             integrity.check_exposure(state.inspections)
-        if args.action == "screen":
-            integrity.check_exposure(state.inspections)
-            if state.ho_records:
-                raise ValueError("Campaign closed after opening the sealed holdout")
+        if args.action in ("run", "screen") and state.ho_records:
+            raise ValueError("Campaign closed after opening the sealed holdout")
         match args.action:
             case "adjudicate":
                 integrity.adjudicate(db, args, state.inspections)
@@ -993,8 +991,6 @@ def update(
                     screens=state.screens,
                 )
             case "run":
-                if state.ho_records:
-                    raise ValueError("Campaign closed after opening the sealed holdout")
                 return reserve(db, state.records, args, policy)
             case "holdout":
                 effective_extra = closing_count(db, args.extra_trials)
@@ -1037,7 +1033,7 @@ def update(
                     return _screen_reserve(db, args, state)
                 return _screen_finish(db, args)
             case "screens":
-                return _screens_summary(state.manifest, screen_rows(db))
+                return _screens_summary(state.manifest, state.screens)
             case "brief":
                 return build_brief(
                     args.role,
@@ -1049,7 +1045,7 @@ def update(
                     trial_id=args.trial,
                 )
             case "collision":
-                return _collision(state.records, screen_rows(db), args, state.manifest)
+                return _collision(state.records, state.screens, args, state.manifest)
             case "ledgers":
                 return _list_ledgers(state)
             case "status":
@@ -1186,8 +1182,7 @@ def _screen_finish(db: sqlite3.Connection, args: argparse.Namespace) -> dict:
     return {**record, "reserved": updated[0], "finished": updated[1]}
 
 
-def _screens_summary(manifest: dict, screens: list[dict]) -> dict:
-    contract = profile.resolve_research_contract(manifest)
+def _screen_budget(contract: dict, screens: list[dict]) -> tuple[int, int, int | None]:
     used = sum(
         screen["alternatives"]
         for screen in screens
@@ -1195,6 +1190,11 @@ def _screens_summary(manifest: dict, screens: list[dict]) -> dict:
     )
     budget = contract["screen_budget"]
     remaining = max(0, budget - used) if contract["version"] >= 2 else None
+    return used, budget, remaining
+
+
+def _screens_summary(manifest: dict, screens: list[dict]) -> dict:
+    used, budget, remaining = _screen_budget(profile.resolve_research_contract(manifest), screens)
     pending = [s for s in screens if s.get("status") == "pending"]
     return {
         "screens": screens,
@@ -1211,9 +1211,7 @@ def _record_digest(record: object) -> str:
 
 
 def _snapshot_stamp(records: list[dict], screens: list[dict], frozen: dict, journal=None) -> dict:
-    protocol_sha256 = hashlib.sha256(
-        json.dumps(frozen, sort_keys=True, default=str).encode()
-    ).hexdigest()
+    protocol_sha256 = _record_digest(frozen)
     state_payload = json.dumps(
         {
             "protocol": protocol_sha256,
@@ -1235,46 +1233,12 @@ def _snapshot_stamp(records: list[dict], screens: list[dict], frozen: dict, jour
     }
 
 
-def _parse_report(record: dict) -> dict:
-    value = record.get("gates")
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str) and value.strip():
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}
-
-
-def _parse_scores(record: dict) -> dict:
-    value = record.get("scores")
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str) and value.strip():
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}
-
-
 def _budget_info(policy: dict, records: list[dict], screens: list[dict], contract: dict) -> dict:
     used = max(0, len(records) - 1)
     budget = policy.get("budget", 0)
     if type(budget) is not int or budget < 0:
         budget = 0
-    used_alternatives = sum(
-        screen["alternatives"]
-        for screen in screens
-        if type(screen.get("alternatives")) is int and screen["alternatives"] > 0
-    )
-    screen_budget = contract["screen_budget"]
-    screen_remaining = (
-        max(0, screen_budget - used_alternatives) if contract["version"] >= 2 else None
-    )
+    used_alternatives, screen_budget, screen_remaining = _screen_budget(contract, screens)
     return {
         "external_trials": policy.get("_external", 0),
         "total_counted_trials": policy.get("prior_trials_including_baseline", 1)
@@ -1404,7 +1368,7 @@ def _reviewed_brief_records(
         if record is not records[0]:
             trial = integrity.reviewed(record, load_trial)
             report = compare(base, trial, policy)
-            report["falsification"] = _parse_report(record).get("falsification")
+            report["falsification"] = profile.parse_object(record.get("gates")).get("falsification")
             row.update(decision=report["decision"], gates=report)
             frame = trial[1]
             if all(frame[k].equals(benchmark[k]) for k in ("ts_event", "periods_per_year")):
@@ -1420,22 +1384,12 @@ def _reviewed_brief_records(
 
 
 def _brief_diagnostics(target: dict) -> dict:
-    report = _parse_report(target)
-    meta = {}
-    evidence = target.get("evidence")
-    if isinstance(evidence, str):
-        result = Path(evidence) / "result.json"
-        if result.is_file():
-            try:
-                loaded = json.loads(result.read_text())
-            except OSError, json.JSONDecodeError:
-                loaded = {}
-            if isinstance(loaded, dict):
-                meta = loaded
+    report = profile.parse_object(target.get("gates"))
+    meta = profile.evidence_metadata(target.get("evidence"))
     return {
         "decision": target.get("decision"),
         "reason": report.get("reason"),
-        "scores": _parse_scores(target),
+        "scores": profile.parse_object(target.get("scores")),
         "gates": report.get("gates"),
         "folds": report.get("folds"),
         "stress": {
@@ -1595,7 +1549,7 @@ def build_brief(
             "budget": budget,
         }
     if role == "falsification":
-        report = _parse_report(target)
+        report = profile.parse_object(target.get("gates"))
         return {
             "role": "falsification",
             "snapshot": snapshot,
@@ -1621,7 +1575,7 @@ def build_brief(
             ),
             "budget": {
                 **budget,
-                "trials_used": max(0, len(records) - 1),
+                "trials_used": budget["engine_used"],
                 "screens_used_alternatives": budget["screen_used_alternatives"],
             },
         }
@@ -1694,7 +1648,7 @@ def _collision(
         matched = matching_fields(record, mid)
         if not matched:
             continue
-        report = _parse_report(record)
+        report = profile.parse_object(record.get("gates"))
         matches.append(
             {
                 "kind": "trial",
@@ -1706,7 +1660,7 @@ def _collision(
                 "decision": record.get("decision"),
                 "status": None,
                 "matched_on": matched,
-                "scores": _parse_scores(record),
+                "scores": profile.parse_object(record.get("scores")),
                 "falsification": report.get("falsification"),
                 "revision": record.get("revision"),
             }

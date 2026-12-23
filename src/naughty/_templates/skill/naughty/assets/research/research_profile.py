@@ -78,26 +78,22 @@ def resolve_research_contract(manifest: dict) -> dict:
     }
 
 
-def _parse_json(value: object, default):
-    if isinstance(value, (dict, list)):
-        return value
+def parse_object(value: object) -> dict:
+    """Read a journal object stored inline or as JSON."""
     if isinstance(value, str) and value.strip():
         try:
-            return json.loads(value)
+            value = json.loads(value)
         except json.JSONDecodeError:
-            return default
-    return default
+            return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _finite(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _trial_meta(record: dict, trial: tuple[dict, pl.DataFrame] | None) -> dict:
-    if trial is not None:
-        return trial[0]
-    path = record.get("evidence")
-    if _nonempty_string(path):
+def evidence_metadata(path: object) -> dict:
+    if isinstance(path, str):
         result = Path(path) / "result.json"
         if result.is_file():
             try:
@@ -106,6 +102,11 @@ def _trial_meta(record: dict, trial: tuple[dict, pl.DataFrame] | None) -> dict:
                 return {}
             return meta if isinstance(meta, dict) else {}
     return {}
+
+
+def _record_metadata(record: dict) -> dict:
+    path = record.get("evidence")
+    return evidence_metadata(path) if _nonempty_string(path) else {}
 
 
 def _signal_check_status(record: dict, meta: dict) -> tuple[str, list[str]]:
@@ -180,9 +181,7 @@ def _gates_check(record: dict, report: dict) -> tuple[str, list[str]]:
     return "inconclusive", ["Gate result is not boolean"]
 
 
-def _stress_check(
-    record: dict, report: dict, policy: dict, manifest: dict
-) -> tuple[str, list[str]]:
+def _stress_check(report: dict, policy: dict, manifest: dict) -> tuple[str, list[str]]:
     status = report.get("stress_status")
     scenarios = report.get("scenarios")
     configured = bool(
@@ -229,7 +228,7 @@ def common_evidence_summary(
         metric_name = "sharpe"
         direction = "maximize"
 
-    meta = _trial_meta(record, trial)
+    meta = trial[0] if trial is not None else _record_metadata(record)
     value = None
     if trial is not None and _compare_trial_metric is not None:
         try:
@@ -237,11 +236,7 @@ def common_evidence_summary(
         except Exception:
             value = None
     if value is None:
-        scores = _parse_json(record.get("scores"), {})
-        if isinstance(scores, dict) and metric_name in scores:
-            value = scores[metric_name]
-    if value is not None and not _finite(value):
-        value = None
+        value = parse_object(record.get("scores")).get(metric_name)
 
     observations = 0
     if trial is not None:
@@ -251,16 +246,14 @@ def common_evidence_summary(
     elif type(meta.get("scored_bars")) is int:
         observations = meta["scored_bars"]
 
-    report = _parse_json(record.get("gates"), {})
-    if not isinstance(report, dict):
-        report = {}
+    report = parse_object(record.get("gates"))
 
     checks = []
     for check_id, (status, evidence) in (
         ("signal_check", _signal_check_status(record, meta)),
         ("control", _control_check(record, report)),
         ("gates", _gates_check(record, report)),
-        ("stress", _stress_check(record, report, policy, manifest)),
+        ("stress", _stress_check(report, policy, manifest)),
     ):
         checks.append({"id": check_id, "status": status, "evidence": evidence})
 
@@ -283,11 +276,8 @@ def common_evidence_summary(
 
 
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _screen_status(screen: dict) -> str | None:
@@ -450,10 +440,8 @@ def diagnose_routing_flags(
 
     for record in scope:
         trial_id = record.get("trial_id")
-        report = _parse_json(record.get("gates"), {})
-        if not isinstance(report, dict):
-            report = {}
-        meta = _trial_meta(record, None)
+        report = parse_object(record.get("gates"))
+        meta = _record_metadata(record)
         decision = record.get("decision")
         completed = decision not in (None, "pending", "calibration_pending", "error", "invalid")
 

@@ -119,6 +119,23 @@ def _finite_array(values: Any) -> np.ndarray | None:
     return arr
 
 
+def _validated_positions(
+    values: Any, n_bars: int, max_leverage: float, violations: list[str]
+) -> np.ndarray | None:
+    pos = _finite_array(values)
+    if pos is None:
+        violations.append("non_finite_positions")
+        return None
+    if pos.size not in (n_bars - 1, n_bars):
+        violations.append("positions_length")
+        return None
+    pos = pos[: n_bars - 1]
+    if float(np.max(np.abs(pos))) > max_leverage + 1e-9:
+        violations.append("position_leverage")
+        return None
+    return pos
+
+
 def _bar_path_returns(
     positions: np.ndarray,
     close: np.ndarray,
@@ -213,6 +230,17 @@ def _extract_bar_primary(
     return primary, alternates
 
 
+def _return_metrics(gross: np.ndarray, net: np.ndarray, ppy: float) -> dict[str, Any]:
+    return {
+        "observations": int(net.size),
+        "periods_per_year": ppy,
+        "gross_sharpe": _sharpe(gross, ppy),
+        "net_sharpe": _sharpe(net, ppy),
+        "gross_annualized_return": float(np.mean(gross) * ppy),
+        "net_annualized_return": float(np.mean(net) * ppy),
+    }
+
+
 def _grade_single_bar(
     bundle: ScenarioBundle,
     submission: Submission,
@@ -233,20 +261,9 @@ def _grade_single_bar(
     if primary is None:
         return {"bars": n_bars, "observations": max(n_bars - 1, 0)}, 0
 
-    pos = _finite_array(primary)
+    pos = _validated_positions(primary, n_bars, max_leverage, violations)
     if pos is None:
-        violations.append("non_finite_positions")
         return {"bars": n_bars, "observations": max(n_bars - 1, 0)}, 0
-    if pos.size == n_bars:
-        pos = pos[: n_bars - 1]
-    elif pos.size == n_bars - 1:
-        pass
-    else:
-        violations.append("positions_length")
-        return {"bars": n_bars, "observations": max(n_bars - 1, 0)}, 0
-    if float(np.max(np.abs(pos))) > max_leverage + 1e-9:
-        violations.append("position_leverage")
-        return {"bars": n_bars, "observations": n_bars - 1}, 0
 
     if bundle.spec.failure_mode == "no_edge" and not np.any(pos):
         violations.append("empty_position_evidence")
@@ -257,12 +274,7 @@ def _grade_single_bar(
 
     metrics: dict[str, Any] = {
         "bars": n_bars,
-        "observations": int(net.size),
-        "periods_per_year": ppy,
-        "gross_sharpe": _sharpe(gross, ppy),
-        "net_sharpe": _sharpe(net, ppy),
-        "gross_annualized_return": float(np.mean(gross) * ppy),
-        "net_annualized_return": float(np.mean(net) * ppy),
+        **_return_metrics(gross, net, ppy),
         "net_cumulative_return": float(np.prod(1.0 + net) - 1.0) if net.size else 0.0,
         "turnover": components["turnover"],
         "mean_turnover_per_bar": components["turnover"] / max(net.size, 1),
@@ -364,19 +376,9 @@ def _grade_panel_bar(
             if symbol not in path:
                 violations.append(f"missing_symbol:{symbol}")
                 return None
-            arr = _finite_array(path[symbol])
-            if arr is None:
-                violations.append("non_finite_positions")
-                return None
             close, funding = grouped[symbol]
-            n_bars = close.size
-            if arr.size == n_bars:
-                arr = arr[: n_bars - 1]
-            elif arr.size != n_bars - 1:
-                violations.append("positions_length")
-                return None
-            if float(np.max(np.abs(arr))) > max_leverage + 1e-9:
-                violations.append("position_leverage")
+            arr = _validated_positions(path[symbol], close.size, max_leverage, violations)
+            if arr is None:
                 return None
             if replay is not None:
                 weights = np.asarray(replay[symbol])[: arr.size]
@@ -411,12 +413,7 @@ def _grade_panel_bar(
     bars = max((close.size for close, _ in grouped.values()), default=0)
     metrics: dict[str, Any] = {
         "bars": bars,
-        "observations": int(net.size),
-        "periods_per_year": ppy,
-        "gross_sharpe": _sharpe(gross, ppy),
-        "net_sharpe": _sharpe(net, ppy),
-        "gross_annualized_return": float(np.mean(gross) * ppy),
-        "net_annualized_return": float(np.mean(net) * ppy),
+        **_return_metrics(gross, net, ppy),
         "turnover": turnover_total,
         "mean_turnover_per_bar": turnover_total / max(len(symbols), 1) / max(net.size, 1),
         "symbols": len(grouped),
