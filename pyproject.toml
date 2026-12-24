@@ -1,6 +1,6 @@
 [project]
 name = "naughty"
-version = "0.18.0"
+version = "0.19.0"
 description = "Post-AGI quant library for agents. Hand over a trading idea: your agent tests it, kills the fake edge, and trades it live."
 readme = "README.md"
 license = "MIT"
