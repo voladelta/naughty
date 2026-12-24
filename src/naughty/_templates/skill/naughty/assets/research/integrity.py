@@ -35,6 +35,7 @@ def initialize(db: sqlite3.Connection) -> None:
         "trials",
         "holdout",
         "closing_counts",
+        "external_counts",
         "reviews",
         "inspections",
     ):
@@ -308,7 +309,7 @@ def diversity(meta):
     }
 
 
-def registry_check(registry, records, holds, inspections):
+def registry_check(registry, records, holds, inspections, screens=()):
     finalist = holds[0] if holds else {}
     if not registry or not finalist or finalist["decision"] != "evaluated":
         return {"status": "pending"}
@@ -320,7 +321,13 @@ def registry_check(registry, records, holds, inspections):
 
         completed = dict(db.execute("SELECT trial,digest FROM completed WHERE campaign=?", (name,)))
         history = dict(db.execute("SELECT event,digest FROM history WHERE campaign=?", (name,)))
-        expected = {}
+        expected = {
+            f"screen/{screen['screen_id']}": metadata_digest(
+                {k: v for k, v in screen.items() if k not in ("reserved", "finished")}
+            )
+            for screen in screens
+            if screen["finished"] is not None
+        }
         for row in [*records, *holds]:
             trial = row["trial_id"]
             raw = {k: v for k, v in row.items() if k != "reviews"}
@@ -353,7 +360,8 @@ def registry_check(registry, records, holds, inspections):
         archived = {
             k: v
             for k, v in history.items()
-            if k.startswith(("review/", "inspection/", "resolution/")) or k.endswith("/closed")
+            if k.startswith(("review/", "inspection/", "resolution/", "screen/"))
+            or k.endswith("/closed")
         }
         if expected != archived or len(completed) != len(records):
             return {"status": "pending", "reason": "Refresh the review and holdout registry"}
@@ -498,7 +506,7 @@ def inference_summary(comparison, reviews=None):
     }
 
 
-def audit(records, holds, manifest, policy, load, meets_limits, registry, inspections):
+def audit(records, holds, manifest, policy, load, meets_limits, registry, inspections, screens=()):
 
     finalist = holds[0] if holds else {}
     trial = next((r for r in records if r["trial_id"] == finalist.get("trial_id")), {})
@@ -536,10 +544,17 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
             status = "passed"
         checks[topic] = {"status": status, "review": review, **details}
 
-    mechanism = manifest.get("mechanism", "")
+    record_mechanism = trial.get("mechanism_id")
+    mechanism = (
+        record_mechanism
+        if isinstance(record_mechanism, str) and record_mechanism.strip()
+        else manifest.get("mechanism", "")
+    )
     answer("rationale", bool(isinstance(mechanism, str) and mechanism.strip()), mechanism=mechanism)
     experiment = json.loads(trial.get("gates") or "{}").get("falsification", {})
-    control = next((r for r in records if r["trial_id"] == experiment.get("control")), {})
+    control_spec = trial["control"] if isinstance(trial.get("control"), dict) else {}
+    control_ref = experiment.get("control") or control_spec.get("ref")
+    control = next((r for r in records if r["trial_id"] == control_ref), {})
     answer(
         "control",
         experiment.get("outcome") == "supported"
@@ -549,11 +564,14 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
         experiment.get("outcome") == "falsified" or verification(control) == "failed",
         verification=verification(control),
         experiment=experiment,
+        control_spec=control_spec or None,
         hypothesis=trial.get("hypothesis"),
     )
     answer(
         "search",
-        total is not None,
+        total is not None and all(s["finished"] is not None for s in screens),
+        pending_screens=[s["screen_id"] for s in screens if s["finished"] is None],
+        journaled_alternatives=sum(s["alternatives"] for s in screens),
         nominal=total,
         extra=extra,
         prior_including_baseline=policy["prior_trials_including_baseline"],
@@ -630,7 +648,7 @@ def audit(records, holds, manifest, policy, load, meets_limits, registry, inspec
             gates["trades"] = require_trade_count(
                 meta["diagnostics"].get("trade_count")
             ) >= policy.get("min_trades", 0)
-    history = registry_check(registry, records, holds, inspections)
+    history = registry_check(registry, records, holds, inspections, screens)
     lifecycle = state(inspections, holds)
     failed |= lifecycle == "retired"
     ready = (
