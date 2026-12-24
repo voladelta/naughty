@@ -1627,6 +1627,9 @@ def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys, zero_fee
             f"strategy=nt.Strategy('s{i}').long(enter=nt.close>0)"
             f".size(qty={i + 1}).max_hold('500b')\n"
         )
+    manifest = json.loads(Path("manifest.json").read_text())
+    manifest["research"]["screen_budget"] = 1
+    Path("manifest.json").write_text(json.dumps(manifest))
     cli("init", "s0.py")
     for i in (1, 2, 3):
         cli("run", f"s{i}.py", "adjust inventory")
@@ -1672,6 +1675,8 @@ def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys, zero_fee
     with pytest.raises(ValueError, match="unresolved"):
         cli("adjudicate", "1", "retire", "notes", "--reviewer", "fixture")
     cli("run", "s3.py", "permitted after adjudication")
+    cli("screen", "reserve", "m", "forecast", "notes", "--alternatives", "1")
+    cli("screen", "finish", "S001", "--status", "rejected")
     cli("holdout", "T001", "hold.parquet", "--extra-trials", "0")
     for topic in ("rationale", "control", "search", "robustness", "unseen", "holdout_signals"):
         if topic == "robustness":
@@ -1732,6 +1737,12 @@ def test_verification_to_promotion(case, tmp_path, monkeypatch, capsys, zero_fee
         "insensitive",
     ]
     assert report["promotion"] == "eligible", report["questions"]
+    with pytest.raises(ValueError, match="Campaign closed"):
+        cli("screen", "finish", "S001", "--status", "error")
+    with sqlite3.connect("registry.sqlite3") as db:
+        db.execute("DELETE FROM history WHERE event='screen/S001'")
+    assert cli("audit", "--registry", "registry.sqlite3")["promotion"] == "pending"
+    refresh(tmp_path)
     assert report["questions"]["control"]["review"]["evidence"] == "Fixture review of all checks"
     assert report["questions"]["robustness"]["execution_models"] == ["no_touch", "partial"]
     with sqlite3.connect("registry.sqlite3") as db:
@@ -2728,3 +2739,116 @@ def test_load_trial_bool_and_nullable_int_signals(case):
     (out / "result.json").write_text(json.dumps(meta))
     _, frame_w = cmp.load_trial(out)
     assert frame_w["decision_score"].dtype == pl.Float64
+
+
+def test_screen_accounting_and_archive(case, tmp_path, monkeypatch, capsys):
+    c, _, _ = case
+
+    def cli(*args):
+        monkeypatch.setattr(sys, "argv", ["campaign.py", *args])
+        c.main()
+        return json.loads(capsys.readouterr().out)
+
+    manifest = json.loads(Path("manifest.json").read_text())
+    manifest["research"]["screen_budget"] = 4
+    Path("manifest.json").write_text(json.dumps(manifest))
+    cli("init", "ema10.py")
+    with pytest.raises(ValueError, match="conflicts"):
+        cli(
+            "run",
+            "ema50.py",
+            "test",
+            "--prediction",
+            "maximize_sharpe",
+            "--control-metric",
+            "max_drawdown",
+        )
+    cli("run", "ema50.py", "test", "--control-metric", "max_drawdown")
+    before = cli("brief", "--role", "discovery")
+    report = cli("recheck", "T001", "--extra-trials", "4")
+    assert report["falsification"]["prediction"] == "minimize_max_drawdown"
+    after = cli("brief", "--role", "discovery")
+    assert before["snapshot"] != after["snapshot"]
+    Path("spec").write_text("original")
+    screen = cli("screen", "reserve", "m", "forecast", "spec", "--alternatives", "4")
+    Path("spec").write_text("new")
+    assert Path(screen["spec_path"]).read_text() == "original"
+    with sqlite3.connect("campaign.sqlite3") as db:
+        with pytest.raises(sqlite3.IntegrityError, match="Immutable"):
+            db.execute("UPDATE screens SET record='{}'")
+        with pytest.raises(sqlite3.IntegrityError, match="Immutable"):
+            db.execute("""UPDATE screens SET finished=CURRENT_TIMESTAMP,
+                record=json_set(record,'$.status','error','$.alternatives',1)""")
+    for extra, reason in [("-4", "Invalid extra_trials"), ("0", "cannot decrease")]:
+        with pytest.raises(ValueError, match=reason):
+            cli("recheck", "T001", "--extra-trials", extra)
+    with pytest.raises(ValueError, match="pending screens"):
+        cli("holdout", "T001", "unread.parquet", "--extra-trials", "4")
+    assert not cli("status")["inspections"]
+    assert cli("brief", "--role", "review")["budget"]["total_counted_trials"] == 10
+    refresh = runpy.run_path(str(SKILL / "scripts/research_registry.py"))["refresh"]
+    assert refresh(tmp_path)["declared_extra_trials"] == 8
+    done = cli("screen", "finish", "S001", "--status", "completed", "--summary", "spec")
+    with (
+        sqlite3.connect("campaign.sqlite3") as db,
+        pytest.raises(sqlite3.IntegrityError, match="Immutable"),
+    ):
+        db.execute("INSERT OR REPLACE INTO screens(id,record) VALUES('S001','{}')")
+    Path(done["summary"]).write_text("changed")
+    with pytest.raises(ValueError, match="Screen evidence changed"):
+        cli("audit")
+    with pytest.raises(ValueError, match="Changed evidence"):
+        refresh(tmp_path)
+
+
+def test_screen_change_before_inspection(case, monkeypatch):
+    c, _, raw = case
+    manifest = json.loads(Path("manifest.json").read_text())
+    manifest["research"]["screen_budget"] = 1
+    Path("manifest.json").write_text(json.dumps(manifest))
+    journal = Path("campaign.sqlite3")
+    seed_review_pair(c, journal)
+    holdout = Path("holdout.parquet")
+    raw.slice(220).write_parquet(holdout)
+    args = Namespace(trial="T001", holdout=holdout, extra_trials=0)
+    policy = json.loads(Path("gates.json").read_text())
+
+    def concurrent_change(*args):
+        with sqlite3.connect(journal) as db:
+            request = Namespace(
+                action="screen",
+                screen_action="reserve",
+                mechanism_id="m",
+                kind="forecast",
+                alternatives=1,
+                spec="gates.json",
+                hypothesis=None,
+            )
+            c.update(db, request, policy)
+        return {}, c.digest(holdout), None
+
+    monkeypatch.setattr(c, "_check_holdout_reservation", concurrent_change)
+    with pytest.raises(ValueError, match="Campaign changed"):
+        c.preflight_holdout_action(journal, args, policy)
+    with sqlite3.connect(journal) as db:
+        assert not c.integrity.exposure_history(db)
+
+
+def test_explicit_zero_budget_disables_screening(case):
+    c, _, _ = case
+    journal = Path("campaign.sqlite3")
+    seed_review_pair(c, journal)
+    policy = json.loads(Path("gates.json").read_text())
+    with sqlite3.connect(journal) as db:
+        request = Namespace(
+            action="screen",
+            screen_action="reserve",
+            mechanism_id="m",
+            kind="forecast",
+            alternatives=1,
+            spec="gates.json",
+            hypothesis=None,
+        )
+        with pytest.raises(ValueError, match="Screen budget exceeded"):
+            c.update(db, request, policy)
+        assert not c.screen_rows(db)

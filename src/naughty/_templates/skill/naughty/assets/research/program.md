@@ -9,6 +9,29 @@
 - Prior searches, sealed holdout boundary, custodian, pre-committed holdout acceptance criteria (calibrated to holdout duration) and one-time release rule
 - Engine and screen/forecast/sweep budget caps, single-factor revision rule, stop conditions and error accounting
 
+## Research contract
+
+Declare the research contract in `manifest.json` before initialization. The block is versioned and profile-based so one protocol can cover crypto spot and perpetuals, TradFi equities, futures and FX, point-in-time panels, mixed cross-asset work and non-bar event or prediction-market boundaries.
+
+```json
+"research": {
+  "version": 2,
+  "profile": "bar_returns.v1",
+  "claim": "net_performance",
+  "observation_unit": "portfolio_mark",
+  "independence_unit": "time_block",
+  "benchmark": "T000",
+  "screen_budget": 0
+}
+```
+
+- `version` identifies the contract revision. Manifests without a `research` block remain valid and are treated as version `1`, profile `bar_returns.v1`.
+- `profile` names the evaluation boundary. The universal fields (`claim`, `observation_unit`, `independence_unit`, `benchmark`, `screen_budget`) describe the question, sample unit, dependence unit, reference and search cap independently of the asset class. Profile-specific behavior belongs to the named profile; `bar_returns.v1` supplies the default bar-return ledger, clock-hash similarity and annualization assumptions.
+- Version `2` with profile `bar_returns.v1` requires an explicit non-empty `venue` in the manifest (for example `BINANCE_PERP`). Do not rely on a default venue for versioned campaigns.
+- Use an explicit `research.context` when the profile needs market, universe or mandate scoping beyond `venue` and symbols; otherwise the registry derives context from profile, venue and universe.
+- `screen_budget` is the pre-registered cap on cheap screens. Zero disables screening for version 2. Legacy manifests without a contract have no journal cap. Journaled screens are recorded through `campaign.py screen reserve`, `campaign.py screen finish` and inspected with `campaign.py screens`; `sum(alternatives)` over `screens` is added automatically to closing `rank`, `recheck` and `holdout` denominators. Pass `--extra-trials` only for external or unjournaled trials; legacy journals without a `screens` table contribute zero.
+- The universal protocol separates **discovery, screening, falsification, refinement, validation and promotion** as soft evidence gates. `bar_returns.v1` specifics below—bar closes, return ledgers, `price_precision`, funding columns and the default Sharpe/CAGR comparisons—apply only when that profile is selected. The campaign runner accepts only `bar_returns.v1`. The registry also accepts `event_probability.v1` journals without return ledgers or bar clocks. `similarities()` compares only trials with the same profile and exact clock/annualization.
+
 ## Development harness
 
 Set `price_precision` to the instrument’s fixed number of decimal places (0–8) before initialization. The default 8 is a template value. Use positive finite capital and a JSON boolean for `settle_funding`. Use numeric OHLCV values whose prices remain positive at the selected precision. Store enabled cost columns in lowercase numeric form. With `include_spread=true`, every scored bar needs a finite nonnegative spread. Resolve gaps causally under the frozen protocol before creating either snapshot. Supply holdout warmup covering the required history and matching the development tail wherever they overlap. By default both the finalist and T000 must pass preflight on identical bytes before sealing. Freeze `compare_baseline` as false only if the mandate excludes the holdout baseline. That also disables the subsequent T000 run.
@@ -113,10 +136,10 @@ defined benchmark Sharpe overall and on at least `min_fold_wins` folds.
 CAGR and constrained screens accept a flat cash benchmark. Candidate trade,
 fold and standalone requirements still apply. Each `run` reserves one slot before
 evaluation; change one causal component per attempt relative to `--parent` (`--parent T001`
-for lineage). All `campaign.py` comparisons stay relative
+for lineage). Selection comparisons stay relative
 to `T000`; to compare a child against a passing parent (`T001`), run
 `uv run python compare.py evidence/T001 evidence/T002` explicitly and disclose selection
-effects. Use one writer. Preserve campaign.sqlite3, revisions/ and evidence/ together.
+effects. Use one writer. Preserve `campaign.sqlite3`, `revisions/`, `evidence/` and `screen_evidence/` together.
 The journal regenerates results.tsv, so never hand-edit results.tsv: record research
 notes, raw-forecast checks, external screens, `nt.sweep` cells and final decisions in separate logs
 (such as `screens.tsv`, `progress.md` and `report.md`), and save compatible vectorized screen net
@@ -189,15 +212,22 @@ In paired mode both absolute and relative drawdown limits apply.
 
 ### Falsification against a control
 
-Each journaled candidate tests a directional prediction against its
-`--parent` on the same development snapshot. Choose a parent that omits
+Each journaled candidate tests a directional prediction against `--control-ref`,
+which defaults to its lineage parent. Use `--control-rival` to name the
+competing explanation. The journal resolves `--control-metric` and
+`--control-direction` before reservation and rejects conflicts with
+`--prediction`. Drawdown, volatility and ulcer index default to minimization.
+Choose a control that omits
 the proposed mechanism. Set `--prediction minimize_max_drawdown`, for
 example, if the change should reduce drawdown. Other choices are
 `maximize_cagr`, `maximize_sharpe`, `minimize_volatility` and
 `minimize_ulcer_index`. The default is the frozen statistical objective.
-The comparison records both observations in `falsification`. A tie or
-worse result falsifies the prediction. An undefined result leaves it
-unresolved. When `--parent` has an undefined metric (such as Sharpe on a
+The comparison records both observations in `falsification`. The candidate
+must strictly improve on the control. Set `--control-min-effect` to a finite,
+nonnegative threshold in the metric’s own units to require at least that
+much improvement. A tie, worse result or smaller gain falsifies the prediction.
+An undefined candidate result leaves it unresolved. When the selected control
+has an undefined metric (such as Sharpe on a
 zero-yield cash benchmark), pass an explicit defined `--prediction`
 (for example `--prediction maximize_cagr`). This is a descriptive control
 experiment, separate from the
@@ -236,8 +266,8 @@ Set it to 0.1639 to require evidence above 16.39% too. For
 still required as a reference. Paired bounds are descriptive in this
 mode. Passing provides no evidence by itself of beating T000.
 
-At close run `uv run python campaign.py rank --extra-trials M` with the
-actual count of additional screens and sweeps, including zero. The journal
+At close run `uv run python campaign.py rank --extra-trials E` with the
+cumulative unjournaled count E, including zero. The journal
 remembers the highest declared count. Rank rechecks provisional review
 candidates against the full count. Freeze `objective_tie_tolerance` in
 `gates.json` before starting. It defaults to zero (exact ties). A positive
@@ -488,7 +518,10 @@ stress, OMS, signal timing, accounting, pre-registered tie-breaking and full-fam
 promotes a strategy automatically.
 
 At close, run `uv run python compare.py evidence/T000 evidence/Txxx --extra-trials M --validate N`.
-M is the number of mid-campaign screens and sweep cells. Use 0 if none.
+M is the sum of journaled alternatives and unjournaled trials E, including
+mid-campaign screens and sweep cells. Standalone `compare.py` cannot read
+the journal. Use 0 if none. For journal commands, pass only E. Its declared
+value cannot decrease as new screens are added.
 N counts all alternatives including prior trials, T000, attempts and unpooled checks.
 Save the JSON. Check its decision even if the command succeeds. The validation bundle
 uses the scored ledger and closed trades without another engine run. Use the pooled
@@ -515,8 +548,13 @@ model at confidence `1 - alpha`. This sensitivity analysis does not establish
 equivalent family-wise error control or change holdout eligibility.
 
 To evaluate the selected finalist once on the sealed holdout, run
-`uv run python campaign.py holdout Txxx /path/to/sealed_holdout.parquet --extra-trials M`
-using the same M. The journal checks the corrected decision before reading the holdout and again at reservation, blocks any result other
+`uv run python campaign.py holdout Txxx /path/to/sealed_holdout.parquet --extra-trials E`
+using only the unjournaled count. Resolve every pending screen first.
+A completed screen requires a summary or ledger. The journal archives
+specifications and evidence in `screen_evidence/` and checks their digests
+on subsequent reads. A rejected or failed screen still consumes its budget.
+Use optional `--signals-sha256` and `--returns-sha256` on `screen finish`
+to record comparable path fingerprints for collision checks. The journal checks the corrected decision before reading the holdout and again at reservation, blocks any result other
 than `review`, and records `final_comparison` in holdout status. Omit `--extra-trials`
 for the subsequent T000 run. The command preflights holdout schema, UTC timestamps, warmup and streams before committing the seal,
 locks the campaign against further development `run`s or second-candidate retries,
@@ -623,8 +661,8 @@ Provide a separate evidence file for each topic.
 | Topic | Required evidence |
 | --- | --- |
 | `rationale` | Economic mechanism, counterparties, time horizon and conditions for decay |
-| `control` | Prespecified competing explanation, control revision, directional prediction, effect and uncertainty. A failed parent prediction blocks promotion. |
-| `search` | Reconciled prior, actual and unjournaled trials including losers and errors. Explain the statistical diagnostics. |
+| `control` | Prespecified competing explanation, control revision, directional prediction, effect and uncertainty. A falsified control prediction blocks promotion. |
+| `search` | Reconciled prior trials, engine attempts, journaled screen alternatives and unjournaled trials including losers and errors. Explain the statistical diagnostics. |
 | `robustness` | JSON with four nonempty text fields named `parameters`, `alternative_samples`, `execution`, `point_in_time` and the structured `inference` object below. Cite evidence and results for each. A passing fee shock above 1× is required. |
 | `unseen` | Independent custody, dates, prior access, overlapping samples, power and prespecified holdout results including the benchmark when required |
 
