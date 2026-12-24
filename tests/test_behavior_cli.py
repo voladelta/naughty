@@ -169,24 +169,12 @@ def starter_project(tmp_path_factory: TempPathFactory) -> tuple[Path, Path]:
     return project_dir, project_dir / "strategies" / "ema_cross.py"
 
 
-def test_bundled_skill_matches_repo_agents_skill() -> None:
-    """Bundled skill files shipped in wheel templates stay byte-identical to .agents/skills."""
-    repo_dir = _REPO_ROOT / ".agents" / "skills" / "naughty"
-    bundled_dir = _REPO_ROOT / "src" / "naughty" / "_templates" / "skill" / "naughty"
-
-    def assets(root: Path) -> dict[Path, bytes]:
-        return {
-            path.relative_to(root): path.read_bytes()
-            for path in root.rglob("*")
-            if path.is_file()
-            and "__pycache__" not in path.parts
-            and path.name != ".DS_Store"
-            and path.suffix not in {".pyc", ".pyo"}
-        }
-
-    repo_files = assets(repo_dir)
-    assert repo_files
-    assert repo_files == assets(bundled_dir)
+def test_repo_skill_points_to_packaged_skill() -> None:
+    repo_skill = _REPO_ROOT / ".agents/skills/naughty"
+    bundled_skill = _REPO_ROOT / "src/naughty/_templates/skill/naughty"
+    assert repo_skill.is_symlink()
+    assert repo_skill.samefile(bundled_skill)
+    assert (repo_skill / "SKILL.md").is_file()
 
 
 def test_skill_local_links_and_doc_paths(starter_project: tuple[Path, Path]) -> None:
@@ -219,7 +207,7 @@ def test_skill_local_links_and_doc_paths(starter_project: tuple[Path, Path]) -> 
 
 
 def test_skill_incoming_documentation_links() -> None:
-    skill = _REPO_ROOT / ".agents/skills/naughty"
+    skill = _REPO_ROOT / "src/naughty/_templates/skill/naughty"
     for page in [_REPO_ROOT / "README.md", *(_REPO_ROOT / "docs").rglob("*.md")]:
         for href in re.findall(r"\]\(([^)]+)\)", page.read_text(encoding="utf-8")):
             if href.startswith(("http://", "https://", "mailto:", "#")):
@@ -227,7 +215,7 @@ def test_skill_incoming_documentation_links() -> None:
             path_part, _, fragment = href.partition("#")
             target = (page.parent / path_part).resolve()
             assert target.is_relative_to(_REPO_ROOT) and target.exists(), (page, href)
-            if ".agents/skills/naughty/" in href:
+            if "src/naughty/_templates/skill/naughty/" in href:
                 assert target.is_relative_to(skill), (page, href)
             if line_match := re.fullmatch(r"L(\d+)(?:-L(\d+))?", fragment):
                 start = int(line_match.group(1))

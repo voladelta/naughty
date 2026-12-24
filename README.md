@@ -31,7 +31,7 @@ To add `naughty` to a `uv` project:
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.19.0"]
+dependencies = ["naughty>=0.19.1"]
 
 [tool.uv]
 prerelease = "allow"
@@ -249,7 +249,7 @@ Full architecture and API reference lives in [`docs/`](./docs/README.md):
 | [9. Development & Tooling](./docs/9-development-testing-and-tooling.md) | Build, static analysis, test suite organization, agent skill & templates |
 | [10. Glossary](./docs/10-glossary.md) | Definitions and module index |
 
-- Agent Skill Runbook: [`.agents/skills/naughty/SKILL.md`](./.agents/skills/naughty/SKILL.md)
+- Agent Skill Runbook: [`.agents/skills/naughty/SKILL.md`](./src/naughty/_templates/skill/naughty/SKILL.md)
 
 ## Before 1.0
 
