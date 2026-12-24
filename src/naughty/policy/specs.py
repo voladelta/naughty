@@ -350,7 +350,7 @@ class SlotSpec(_SpecEq):
 
 @dataclass(frozen=True, slots=True, eq=False)
 class ActionSpec(_SpecEq):
-    """Edge-triggered one-shot bar action (market order at most once per bar)."""
+    """Market action eligible once per completed bar while its condition holds."""
 
     name: str
     side: SideLiteral
@@ -590,7 +590,7 @@ class Slot:
 
 
 class Action:
-    """Namespace for edge-triggered one-shot action specifications."""
+    """Namespace for once-per-bar market action specifications."""
 
     @staticmethod
     def once(

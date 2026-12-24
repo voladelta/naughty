@@ -10,7 +10,8 @@ same decisions under both.
 1. **Choose the output.** For entries, exits and protective orders on individual
    instruments, use [Mode A](4.2-order-management-mode-a-executor.md).
    For a vector of portfolio weights, use [Mode B](4.3-order-management-mode-b-executor-and-rebalancer.md).
-   A [point-in-time universe](3.2-pit-universe-and-portfolio-models.md) can restrict
+   For one long position managed from bar and fill events, use [Mode C](3.5-position-policy-dsl.md).
+   In Modes A and B a [point-in-time universe](3.2-pit-universe-and-portfolio-models.md) can restrict
    which symbols participate as the historical pool changes.
 2. **Declare the inputs.** Combine [expressions](2-expression-dsl.md) with the
    [strategy builder](3.1-strategy-builder-and-specs.md). A reference such as

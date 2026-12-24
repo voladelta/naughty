@@ -11,7 +11,7 @@ Look-ahead bias fails at AST construction; missing streams and resolution gaps f
 ## Why `naughty`
 
 - **Built for agents, not notebook copy-paste:** `naughty init` ships `AGENTS.md` and a bundled agent `SKILL.md` runbook, while every CLI command speaks `--json` so agents drive `backtest`, `sweep`, `validate`, `run`, `report`, `halt`, and `flatten` directly ([Agent Skill & Templates](./docs/9.3-agent-skill-and-project-templates.md)).
-- **One strictly causal AST, idea to execution:** immutable `Expr` DAGs lock out look-ahead by construction and compile straight to native NautilusTrader v2 (`Rust/PyO3`), covering discrete Mode A entries/brackets and continuous Mode B portfolio weights ([Core Concepts](./docs/1.3-core-concepts-causality-mode-a-vs-mode-b.md)).
+- **One strictly causal AST, idea to execution:** immutable `Expr` DAGs lock out look-ahead by construction and compile straight to native NautilusTrader v2 (`Rust/PyO3`), covering discrete Mode A entries/brackets, continuous Mode B portfolio weights and [Mode C fill-aware position policies](./docs/3.5-position-policy-dsl.md) ([Core Concepts](./docs/1.3-core-concepts-causality-mode-a-vs-mode-b.md)).
 - **Compile-time data checks, pluggable venues:** attach Hyperliquid (Perps + HIP-3), Binance (Vision klines, funding, 5m OI metrics, `BinanceSymbolFilter` + Nautilus), 0xArchive microstructure streams, or data-only TradFi feeds with `.use(...)`; `strat.inspect()` catches missing streams and resolution gaps before loading data ([Data Adapters](./docs/5-data-adapters.md)).
 - **Survivorship-free PIT universes & cross-sectional alpha:** split Stage-1 Point-in-Time selection (`nt.Universe`, seasoning, hysteresis, mid-cycle delisting flattens, 0-ULP coarse pruning) from Stage-2 cross-sectional weights (`.cs.*`, `.cs.long_short`, `.cs.neutralize`) ([PIT Universe & Portfolios](./docs/3.2-pit-universe-and-portfolio-models.md)).
 - **Overfitting killed before deployment:** Layer-1 tests (PSR, DSR, stationary/circular block bootstrap, trade MC, LOBO stability, CSCV/PBO, plateau checks) and Layer-2 engine validators (MCPT, walk-forward, friction stress) run with zero extra dependencies ([Validation](./docs/7-validation-and-robustness.md)).
@@ -238,10 +238,10 @@ Full architecture and API reference lives in [`docs/`](./docs/README.md):
 
 | Section | Covers |
 | --- | --- |
-| [1. Foundations](./docs/1-overview.md) | Overview, CLI reference, package layout, causality, Mode A vs Mode B |
+| [1. Foundations](./docs/1-overview.md) | Overview, CLI reference, package layout, causality, Modes A, B and C |
 | [2. Expression DSL](./docs/2-expression-dsl.md) | AST nodes, session clocks, `naughty.ta`, `.cs.*` operators, aux streams & funding |
 | [3. Strategy Authoring](./docs/3-strategy-authoring.md) | `Strategy` builder, PIT `Universe`, multi-sleeve portfolios, `StrategyPlan`, `@nt.strategy` |
-| [4. Compiler & Execution Engine](./docs/4-compiler-and-execution-engine.md) | `NaughtyStrategy` runtime, tapes, checkpointing, Mode A/B OMS, risk guards & invariants |
+| [4. Compiler & Execution Engine](./docs/4-compiler-and-execution-engine.md) | `NaughtyStrategy` runtime, tapes, checkpointing, Mode A/B OMS and Mode C policies, risk guards & invariants |
 | [5. Data Adapters](./docs/5-data-adapters.md) | Base infrastructure, Hyperliquid, Binance Vision, 0xArchive, TradFi reference feeds |
 | [6. Backtesting & Results](./docs/6-backtesting-and-results.md) | Data prep, sessions, metrics, tearsheets, parallel sweeps |
 | [7. Validation & Robustness](./docs/7-validation-and-robustness.md) | Layer-1 stats (PSR, DSR, bootstrap, PBO) and Layer-2 validators (MCPT, WFA, stress) |

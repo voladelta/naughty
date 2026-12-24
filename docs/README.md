@@ -13,7 +13,7 @@ Contributors can find the implementation in the [package map](./1.2-package-layo
 - [1. Overview](./1-overview.md)
   - [1.1 Getting Started and the CLI](./1.1-getting-started-and-cli.md)
   - [1.2 Package Layout and Public API](./1.2-package-layout-and-public-api.md)
-  - [1.3 Core Concepts: Causality, Mode A vs Mode B](./1.3-core-concepts-causality-mode-a-vs-mode-b.md)
+  - [1.3 Core Concepts: Causality and Execution Modes](./1.3-core-concepts-causality-mode-a-vs-mode-b.md)
 
 ### 2. Expression DSL
 - [2. Expression DSL](./2-expression-dsl.md)
