@@ -11,6 +11,7 @@ lazy from dataclasses import replace
 
 lazy import numpy as np
 lazy import polars as pl
+lazy from nautilus_trader.model import InstrumentId
 
 lazy from naughty.adapters.hyperliquid import build_hl_fee_presets
 lazy from naughty.compiler import BarrierPhase, FlushBatch, NaughtyStrategy, _is_timeframe_boundary
@@ -29,10 +30,17 @@ lazy from naughty.runner.data import (
     BarTimestampAlignment,
     _prepare_dataset,
     _PreparedDataset,
+    _series_to_quantized_only,
     _validate_bar_timestamps,
 )
 lazy from naughty.runner.session import execute_nautilus_backtest
-lazy from naughty.runner.venues import Fees, VenueSpec, resolve_venue_spec
+lazy from naughty.runner.venues import (
+    PRESET_VENUES,
+    Fees,
+    VenueSpec,
+    build_synthetic_instrument,
+    resolve_venue_spec,
+)
 lazy from naughty.strategy import (
     MissingBarPolicy,
     StalePositionPolicy,
@@ -723,7 +731,9 @@ def verify_parity(
     ts_r = ts_list[r_idx]
     eval_ts = ts_list[w_idx:]
 
-    def _frames_window(ts_min: int | None, ts_excl: int) -> dict[str, pl.DataFrame]:
+    def _frames_window(
+        ts_min: int | None, ts_excl: int, *, venue_precision: bool = False
+    ) -> dict[str, pl.DataFrame]:
         out: dict[str, pl.DataFrame] = {}
         for sym in full_dataset.instrument_id_strs:
             s = _slice_bar_series(
@@ -731,6 +741,18 @@ def verify_parity(
                 ts_min=ts_min,
                 ts_max_exclusive=ts_excl,
             )
+            if venue_precision and len(s):
+                inst = full_dataset.instrument_specs.get(sym)
+                if inst is None:
+                    inst = build_synthetic_instrument(
+                        alias=sym,
+                        instrument_id=InstrumentId.from_str(full_dataset.instrument_id_strs[sym]),
+                        venue_spec=PRESET_VENUES["EQUITY"] if sym in ref_set else venue_spec,
+                        price_precision=full_dataset.price_precisions[sym],
+                    )
+                quantized = _series_to_quantized_only(s, instrument=inst, timeframe=timeframe)
+                if quantized is not None:
+                    s = quantized
             out[sym] = pl.DataFrame(
                 {
                     "ts_event": s.ts_event,
@@ -745,6 +767,13 @@ def verify_parity(
         return out
 
     frames_0_w = _frames_window(None, ts_w)
+    # Compare raw tape inputs separately. Policy reducers in the engine see
+    # Nautilus Bar values, including instrument rounding during warmup.
+    engine_warmup = (
+        _frames_window(None, ts_w, venue_precision=True)
+        if pre_plan.mode is StrategyMode.MODE_POLICY
+        else frames_0_w
+    )
     c2_start_ts: int | None = None
     if not _plan_has_iir_indicator(pre_plan):
         req_bars = _required_checkpoint_warmup_bars(pre_plan, strategy, base_timeframe=timeframe)
@@ -815,7 +844,7 @@ def verify_parity(
         comp_b, full_dataset, eval_ts, record_from_ts=ts_w, capital=capital
     )
     _, hydrated_res, hydrated_lifecycles = _run_bt(
-        post_warmup_dataset, warmup_frames=frames_0_w, record_lifecycles=True
+        post_warmup_dataset, warmup_frames=engine_warmup, record_lifecycles=True
     )
     hydrated_trades = int(hydrated_res.metrics["trade_count"])
 
@@ -865,7 +894,7 @@ def verify_parity(
 
     if pre_plan.mode is StrategyMode.MODE_POLICY:
         try:
-            _run_bt(post_warmup_dataset, warmup_frames=frames_0_w, restart_at=ts_r)
+            _run_bt(post_warmup_dataset, warmup_frames=engine_warmup, restart_at=ts_r)
             batch, hydrated, restarted = policy_traces
             _compare_policy_execution("hydrated", batch, hydrated, mismatches)
             _compare_policy_execution("checkpoint", hydrated, restarted, mismatches)

@@ -192,3 +192,18 @@ def test_partial_close_preserves_exact_remaining_lots() -> None:
         capital=100_000,
     )
     assert result.trades()["ts_closed"][0] == T0_NS + 3 * HOUR_NS
+
+
+def test_policy_parity_hydrates_at_venue_precision() -> None:
+    peak = p.running_peak("peak", p.bar.high, on="bar")
+    strategy = nt.Strategy("precision").policy(
+        p.order_plan(
+            state=[peak],
+            slots=[p.Action.once("entry", side="buy", when=False, qty=1)],
+        )
+    )
+    bars = _bars().with_columns(pl.Series("high", [110.1234567891] + [106.0] * 13))
+    report = nt.verify_parity(
+        strategy, data={"BTC": bars}, timeframe="1h", warmup_bars=5, restart_bar=10
+    )
+    assert report.passed, report.summary()
