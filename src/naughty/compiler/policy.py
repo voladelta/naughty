@@ -1123,14 +1123,24 @@ class PolicyStrategy(NaughtyStrategy):
             return True
 
         reduced = False
+        reduction_requested = False
         for intent in actions.values():
-            if intent.reduce_only and accept(intent):
+            if not intent.reduce_only:
+                continue
+            reduction_requested = True
+            if accept(intent):
                 reduced = True
-                if self._decision_invalidated():
-                    return
+            if self._decision_invalidated():
+                return
         if reduced:
             self._policy_pending_reconcile = True
             return
+
+        if reduction_requested:
+            # A deferred or failed reduction must not fall through to a buy.
+            # Restore resting exits excluded by the prospective action's blocks.
+            resting, _ = self._evaluate_plan(self._policy_env, include_actions=False)
+            suppress_increases = True
 
         if suppress_increases:
             for order in list(self._policy_active.values()):

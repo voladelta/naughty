@@ -204,3 +204,20 @@ def test_revalidate_only_deferred_action(monkeypatch: pytest.MonkeyPatch) -> Non
     s._handle_terminal_nonfill_order("tp", s._policy_iid)
     submit.assert_not_called()
     assert not s._policy_deferred
+
+
+@pytest.mark.parametrize("with_add", [False, True])
+def test_failed_reduction_restores_exit_without_increasing(
+    monkeypatch: pytest.MonkeyPatch, with_add: bool
+) -> None:
+    close = p.Action.once(
+        "close", side="sell", reduce_only=True, when=p.pos.is_long, qty=p.pos.qty, blocks=("tp",)
+    )
+    s = runtime(monkeypatch, close, EXIT, BID, *([ADD] if with_add else []))
+    submit = Mock(return_value=False)
+    limit = Mock()
+    monkeypatch.setattr(PolicyStrategy, "_submit_action", submit)
+    monkeypatch.setattr(PolicyStrategy, "_submit_limit", limit)
+    s.naughty_policy_step(T0_NS, allow_orders=True)
+    assert [call.args[0].slot for call in submit.call_args_list] == ["close"]
+    assert [call.args[0].slot for call in limit.call_args_list] == ["tp"]
