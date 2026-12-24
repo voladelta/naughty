@@ -29,6 +29,7 @@ lazy from nautilus_trader.model import (
     OrderFilled,
     PositionChanged,
     PositionClosed,
+    PositionId,
     PositionOpened,
 )
 
@@ -807,10 +808,9 @@ class LiveLedger:
             raise RuntimeError("Missing paper account during cache recovery")
         balances = {str(c): _as_double(v, math.nan) for c, v in account.balances_total().items()}
         cash = balances.get(meta.quote_currency, math.nan)
-        if not math.isclose(cash, expected_cash, abs_tol=1e-7, rel_tol=1e-12):
-            raise RuntimeError(f"Paper cache cash {cash} differs from ledger {expected_cash}")
         restored = {str(p.id): p for p in cache.positions_open()}
-        if restored.keys() != expected.keys():
+        missing = expected.keys() - restored.keys()
+        if restored.keys() - expected.keys() or len(missing) > 1:
             raise RuntimeError(
                 f"Paper cache positions {sorted(restored)} differ from ledger {sorted(expected)}"
             )
@@ -821,8 +821,8 @@ class LiveLedger:
                 or obj.account_id != account.id
             ):
                 raise RuntimeError("Foreign paper position or order in restored cache")
-        for pid, row in expected.items():
-            position = restored[pid]
+        for pid, position in restored.items():
+            row = expected[pid]
             if (
                 str(position.instrument_id) != row.instrument_id
                 or float(position.signed_qty) != row.signed_qty
@@ -838,10 +838,141 @@ class LiveLedger:
         prior = cache.get(key)
         if prior is not None and bytes(prior) != identity:
             raise RuntimeError("Paper cache belongs to a different ledger")
+        if prior is None and self._paper_cache_bound():
+            raise RuntimeError("Missing paper cache identity for an existing session")
+
+        if missing:
+            row = expected[missing.pop()]
+            if prior is None or meta.mode != "paper" or not hasattr(cache, "position"):
+                raise RuntimeError("Paper cache positions differ without evidence of a close")
+            position = cache.position(PositionId(row.position_id))
+            if (
+                position is None
+                or not position.is_closed
+                or str(position.id) != row.position_id
+                or str(position.trader_id) != meta.trader_id
+                or position.strategy_id != strategy_id
+                or position.account_id != account.id
+                or position.instrument_id not in instruments
+                or str(position.instrument_id) != row.instrument_id
+                or position.ts_opened != row.ts_opened
+                or not math.isclose(position.avg_px_open, row.avg_px_open, rel_tol=1e-12)
+                or str(position.settlement_currency) != meta.quote_currency
+            ):
+                raise RuntimeError(
+                    f"Paper cache positions lack a matching close for {row.position_id}"
+                )
+            with self._lock:
+                self._recover_paper_exit(row, position, cash, expected_cash)
+            return
+
+        if not math.isclose(cash, expected_cash, abs_tol=1e-7, rel_tol=1e-12):
+            raise RuntimeError(f"Paper cache cash {cash} differs from ledger {expected_cash}")
         if prior is None:
-            if self._paper_cache_bound():
-                raise RuntimeError("Missing paper cache identity for an existing session")
             cache.add(key, identity)
+
+    def _write_transaction(self) -> contextlib.AbstractContextManager[Any]:
+        """Join an atomic recovery write or commit the individual callback."""
+        return contextlib.nullcontext() if self._conn.in_transaction else self._conn
+
+    def _recover_paper_exit(
+        self, row: PositionRecord, position: Any, cash: float, expected_cash: float
+    ) -> None:
+        """Replay only a single missing final fill from the same position generation."""
+        history = position.events()
+        saved = self._conn.execute(
+            "SELECT event_id FROM fills WHERE position_id = ? AND ts_event >= ? "
+            "ORDER BY ts_event, id",
+            (row.position_id, row.ts_opened),
+        ).fetchall()
+        if not saved or [r[0] for r in saved] != [str(e.event_id) for e in history[:-1]]:
+            raise RuntimeError("Paper cache fill history differs from ledger")
+        event = history[-1]
+        side = _normalize_order_side(event.order_side)
+        fee = _as_double(event.commission, math.nan) if event.commission is not None else 0.0
+        net = _as_double(position.realized_pnl, math.nan)
+        if (
+            str(event.position_id) != row.position_id
+            or event.instrument_id != position.instrument_id
+            or event.account_id != position.account_id
+            or event.strategy_id != position.strategy_id
+            or event.ts_event != position.ts_closed
+            or side != ("SELL" if row.signed_qty > 0 else "BUY")
+            or float(event.last_qty) != abs(row.signed_qty)
+            or not math.isfinite(fee)
+            or (
+                event.commission is not None
+                and event.commission.currency != position.settlement_currency
+            )
+        ):
+            raise RuntimeError("Paper cache final fill does not close the ledger position")
+        corrected = expected_cash - row.realized_pnl + net
+        current = math.isclose(cash, corrected, abs_tol=1e-7, rel_tol=1e-12)
+        if (
+            not math.isfinite(corrected)
+            or corrected <= 0
+            or (not current and not math.isclose(cash, expected_cash, abs_tol=1e-7, rel_tol=1e-12))
+        ):
+            raise RuntimeError(
+                f"Paper cache cash {cash} disagrees with recovered balance {corrected}"
+            )
+
+        # Keep the fill, fee and trade atomic even if the watchdog fires again.
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            inserted = self.record_fill(
+                event_id=str(event.event_id),
+                trade_id=str(event.trade_id),
+                client_order_id=str(event.client_order_id),
+                venue_order_id=str(event.venue_order_id),
+                position_id=row.position_id,
+                instrument_id=row.instrument_id,
+                symbol=row.symbol,
+                side=side,
+                order_type=_normalize_order_side(event.order_type),
+                liquidity_side=_normalize_order_side(event.liquidity_side),
+                qty=float(event.last_qty),
+                price=float(event.last_px),
+                multiplier=row.multiplier,
+                commission=fee,
+                commission_currency=str(position.settlement_currency),
+                ts_event=event.ts_event,
+            )
+            if not inserted:
+                raise RuntimeError("Paper cache exit fill already recorded")
+            self.close_position(
+                position_id=row.position_id,
+                instrument_id=row.instrument_id,
+                symbol=row.symbol,
+                side=row.side,
+                qty=float(position.peak_qty),
+                avg_px_open=row.avg_px_open,
+                avg_px_close=float(position.avg_px_close),
+                realized_pnl=net,
+                ts_opened=row.ts_opened,
+                ts_closed=event.ts_event,
+            )
+            if self._conn.execute("SELECT changes()").fetchone()[0] != 1:
+                raise RuntimeError("Paper exit did not create a trade")
+            self.record_event(
+                LiveEvent(
+                    time.time_ns(),
+                    EventSeverity.WARNING,
+                    "paper_exit_recovered",
+                    symbol=row.symbol,
+                    fields={
+                        "position_id": row.position_id,
+                        "event_id": str(event.event_id),
+                        "cash": corrected,
+                        "restart_required": not current,
+                    },
+                )
+            )
+        if not current:
+            # The simulated client was seeded before native cache restoration.
+            raise RuntimeError(
+                f"Recovered paper exit for {row.position_id}, restart to seed cash {corrected}"
+            )
 
     def record_session_start(
         self,
@@ -978,7 +1109,7 @@ class LiveLedger:
         with self._lock:
             if self._closed:
                 return False
-            with self._conn:
+            with self._write_transaction():
                 cur = self._conn.execute(
                     """
                     INSERT OR IGNORE INTO fills (
@@ -1028,7 +1159,7 @@ class LiveLedger:
         with self._lock:
             if self._closed:
                 return None
-            with self._conn:
+            with self._write_transaction():
                 cur = self._conn.execute(
                     """
                     INSERT INTO events (ts_event, severity, event, symbol, message, data_json)
@@ -1208,7 +1339,7 @@ class LiveLedger:
                 return
             # A delayed close still belongs in trade history, but the active
             # position and its accumulated fees may belong to a later round trip.
-            with self._conn:
+            with self._write_transaction():
                 comm_f = self._consume_position_fees_locked(
                     position_id, ts_opened, ts_closed, commission
                 )
