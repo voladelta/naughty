@@ -1,6 +1,7 @@
 """Calibrate one-sided campaign growth bounds on independent synthetic paths."""
 
 import argparse
+import importlib
 import json
 import math
 import os
@@ -14,9 +15,10 @@ import naughty as nt
 from research_nulls import DEV, SKILL, market, wilson
 
 sys.path.insert(0, str(SKILL / "assets/research"))
-import compare
-
-sys.path.pop(0)
+try:
+    compare = importlib.import_module("compare")
+finally:
+    sys.path.pop(0)
 
 
 def sample(task):
