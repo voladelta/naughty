@@ -933,11 +933,11 @@ def test_evaluate_hardening_guards_and_holdout_pin(tmp_path: Path) -> None:
             load_candidate(cand, tmp_path)
 
     # Empty dir matching a builtin stdlib module name must not false-positive.
-    (tmp_path / "math").mkdir()
+    (tmp_path / "sys").mkdir()
     builtin_cand = tmp_path / "builtin_ok.py"
     builtin_cand.write_text(
-        "import math, naughty as nt\n"
-        "strategy = nt.Strategy('b').long(enter=nt.close > math.pi).size(qty=1)\n"
+        "import sys, naughty as nt\n"
+        "strategy = nt.Strategy('b').long(enter=nt.close > sys.float_info.epsilon).size(qty=1)\n"
     )
     _, loaded = load_candidate(builtin_cand, tmp_path)
     assert loaded.name == "b"
