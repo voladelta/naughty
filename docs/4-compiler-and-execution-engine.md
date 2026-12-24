@@ -17,6 +17,7 @@
 | Which prices and signals were available at this timestamp? | [Tapes, precompute, hydration and valuation](./4.1.1-tapes-precompute-hydration-and-valuation.md) | [Tape](../src/naughty/compiler/tape.py), [barrier](../src/naughty/compiler/barrier.py) |
 | What survives a restart? | [Checkpoints](./4.1.2-checkpointing-and-state-persistence.md) | [Persistence](../src/naughty/compiler/persistence.py) |
 | How does a strategy enter, protect and exit a discrete trade? | [Mode A](./4.2-order-management-mode-a-executor.md) | [Lifecycle](../src/naughty/compiler/lifecycle.py), [executor](../src/naughty/compiler/oms_mode_a.py) |
+| How do fills change resting orders? | [Mode C](./3.5-position-policy-dsl.md) | [PolicyStrategy](../src/naughty/compiler/policy.py) |
 | How does a portfolio reach its target weights? | [Mode B](./4.3-order-management-mode-b-executor-and-rebalancer.md) | [Rebalancer](../src/naughty/compiler/rebalancer.py), [executor](../src/naughty/compiler/oms_mode_b.py) |
 | Why was an order blocked? | [Risk guards and invariants](./4.4-risk-guards-and-oms-invariants.md) | [Risk](../src/naughty/compiler/risk.py), [invariants](../src/naughty/compiler/invariants.py) |
 | How does order size change with the instrument? | [Quantization](./4.5-instrument-primitives-and-quantization.md) | [Primitives](../src/naughty/compiler/_primitives.py) |

@@ -1816,7 +1816,7 @@ def test_same_start_stress_reference():
         "fees": {"maker": -0.0002, "taker": 0},
         "robustness": {"cost_multipliers": [2], "start_dates": ["2026-01-05T00:00:00Z"]},
     }
-    scenarios: list[dict] = [
+    scenarios: list[dict[str, object]] = [
         {
             "score_start": cell.score_start,
             "cost_multiplier": cell.cost_multiplier,
@@ -1842,7 +1842,9 @@ def test_same_start_stress_reference():
     checks = cmp.stress_checks(meta, policy)
     assert checks[0]["effect"] == "applied"
     assert checks[-1]["effect"] == "insensitive"
-    scenarios[-1]["effective_fees"]["maker"] = -0.0002
+    fees = scenarios[-1]["effective_fees"]
+    assert isinstance(fees, dict)
+    fees["maker"] = -0.0002
     assert cmp.stress_checks(meta, policy)[-1]["status"] == "ineffective"
 
 
@@ -1993,15 +1995,17 @@ def test_bootstrap_calibration_policy(case, monkeypatch, hits, expected, decisio
     cmp = importlib.import_module("compare")
     monkeypatch.setattr(cmp, "reference_counts", lambda *_: (hits, 950))
     policy = {"calibration": {"lag": 1, "rho": 0, "replications": 1000, "seed": 1}}
-    report: dict = {
+    report: dict[str, object] = {
         "policy": policy,
         "bootstrap_method": "circular",
         "nominal_confidence": 0.975,
         "inference_risks": [],
     }
     cmp.calibrate(report, 256, 1, 0.025, {"sha256": "first"})
-    assert report["calibration"]["status"] == expected
-    assert report["calibration"]["minimum_coverage"] == pytest.approx(0.955)
+    calibration = report["calibration"]
+    assert isinstance(calibration, dict)
+    assert calibration["status"] == expected
+    assert calibration["minimum_coverage"] == pytest.approx(0.955)
     evidence = dict(
         c.integrity.inference_record(report), decision=decision, justification="Fixture"
     )

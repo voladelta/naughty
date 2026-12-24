@@ -197,7 +197,7 @@ def experiment(task):
                 campaign.main()
             return json.loads(output.getvalue())
 
-        row = {
+        row: dict[str, object] = {
             "design": design,
             "case": case,
             "seed": seed,
@@ -225,6 +225,8 @@ def experiment(task):
             row["volatility_ratio"] = float(right.std() / left.std())
         candidates = []
         history = []
+        feedback: list[dict[str, float]] = []
+        statuses: list[str] = []
         for j in range(budget):
             expression = f"nt.stream('feature{j}')"
             if design.get("adaptive") and j:
@@ -236,13 +238,13 @@ def experiment(task):
                 expression = (
                     f"nt.when(nt.stream('switch{j}')>0,{expression}).otherwise(({parent})*{sign})"
                 )
-                row.setdefault("feedback", []).append({"parent": k, "sign": sign})
+                feedback.append({"parent": k, "sign": sign})
             path.write_text(strategy(None if case == "identical" else j, expression))
             result = cli("run", str(path), f"Synthetic variant {j}")
             report = result["comparison"]
             if report["signal_verification"] != "matched":
                 raise AssertionError(report["signal_verification"])
-            row.setdefault("inference", []).append(report["inference_status"])
+            statuses.append(report["inference_status"])
             if "regime" in design and j == 0:
                 # Fixed signal vs passive, including losers. Never feed the
                 # synthetic change point into candidate selection.
@@ -255,6 +257,10 @@ def experiment(task):
                 candidates.append((report["cagr"][1] - report["cagr"][0], result["trial"]))
                 if design.get("stop_first"):
                     break
+        if feedback:
+            row["feedback"] = feedback
+        if statuses:
+            row["inference"] = statuses
         row["attempted_candidates"] = len(history)
         row["discoveries"] = len(candidates)
         truth = "T001" if case == "weak_edge" and design.get("bps", 10) > 0 else None
@@ -274,12 +280,13 @@ def experiment(task):
         def cagr(name):
             return campaign.load_trial(Path("holdout_eval") / name)[0]["diagnostics"]["cagr"]
 
-        row["holdout_gain"] = cagr(trial) - cagr("T000")
+        holdout_gain = cagr(trial) - cagr("T000")
+        row["holdout_gain"] = holdout_gain
         # Test-only reviewer. Give every subjective gate a favorable verdict except
         # when the prespecified held-out passive comparison fails.
         inference = cli("status")["inference_record"]
         for topic in ("rationale", "control", "search", "robustness", "unseen"):
-            evidence = dict.fromkeys(
+            evidence: dict[str, object] = dict.fromkeys(
                 ("parameters", "alternative_samples", "execution", "point_in_time", "inference"),
                 "Synthetic calibration fixture",
             )
@@ -289,7 +296,7 @@ def experiment(task):
                 justification="Synthetic campaign measures selection without a calibration veto",
             )
             Path("fixture.json").write_text(json.dumps(evidence))
-            verdict = "reject" if topic == "unseen" and row["holdout_gain"] <= 0 else "accept"
+            verdict = "reject" if topic == "unseen" and holdout_gain <= 0 else "accept"
             cli("attest", trial, topic, verdict, "fixture.json", "--reviewer", "synthetic-fixture")
         runpy.run_path(str(SKILL / "scripts/research_registry.py"))["refresh"](Path.cwd())
         audit = cli("audit", "--registry", "registry.sqlite3")

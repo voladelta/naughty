@@ -4,12 +4,14 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 lazy import copy
+lazy import hashlib
 lazy import math
-lazy from collections.abc import Mapping, Sequence
+lazy from collections.abc import Callable, Mapping, Sequence
 lazy from dataclasses import replace
 
 lazy import numpy as np
 lazy import polars as pl
+lazy from nautilus_trader.model import InstrumentId
 
 lazy from naughty.adapters.hyperliquid import build_hl_fee_presets
 lazy from naughty.compiler import BarrierPhase, FlushBatch, NaughtyStrategy, _is_timeframe_boundary
@@ -17,6 +19,7 @@ lazy from naughty.expr import (
     BarStateExpr,
     BarStateKind,
     CompilationError,
+    ExprDType,
     FfillLimitInput,
     parse_timeframe_ns,
     resolve_ffill_limit,
@@ -27,10 +30,17 @@ lazy from naughty.runner.data import (
     BarTimestampAlignment,
     _prepare_dataset,
     _PreparedDataset,
+    _series_to_quantized_only,
     _validate_bar_timestamps,
 )
 lazy from naughty.runner.session import execute_nautilus_backtest
-lazy from naughty.runner.venues import Fees, VenueSpec, resolve_venue_spec
+lazy from naughty.runner.venues import (
+    PRESET_VENUES,
+    Fees,
+    VenueSpec,
+    build_synthetic_instrument,
+    resolve_venue_spec,
+)
 lazy from naughty.strategy import (
     MissingBarPolicy,
     StalePositionPolicy,
@@ -233,6 +243,18 @@ def _capture_step_snapshot(
                     sym: float(fbuf[plan.weights_slot, idx])
                     for idx, sym in enumerate(tradable_syms)
                 }
+    elif plan.mode is StrategyMode.MODE_POLICY:
+        sym = tradable_syms[0]
+        sig: dict[str, float | bool] = {}
+        for slot_i, sid in enumerate(plan.policy_market_slots):
+            slot = plan.slots[sid]
+            if slot.dtype is ExprDType.BOOL:
+                sig[f"market[{slot_i}]"] = bool(bbuf[sid, 0])
+            else:
+                sig[f"market[{slot_i}]"] = float(fbuf[sid, 0])
+        # This pass only drives the tape. The engine recorder below checks
+        # reducers, orders, positions and fills with the real broker attached.
+        signals = {sym: sig}
     else:
         bool_slots, float_slots = plan._active_mode_a_slots()
         signals = {
@@ -346,6 +368,78 @@ def _attach_lifecycle_recorder(
 
     compiled.naughty_finalize_base_step = _wrapped_finalize
     return recorded
+
+
+@dataclass(slots=True)
+class _PolicyTrace:
+    checkpoints: dict[int, bytes]
+    fills: list[tuple[int, str, bool, float, float, float]]
+    restored: bool = False
+
+
+def _record_policy_execution(
+    compiled: Any,
+    *,
+    record_from_ts: int,
+    restart_at: int | None = None,
+    compile_fresh: Callable[[], NaughtyStrategy],
+) -> _PolicyTrace:
+    """Exercise actual fills and restart the policy while retaining the simulated venue."""
+    trace = _PolicyTrace({}, [])
+    step = compiled.naughty_policy_step
+    fill = compiled._handle_policy_fill
+
+    def record_fill(event: Any) -> None:
+        order = compiled._policy_active.get(event.client_order_id)
+        trace.fills.append(
+            (
+                int(event.ts_event),
+                order.slot if order else "",
+                bool(event.is_buy),
+                float(event.last_qty.as_double()),
+                float(event.last_px.as_double()),
+                float(event.commission.as_double()) if event.commission is not None else 0.0,
+            )
+        )
+        fill(event)
+
+    def record_step(ts_event: int, *, allow_orders: bool) -> None:
+        if restart_at is not None and not trace.restored and ts_event >= restart_at:
+            # Keep the broker cache and pending venue orders in the running engine.
+            # Use a new policy instance to decode the checkpoint, then replace
+            # the running policy's state before processing the next decision.
+            fresh = compile_fresh()
+            fresh.on_load(compiled.on_save())
+            restored = fresh.naughty_policy_save_state()
+            if restored != compiled.naughty_policy_save_state():
+                raise CompilationError("Policy checkpoint changed during restore.")
+            compiled.naughty_policy_reset()
+            compiled.naughty_policy_load_state(restored)
+            trace.restored = True
+        step(ts_event, allow_orders=allow_orders)
+        if ts_event >= record_from_ts:
+            # Keep a fixed-size comparison key even for a book of many orders.
+            state = compiled.naughty_policy_save_state()
+            trace.checkpoints[ts_event] = hashlib.sha256(state).digest()
+
+    compiled.naughty_policy_step = record_step
+    compiled._handle_policy_fill = record_fill
+    return trace
+
+
+def _compare_policy_execution(
+    label: str, expected: _PolicyTrace, actual: _PolicyTrace, mismatches: list[str]
+) -> None:
+    for ts in sorted(expected.checkpoints.keys() | actual.checkpoints.keys()):
+        if expected.checkpoints.get(ts) != actual.checkpoints.get(ts):
+            mismatches.append(f"{label} ts={ts} policy state, ledger or working orders differ")
+            break
+    if len(expected.fills) != len(actual.fills):
+        mismatches.append(f"{label} policy fills {len(expected.fills)} != {len(actual.fills)}")
+    for index, (a, b) in enumerate(zip(expected.fills, actual.fills, strict=False)):
+        if a != b:
+            mismatches.append(f"{label} policy fill[{index}] ref={a} != {b}")
+            break
 
 
 def _compare_numeric_or_bool(
@@ -621,9 +715,13 @@ def verify_parity(
         if tradable_ts_parts
         else np.empty(0, dtype=np.int64)
     )
+    plan_warmup = int(pre_plan.warmup_by_tf.get(timeframe, 0))
+    if pre_plan.mode is StrategyMode.MODE_POLICY and plan_warmup > 1:
+        # The final observation in a policy leaf's warmup can place an order.
+        plan_warmup -= 1
     w_idx, r_idx = _resolve_parity_indices(
         int(all_ts.size),
-        plan_warmup=int(pre_plan.warmup_by_tf.get(timeframe, 0)),
+        plan_warmup=plan_warmup,
         warmup_bars=warmup_bars,
         restart_bar=restart_bar,
     )
@@ -633,7 +731,9 @@ def verify_parity(
     ts_r = ts_list[r_idx]
     eval_ts = ts_list[w_idx:]
 
-    def _frames_window(ts_min: int | None, ts_excl: int) -> dict[str, pl.DataFrame]:
+    def _frames_window(
+        ts_min: int | None, ts_excl: int, *, venue_precision: bool = False
+    ) -> dict[str, pl.DataFrame]:
         out: dict[str, pl.DataFrame] = {}
         for sym in full_dataset.instrument_id_strs:
             s = _slice_bar_series(
@@ -641,6 +741,18 @@ def verify_parity(
                 ts_min=ts_min,
                 ts_max_exclusive=ts_excl,
             )
+            if venue_precision and len(s):
+                inst = full_dataset.instrument_specs.get(sym)
+                if inst is None:
+                    inst = build_synthetic_instrument(
+                        alias=sym,
+                        instrument_id=InstrumentId.from_str(full_dataset.instrument_id_strs[sym]),
+                        venue_spec=PRESET_VENUES["EQUITY"] if sym in ref_set else venue_spec,
+                        price_precision=full_dataset.price_precisions[sym],
+                    )
+                quantized = _series_to_quantized_only(s, instrument=inst, timeframe=timeframe)
+                if quantized is not None:
+                    s = quantized
             out[sym] = pl.DataFrame(
                 {
                     "ts_event": s.ts_event,
@@ -655,6 +767,13 @@ def verify_parity(
         return out
 
     frames_0_w = _frames_window(None, ts_w)
+    # Compare raw tape inputs separately. Policy reducers in the engine see
+    # Nautilus Bar values, including instrument rounding during warmup.
+    engine_warmup = (
+        _frames_window(None, ts_w, venue_precision=True)
+        if pre_plan.mode is StrategyMode.MODE_POLICY
+        else frames_0_w
+    )
     c2_start_ts: int | None = None
     if not _plan_has_iir_indicator(pre_plan):
         req_bars = _required_checkpoint_warmup_bars(pre_plan, strategy, base_timeframe=timeframe)
@@ -677,11 +796,14 @@ def verify_parity(
             reference_only=ref_tuple,
         )
 
+    policy_traces: list[_PolicyTrace] = []
+
     def _run_bt(
         dataset: _PreparedDataset,
         *,
         warmup_frames: dict[str, pl.DataFrame] | None = None,
         record_lifecycles: bool = False,
+        restart_at: int | None = None,
     ) -> tuple[NaughtyStrategy, Any, dict[int, dict[str, tuple[object, ...]]]]:
         comp = _compile_fresh()
         if warmup_frames is not None:
@@ -691,6 +813,12 @@ def verify_parity(
             if record_lifecycles and pre_plan.mode is StrategyMode.MODE_A
             else {}
         )
+        if pre_plan.mode is StrategyMode.MODE_POLICY:
+            policy_traces.append(
+                _record_policy_execution(
+                    comp, record_from_ts=ts_w, restart_at=restart_at, compile_fresh=_compile_fresh
+                )
+            )
         res = execute_nautilus_backtest(
             comp, dataset=dataset, capital=capital, strategy_name=strategy.name
         )
@@ -716,7 +844,7 @@ def verify_parity(
         comp_b, full_dataset, eval_ts, record_from_ts=ts_w, capital=capital
     )
     _, hydrated_res, hydrated_lifecycles = _run_bt(
-        post_warmup_dataset, warmup_frames=frames_0_w, record_lifecycles=True
+        post_warmup_dataset, warmup_frames=engine_warmup, record_lifecycles=True
     )
     hydrated_trades = int(hydrated_res.metrics["trade_count"])
 
@@ -763,6 +891,17 @@ def verify_parity(
             strategy.name,
             warmup_trades,
         )
+
+    if pre_plan.mode is StrategyMode.MODE_POLICY:
+        try:
+            _run_bt(post_warmup_dataset, warmup_frames=engine_warmup, restart_at=ts_r)
+            batch, hydrated, restarted = policy_traces
+            _compare_policy_execution("hydrated", batch, hydrated, mismatches)
+            _compare_policy_execution("checkpoint", hydrated, restarted, mismatches)
+            if not restarted.restored:
+                mismatches.append("policy restart boundary was never reached")
+        except Exception as exc:
+            mismatches.append(f"checkpoint policy replay failed: {exc}")
 
     if pre_plan.mode is StrategyMode.MODE_A:
         pre_restart_post_w_dataset = _slice_prepared_dataset(

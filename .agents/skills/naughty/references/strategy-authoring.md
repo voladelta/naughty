@@ -2,6 +2,14 @@
 
 See `docs/3.1-strategy-builder-and-specs.md` and `docs/3.3-strategy-plan-and-static-inspection.md`.
 
+## Mode C position policies
+
+Use `p = nt.policy` and `nt.Strategy(name).policy(p.order_plan(state=..., slots=...))` for one long position managed from bars and fills. Use buys and reduce-only sells. Keep quantities in the plan and omit Mode A/B modifiers, universe filters, cross-sectional operations and tick resolution. Inspect with one bound symbol and check market leaves, warmup and state counts against [the example](https://github.com/voladelta/naughty/blob/main/docs/3.5-position-policy-dsl.md).
+
+- Combine policy conditions with `p.all_of`, `p.any_of` and `p.not_`. Read previous state in `StateVar` reducers and current state in orders. Use `p.fill` only in `on_fill`. The policy wallet includes realized P&L and fees and excludes funding and unrealized P&L.
+- Choose `p.Slot.limit_or_market` for a limit that converts on a crossed bar close, `p.Action.once` for a market action eligible once per bar, or `p.Ladder.create` for 1–5 explicit limits. A persistent condition can trigger on successive bars.
+- Verify partial fills, cancellation acknowledgements and restart parity. Investigate `policy_startup_error` before resuming. After `late_fill_after_flatten`, confirm the recovery close filled and check outstanding orders.
+
 ## Mode A Constraints
 
 By default, closing a position locks its side until its entry signal is false on a flat evaluation after the close callback. A resting exit can fill before that same bar’s evaluation. The lock also clears if the opposite side enters. See [re-entry and signal replay](execution-semantics.md#replaying-market-entries).

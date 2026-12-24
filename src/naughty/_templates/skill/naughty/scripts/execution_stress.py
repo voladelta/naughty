@@ -154,10 +154,10 @@ def replay(
             if i:
                 cash += shares * (close - previous_close)
             previous_close = close
-            carried = shares
         else:
             cash *= (1 + cash_yield) ** ((ts - prior) / (365.25 * 86400e9))
         prior = ts
+        carried = shares
         shifted_open = op * (1 + opening_gap)
         if pending is not None:
             intent, remainder = pending

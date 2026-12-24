@@ -51,6 +51,10 @@ class CheckpointCompatibilityError(NaughtyError, ValueError):
 
 def _canonicalize_for_hash(val: Any) -> Any:
     """Convert an arbitrary AST/spec field value into a deterministic JSON-serializable form."""
+    from naughty.policy.expr import PolicyExpr, canonical_policy_value  # noqa: PLC0415
+
+    if isinstance(val, PolicyExpr):
+        return canonical_policy_value(val)
     if val is None or isinstance(val, bool | int | str):
         return val
     if isinstance(val, float):
@@ -116,6 +120,10 @@ def _canonicalize_expr_shallow(expr: Expr[Any]) -> dict[str, Any]:
 
 def _canonicalize_spec_value(val: Any) -> Any:
     """Deterministically serialize Strategy rule metadata (non-Expr fields) for fingerprinting."""
+    from naughty.policy.expr import PolicyExpr, canonical_policy_value  # noqa: PLC0415
+
+    if isinstance(val, PolicyExpr):
+        return canonical_policy_value(val)
     if val is None or isinstance(val, bool | int | str):
         return val
     if isinstance(val, float):
@@ -134,6 +142,9 @@ def _canonicalize_spec_value(val: Any) -> Any:
         type_name = type(val).__qualname__
         out: dict[str, Any] = {"__type__": type_name}
         for f in dataclasses.fields(val):
+            # Preserve pre-policy Mode A/B fingerprints.
+            if f.name == "policy_spec" and getattr(val, f.name) is None:
+                continue
             if f.name == "portfolio_model":
                 continue
             out[f.name] = _canonicalize_spec_value(getattr(val, f.name))
@@ -184,6 +195,8 @@ def compute_plan_fingerprint(
     }
     roots_payload["leg_weight_slots"] = sorted(plan.leg_weight_slots.items())
     roots_payload["watch_slots"] = sorted(plan.watch_slots.items())
+    if plan.policy_market_slots:
+        roots_payload["policy_market_slots"] = list(plan.policy_market_slots)
 
     model_sig: Any = None
     if portfolio_model is not None:
@@ -578,6 +591,8 @@ def reconcile_open_state(
 ) -> None:
     """Reconcile persisted/fresh OMS FSM state against live venue open positions and orders."""
     del loaded_from_state
+    if mode is StrategyMode.MODE_POLICY:
+        return
     if mode is StrategyMode.MODE_B:
         ctx = rebalancer.ctx
         if ctx.phase is not RebalancePhase.IDLE:

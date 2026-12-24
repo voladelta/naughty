@@ -283,6 +283,8 @@ class StrategyPlan:
     scale_out_long_runner_target_slot: int | None = None
     scale_out_short_runner_target_slot: int | None = None
     watch_slots: frozendict[str, int] = frozendict()
+    policy_spec: Any | None = None
+    policy_market_slots: tuple[int, ...] = ()
 
     @property
     def traded_symbols(self) -> tuple[str, ...]:
@@ -363,6 +365,13 @@ class StrategyPlan:
         ]
         if roots:
             lines.append(f"  roots: {', '.join(roots)}")
+        if self.policy_spec is not None:
+            n_state = len(getattr(self.policy_spec, "state", ()))
+            n_slots = len(getattr(self.policy_spec, "slots", ()))
+            lines.append(
+                f"  policy: state={n_state}, slots={n_slots}, "
+                f"market_slots={len(self.policy_market_slots)}"
+            )
         if self.warnings:
             lines.append("  warnings:")
             lines.extend(f"    - {w}" for w in self.warnings)

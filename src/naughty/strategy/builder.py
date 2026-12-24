@@ -20,6 +20,7 @@ from naughty.expr import (
     validate_symbol,
 )
 from naughty.expr.validation import require_bool_flag, require_finite_number
+from naughty.policy.specs import OrderPlan, iter_market_exprs
 from naughty.strategy.specs import (
     _DEFAULT_MARKET_ORDER,
     _UNSET,
@@ -116,6 +117,7 @@ class Strategy:
     resolution_mode: ResolutionModeLiteral = "auto"
     watched: tuple[tuple[str, Expr[Any]], ...] = ()
     long_limit_levels: tuple[Expr[float], ...] = ()
+    policy_spec: OrderPlan | None = None
     runtime_cls: type[NaughtyStrategy] | None = None
 
     def __post_init__(self) -> None:
@@ -125,6 +127,9 @@ class Strategy:
             self.entry_conflict_policy, EntryConflictPolicy, "Strategy.entry_conflict_policy"
         )
         require_bool_flag(self.take_profit_dynamic, "Strategy.take_profit_dynamic")
+        if self.policy_spec is not None:
+            _require_type(self.policy_spec, OrderPlan, "Strategy.policy_spec")
+            self._validate_policy_modifiers()
         for attr, cls in (
             ("long_rule", SideRule),
             ("short_rule", SideRule),
@@ -173,6 +178,55 @@ class Strategy:
     def named(self, name: str) -> Strategy:
         """Return a new ``Strategy`` with updated ``name``."""
         return replace(self, name=name)
+
+    def policy(self, plan: OrderPlan) -> Strategy:
+        """Attach a declarative fill-aware ``OrderPlan`` (Mode C / policy mode)."""
+        if not isinstance(plan, OrderPlan):
+            raise InvalidExprError(
+                f"Strategy.policy() expects an OrderPlan, got {type(plan).__name__!r}."
+            )
+        return replace(self, policy_spec=plan)
+
+    def _validate_policy_modifiers(self) -> None:
+        incompatible = [
+            attr
+            for attr in (
+                "long_rule",
+                "short_rule",
+                "size_spec",
+                "weights_spec",
+                "stop_loss_spec",
+                "long_stop_loss_spec",
+                "short_stop_loss_spec",
+                "take_profit_rule",
+                "long_take_profit_rule",
+                "short_take_profit_rule",
+                "trailing_stop_rule",
+                "max_hold_spec",
+                "long_max_hold_spec",
+                "short_max_hold_spec",
+                "session_flatten_spec",
+                "scale_out_spec",
+            )
+            if getattr(self, attr) is not None
+        ]
+        if self.long_limit_levels:
+            incompatible.append("long_limit_levels")
+        if self.take_profit_dynamic:
+            incompatible.append("take_profit_dynamic")
+        if self.watched:
+            incompatible.append("watched")
+        if self.universe_spec != UniverseSpec():
+            incompatible.append("universe")
+        if self.entry_conflict_policy is not EntryConflictPolicy.SKIP:
+            incompatible.append("entry_conflict")
+        if self.runtime_cls is not None:
+            incompatible.append("with_runtime")
+        if incompatible:
+            raise InvalidExprError(
+                f"Strategy {self.name!r} cannot combine policy mode with "
+                f"Mode A/B/risk modifiers: {', '.join(incompatible)}."
+            )
 
     def long_limit_ladder(self, *levels: Expr[float] | float) -> Strategy:
         """Use independent, per-level working buys with one shared limit exit in backtests.
@@ -839,6 +893,18 @@ class Strategy:
         watch_slots = {
             watch_name: stage2.root(watch_expr) for watch_name, watch_expr in self.watched
         }
+        policy_market_slots: tuple[int, ...] = ()
+        policy_market_exprs: tuple[Expr[Any], ...] = ()
+        if self.policy_spec is not None:
+            policy_market_exprs = iter_market_exprs(self.policy_spec)
+            for expr in policy_market_exprs:
+                if expr.has_cs_node():
+                    raise InvalidExprError(
+                        "Policy market leaves cannot contain cross-sectional operations."
+                    )
+            policy_market_slots = tuple(
+                builder.intern_root(expr) for expr in policy_market_exprs
+            )
 
         ref_symbols = builder.referenced_symbols
         required_streams = builder.required_streams
@@ -865,6 +931,26 @@ class Strategy:
             adapter_tradable_syms=adapter_tradable_syms,
             adapter_ref_syms=adapter_ref_syms,
         )
+
+        if mode is StrategyMode.MODE_POLICY:
+            if self.resolution_mode == "tick":
+                raise InvalidExprError(
+                    "Policy mode v1 is bar-native; resolution='tick' is not supported."
+                )
+            if tradable_symbols is not None and len(tradable_symbols) != 1:
+                raise CompilationError(
+                    "Policy mode v1 supports exactly one tradable symbol; "
+                    f"got {list(tradable_symbols)}."
+                )
+            if tradable_symbols is not None:
+                selected = tradable_symbols[0]
+                for expr in policy_market_exprs:
+                    foreign = expr.referenced_symbols() - {selected}
+                    if foreign:
+                        raise CompilationError(
+                            f"Policy mode market leaf references symbol(s) {sorted(foreign)} "
+                            f"outside the single tradable symbol {selected!r}."
+                        )
 
         if (
             mode is StrategyMode.MODE_A
@@ -936,6 +1022,8 @@ class Strategy:
             scale_out_long_runner_target_slot=scale_out_long_runner_target_slot,
             scale_out_short_runner_target_slot=scale_out_short_runner_target_slot,
             watch_slots=frozendict(watch_slots),
+            policy_spec=self.policy_spec,
+            policy_market_slots=policy_market_slots,
         )
 
     def _validate_mode_and_specs(
@@ -950,15 +1038,27 @@ class Strategy:
             raise InvalidExprError("A long limit ladder requires .long(...).")
         weights_spec = self.weights_spec
         has_mode_b = weights_spec is not None
+        has_policy = self.policy_spec is not None
         if has_mode_a and has_mode_b:
             raise InvalidExprError(
                 f"Strategy {self.name!r} cannot combine Mode A (.long/.short) "
                 "and Mode B (.weights)."
             )
+        if has_policy and (has_mode_a or has_mode_b):
+            raise InvalidExprError(
+                f"Strategy {self.name!r} cannot combine policy mode with "
+                "Mode A (.long/.short) or Mode B (.weights)."
+            )
+        if has_policy:
+            if self.long_limit_levels:
+                raise InvalidExprError(
+                    "Policy mode cannot be combined with .long_limit_ladder()."
+                )
+            return StrategyMode.MODE_POLICY
         if not has_mode_a and not has_mode_b:
             raise InvalidExprError(
-                f"Strategy {self.name!r} must define either Mode A (.long/.short) "
-                "or Mode B (.weights)."
+                f"Strategy {self.name!r} must define Mode A (.long/.short), "
+                "Mode B (.weights), or policy mode (.policy)."
             )
         if has_mode_a:
             self._validate_mode_a(warnings)

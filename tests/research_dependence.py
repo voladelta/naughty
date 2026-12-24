@@ -133,15 +133,17 @@ def summarize(rows):
         subset = [r for r in rows if r["market"] == name]
         ok = [r for r in subset if "bounds" in r]
         n = len(ok)
-        cell = report[name] = {"attempts": len(subset), "failures": len(subset) - n}
+        cell: dict[str, object] = {"attempts": len(subset), "failures": len(subset) - n}
+        report[name] = cell
         if not n:
             continue
         cell["median_auto"] = float(np.median([r["auto"] for r in ok]))
-        cell["detected"] = sum(bool(r["detected_lags"]) for r in ok)
+        detected_count = sum(bool(r["detected_lags"]) for r in ok)
+        cell["detected"] = detected_count
         detected = [r for r in ok if lag in r["detected_lags"]] if rho else []
         cell["injected_hits"] = len(detected) if rho else None
         cell["injected_rate"] = len(detected) / n if rho else None
-        cell["iid_false_rate"] = cell["detected"] / n if not rho else None
+        cell["iid_false_rate"] = detected_count / n if not rho else None
         cell["harmonic_rates"] = {
             str(k): sum(k in r["detected_lags"] for r in ok) / n
             for k in (2 * lag, 3 * lag)
@@ -151,9 +153,11 @@ def summarize(rows):
             np.median([max(r["detected_lags"], default=0) for r in ok])
         )
         cell["median_plugin"] = float(np.median([r["plugin"] for r in ok]))
+        coverage: dict[str, float | None] = {}
+        cell["coverage_given_injected_detection"] = coverage
         for j, confidence in enumerate((0.95, 0.975)):
             rates = cell[str(confidence)] = {}
-            cell.setdefault("coverage_given_injected_detection", {})[str(confidence)] = (
+            coverage[str(confidence)] = (
                 sum(r["bounds"]["auto"][j] <= 0 for r in detected) / len(detected)
                 if detected
                 else None

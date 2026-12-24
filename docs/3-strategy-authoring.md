@@ -35,6 +35,8 @@ assert set(plan.tradable_symbols) == {"BTC", "ETH"}
 
 The pair has a gross target of 100% and a net target of zero. The hourly execution clock and four-hour rebalance schedule serve different purposes. Both strategies can use the same expression language, but combining `.long()` or `.short()` with `.weights()` fails inspection.
 
+**[Mode C](./3.5-position-policy-dsl.md)** manages a single long position. Pass an `nt.policy.order_plan(...)` to `.policy()` when fills affect the next order price or quantity. The plan declares state updates and order intents.
+
 ## From a rule to a run
 
 1. [Choose order, sizing and risk rules](./3.1-strategy-builder-and-specs.md). Keep percentages in fractional units.

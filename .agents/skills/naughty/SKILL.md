@@ -23,7 +23,7 @@ Use `import naughty as nt`. Follow the requested task through its endpoint. Load
 
 ## Invariants
 
-- Choose Mode A (`.long`/`.short` plus `.size`) or Mode B (`.weights`). Combine immutable expressions with `nt.all_of`, `nt.any_of`, `nt.not_` and `nt.when`. Python truth testing raises. Convert boolean expressions with `.as_float()` before arithmetic.
+- Choose Mode A (`.long`/`.short` plus `.size`), Mode B (`.weights`) or [Mode C](references/strategy-authoring.md#mode-c-position-policies) (`.policy`). Combine market expressions with `nt.all_of`, `nt.any_of`, `nt.not_` and `nt.when`. Python truth testing raises. Convert boolean expressions with `.as_float()` before arithmetic.
 - Percentages and fee rates are decimal ratios (`0.02` means 2%). Price offsets use quote points. Preserve causality. Explicit bars default to close timestamps. Set `bar_timestamps="open"` for open stamps.
 - Review unfamiliar strategy code before importing it. Even `naughty run dry` executes module code. Before loading data, call `strat.inspect(timeframe=tf)`. Bind known symbols with `symbol=` or a full `instruments=` map. For dynamic portfolios, inspect structurally first and repeat after discovery with the whole pool. An unbound dry run skips compilation. Use `--symbol` or `--symbols` to compile. Verify traded and reference symbols, streams, resolution, warmup and warnings against the intended run. Investigate discrepancies before interpreting results.
 
