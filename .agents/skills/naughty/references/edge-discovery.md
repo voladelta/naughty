@@ -58,10 +58,12 @@ Before tuning, predict how the explanations differ in sign, horizon or condition
 
 Test the raw forecast before tuning entries, exits or sizing. Two rules can both trail the benchmark while their underlying prediction holds, and exit tuning should not rescue a dead forecast.
 
+This split is universal across asset classes. On crypto spot and perpetual venues, check spot borrow/rebate and perpetual funding, mark and liquidation mechanics; on TradFi equities, futures and FX, check point-in-time constituents, corporate actions, roll schedules, session breaks and borrow; in mixed cross-asset work, align clocks, calendars and currency legs; in event and prediction markets, separate forecast quality (calibration, discrimination, resolution timing) from trading profitability after spread, fees, capital lockup and resolution risk. A well-calibrated probability forecast can still lose money at the available quote, and a profitable trade can exploit a forecast that is worse than the market.
+
 1. **Choose the horizon** implied by the mechanism before scoring. Record every tested `(proxy, horizon, conditioning)` combination against the search budget, including rejected screens.
 2. **Account for overlap.** Adjacent multi-bar forward returns share observations. Use non-overlapping samples or a block bootstrap to avoid overstating precision.
 3. **Check the economics.** Compare the predicted gross move with round-trip fees and spread on the same notional basis, accounting for turnover.
-4. **Keep net return series** for compatible strategy screens in `nt.validation.ReturnLedger` so multiple-testing checks can account for correlation across trials. Use `grid.to_ledger()`, `wf.to_ledger()` or `ReturnLedger.from_runs(res)`. For vectorized screens, use `ReturnLedger.from_matrix(...)` or `ReturnLedger.from_frame(...)`.
+4. **Keep net return series** for compatible strategy screens in `nt.validation.ReturnLedger` so multiple-testing checks can account for correlation across trials. Use `grid.to_ledger()`, `wf.to_ledger()` or `ReturnLedger.from_runs(res)`. For vectorized screens, use `ReturnLedger.from_matrix(...)` or `ReturnLedger.from_frame(...)`. For event and prediction-market research, keep a separate forecast-calibration record and a tradable P&L record; only the latter pays fees, spread and resolution lag, and only independent event families or non-overlapping time blocks count as distinct observations.
 
 ### Which controls fit the hypothesis?
 
@@ -87,6 +89,20 @@ timing skill, or replace asymmetric exits with symmetric ATR exits to
 isolate exit design. A volatility-matched passive position, the reserve
 alone and a simple SPY trend filter without the grid test different
 explanations. Match risk using only information available at each decision.
+
+The falsification design follows the mechanism, not the venue: crypto
+spot/perp tests control for funding, basis and liquidation cascades;
+TradFi equity, futures and FX tests use point-in-time peers, roll and
+session controls and the relevant financing leg; mixed cross-asset tests
+match currency and macro exposure; event and prediction-market tests
+separate forecast skill from executable profitability and resolve
+outcomes on the contract's settlement rule. State the **independence
+unit** explicitly and match it to the mechanism—time blocks for
+serially dependent bar or quote data, event families or disjoint
+resolution windows for event/prediction markets—never raw quote rows
+that share one event. Count every contract, family and overlapping quote
+variant in the search denominator, and label a mechanism `unresolved`
+when competing explanations remain observationally equivalent.
 
 ## How much edge survives execution?
 
