@@ -524,6 +524,14 @@ def test_parse_ts_ms_matrix(raw: Any, expected: int) -> None:
     assert base.parse_ts_ms(raw) == expected
 
 
+def test_parse_ts_ms_rejects_unicode_digits_and_coerce_date_compact_iso() -> None:
+    with pytest.raises(ValueError, match="Invalid isoformat string"):
+        base.parse_ts_ms("²")
+    assert base.coerce_date("20260101T120000Z") == date(2026, 1, 1)
+    assert base.coerce_date("20260101") == date(2026, 1, 1)
+    assert base.coerce_date("2026-01-01T12:00:00Z") == date(2026, 1, 1)
+
+
 def test_causal_alignment_l1_trades_and_liquidations() -> None:
     def _i64(*vals: int) -> np.ndarray:
         return np.array(vals, dtype=np.int64)
@@ -877,10 +885,12 @@ def test_hl_universe_listing_cache_bulk_aux_and_loop(
         assert len(posts) == 1
         assert polled["COIN000"]["impact_spread_bps"] == pytest.approx((0.02 / 10.0) * 1e4)
 
-        asset_ctxs = adapter.fetch_asset_ctxs(["COIN000", "COIN001"])
-        assert [asset_ctxs[c]["oi"] for c in ("COIN000", "COIN001")] == pytest.approx(
-            [500.0, 501.0]
+        asset_ctxs = adapter.fetch_asset_ctxs(
+            ["COIN000", "COIN000-USD-PERP.HYPERLIQUID", "COIN001"]
         )
+        assert [
+            asset_ctxs[c]["oi"] for c in ("COIN000", "COIN000-USD-PERP.HYPERLIQUID", "COIN001")
+        ] == pytest.approx([500.0, 500.0, 501.0])
         assert adapter.fetch_perp_universe(exclude=("COIN001",)) == ["COIN000", "COIN002"]
 
         cache_file = tmp_path / "listings.json"

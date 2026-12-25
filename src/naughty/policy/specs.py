@@ -72,6 +72,26 @@ def _validate_side(side: str, reduce_only: bool, context: str) -> SideLiteral:
     return side
 
 
+def _validate_min_notional(value: Any, context: str) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value < 0.0
+    ):
+        raise InvalidExprError(f"{context} must be a finite non-negative number.")
+
+
+def _validate_max_levels(value: Any) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 5):
+        raise InvalidExprError("Ladder.max_levels must be an integer in [1, 5].")
+
+
+def _require_policy_dtype(value: Any, dtype: ExprDType, message: str) -> None:
+    if not isinstance(value, PolicyExpr) or value.dtype is not dtype:
+        raise InvalidExprError(message)
+
+
 class _SpecEq:
     def __eq__(self, other: Any) -> bool:
         if type(self) is not type(other):
@@ -80,10 +100,6 @@ class _SpecEq:
 
     def __hash__(self) -> int:
         return hash(json.dumps(canonical_policy_value(self), sort_keys=True))
-
-
-class _SpecEqPlain:
-    pass
 
 
 def _validate_expr_scope(
@@ -149,7 +165,7 @@ class StateVar(_SpecEq):
             if isinstance(self.init, bool) or not isinstance(self.init, int | float):
                 raise InvalidExprError(f"StateVar {self.name!r} float init must be numeric.")
             iv = float(self.init)
-            if iv != iv or iv in (float("inf"), float("-inf")):
+            if not math.isfinite(iv):
                 raise InvalidExprError(f"StateVar {self.name!r} float init must be finite.")
             object.__setattr__(self, "init", iv)
         elif not isinstance(self.init, bool):
@@ -157,13 +173,12 @@ class StateVar(_SpecEq):
         for attr in ("on_bar", "on_fill"):
             expr = getattr(self, attr)
             if expr is not None:
-                if not isinstance(expr, PolicyExpr) or expr.dtype is not dtype:
-                    raise InvalidExprError(
-                        f"StateVar {self.name!r}.{attr} must be a {dtype.value} PolicyExpr."
-                    )
-                current_refs = [
-                    name for name, is_prev in collect_state_refs(expr) if not is_prev
-                ]
+                _require_policy_dtype(
+                    expr,
+                    dtype,
+                    f"StateVar {self.name!r}.{attr} must be a {dtype.value} PolicyExpr.",
+                )
+                current_refs = [name for name, is_prev in collect_state_refs(expr) if not is_prev]
                 if current_refs:
                     raise InvalidExprError(
                         f"StateVar {self.name!r}.{attr} must use previous-state references "
@@ -194,29 +209,6 @@ class StateBundle(_SpecEq):
 
     def current(self, field_name: str) -> PolicyExpr:
         return self.fields[field_name]
-
-
-def _bundle_from_fields(
-    prefix: str,
-    *,
-    fields: dict[str, tuple[PolicyExpr, float]],
-    on_fill: PolicyExpr | None = None,
-) -> StateBundle:
-    declarations: list[StateVar] = []
-    refs: dict[str, PolicyExpr] = {}
-    for field_name, (on_bar_expr, init) in fields.items():
-        full_name = f"{prefix}.{field_name}"
-        declarations.append(
-            StateVar(
-                name=full_name,
-                dtype=_FLOAT,
-                init=init,
-                on_bar=on_bar_expr,
-                on_fill=on_fill,
-            )
-        )
-        refs[field_name] = state_ref(full_name, _FLOAT, prev=False)
-    return StateBundle(tuple(declarations), refs)
 
 
 def trailing_extrema(
@@ -268,19 +260,31 @@ def trailing_extrema(
     init_max_min = 0.0
     declarations = (
         StateVar(
-            n_max, _FLOAT, init_max, on_bar_max,
+            n_max,
+            _FLOAT,
+            init_max,
+            on_bar_max,
             literal(init_max) if reset_on_fill else None,
         ),
         StateVar(
-            n_min_max, _FLOAT, init_min, on_bar_min_max,
+            n_min_max,
+            _FLOAT,
+            init_min,
+            on_bar_min_max,
             literal(init_min) if reset_on_fill else None,
         ),
         StateVar(
-            n_min, _FLOAT, init_min, on_bar_min,
+            n_min,
+            _FLOAT,
+            init_min,
+            on_bar_min,
             literal(init_min) if reset_on_fill else None,
         ),
         StateVar(
-            n_max_min, _FLOAT, init_max_min, on_bar_max_min,
+            n_max_min,
+            _FLOAT,
+            init_max_min,
+            on_bar_max_min,
             literal(init_max_min) if reset_on_fill else None,
         ),
     )
@@ -332,17 +336,11 @@ class SlotSpec(_SpecEq):
     def __post_init__(self) -> None:
         _validate_name(self.name, "Slot")
         _validate_side(self.side, self.reduce_only, "Slot")
-        if self.when.dtype is not _BOOL:
-            raise InvalidExprError("Slot.when must be bool.")
-        if self.price.dtype is not _FLOAT or self.qty.dtype is not _FLOAT:
-            raise InvalidExprError("Slot.price and Slot.qty must be float.")
-        if self.min_notional is not None and (
-            isinstance(self.min_notional, bool)
-            or not isinstance(self.min_notional, int | float)
-            or not math.isfinite(self.min_notional)
-            or self.min_notional < 0.0
-        ):
-            raise InvalidExprError("Slot.min_notional must be a finite non-negative number.")
+        _require_policy_dtype(self.when, _BOOL, "Slot.when must be bool.")
+        _require_policy_dtype(self.price, _FLOAT, "Slot.price and Slot.qty must be float.")
+        _require_policy_dtype(self.qty, _FLOAT, "Slot.price and Slot.qty must be float.")
+        if self.min_notional is not None:
+            _validate_min_notional(self.min_notional, "Slot.min_notional")
         _validate_expr_scope(self.when, context=f"Slot {self.name!r}.when")
         _validate_expr_scope(self.price, context=f"Slot {self.name!r}.price")
         _validate_expr_scope(self.qty, context=f"Slot {self.name!r}.qty")
@@ -363,8 +361,12 @@ class ActionSpec(_SpecEq):
     def __post_init__(self) -> None:
         _validate_name(self.name, "Action")
         _validate_side(self.side, self.reduce_only, "Action")
-        if self.when.dtype is not _BOOL or self.qty.dtype is not _FLOAT:
-            raise InvalidExprError("Action.when must be bool and Action.qty must be float.")
+        _require_policy_dtype(
+            self.when, _BOOL, "Action.when must be bool and Action.qty must be float."
+        )
+        _require_policy_dtype(
+            self.qty, _FLOAT, "Action.when must be bool and Action.qty must be float."
+        )
         _validate_expr_scope(self.when, context=f"Action {self.name!r}.when")
         _validate_expr_scope(self.qty, context=f"Action {self.name!r}.qty")
         if self.on != "bar":
@@ -390,10 +392,7 @@ class LadderSpec(_SpecEq):
     def __post_init__(self) -> None:
         _validate_name(self.name, "Ladder")
         _validate_side(self.side, self.reduce_only, "Ladder")
-        if isinstance(self.max_levels, bool) or not isinstance(self.max_levels, int) or not (
-            1 <= self.max_levels <= 5
-        ):
-            raise InvalidExprError("Ladder.max_levels must be an integer in [1, 5].")
+        _validate_max_levels(self.max_levels)
         n = self.max_levels
         for label, values, dtype in (
             ("stop_when", self.stop_when, _BOOL),
@@ -402,17 +401,13 @@ class LadderSpec(_SpecEq):
         ):
             if len(values) != n:
                 raise InvalidExprError(f"Ladder.{label} must have max_levels entries.")
-            if any(e.dtype is not dtype for e in values):
-                raise InvalidExprError(f"Ladder.{label} entries must have dtype {dtype.value}.")
-        if self.when.dtype is not _BOOL:
-            raise InvalidExprError("Ladder.when must be bool.")
-        if self.min_notional is not None and (
-            isinstance(self.min_notional, bool)
-            or not isinstance(self.min_notional, int | float)
-            or not math.isfinite(self.min_notional)
-            or self.min_notional < 0.0
-        ):
-            raise InvalidExprError("Ladder.min_notional must be a finite non-negative number.")
+            for e in values:
+                _require_policy_dtype(
+                    e, dtype, f"Ladder.{label} entries must have dtype {dtype.value}."
+                )
+        _require_policy_dtype(self.when, _BOOL, "Ladder.when must be bool.")
+        if self.min_notional is not None:
+            _validate_min_notional(self.min_notional, "Ladder.min_notional")
         _validate_expr_scope(self.when, context=f"Ladder {self.name!r}.when")
         for i in range(n):
             _validate_expr_scope(
@@ -460,13 +455,7 @@ class OrderPlan(_SpecEq):
             raise InvalidExprError(
                 "OrderPlan.fill_reconcile must be 'after_bar_action' or 'defer_to_bar'."
             )
-        if (
-            isinstance(self.min_notional, bool)
-            or not isinstance(self.min_notional, int | float)
-            or not math.isfinite(self.min_notional)
-            or self.min_notional < 0.0
-        ):
-            raise InvalidExprError("OrderPlan.min_notional must be a finite non-negative number.")
+        _validate_min_notional(self.min_notional, "OrderPlan.min_notional")
         object.__setattr__(self, "state", tuple(self.state))
         object.__setattr__(self, "slots", tuple(self.slots))
         if not self.slots:
@@ -502,13 +491,9 @@ class OrderPlan(_SpecEq):
         # Validate all state references/types and expression scopes.
         for var in self.state:
             if var.on_bar is not None:
-                _validate_state_refs(
-                    var.on_bar, state_dtypes, f"StateVar {var.name!r}.on_bar"
-                )
+                _validate_state_refs(var.on_bar, state_dtypes, f"StateVar {var.name!r}.on_bar")
             if var.on_fill is not None:
-                _validate_state_refs(
-                    var.on_fill, state_dtypes, f"StateVar {var.name!r}.on_fill"
-                )
+                _validate_state_refs(var.on_fill, state_dtypes, f"StateVar {var.name!r}.on_fill")
         for item in self.slots:
             for expr in _item_exprs(item):
                 _validate_state_refs(expr, state_dtypes, f"Policy item {item.name!r}")
@@ -523,8 +508,7 @@ class OrderPlan(_SpecEq):
                     )
                 if group_order[target] <= group_idx:
                     raise InvalidExprError(
-                        f"Action {item.name!r} may only block later-priority slots, "
-                        f"got {target!r}."
+                        f"Action {item.name!r} may only block later-priority slots, got {target!r}."
                     )
 
     def _all_exprs(self):
@@ -534,16 +518,7 @@ class OrderPlan(_SpecEq):
             if var.on_fill is not None:
                 yield var.on_fill
         for item in self.slots:
-            yield item.when
-            if isinstance(item, SlotSpec):
-                yield item.price
-                yield item.qty
-            elif isinstance(item, ActionSpec):
-                yield item.qty
-            else:
-                yield from item.stop_when
-                yield from item.price
-                yield from item.qty
+            yield from _item_exprs(item)
 
 
 def _flatten_state(values: Any) -> tuple[StateVar, ...]:
@@ -558,9 +533,7 @@ def _flatten_state(values: Any) -> tuple[StateVar, ...]:
         elif isinstance(value, StateVar):
             out.append(value)
         else:
-            raise InvalidExprError(
-                "OrderPlan.state accepts StateVar or StateBundle objects."
-            )
+            raise InvalidExprError("OrderPlan.state accepts StateVar or StateBundle objects.")
     return tuple(out)
 
 
@@ -630,10 +603,7 @@ class Ladder:
         min_notional: float | None = None,
         reduce_only: bool = False,
     ) -> LadderSpec:
-        if isinstance(max_levels, bool) or not isinstance(max_levels, int) or not (
-            1 <= max_levels <= 5
-        ):
-            raise InvalidExprError("Ladder.max_levels must be an integer in [1, 5].")
+        _validate_max_levels(max_levels)
         if not callable(price) or not callable(qty):
             raise InvalidExprError("Ladder.price and Ladder.qty must be callables.")
         if stop_when is not None and not callable(stop_when):
@@ -645,9 +615,7 @@ class Ladder:
             projected = ProjectedPosition()
             price_expr = _require_float(price(projected, level), f"Ladder.level{level}.price")
             price_ref = projected_price()
-            qty_expr = _require_float(
-                qty(projected, price_ref, level), f"Ladder.level{level}.qty"
-            )
+            qty_expr = _require_float(qty(projected, price_ref, level), f"Ladder.level{level}.qty")
             stop_expr = (
                 _require_bool(stop_when(projected, level), f"Ladder.level{level}.stop_when")
                 if stop_when is not None

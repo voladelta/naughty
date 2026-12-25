@@ -7,7 +7,8 @@ import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Final, Literal, overload
+from functools import cache
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, overload
 lazy from pathlib import Path
 
 import numpy as np
@@ -139,7 +140,33 @@ _CANDIDATE_SUMMARY_SCHEMA: Final[frozendict[str, Any]] = frozendict(
         **dict(_CANDIDATE_META_SCHEMA[8:]),
     }
 )
-_CACHED_CODE_VERSION: str | None = None
+
+
+def _parse_source_kind(raw: str) -> LedgerSourceKind:
+    if raw == "sweep":
+        return "sweep"
+    if raw == "backtest":
+        return "backtest"
+    if raw == "walk_forward":
+        return "walk_forward"
+    if raw == "matrix":
+        return "matrix"
+    raise InvalidExprError(f"Unknown ReturnLedger source_kind {raw!r}.")
+
+
+_VALID_LEDGER_METRICS: Final[frozenset[str]] = frozenset({"sharpe", "total_return"})
+
+
+def _validate_ledger_metric(metric: str) -> None:
+    if metric not in _VALID_LEDGER_METRICS:
+        raise InvalidExprError(f"metric must be 'sharpe' or 'total_return', got {metric!r}.")
+
+
+@cache
+def _default_code_version() -> str:
+    ver = _nt.__version__
+    sha = _read_git_short_sha(Path.cwd())
+    return f"naughty=={ver}+git.{sha}" if sha else f"naughty=={ver}"
 
 
 def _read_git_short_sha(start_dir: Path) -> str | None:
@@ -194,17 +221,12 @@ def _read_git_short_sha(start_dir: Path) -> str | None:
 
 
 def _resolve_code_version(explicit: str | None = None) -> str:
-    global _CACHED_CODE_VERSION  # noqa: PLW0603
     if explicit is not None:
         val = str(explicit).strip()
         if not val:
             raise InvalidExprError("code_version must be a non-empty string when provided.")
         return val
-    if _CACHED_CODE_VERSION is None:
-        ver = _nt.__version__
-        sha = _read_git_short_sha(Path.cwd())
-        _CACHED_CODE_VERSION = f"naughty=={ver}+git.{sha}" if sha else f"naughty=={ver}"
-    return _CACHED_CODE_VERSION
+    return _default_code_version()
 
 
 def _utc_iso(recorded_at_utc: str | None) -> str:
@@ -1453,9 +1475,7 @@ class ReturnLedger:
                     f"params_json in ReturnLedger row {idx} must decode to a JSON object."
                 )
 
-            kind = str(first["source_kind"])
-            if kind not in ("sweep", "backtest", "walk_forward", "matrix"):
-                raise InvalidExprError(f"Unknown ReturnLedger source_kind {kind!r}.")
+            kind = _parse_source_kind(str(first["source_kind"]))
             ts = _ledger_timestamps(part.get_column("ts_event").to_numpy())
             rets = part.get_column("net_return").to_numpy().astype(np.float64, copy=False)
             s_ts, s_rets = _sort_ts_returns(ts, rets)
@@ -1572,11 +1592,12 @@ class ReturnLedger:
         common_ts, mat = _align_ts_return_pairs(pairs)
         return common_ts, mat, target_ppy
 
-    def best(self, metric: LedgerMetric = "sharpe") -> CandidateRecord:
-        """Return the winning :class:`CandidateRecord` across the ledger on aligned common dates."""
-        if metric not in ("sharpe", "total_return"):
-            raise InvalidExprError(f"metric must be 'sharpe' or 'total_return', got {metric!r}.")
-        _, mat, ppy = self.aligned_return_matrix()
+    def _best_from_matrix(
+        self,
+        mat: np.ndarray,
+        ppy: float,
+        metric: LedgerMetric,
+    ) -> CandidateRecord:
         required = 2 if metric == "sharpe" else 1
         if mat.shape[0] < required:
             raise InvalidExprError(
@@ -1586,6 +1607,12 @@ class ReturnLedger:
         srs, rets = _matrix_column_scores(mat, ppy=ppy)
         scores = (srs if metric == "sharpe" else rets).tolist()
         return self.records[_vstats._best_score_index(scores, should_maximize=True)]
+
+    def best(self, metric: LedgerMetric = "sharpe") -> CandidateRecord:
+        """Return the winning :class:`CandidateRecord` across the ledger on aligned common dates."""
+        _validate_ledger_metric(metric)
+        _, mat, ppy = self.aligned_return_matrix()
+        return self._best_from_matrix(mat, ppy, metric)
 
     def rademacher(
         self,
@@ -1622,8 +1649,7 @@ class ReturnLedger:
         seed: _vstats.SeedInput = 0,
     ) -> _vstats.DSRResult:
         """Compute joint Deflated Sharpe Ratio of the winning candidate across the full ledger."""
-        if metric not in ("sharpe", "total_return"):
-            raise InvalidExprError(f"metric must be 'sharpe' or 'total_return', got {metric!r}.")
+        _validate_ledger_metric(metric)
         _, ret_mat, ppy = self.aligned_return_matrix()
         if ret_mat.shape[0] < 2:
             raise InvalidExprError(
@@ -1689,17 +1715,20 @@ class ReturnLedger:
         n_cands = len(self.records)
         strategies = sorted({rec.strategy_name for rec in self.records})
         tfs = sorted({rec.timeframe for rec in self.records})
-        common_bars = int(self.aligned_return_matrix()[0].size) if n_cands > 0 else 0
+        if n_cands > 0:
+            common_ts, mat, ppy = self.aligned_return_matrix()
+            common_bars = int(common_ts.size)
+            best_label = self._best_from_matrix(mat, ppy, "sharpe").candidate_id
+        else:
+            common_bars = 0
+            best_label = "none"
         return _vstats._format_kv_table(
             f"Return Ledger ({n_cands} candidates)",
             (
                 ("Strategies", ", ".join(strategies) if strategies else "none"),
                 ("Timeframes", ", ".join(tfs) if tfs else "none"),
                 ("Common Aligned Bars", f"{common_bars}"),
-                (
-                    "Best Sharpe Candidate",
-                    self.best("sharpe").candidate_id if n_cands > 0 else "none",
-                ),
+                ("Best Sharpe Candidate", best_label),
             ),
         )
 
@@ -2016,6 +2045,73 @@ def _compute_order_totals(orders: Sequence[Any]) -> tuple[float, float]:
     return total_notional, total_commissions
 
 
+class _TradeMetrics(NamedTuple):
+    expectancy: float = 0.0
+    t_stat: float = 0.0
+    win_rate: float = 0.0
+    profit_factor: float = 0.0
+    payoff_ratio: float = 0.0
+    avg_win: float = 0.0
+    avg_loss: float = 0.0
+    largest_win: float = 0.0
+    largest_loss: float = 0.0
+    kelly_fraction: float = 0.0
+    avg_trade_dur_hours: float = 0.0
+    max_consec_wins: int = 0
+    max_consec_losses: int = 0
+
+
+def _compute_trade_metrics(
+    closed_pnls: Sequence[float],
+    closed_durs_ns: Sequence[int],
+) -> _TradeMetrics:
+    if not closed_pnls:
+        return _TradeMetrics()
+    wins = [p for p in closed_pnls if p > 0.0]
+    losses = [p for p in closed_pnls if p < 0.0]
+    win_rate = len(wins) / len(closed_pnls)
+    expectancy = float(np.mean(closed_pnls))
+    t_stat = 0.0
+    if len(closed_pnls) >= 2 and (pnl_std := float(np.std(closed_pnls, ddof=1))) > 1e-15:
+        t_stat = expectancy / (pnl_std / math.sqrt(len(closed_pnls)))
+    gross_win, gross_loss = sum(wins), abs(sum(losses))
+    profit_factor = (
+        gross_win / gross_loss if gross_loss > 1e-12 else (float("inf") if gross_win > 0.0 else 0.0)
+    )
+    avg_win = (gross_win / len(wins)) if wins else 0.0
+    avg_loss = (sum(losses) / len(losses)) if losses else 0.0
+    largest_win = max(wins) if wins else 0.0
+    largest_loss = min(losses) if losses else 0.0
+    abs_avg_loss = abs(avg_loss)
+    payoff_ratio = (
+        avg_win / abs_avg_loss if abs_avg_loss > 1e-12 else (float("inf") if avg_win > 0.0 else 0.0)
+    )
+    kelly_fraction = 0.0
+    if math.isfinite(payoff_ratio) and payoff_ratio > 1e-12:
+        kelly_fraction = win_rate - (1.0 - win_rate) / payoff_ratio
+    elif math.isinf(payoff_ratio) and win_rate > 0.0:
+        kelly_fraction = win_rate
+    max_consec_wins, max_consec_losses = _compute_trade_streaks(closed_pnls)
+    avg_trade_dur_hours = (
+        float(np.mean(closed_durs_ns)) / 3_600_000_000_000.0 if closed_durs_ns else 0.0
+    )
+    return _TradeMetrics(
+        expectancy=expectancy,
+        t_stat=t_stat,
+        win_rate=win_rate,
+        profit_factor=profit_factor,
+        payoff_ratio=payoff_ratio,
+        avg_win=avg_win,
+        avg_loss=avg_loss,
+        largest_win=largest_win,
+        largest_loss=largest_loss,
+        kelly_fraction=kelly_fraction,
+        avg_trade_dur_hours=avg_trade_dur_hours,
+        max_consec_wins=max_consec_wins,
+        max_consec_losses=max_consec_losses,
+    )
+
+
 def _compute_metrics_and_frames(
     *,
     strategy_name: str,
@@ -2076,41 +2172,7 @@ def _compute_metrics_and_frames(
     )
     trades_raw, closed_pnls, closed_durs_ns = _extract_trades_columns(positions)
     trade_count = len(trades_raw["position_id"])
-
-    expectancy = t_stat = win_rate = profit_factor = payoff_ratio = 0.0
-    avg_win = avg_loss = largest_win = largest_loss = kelly_fraction = 0.0
-    avg_trade_dur_hours = 0.0
-    max_consec_wins = max_consec_losses = 0
-    if closed_pnls:
-        wins = [p for p in closed_pnls if p > 0.0]
-        losses = [p for p in closed_pnls if p < 0.0]
-        win_rate = len(wins) / len(closed_pnls)
-        expectancy = float(np.mean(closed_pnls))
-        if len(closed_pnls) >= 2 and (pnl_std := float(np.std(closed_pnls, ddof=1))) > 1e-15:
-            t_stat = expectancy / (pnl_std / math.sqrt(len(closed_pnls)))
-        gross_win, gross_loss = sum(wins), abs(sum(losses))
-        profit_factor = (
-            gross_win / gross_loss
-            if gross_loss > 1e-12
-            else (float("inf") if gross_win > 0.0 else 0.0)
-        )
-        avg_win = (gross_win / len(wins)) if wins else 0.0
-        avg_loss = (sum(losses) / len(losses)) if losses else 0.0
-        largest_win = max(wins) if wins else 0.0
-        largest_loss = min(losses) if losses else 0.0
-        abs_avg_loss = abs(avg_loss)
-        payoff_ratio = (
-            avg_win / abs_avg_loss
-            if abs_avg_loss > 1e-12
-            else (float("inf") if avg_win > 0.0 else 0.0)
-        )
-        if math.isfinite(payoff_ratio) and payoff_ratio > 1e-12:
-            kelly_fraction = win_rate - (1.0 - win_rate) / payoff_ratio
-        elif math.isinf(payoff_ratio) and win_rate > 0.0:
-            kelly_fraction = win_rate
-        max_consec_wins, max_consec_losses = _compute_trade_streaks(closed_pnls)
-        if closed_durs_ns:
-            avg_trade_dur_hours = float(np.mean(closed_durs_ns)) / 3_600_000_000_000.0
+    tm = _compute_trade_metrics(closed_pnls, closed_durs_ns)
 
     exposure_pct = _compute_exposure_pct(eq_ts, trades_raw)
     total_notional, total_commissions = _compute_order_totals(orders)
@@ -2138,19 +2200,19 @@ def _compute_metrics_and_frames(
         "max_drawdown_pct": max_dd,
         "calmar": calmar,
         **ext_metrics,
-        "win_rate": win_rate,
-        "expectancy": expectancy,
-        "t_stat": t_stat,
-        "profit_factor": profit_factor,
-        "payoff_ratio": payoff_ratio,
-        "avg_win": avg_win,
-        "avg_loss": avg_loss,
-        "largest_win": largest_win,
-        "largest_loss": largest_loss,
-        "max_consec_wins": max_consec_wins,
-        "max_consec_losses": max_consec_losses,
-        "avg_trade_duration_hours": avg_trade_dur_hours,
-        "kelly_fraction": kelly_fraction,
+        "win_rate": tm.win_rate,
+        "expectancy": tm.expectancy,
+        "t_stat": tm.t_stat,
+        "profit_factor": tm.profit_factor,
+        "payoff_ratio": tm.payoff_ratio,
+        "avg_win": tm.avg_win,
+        "avg_loss": tm.avg_loss,
+        "largest_win": tm.largest_win,
+        "largest_loss": tm.largest_loss,
+        "max_consec_wins": tm.max_consec_wins,
+        "max_consec_losses": tm.max_consec_losses,
+        "avg_trade_duration_hours": tm.avg_trade_dur_hours,
+        "kelly_fraction": tm.kelly_fraction,
         "exposure_pct": exposure_pct,
         "trade_count": trade_count,
         "turnover": turnover,

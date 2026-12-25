@@ -11,7 +11,7 @@ import inspect
 import pkgutil
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Protocol, TypeIs, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeIs, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -34,44 +34,48 @@ from naughty.streams import AdapterCapabilities
 lazy from naughty.adapters.binance import Binance
 lazy from naughty.adapters.hyperliquid import Hyperliquid
 
-_EXCHANGE_MODULE_ALIASES: dict[str, str] = {
-    "ax": "architect_ax",
-    "architect": "architect_ax",
-    "architect_ax": "architect_ax",
-    "betfair": "betfair",
-    "binance": "binance",
-    "bybit": "bybit",
-    "coinbase": "coinbase",
-    "deribit": "deribit",
-    "derive": "derive",
-    "dydx": "dydx",
-    "hl": "hyperliquid",
-    "hyperliquid": "hyperliquid",
-    "ib": "interactive_brokers",
-    "ibkr": "interactive_brokers",
-    "interactive_brokers": "interactive_brokers",
-    "kalshi": "kalshi",
-    "kraken": "kraken",
-    "lighter": "lighter",
-    "okx": "okx",
-    "polymarket": "polymarket",
-}
+_EXCHANGE_MODULE_ALIASES: Final[frozendict[str, str]] = frozendict(
+    {
+        "ax": "architect_ax",
+        "architect": "architect_ax",
+        "architect_ax": "architect_ax",
+        "betfair": "betfair",
+        "binance": "binance",
+        "bybit": "bybit",
+        "coinbase": "coinbase",
+        "deribit": "deribit",
+        "derive": "derive",
+        "dydx": "dydx",
+        "hl": "hyperliquid",
+        "hyperliquid": "hyperliquid",
+        "ib": "interactive_brokers",
+        "ibkr": "interactive_brokers",
+        "interactive_brokers": "interactive_brokers",
+        "kalshi": "kalshi",
+        "kraken": "kraken",
+        "lighter": "lighter",
+        "okx": "okx",
+        "polymarket": "polymarket",
+    }
+)
 
-_DEFAULT_QUOTE_CURRENCY_BY_VENUE: dict[str, str] = {
-    "HYPERLIQUID": "USDC",
-    "BINANCE": "USDT",
-    "OKX": "USDT",
-    "BYBIT": "USDT",
-    "DERIBIT": "USDC",
-    "DYDX": "USDC",
-    "KRAKEN": "USD",
-    "COINBASE": "USD",
-    "LIGHTER": "USDC",
-    "POLYMARKET": "USDC",
-    "KALSHI": "USD",
-}
+_DEFAULT_QUOTE_CURRENCY_BY_VENUE: Final[frozendict[str, str]] = frozendict(
+    {
+        "HYPERLIQUID": "USDC",
+        "BINANCE": "USDT",
+        "OKX": "USDT",
+        "BYBIT": "USDT",
+        "DERIBIT": "USDC",
+        "DYDX": "USDC",
+        "KRAKEN": "USD",
+        "COINBASE": "USD",
+        "LIGHTER": "USDC",
+        "POLYMARKET": "USDC",
+        "KALSHI": "USD",
+    }
+)
 
-_STANDARD_LIVE_STREAMS: frozenset[str] = frozenset(
+_STANDARD_LIVE_STREAMS: Final[frozenset[str]] = frozenset(
     {
         "mark_px",
         "index_px",
@@ -84,7 +88,7 @@ _STANDARD_LIVE_STREAMS: frozenset[str] = frozenset(
         "sell_vol",
     }
 )
-_SPOT_LIVE_STREAMS: frozenset[str] = frozenset(
+_SPOT_LIVE_STREAMS: Final[frozenset[str]] = frozenset(
     {
         "spread",
         "bid_sz",
@@ -94,7 +98,7 @@ _SPOT_LIVE_STREAMS: frozenset[str] = frozenset(
         "sell_vol",
     }
 )
-_SPOT_ONLY_EXCHANGES: frozenset[str] = frozenset(
+_SPOT_ONLY_EXCHANGES: Final[frozenset[str]] = frozenset(
     {
         "betfair",
         "coinbase",
@@ -236,6 +240,13 @@ def _discover_nautilus_adapter_exports(exchange: str) -> _DiscoveredAdapter:
     for attr_name in dir(mod):
         if attr_name.startswith("_"):
             continue
+        if venue_str is None and attr_name.endswith("_VENUE") and attr_name.isupper():
+            base = attr_name[: -len("_VENUE")]
+            candidate = getattr(mod, base, None)
+            if isinstance(candidate, str) and candidate:
+                venue_str = candidate
+            elif (v_obj := getattr(mod, attr_name, None)) is not None:
+                venue_str = str(v_obj)
         val = getattr(mod, attr_name)
         if attr_name.endswith("DataClientFactory") and data_factory_cls is None:
             data_factory_cls = val
@@ -249,19 +260,6 @@ def _discover_nautilus_adapter_exports(exchange: str) -> _DiscoveredAdapter:
             attr_name.endswith(("ExecutionClientConfig", "ExecClientConfig"))
         ) and exec_config_cls is None:
             exec_config_cls = val
-
-    # Resolve canonical venue string constant (e.g. OKX = "OKX", BYBIT = "BYBIT", AX = "AX")
-    for attr_name in dir(mod):
-        if attr_name.endswith("_VENUE") and attr_name.isupper():
-            base = attr_name[: -len("_VENUE")]
-            candidate = getattr(mod, base, None)
-            if isinstance(candidate, str) and candidate:
-                venue_str = candidate
-                break
-            v_obj = getattr(mod, attr_name, None)
-            if v_obj is not None:
-                venue_str = str(v_obj)
-                break
 
     if venue_str is None:
         venue_str = mod_name.upper()
@@ -650,15 +648,17 @@ def resolve_live_venue(
     )
 
 
-_BINANCE_MARKET_ALIASES: dict[str, Any] = {
-    "binance": "usdm",
-    "binance_usdm": "usdm",
-    "binance_perp": "usdm",
-    "binance_futures": "usdm",
-    "binance_spot": "spot",
-    "binance_coinm": "coinm",
-    "binance_cm": "coinm",
-}
+_BINANCE_MARKET_ALIASES: Final[frozendict[str, Any]] = frozendict(
+    {
+        "binance": "usdm",
+        "binance_usdm": "usdm",
+        "binance_perp": "usdm",
+        "binance_futures": "usdm",
+        "binance_spot": "spot",
+        "binance_coinm": "coinm",
+        "binance_cm": "coinm",
+    }
+)
 
 
 __all__ = [

@@ -594,7 +594,7 @@ class _ModeBExecutor:
         elif stage is RebalanceStage.DRAINED:
             self._rebalancer.finish_phase2()
             if precomp is not None:
-                self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+                self._sync_resting_stops(precomp=precomp)
         else:
             return False
         return True
@@ -660,7 +660,7 @@ class _ModeBExecutor:
         ctx = self._rebalancer.ctx
         leg_ctx = ctx.legs[task.leg_idx]
         if (
-            not self._host.naughty_can_open_positions()
+            (not task.reduce_only and not self._host.naughty_can_open_positions())
             or leg_ctx.stop_close_order_id is not None
             or (
                 task.phase is RebalancePhase.PHASE2_INCREASING
@@ -773,7 +773,9 @@ class _ModeBExecutor:
             case _ExecTimerAction.NOOP:
                 return
             case _ExecTimerAction.DISPATCH_TWAP_SLICE:
-                assert task.remaining_slices
+                if not task.remaining_slices:
+                    task.state = ExecTaskState.COMPLETED
+                    return
                 next_qty = task.remaining_slices.pop(0)
                 if not task.remaining_slices:
                     task.state = ExecTaskState.COMPLETED
@@ -812,7 +814,7 @@ class _ModeBExecutor:
         if old_cid is not None:
             _safe_cancel_order(self._host, old_cid)
 
-    def _sync_resting_stops(self, ts_event: int, *, precomp: PrecomputedTapeState) -> None:
+    def _sync_resting_stops(self, *, precomp: PrecomputedTapeState) -> None:
         """Maintain venue-side reduce-only StopMarketOrders for Mode B legs when resting=True."""
         sl_spec = self._spec.stop_loss_spec
         if sl_spec is None or not sl_spec.resting or sl_spec.rule.kind is PriceRuleKind.AT:
@@ -975,7 +977,7 @@ class _ModeBExecutor:
             if on_timeout == "abort_increases":
                 self.cancel_all_exec_tasks()
                 self._rebalancer.reset_to_idle()
-                self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+                self._sync_resting_stops(precomp=precomp)
                 return
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
 
@@ -1038,6 +1040,7 @@ class _ModeBExecutor:
         *,
         detail: str,
         diag_key: str,
+        order_context: str = "flatten",
         on_built: Callable[[ClientOrderId], object],
     ) -> bool:
         order = self._build_reduce_only_flatten(idx, net_pos, detail=detail)
@@ -1050,7 +1053,7 @@ class _ModeBExecutor:
             order.client_order_id,
             decision_px=self._fresh_mark_price(idx, _NAN),
             reduce_only=True,
-            order_context="stop" if diag_key == "stop_hits" else "flatten",
+            order_context=order_context,
         )
         self._host.cancel_all_orders(self._tradable_inst_ids[idx])
         self._host.submit_order(order)
@@ -1156,7 +1159,7 @@ class _ModeBExecutor:
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
             return
         if self._rebalancer.ctx.phase is RebalancePhase.IDLE:
-            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+            self._sync_resting_stops(precomp=precomp)
         check_mode_b_phase_invariant(self._rebalancer.ctx)
 
     def check_stale_flattens(self, *, precomp: PrecomputedTapeState) -> None:
@@ -1206,6 +1209,75 @@ class _ModeBExecutor:
                 on_built=lambda cid, i=idx: self._stale_flatten_cids.__setitem__(i, cid),
             )
 
+    def _maybe_session_flatten(self, ts_event: int) -> bool:
+        """Execute scheduled Mode B session flatten; return ``True`` to suppress rebalancing."""
+        if (sf_spec := self._spec.session_flatten_spec) is None:
+            return False
+        if self.next_flatten_ns is None:
+            self.next_flatten_ns = _next_flatten_ts_ns(ts_event - 1, sf_spec)
+        if ts_event < self.next_flatten_ns:
+            return False
+        self.next_flatten_ns = _next_flatten_ts_ns(ts_event, sf_spec)
+        self._abort_active_rebalance()
+        flattened = [
+            iid
+            for iid in self._tradable_inst_ids
+            if abs(float(self._host.portfolio.net_position(iid))) > _QTY_EPS
+        ]
+        for iid in flattened:
+            self._host.cancel_all_orders(iid)
+            self._host.close_all_positions(iid, reduce_only=True)
+        if flattened:
+            self._valuation.invalidate_step_equity()
+            self._diagnostics["session_flattens"] += 1
+        # The bell also blocks fresh entries when every leg is already flat.
+        return True
+
+    def _dict_basket_ready(
+        self, precomp: PrecomputedTapeState, base_active: Any, base_stale: Any
+    ) -> bool:
+        """Return False if any dict-basket leg or referenced symbol missed a bar under 'skip'."""
+        plan = self._plan
+        for ref_sym in plan.referenced_symbols:
+            ref_idx = self._tape.sym_to_idx[ref_sym]
+            if not base_active[ref_idx] and not base_stale[ref_idx]:
+                return False
+        for idx, sym in enumerate(self._tradable_symbols):
+            if base_stale[idx]:
+                continue
+            sid = plan.leg_weight_slots[sym]
+            if not _isfinite(precomp.read_float(self._tape, sid, idx)):
+                return False
+        return True
+
+    @staticmethod
+    def _compute_rebalance_mask(w_spec: Any, sc: _ModeBScratch) -> np.ndarray:
+        """Compute boolean leg mask eligible to rebalance under the configured ``DriftMode``."""
+        deltas = np.abs(sc.eff_weights - sc.actual_weights)
+        active_leg = sc.disposition != LegDisposition.SKIP
+        force_flat = sc.disposition == LegDisposition.FORCE_FLATTEN
+        if w_spec.always_close_zero:
+            zero_close_mask = (
+                active_leg
+                & (np.abs(sc.eff_weights) <= _QTY_EPS)
+                & (np.abs(sc.signed_qtys) > _QTY_EPS)
+            )
+            force_mask = force_flat | zero_close_mask
+        else:
+            force_mask = force_flat
+        leg_thresh = np.maximum(w_spec.drift, w_spec.rel_drift * np.abs(sc.eff_weights))
+        leg_exceeded = active_leg & (deltas >= leg_thresh) & (deltas > _QTY_EPS)
+
+        dm = w_spec.drift_mode
+        if dm is DriftMode.PER_LEG:
+            return force_mask | leg_exceeded
+        if dm is DriftMode.BASKET_MAX:
+            return active_leg if bool(np.any(leg_exceeded)) else force_mask
+        l1_d = float(deltas[active_leg].sum())
+        l1_tgt = float(np.abs(sc.eff_weights[active_leg]).sum())
+        l1_thresh = max(w_spec.drift, w_spec.rel_drift * l1_tgt)
+        return active_leg if (l1_d >= l1_thresh and l1_d > _QTY_EPS) else force_mask
+
     def evaluate(self, ts_event: int, *, precomp: PrecomputedTapeState, is_live: bool) -> None:
         self._last_precomp = precomp
         # 1. Emergency .stop_loss(...) on every base step
@@ -1213,25 +1285,8 @@ class _ModeBExecutor:
             self.check_emergency_stops(ts_event, precomp=precomp)
 
         # 1b. Optional session_flatten for Mode B
-        if (sf_spec := self._spec.session_flatten_spec) is not None:
-            if self.next_flatten_ns is None:
-                self.next_flatten_ns = _next_flatten_ts_ns(ts_event - 1, sf_spec)
-            if ts_event >= self.next_flatten_ns:
-                self.next_flatten_ns = _next_flatten_ts_ns(ts_event, sf_spec)
-                self._abort_active_rebalance()
-                flattened = [
-                    iid
-                    for iid in self._tradable_inst_ids
-                    if abs(float(self._host.portfolio.net_position(iid))) > _QTY_EPS
-                ]
-                for iid in flattened:
-                    self._host.cancel_all_orders(iid)
-                    self._host.close_all_positions(iid, reduce_only=True)
-                if flattened:
-                    self._valuation.invalidate_step_equity()
-                    self._diagnostics["session_flattens"] += 1
-                # The bell also blocks fresh entries when every leg is already flat.
-                return
+        if self._maybe_session_flatten(ts_event):
+            return
 
         # 1c. Immediate stale_expired / Universe.max_stale flatten on every base step
         self.check_stale_flattens(precomp=precomp)
@@ -1249,17 +1304,8 @@ class _ModeBExecutor:
         num_legs = len(self._tradable_symbols)
 
         # Suppress dict basket rebalance if any referenced symbol missed a bar under 'skip'
-        if w_spec.is_dict:
-            for ref_sym in plan.referenced_symbols:
-                ref_idx = self._tape.sym_to_idx[ref_sym]
-                if not base_active[ref_idx] and not base_stale[ref_idx]:
-                    return
-            for idx, sym in enumerate(self._tradable_symbols):
-                if base_stale[idx]:
-                    continue
-                sid = plan.leg_weight_slots[sym]
-                if not _isfinite(precomp.read_float(self._tape, sid, idx)):
-                    return
+        if w_spec.is_dict and not self._dict_basket_ready(precomp, base_active, base_stale):
+            return
 
         # Cancel stale orders if a previous rebalance cycle is still in-flight
         self._abort_active_rebalance()
@@ -1397,31 +1443,7 @@ class _ModeBExecutor:
                 sc.eff_weights[idx] = eff_w
 
         # DriftMode filter
-        deltas = np.abs(sc.eff_weights - sc.actual_weights)
-        active_leg = sc.disposition != LegDisposition.SKIP
-        force_flat = sc.disposition == LegDisposition.FORCE_FLATTEN
-        if w_spec.always_close_zero:
-            zero_close_mask = (
-                active_leg
-                & (np.abs(sc.eff_weights) <= _QTY_EPS)
-                & (np.abs(sc.signed_qtys) > _QTY_EPS)
-            )
-            force_mask = force_flat | zero_close_mask
-        else:
-            force_mask = force_flat
-        leg_thresh = np.maximum(w_spec.drift, w_spec.rel_drift * np.abs(sc.eff_weights))
-        leg_exceeded = active_leg & (deltas >= leg_thresh) & (deltas > _QTY_EPS)
-
-        dm = w_spec.drift_mode
-        if dm is DriftMode.PER_LEG:
-            rebal_mask = force_mask | leg_exceeded
-        elif dm is DriftMode.BASKET_MAX:
-            rebal_mask = active_leg if bool(np.any(leg_exceeded)) else force_mask
-        else:
-            l1_d = float(deltas[active_leg].sum())
-            l1_tgt = float(np.abs(sc.eff_weights[active_leg]).sum())
-            l1_thresh = max(w_spec.drift, w_spec.rel_drift * l1_tgt)
-            rebal_mask = active_leg if (l1_d >= l1_thresh and l1_d > _QTY_EPS) else force_mask
+        rebal_mask = self._compute_rebalance_mask(w_spec, sc)
 
         if not bool(np.any(rebal_mask)):
             return
@@ -1439,7 +1461,6 @@ class _ModeBExecutor:
             px = float(sc.mark_prices[idx])
             if meta is None or not _isfinite(px) or px <= 0.0:
                 continue
-            iid = self._tradable_inst_ids[idx]
             cur_qty = float(sc.signed_qtys[idx])
             w_tgt = float(sc.eff_weights[idx])
             w_act = float(sc.actual_weights[idx])
@@ -1506,7 +1527,7 @@ class _ModeBExecutor:
                 p2_targets.append((idx, w_tgt))
 
         if not p1_orders and not p2_targets:
-            self._sync_resting_stops(ts_event, precomp=precomp)
+            self._sync_resting_stops(precomp=precomp)
             return
 
         if p1_orders:
@@ -1565,7 +1586,7 @@ class _ModeBExecutor:
             <= 0.0
         ):
             self._rebalancer.finish_phase2()
-            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+            self._sync_resting_stops(precomp=precomp)
             check_mode_b_phase_invariant(ctx)
             return False
 
@@ -1624,7 +1645,6 @@ class _ModeBExecutor:
                 is_reduce_only=False,
             ):
                 continue
-            pending_batch_notional += order_notional
 
             ord_p2 = self._plan_leg_order(
                 leg_idx=leg_i,
@@ -1640,11 +1660,12 @@ class _ModeBExecutor:
             if ord_p2 is None:
                 self._diagnostics["dust_skips"] += 1
                 continue
+            pending_batch_notional += order_notional
             p2_orders.append((leg_i, px, ord_p2))
 
         if not p2_orders:
             self._rebalancer.finish_phase2()
-            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+            self._sync_resting_stops(precomp=precomp)
             check_mode_b_phase_invariant(ctx)
             return False
 
@@ -1741,6 +1762,7 @@ class _ModeBExecutor:
                 net_pos,
                 detail="emergency_stop",
                 diag_key="stop_hits",
+                order_context="stop",
                 on_built=lambda cid, i=idx, sign=1 if net_qty > 0.0 else -1: (
                     self._rebalancer.trigger_leg_stop(
                         leg_idx=i, position_sign=sign, ts_event=ts_event, close_order_id=cid

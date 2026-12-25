@@ -328,20 +328,7 @@ class NaughtyStrategy(NautilusStrategy):
             model_history_window(self._portfolio_model) if self._portfolio_model is not None else 0
         )
 
-        self._inst_map: dict[str, InstrumentId] = dict(plan.instrument_map)
-        self._tradable_symbols: tuple[str, ...] = plan.tradable_symbols
-        self._tradable_inst_ids: tuple[InstrumentId, ...] = tuple(
-            self._inst_map[s] for s in self._tradable_symbols
-        )
-        self._tradable_inst_id_strs: tuple[str, ...] = tuple(
-            str(iid) for iid in self._tradable_inst_ids
-        )
-        self._inst_id_to_tradable_idx: dict[InstrumentId, int] = {
-            iid: idx for idx, iid in enumerate(self._tradable_inst_ids)
-        }
-        self._venues: tuple[Venue, ...] = tuple(
-            dict.fromkeys(iid.venue for iid in self._tradable_inst_ids)
-        )
+        self._bind_plan_instruments(plan)
 
         self._tape = _compile_tape(plan)
         self._precomp = PrecomputedTapeState()
@@ -355,13 +342,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._normalize_bar_ts: bool = False
         self._bars_timestamp_on_close: bool | None = True
         self._exempt_bar_ts_norm_types: frozenset[BarType] = frozenset()
-        for tf_i, sub in enumerate(self._tape.sub_tapes):
-            for sym_i in sub.sym_indices:
-                sym = self._tape.all_symbols[sym_i]
-                bt = _make_external_bar_type(self._inst_map[sym], sub.timeframe)
-                self._bar_type_to_feed[bt] = (tf_i, sym_i)
-                self._feed_to_bar_type[(tf_i, sym_i)] = bt
-                self._subscribe_bar_types.append(bt)
+        self._subscribe_bar_types = [bt for _, bt in self._rebuild_feed_maps()]
 
         self._every_ns: int | None = (
             parse_timeframe_ns(strategy_spec.weights_spec.every)
@@ -1209,6 +1190,36 @@ class NaughtyStrategy(NautilusStrategy):
             ts_init=raw_ts_init if isinstance(raw_ts_init, int) else None,
         )
 
+    def _bind_plan_instruments(self, plan: StrategyPlan) -> None:
+        assert plan.tradable_symbols is not None and plan.instrument_map is not None
+        self._inst_map: dict[str, InstrumentId] = dict(plan.instrument_map)
+        self._tradable_symbols: tuple[str, ...] = plan.tradable_symbols
+        self._tradable_inst_ids: tuple[InstrumentId, ...] = tuple(
+            self._inst_map[s] for s in self._tradable_symbols
+        )
+        self._tradable_inst_id_strs: tuple[str, ...] = tuple(
+            str(iid) for iid in self._tradable_inst_ids
+        )
+        self._inst_id_to_tradable_idx: dict[InstrumentId, int] = {
+            iid: idx for idx, iid in enumerate(self._tradable_inst_ids)
+        }
+        self._venues: tuple[Venue, ...] = tuple(
+            dict.fromkeys(iid.venue for iid in self._tradable_inst_ids)
+        )
+
+    def _rebuild_feed_maps(self) -> list[tuple[str, BarType]]:
+        self._bar_type_to_feed = {}
+        self._feed_to_bar_type = {}
+        feeds: list[tuple[str, BarType]] = []
+        for tf_i, sub in enumerate(self._tape.sub_tapes):
+            for sym_i in sub.sym_indices:
+                sym = self._tape.all_symbols[sym_i]
+                bt = _make_external_bar_type(self._inst_map[sym], sub.timeframe)
+                self._bar_type_to_feed[bt] = (tf_i, sym_i)
+                self._feed_to_bar_type[(tf_i, sym_i)] = bt
+                feeds.append((sym, bt))
+        return feeds
+
     def naughty_add_symbols(
         self,
         new_instruments: Mapping[str, InstrumentId | str],
@@ -1272,14 +1283,7 @@ class NaughtyStrategy(NautilusStrategy):
             raise CompilationError("naughty_add_symbols produced an incomplete StrategyPlan.")
 
         self._plan = new_plan
-        self._inst_map = dict(new_plan.instrument_map)
-        self._tradable_symbols = new_plan.tradable_symbols
-        self._tradable_inst_ids = tuple(self._inst_map[s] for s in self._tradable_symbols)
-        self._tradable_inst_id_strs = tuple(str(iid) for iid in self._tradable_inst_ids)
-        self._inst_id_to_tradable_idx = {
-            iid: idx for idx, iid in enumerate(self._tradable_inst_ids)
-        }
-        self._venues = tuple(dict.fromkeys(iid.venue for iid in self._tradable_inst_ids))
+        self._bind_plan_instruments(new_plan)
 
         self._tape = _compile_tape(new_plan)
         self._precomp = PrecomputedTapeState()
@@ -1294,20 +1298,10 @@ class NaughtyStrategy(NautilusStrategy):
             if new_sym_i is not None:
                 self._last_ref_bar_ts[(tf_i, new_sym_i)] = ts
 
-        self._bar_type_to_feed = {}
-        self._feed_to_bar_type = {}
-        all_new_bar_types: list[BarType] = []
-        added_bar_types: list[BarType] = []
         added_set = set(added)
-        for tf_i, sub in enumerate(self._tape.sub_tapes):
-            for sym_i in sub.sym_indices:
-                sym = self._tape.all_symbols[sym_i]
-                bt = _make_external_bar_type(self._inst_map[sym], sub.timeframe)
-                self._bar_type_to_feed[bt] = (tf_i, sym_i)
-                self._feed_to_bar_type[(tf_i, sym_i)] = bt
-                all_new_bar_types.append(bt)
-                if sym in added_set:
-                    added_bar_types.append(bt)
+        feeds = self._rebuild_feed_maps()
+        all_new_bar_types = [bt for _, bt in feeds]
+        added_bar_types = [bt for sym, bt in feeds if sym in added_set]
 
         kept_subscribed = [bt for bt in all_new_bar_types if bt in old_subscribed]
         if subscribe:
@@ -1950,9 +1944,7 @@ class NaughtyStrategy(NautilusStrategy):
 
     def _flush_precomp_ts(self, ts_event: int, *, allow_orders: bool) -> None:
         self._precomp.finish_timestamp()
-        bctx = self._barrier.ctx
-        bctx.last_flushed_ts_event = ts_event
-        bctx.phase = BarrierPhase.FLUSHED
+        self._barrier.mark_flushed(ts_event)
         self._process_precomputed_step(ts_event, allow_orders=allow_orders)
 
     def on_bar(self, bar: Bar) -> None:
@@ -1996,8 +1988,7 @@ class NaughtyStrategy(NautilusStrategy):
                 if ts_event <= bctx.last_flushed_ts_event:
                     self._barrier.late_bars += 1
                     return
-                bctx.last_flushed_ts_event = ts_event
-                bctx.phase = BarrierPhase.FLUSHED
+                self._barrier.mark_flushed(ts_event)
                 if precomp.active:
                     self._process_precomputed_step(ts_event, allow_orders=True)
                     return
@@ -2200,9 +2191,11 @@ class NaughtyStrategy(NautilusStrategy):
         if trip is not None:
             self._handle_risk_trip(trip)
 
-    def on_order_rejected(self, event: OrderRejected) -> None:
+    def _handle_rejected_or_denied(
+        self, event: OrderRejected | OrderDenied, *, event_name: str
+    ) -> None:
         if self._plan.mode is StrategyMode.MODE_POLICY:
-            self._record_order_rejection(event, event_name="order_rejected")
+            self._record_order_rejection(event, event_name=event_name)
         self._handle_terminal_nonfill_order(
             event.client_order_id,
             event.instrument_id,
@@ -2210,19 +2203,13 @@ class NaughtyStrategy(NautilusStrategy):
             reason=str(getattr(event, "reason", "")),
         )
         if self._plan.mode is not StrategyMode.MODE_POLICY:
-            self._record_order_rejection(event, event_name="order_rejected")
+            self._record_order_rejection(event, event_name=event_name)
+
+    def on_order_rejected(self, event: OrderRejected) -> None:
+        self._handle_rejected_or_denied(event, event_name="order_rejected")
 
     def on_order_denied(self, event: OrderDenied) -> None:
-        if self._plan.mode is StrategyMode.MODE_POLICY:
-            self._record_order_rejection(event, event_name="order_denied")
-        self._handle_terminal_nonfill_order(
-            event.client_order_id,
-            event.instrument_id,
-            is_rejected=True,
-            reason=str(getattr(event, "reason", "")),
-        )
-        if self._plan.mode is not StrategyMode.MODE_POLICY:
-            self._record_order_rejection(event, event_name="order_denied")
+        self._handle_rejected_or_denied(event, event_name="order_denied")
 
     def _handle_modify_failed(
         self, event: OrderModifyRejected | OrderModifyDenied, *, event_name: str

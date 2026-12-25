@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from typing import Any, NamedTuple
-lazy from collections.abc import Iterable, Sequence
+lazy from collections.abc import Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -155,11 +155,32 @@ def _inspect_stage1_coarse_spec(
     )
 
 
+class _Stage1Scope(NamedTuple):
+    """Minimal data scope required to evaluate a batch of Stage-1 universe specs."""
+
+    timeframes: frozenset[str]
+    streams: frozenset[str]
+    bar_fields: frozenset[str]
+    referenced_symbols: frozenset[str]
+    common_excluded: frozenset[str]
+
+
+def _filter_aux_streams(
+    aux: Mapping[str, np.ndarray],
+    needed_streams: frozenset[str] | None,
+) -> Mapping[str, np.ndarray]:
+    if needed_streams is None:
+        return aux
+    if not needed_streams or not aux:
+        return {}
+    return {k: v for k, v in aux.items() if k in needed_streams}
+
+
 def _collect_stage1_scope(
     specs: Iterable[Universe],
     *,
     base_timeframe: str,
-) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+) -> _Stage1Scope:
     """Collect Stage-1 timeframes, streams, bar fields, referenced symbols, and common excludes."""
     needed_tfs: set[str] = {base_timeframe}
     needed_streams: set[str] = set()
@@ -189,12 +210,12 @@ def _collect_stage1_scope(
                     needed_bar_fields.add(node.field)
                 stack.extend(node.children())
 
-    return (
-        frozenset(needed_tfs),
-        frozenset(needed_streams),
-        frozenset(needed_bar_fields),
-        frozenset(needed_refs),
-        frozenset(common_excluded or ()),
+    return _Stage1Scope(
+        timeframes=frozenset(needed_tfs),
+        streams=frozenset(needed_streams),
+        bar_fields=frozenset(needed_bar_fields),
+        referenced_symbols=frozenset(needed_refs),
+        common_excluded=frozenset(common_excluded or ()),
     )
 
 
@@ -237,11 +258,6 @@ def _build_stage1_quantized_ohlcv(
                 if q_ohlcv is None:
                     continue
                 if needed_streams is not None:
-                    slim_aux = (
-                        {k: v for k, v in q_ohlcv.aux.items() if k in needed_streams}
-                        if (needed_streams and q_ohlcv.aux)
-                        else {}
-                    )
                     q_ohlcv = QuantizedOhlcv(
                         q_ohlcv.ts_event,
                         q_ohlcv.open,
@@ -249,7 +265,7 @@ def _build_stage1_quantized_ohlcv(
                         q_ohlcv.low,
                         q_ohlcv.close,
                         q_ohlcv.volume,
-                        slim_aux,
+                        _filter_aux_streams(q_ohlcv.aux, needed_streams),
                     )
                 out[(alias, tf_key)] = q_ohlcv
             continue
@@ -277,15 +293,6 @@ def _build_stage1_quantized_ohlcv(
                 q_low = bar_series.low
             q_close = _quantize_fixed_f64(bar_series.close, p_prec)
             q_vol = _quantize_fixed_f64(bar_series.volume, s_prec) if need_v else bar_series.volume
-            slim_aux = (
-                bar_series.aux
-                if needed_streams is None
-                else (
-                    {k: v for k, v in bar_series.aux.items() if k in needed_streams}
-                    if (needed_streams and bar_series.aux)
-                    else {}
-                )
-            )
             out[(alias, tf_key)] = QuantizedOhlcv(
                 bar_series.ts_event,
                 q_open,
@@ -293,7 +300,7 @@ def _build_stage1_quantized_ohlcv(
                 q_low,
                 q_close,
                 q_vol,
-                slim_aux,
+                _filter_aux_streams(bar_series.aux, needed_streams),
             )
     return out
 

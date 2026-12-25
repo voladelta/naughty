@@ -587,7 +587,7 @@ class CausalBarRollup:
         for sym, raw_acc in raw_accs.items():
             if (
                 isinstance(sym, str)
-                and sym not in self._accumulators
+                and ((existing := self._accumulators.get(sym)) is None or existing.bucket_id < 0)
                 and isinstance(raw_acc, Mapping)
             ):
                 acc = _BucketAccumulator.from_dict(raw_acc)
@@ -1044,7 +1044,7 @@ class EwmaVolTargetAllocator:
         self._completed_days = max(0, cd) if cd is not None else 0
         last_ts = _decode_opt_int(state.get("last_ts"))
         day_id = _decode_opt_int(state.get("cur_day_id"))
-        if last_ts is not None and last_ts % _DAY_NS and day_id == last_ts // _DAY_NS:
+        if last_ts is not None and last_ts % _DAY_NS and day_id == (last_ts - 1) // _DAY_NS:
             gross = _decode_finite_float_map(state.get("cur_day_gross"))
             self._day = _TradingDay(day_id, last_ts, gross)
         else:
@@ -1233,6 +1233,16 @@ class _TrackingReturns:
     last_ts: int
 
 
+@dataclass(frozen=True, slots=True)
+class _WeightsCache:
+    """Cached net target weights paired with the exact inputs that produced them."""
+
+    version: int
+    active_mask: frozendict[str, bool]
+    effective_scales: frozendict[str, float] | None
+    net_weights: frozendict[str, float]
+
+
 class CompositePortfolioModel:
     """Strictly-causal multi-sleeve Mode B ``PortfolioModel`` with mixed-timeframe rollups.
 
@@ -1315,12 +1325,10 @@ class CompositePortfolioModel:
         self._alloc_prev_closes: dict[str, float] = {}
         self._alloc_prev_close_ts: dict[str, int] = {}
         self._latest_effective_scales: dict[str, float] = dict(self._base_sleeve_scales)
-        self._cached_effective_scales: dict[str, float] | None = None
         self._paused: bool = False
         self._weights_version: int = 0
-        self._cached_weights_version: int = -1
-        self._cached_active_mask: frozendict[str, bool] | None = None
-        self._cached_net_weights: dict[str, float] | None = None
+        self._weights_cache: _WeightsCache | None = None
+        self._last_net_weights: dict[str, float] = {}
 
         self.required_streams: frozenset[str] = frozenset(req_streams)
         self.exclude_symbols: frozenset[str] = explicit_exclude | common_sleeve_exclude
@@ -1451,7 +1459,7 @@ class CompositePortfolioModel:
     def paused(self, value: bool) -> None:
         require_bool_flag(value, "paused")
         if value != self._paused:
-            self._cached_weights_version = -1
+            self._weights_cache = None
         self._paused = value
 
     @property
@@ -1733,31 +1741,34 @@ class CompositePortfolioModel:
             eff_scales = None
 
         active_mask = ctx.active_mask
+        cache = self._weights_cache
         if (
-            self._cached_weights_version == self._weights_version
-            and self._cached_net_weights is not None
-            and self._cached_active_mask is not None
-            and active_mask == self._cached_active_mask
-            and (eff_scales is None or eff_scales == self._cached_effective_scales)
+            cache is not None
+            and cache.version == self._weights_version
+            and active_mask == cache.active_mask
+            and (eff_scales is None or eff_scales == cache.effective_scales)
         ):
-            return dict(self._cached_net_weights)
+            return dict(cache.net_weights)
 
         net_weights = self._aggregate_and_cap_weights(active_mask, effective_scales=eff_scales)
 
         # Removing a hedge or rescaling a sleeve can increase net exposure
         # even when every individual sleeve is reducing its own target.
         if self._paused:
-            previous = self._cached_net_weights or {}
+            previous = self._last_net_weights
             net_weights = {
                 sym: reduced
                 for sym, weight in net_weights.items()
                 if (reduced := _apply_pause_clamp(previous.get(sym, 0.0), weight)) != 0.0
             }
 
-        self._cached_weights_version = self._weights_version
-        self._cached_active_mask = frozendict(active_mask)
-        self._cached_effective_scales = dict(eff_scales) if eff_scales is not None else None
-        self._cached_net_weights = net_weights
+        self._last_net_weights = net_weights
+        self._weights_cache = _WeightsCache(
+            version=self._weights_version,
+            active_mask=frozendict(active_mask),
+            effective_scales=frozendict(eff_scales) if eff_scales is not None else None,
+            net_weights=frozendict(net_weights),
+        )
         return dict(net_weights)
 
     def _aggregate_and_cap_weights(
@@ -1831,7 +1842,7 @@ class CompositePortfolioModel:
         out: dict[str, Any] = {
             "paused": self._paused,
             "sleeves": {rt.spec.name: rt.save_state() for rt in self._sleeves},
-            "net_weights": _encode_finite_float_map(self._cached_net_weights or {}),
+            "net_weights": _encode_finite_float_map(self._last_net_weights),
         }
         if self._allocator is not None:
             out["allocator"] = self._allocator.save_state()
@@ -1894,8 +1905,8 @@ class CompositePortfolioModel:
                     ):
                         self._alloc_prev_close_ts[sym] = sym_ts
         self._weights_version += 1
-        self._cached_net_weights = _decode_finite_float_map(raw_net)
-        self._cached_effective_scales = None
+        self._weights_cache = None
+        self._last_net_weights = _decode_finite_float_map(raw_net)
 
     def reset(self) -> None:
         """Reset pause gate, all sleeve models, rollups, allocator, histories, and caches."""
@@ -1909,10 +1920,8 @@ class CompositePortfolioModel:
         self._alloc_prev_close_ts.clear()
         self._latest_effective_scales = dict(self._base_sleeve_scales)
         self._weights_version += 1
-        self._cached_weights_version = -1
-        self._cached_active_mask = None
-        self._cached_effective_scales = None
-        self._cached_net_weights = None
+        self._weights_cache = None
+        self._last_net_weights = {}
 
 
 __all__ = [

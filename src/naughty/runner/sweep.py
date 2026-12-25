@@ -165,6 +165,36 @@ class _SweepPoolHolder:
 _SWEEP_POOL_HOLDER = _SweepPoolHolder()
 
 
+def _compile_bound_strategy(
+    strategy: Strategy,
+    bound_plan: StrategyPlan,
+    dataset: _PreparedDataset,
+    *,
+    missing_bar: MissingBarPolicy,
+    ffill_limit: FfillLimitInput,
+    stale_position: StalePositionPolicy,
+    sync_grace_ms: int,
+    rebalance_timeout_ms: int,
+    reference_only: tuple[str, ...],
+) -> Any:
+    compiled = strategy.compile(
+        instruments=dataset.instrument_id_strs,
+        timeframe=dataset.timeframe,
+        missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
+        stale_position=stale_position,
+        sync_grace_ms=sync_grace_ms,
+        rebalance_timeout_ms=rebalance_timeout_ms,
+        reference_only=reference_only,
+        _plan=bound_plan,
+    )
+    if dataset.stage1_universe_overrides:
+        override = dataset.stage1_universe_overrides.get(bound_plan.universe_spec.cse_key())
+        if override is not None:
+            compiled.naughty_set_stage1_universe_override(override)
+    return compiled
+
+
 @dataclass(frozen=True, slots=True)
 class _SweepSharedConfig:
     """Pickle-safe shared backtest configuration sent once per sweep worker chunk."""
@@ -188,22 +218,17 @@ class _SweepSharedConfig:
         dataset: _PreparedDataset | None = None,
     ) -> Any:
         ds = self.dataset if dataset is None else dataset
-        compiled = item.strategy.compile(
-            instruments=ds.instrument_id_strs,
-            timeframe=ds.timeframe,
+        return _compile_bound_strategy(
+            item.strategy,
+            item.bound_plan,
+            ds,
             missing_bar=self.missing_bar,
             ffill_limit=self.ffill_limit,
             stale_position=self.stale_position,
             sync_grace_ms=self.sync_grace_ms,
             rebalance_timeout_ms=self.rebalance_timeout_ms,
             reference_only=self.ref_tuple,
-            _plan=item.bound_plan,
         )
-        if ds.stage1_universe_overrides:
-            override = ds.stage1_universe_overrides.get(item.bound_plan.universe_spec.cse_key())
-            if override is not None:
-                compiled.naughty_set_stage1_universe_override(override)
-        return compiled
 
 
 @dataclass(frozen=True, slots=True)
@@ -642,23 +667,19 @@ def run(
         symbol=symbol,
         reference_only=ref_only,
     )
-    compiled = strategy.compile(
-        instruments=dataset.instrument_id_strs,
-        timeframe=dataset.timeframe,
+    compiled = _compile_bound_strategy(
+        strategy,
+        bound_plan,
+        dataset,
         missing_bar=missing_bar,
         ffill_limit=ffill_limit,
         stale_position=stale_position,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
         reference_only=ref_only,
-        _plan=bound_plan,
     )
     if observer is not None:
         compiled.naughty_set_observer(observer)
-    if dataset.stage1_universe_overrides:
-        override = dataset.stage1_universe_overrides.get(bound_plan.universe_spec.cse_key())
-        if override is not None:
-            compiled.naughty_set_stage1_universe_override(override)
     return execute_nautilus_backtest(
         compiled,
         dataset=dataset,

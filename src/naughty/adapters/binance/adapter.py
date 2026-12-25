@@ -195,13 +195,15 @@ def build_binance_fee_presets() -> dict[str, Fees]:
     return dict(BINANCE_FEE_PRESETS)
 
 
-BinanceMarginTypeLiteral = Literal["isolated", "cross"]
+type BinanceMarginTypeLiteral = Literal["isolated", "cross"]
 
-_BINANCE_EXCHANGE_INFO_ENDPOINTS: Final[dict[BinanceMarket, tuple[str, str]]] = {
-    BinanceMarket.SPOT: ("https://api.binance.com", "/api/v3/exchangeInfo"),
-    BinanceMarket.USDM: ("https://fapi.binance.com", "/fapi/v1/exchangeInfo"),
-    BinanceMarket.COINM: ("https://dapi.binance.com", "/dapi/v1/exchangeInfo"),
-}
+_BINANCE_EXCHANGE_INFO_ENDPOINTS: Final[frozendict[BinanceMarket, tuple[str, str]]] = frozendict(
+    {
+        BinanceMarket.SPOT: ("https://api.binance.com", "/api/v3/exchangeInfo"),
+        BinanceMarket.USDM: ("https://fapi.binance.com", "/fapi/v1/exchangeInfo"),
+        BinanceMarket.COINM: ("https://dapi.binance.com", "/dapi/v1/exchangeInfo"),
+    }
+)
 
 
 def _normalize_binance_margin_type(

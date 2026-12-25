@@ -971,3 +971,34 @@ def test_serve_forever_cannot_stop_a_replacement_server(
         assert server.server_address == restarted[0]
     finally:
         server.stop()
+
+
+@pytest.mark.parametrize("bad_timeout", [None, "bad", True, -1, 0, "nan", "inf"])
+def test_ops_server_flatten_rejects_invalid_timeout(tmp_path: Path, bad_timeout: Any) -> None:
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    with ExitStack() as locks:
+        _seed_managed_run(runs_dir, "btc-long", running=True, lock_stack=locks)
+        cfg = OpsServerConfig(
+            runs_dir=runs_dir,
+            host="127.0.0.1",
+            port=0,
+            control_token="ctrl-secret",
+            allow_control=True,
+        )
+        with OpsServer(cfg) as srv:
+            host, port = srv.server_address
+            with httpx.Client(base_url=f"http://{host}:{port}", timeout=5.0) as client:
+                res = client.post(
+                    "/v1/runs/btc-long/flatten",
+                    headers={"Authorization": "Bearer ctrl-secret"},
+                    json={"timeout": bad_timeout},
+                )
+                assert res.status_code == 400
+                assert res.json()["error"] == "invalid_timeout"
+
+
+def test_run_manifest_from_dict_ignores_bytes_symbols() -> None:
+    for raw in (b"BTC", bytearray(b"BTC")):
+        manifest = RunManifest.from_dict({"name": "r1", "symbols": raw})
+        assert manifest.symbols == ()

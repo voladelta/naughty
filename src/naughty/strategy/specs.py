@@ -459,24 +459,9 @@ class OrderSpec:
                     f"Order.limit_chase(chase_interval_secs=...) must be > 0, got {iv}."
                 )
             object.__setattr__(self, "chase_interval_secs", float(iv))
-            if (
-                isinstance(self.max_chases, bool)
-                or not isinstance(self.max_chases, int)
-                or self.max_chases < 1
-            ):
-                raise InvalidExprError(
-                    "Order.limit_chase(max_chases=...) must be a positive int, "
-                    f"got {self.max_chases!r}."
-                )
+            require_int_ge(self.max_chases, "Order.limit_chase(max_chases=...)", 1)
         else:
-            if (
-                isinstance(self.twap_slices, bool)
-                or not isinstance(self.twap_slices, int)
-                or self.twap_slices < 2
-            ):
-                raise InvalidExprError(
-                    f"Order.twap(slices=...) must be an int >= 2, got {self.twap_slices!r}."
-                )
+            require_int_ge(self.twap_slices, "Order.twap(slices=...)", 2)
             t_iv = require_finite_number(self.twap_interval_secs, "Order.twap(interval_secs=...)")
             if t_iv <= 0.0:
                 raise InvalidExprError(f"Order.twap(interval_secs=...) must be > 0, got {t_iv}.")

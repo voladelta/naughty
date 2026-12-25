@@ -138,15 +138,10 @@ def _bind_custom_aux_pollers(
             continue
         source_name = str(getattr(poller, "name", None) or type(poller).__name__)
         raw_interval = poller.live_poll_interval_secs(active)
-        if (
-            isinstance(raw_interval, bool)
-            or not math.isfinite(interval_secs := float(raw_interval))
-            or interval_secs <= 0.0
-        ):
-            raise ValueError(
-                f"live_poll_interval_secs() for {source_name!r} must be a positive finite float, "
-                f"got {raw_interval!r}"
-            )
+        interval_secs = require_finite_secs(
+            raw_interval,
+            f"live_poll_interval_secs() for {source_name!r}",
+        )
         bound.append(
             _ActiveAuxPoller(
                 poller=poller,
@@ -1190,17 +1185,7 @@ class _LiveAuxBridgeActor(DataActor):
             return ()
 
         canon_fn = getattr(venue, "canonical_symbol", canonical_hl_coin)
-        inst_subs = [
-            fn
-            for enabled, fn in (
-                (self._sub_plan.quotes, self.subscribe_quotes),
-                (self._sub_plan.trades, self.subscribe_trades),
-                (self._sub_plan.mark_prices, self.subscribe_mark_prices),
-                (self._sub_plan.index_prices, self.subscribe_index_prices),
-                (self._sub_plan.funding_rates, self.subscribe_funding_rates),
-            )
-            if enabled
-        ]
+        inst_subs = self._instrument_subscribers()
         new_bts: list[BarType] = []
         compiled_bts = set(getattr(self._compiled, "_subscribe_bar_types", ()))
         added_ts = self._resolve_dispatch_ts_ns(None)
@@ -1410,6 +1395,19 @@ class _LiveAuxBridgeActor(DataActor):
             if wait_secs > 0.0:
                 self._stop_event.wait(wait_secs)
 
+    def _instrument_subscribers(self) -> tuple[Callable[[InstrumentId], None], ...]:
+        return tuple(
+            fn
+            for enabled, fn in (
+                (self._sub_plan.quotes, self.subscribe_quotes),
+                (self._sub_plan.trades, self.subscribe_trades),
+                (self._sub_plan.mark_prices, self.subscribe_mark_prices),
+                (self._sub_plan.index_prices, self.subscribe_index_prices),
+                (self._sub_plan.funding_rates, self.subscribe_funding_rates),
+            )
+            if enabled
+        )
+
     @property
     def paper_cache_verified(self) -> bool:
         return self._expected_paper_cash is None
@@ -1441,17 +1439,7 @@ class _LiveAuxBridgeActor(DataActor):
             self._symbol_by_inst_id.values(), self._started_ts_ns
         )
         self._audit_startup_account_state(self._started_ts_ns)
-        inst_subs = [
-            fn
-            for enabled, fn in (
-                (self._sub_plan.quotes, self.subscribe_quotes),
-                (self._sub_plan.trades, self.subscribe_trades),
-                (self._sub_plan.mark_prices, self.subscribe_mark_prices),
-                (self._sub_plan.index_prices, self.subscribe_index_prices),
-                (self._sub_plan.funding_rates, self.subscribe_funding_rates),
-            )
-            if enabled
-        ]
+        inst_subs = self._instrument_subscribers()
         for inst_id in self._symbol_by_inst_id:
             if self.cache.instrument(inst_id) is None:
                 self._logger.log("instrument_missing", instrument_id=str(inst_id))

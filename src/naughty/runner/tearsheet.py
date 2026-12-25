@@ -14,7 +14,7 @@ import polars as pl
 
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner.data import _DAY_NS
-lazy from naughty.runner.results import _compute_cagr, _drawdown_intervals
+lazy from naughty.runner.results import _compute_cagr, _drawdown_intervals, _step_returns
 lazy from naughty.runner.venues import AssetClass
 lazy from naughty.validation import stats as _vstats
 
@@ -292,11 +292,10 @@ def _align_benchmark(
     if isinstance(benchmark, pl.DataFrame):
         if benchmark.height == 0:
             raise InvalidExprError("Benchmark DataFrame is empty.")
-        val_col: str | None = None
-        for cand in ("equity", "close", "price", "value"):
-            if cand in benchmark.columns:
-                val_col = cand
-                break
+        val_col = next(
+            (cand for cand in ("equity", "close", "price", "value") if cand in benchmark.columns),
+            None,
+        )
         if val_col is None:
             float_cols = [c for c in benchmark.columns if benchmark.schema[c].is_numeric()]
             if len(float_cols) == 1:
@@ -353,12 +352,8 @@ def _compute_benchmark_stats(
     tf_ns: int,
     ppy: float,
 ) -> BenchmarkStats:
-    prev_s = np.concatenate(([initial_capital], eq_vals[:-1]))
-    s_rets = np.where(prev_s > 0.0, (eq_vals - prev_s) / np.where(prev_s > 0.0, prev_s, 1.0), 0.0)
-    prev_b = np.concatenate(([initial_capital], bench_vals[:-1]))
-    b_rets = np.where(
-        prev_b > 0.0, (bench_vals - prev_b) / np.where(prev_b > 0.0, prev_b, 1.0), 0.0
-    )
+    s_rets = _step_returns(eq_vals, initial_capital)
+    b_rets = _step_returns(bench_vals, initial_capital)
 
     b_total_ret = (
         (float(bench_vals[-1]) / initial_capital) - 1.0
@@ -525,8 +520,7 @@ def _compute_chart_returns_and_rolling(
         chart_ppy = ppy
         label = f"{timeframe} Returns"
 
-    prev = np.concatenate(([initial_capital], r_eq[:-1]))
-    rets = np.where(prev > 0.0, (r_eq - prev) / np.where(prev > 0.0, prev, 1.0), 0.0)
+    rets = _step_returns(r_eq, initial_capital)
     n = int(rets.size)
     if n < 12:
         empty_i = np.empty(0, dtype=np.int64)
@@ -973,7 +967,8 @@ def _render_braille_chart(
             )
             if fill_to_ref:
                 px = int(xs[k])
-                lo_y, hi_y = sorted((int(ys[k]), ref_py))
+                y0 = int(ys[k])
+                lo_y, hi_y = (y0, ref_py) if y0 <= ref_py else (ref_py, y0)
                 for py in range(lo_y, hi_y + 1, 2):
                     grid[py // 4][px // 2] |= _BRAILLE_BITS[px % 2][py % 4]
 
@@ -1123,6 +1118,52 @@ def _metric_sections(
     return returns_rows, risk_rows, trade_rows, exec_rows
 
 
+def _render_equity_and_dd_braille(data: TearsheetData, *, width: int) -> tuple[str, str]:
+    eq_legend = "strategy + benchmark(dotted)" if data.bench_vals is not None else None
+    eq_chart = _render_braille_chart(
+        data.eq_ts,
+        data.eq_vals,
+        title="Equity Curve",
+        width=width,
+        height=10,
+        y_formatter=_fmt_compact_money,
+        ref_value=data.initial_capital,
+        overlay=data.bench_vals,
+        legend=eq_legend,
+    )
+    dd_chart = _render_braille_chart(
+        data.eq_ts,
+        -data.dd_vals * 100.0,
+        title="Underwater Drawdown (%)",
+        width=width,
+        height=6,
+        y_formatter=lambda v: f"{v:+.1f}%",
+        ref_value=0.0,
+        fill_to_ref=True,
+    )
+    return eq_chart, dd_chart
+
+
+def _benchmark_comparison_rows(
+    b: BenchmarkStats, *, label_prefix: str = "Bench"
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    left = [
+        (f"{label_prefix} Return", _fmt_pct(b.total_return, signed=True)),
+        (f"{label_prefix} CAGR", _fmt_pct(b.cagr, signed=True)),
+        (f"{label_prefix} Sharpe", _fmt_num(b.sharpe, decimals=3)),
+        (f"{label_prefix} Max DD", _fmt_pct(-abs(b.max_drawdown))),
+        ("Excess Return", _fmt_pct(b.excess_return, signed=True)),
+    ]
+    right = [
+        ("Alpha (Ann.)", _fmt_pct(b.alpha, signed=True)),
+        ("Beta", _fmt_num(b.beta, decimals=3)),
+        ("Correlation", _fmt_num(b.correlation, decimals=3)),
+        ("Info Ratio", _fmt_num(b.information_ratio, decimals=3)),
+        ("Up / Down Capture", f"{b.up_capture * 100:.0f}% / {b.down_capture * 100:.0f}%"),
+    ]
+    return left, right
+
+
 def render_terminal(data: TearsheetData, *, width: int = 80) -> str:
     """Render a compact, agent- and terminal-friendly tearsheet with Braille charts."""
     w = max(68, width)
@@ -1149,32 +1190,9 @@ def render_terminal(data: TearsheetData, *, width: int = 80) -> str:
         )
     )
 
-    eq_legend = "strategy + benchmark(dotted)" if data.bench_vals is not None else None
-    sections.append(
-        _render_braille_chart(
-            data.eq_ts,
-            data.eq_vals,
-            title="Equity Curve",
-            width=w,
-            height=10,
-            y_formatter=_fmt_compact_money,
-            ref_value=data.initial_capital,
-            overlay=data.bench_vals,
-            legend=eq_legend,
-        )
-    )
-    sections.append(
-        _render_braille_chart(
-            data.eq_ts,
-            -data.dd_vals * 100.0,
-            title="Underwater Drawdown (%)",
-            width=w,
-            height=6,
-            y_formatter=lambda v: f"{v:+.1f}%",
-            ref_value=0.0,
-            fill_to_ref=True,
-        )
-    )
+    eq_chart, dd_chart = _render_equity_and_dd_braille(data, width=w)
+    sections.append(eq_chart)
+    sections.append(dd_chart)
 
     ret_rows, risk_rows, trade_rows, exec_rows = _metric_sections(data)
     sections.append(
@@ -1185,21 +1203,7 @@ def render_terminal(data: TearsheetData, *, width: int = 80) -> str:
     )
 
     if data.benchmark_stats is not None:
-        b = data.benchmark_stats
-        b_left = [
-            ("Bench Return", _fmt_pct(b.total_return, signed=True)),
-            ("Bench CAGR", _fmt_pct(b.cagr, signed=True)),
-            ("Bench Sharpe", _fmt_num(b.sharpe, decimals=3)),
-            ("Bench Max DD", _fmt_pct(-abs(b.max_drawdown))),
-            ("Excess Return", _fmt_pct(b.excess_return, signed=True)),
-        ]
-        b_right = [
-            ("Alpha (Ann.)", _fmt_pct(b.alpha, signed=True)),
-            ("Beta", _fmt_num(b.beta, decimals=3)),
-            ("Correlation", _fmt_num(b.correlation, decimals=3)),
-            ("Info Ratio", _fmt_num(b.information_ratio, decimals=3)),
-            ("Up / Down Capture", f"{b.up_capture * 100:.0f}% / {b.down_capture * 100:.0f}%"),
-        ]
+        b_left, b_right = _benchmark_comparison_rows(data.benchmark_stats, label_prefix="Bench")
         sections.append(
             _format_two_col_kv("Benchmark", b_left, "Relative", b_right, col_width=col_w)
         )
@@ -1295,65 +1299,20 @@ def render_markdown(data: TearsheetData, *, width: int = 76) -> str:
         kpi_lines.append(f"| {lk} | {lv} | {rk} | {rv} |")
     parts.append("\n".join(kpi_lines))
 
-    eq_chart = _render_braille_chart(
-        data.eq_ts,
-        data.eq_vals,
-        title="Equity Curve",
-        width=width,
-        height=10,
-        y_formatter=_fmt_compact_money,
-        ref_value=data.initial_capital,
-        overlay=data.bench_vals,
-        legend="strategy + benchmark(dotted)" if data.bench_vals is not None else None,
-    )
-    dd_chart = _render_braille_chart(
-        data.eq_ts,
-        -data.dd_vals * 100.0,
-        title="Underwater Drawdown (%)",
-        width=width,
-        height=6,
-        y_formatter=lambda v: f"{v:+.1f}%",
-        ref_value=0.0,
-        fill_to_ref=True,
-    )
+    eq_chart, dd_chart = _render_equity_and_dd_braille(data, width=width)
     parts.append(f"## Equity & Drawdown\n\n```text\n{eq_chart}\n\n{dd_chart}\n```")
 
     if data.benchmark_stats is not None:
-        b = data.benchmark_stats
-        cap_str = f"{b.up_capture * 100:.0f}% / {b.down_capture * 100:.0f}%"
-        b_rows = [
-            (
-                "Benchmark Return",
-                _fmt_pct(b.total_return, signed=True),
-                "Alpha (Ann.)",
-                _fmt_pct(b.alpha, signed=True),
-            ),
-            (
-                "Benchmark CAGR",
-                _fmt_pct(b.cagr, signed=True),
-                "Beta",
-                _fmt_num(b.beta, decimals=3),
-            ),
-            (
-                "Benchmark Sharpe",
-                _fmt_num(b.sharpe, decimals=3),
-                "Correlation",
-                _fmt_num(b.correlation, decimals=3),
-            ),
-            (
-                "Benchmark Max DD",
-                _fmt_pct(-abs(b.max_drawdown)),
-                "Info Ratio",
-                _fmt_num(b.information_ratio, decimals=3),
-            ),
-            ("Excess Return", _fmt_pct(b.excess_return, signed=True), "Up / Down Capture", cap_str),
-        ]
+        b_left, b_right = _benchmark_comparison_rows(data.benchmark_stats, label_prefix="Benchmark")
         bm_lines = [
             "## Benchmark Comparison",
             "",
             "| Metric | Value | Relative | Value |",
             "| :--- | ---: | :--- | ---: |",
-            *(f"| {lk} | {lv} | {rk} | {rv} |" for lk, lv, rk, rv in b_rows),
+            *(
+                f"| {lk} | {lv} | {rk} | {rv} |"
+                for (lk, lv), (rk, rv) in zip(b_left, b_right, strict=True)
+            ),
         ]
         parts.append("\n".join(bm_lines))
 

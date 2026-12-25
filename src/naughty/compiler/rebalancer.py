@@ -200,7 +200,7 @@ class RebalancerContext:
 
 
 class RebalancerFSM:
-    """Explicit ``match/case`` state machine for Mode B two-phase portfolio rebalancing."""
+    """Explicit state machine for Mode B two-phase portfolio rebalancing."""
 
     __slots__ = ("_cooldown_policy", "_resting_stop_cid_to_leg", "_stop_cid_to_leg", "ctx")
 

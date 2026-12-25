@@ -274,24 +274,22 @@ class _PortfolioValuation:
     def compute_account_cash_balance(self, *, portfolio: Any, cache: Any) -> float:
         """Sum total settled quote cash balance across all configured strategy venues."""
         vmetas = self.venue_meta_list
+        targets = (
+            ((vm.venue, vm.quote_ccy) for vm in vmetas)
+            if vmetas is not None
+            else ((venue, None) for venue in self._venues)
+        )
         total_cash = 0.0
-        if vmetas is not None:
-            for vm in vmetas:
-                account = portfolio.account(vm.venue)
-                if account is None:
-                    continue
-                bal = account.balance_total(vm.quote_ccy)
-                if bal is not None:
-                    val = float(bal.as_double())
-                    if _isfinite(val):
-                        total_cash += val
-            return total_cash
-        for venue in self._venues:
+        for venue, quote_ccy in targets:
             account = portfolio.account(venue)
             if account is None:
                 continue
-            quote_ccy = self.quote_currency_for_venue(venue, account, cache)
-            bal = account.balance_total(quote_ccy)
+            ccy = (
+                quote_ccy
+                if quote_ccy is not None
+                else self.quote_currency_for_venue(venue, account, cache)
+            )
+            bal = account.balance_total(ccy)
             if bal is not None:
                 val = float(bal.as_double())
                 if _isfinite(val):

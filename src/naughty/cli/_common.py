@@ -148,6 +148,12 @@ def _validate_nonneg_int(value: int, flag_name: str) -> int:
     return value
 
 
+def _validate_port(value: int, flag_name: str = "--port") -> int:
+    if not (0 <= value <= 65_535):
+        raise CliError(f"{flag_name} must be between 0 and 65535, got {value!r}.", exit_code=2)
+    return int(value)
+
+
 def _validate_finite_float(value: float, flag_name: str) -> float:
     if not math.isfinite(value):
         raise CliError(f"{flag_name} must be a finite number, got {value!r}.", exit_code=2)

@@ -299,6 +299,8 @@ def coerce_date(value: date | datetime | str) -> date:
     if isinstance(value, date):
         return value
     s = str(value).strip()
+    if len(s) >= 8 and s[:8].isascii() and s[:8].isdigit() and (len(s) == 8 or s[8] in "Tt "):
+        return date.fromisoformat(s[:8])
     return date.fromisoformat(s[:10])
 
 
@@ -311,7 +313,7 @@ def parse_ts_ms(val: object) -> int:
     if isinstance(val, (int, float, np.integer, np.floating)):
         return int(val)
     s = str(val).strip()
-    if s.isdigit():
+    if s.isascii() and s.isdigit():
         return int(s)
     dt = datetime.fromisoformat(s)
     if dt.tzinfo is None:

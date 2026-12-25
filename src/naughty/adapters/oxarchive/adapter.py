@@ -233,6 +233,21 @@ def _required_cache_cols(required_streams: frozenset[str]) -> set[str]:
     return cols
 
 
+def _slice_valid_cache_df(
+    cached_df: pl.DataFrame | None,
+    required_streams: frozenset[str],
+    req_lo_ns: int,
+    req_hi_ns: int,
+) -> pl.DataFrame | None:
+    if (
+        cached_df is not None
+        and not cached_df.is_empty()
+        and _required_cache_cols(required_streams).issubset(cached_df.columns)
+    ):
+        return cached_df.filter(pl.col("ts_event").is_between(req_lo_ns, req_hi_ns))
+    return None
+
+
 def _warmup_window_bounds(
     *,
     use_1h_fast: bool,
@@ -314,7 +329,7 @@ class OxArchive(BaseAdapter):
 
     def __repr__(self) -> str:
         # NEVER expose API key in repr!
-        key_state = "configured" if self._api_key is not None and self._api_key else "env-lazy"
+        key_state = "configured" if self._api_key else "env-lazy"
         return (
             f"OxArchive(api_key=<{key_state}>, cache_dir={str(self._cache_dir)!r}, "
             f"max_rps={self._max_rps:.1f})"
@@ -442,7 +457,7 @@ class OxArchive(BaseAdapter):
                     )
                     oi_scalars = parse_oi_current_scalars(raw_oi)
                     for k, v in oi_scalars.items():
-                        if k in required_streams and math.isfinite(v):
+                        if k in active and math.isfinite(v):
                             sym_out[k] = v
                     if "impact_spread_bps" in active:
                         sp_bps = compute_impact_spread_bps(
@@ -793,11 +808,9 @@ class OxArchive(BaseAdapter):
         )
         if fresh.is_empty():
             if (
-                cached_df is not None
-                and not cached_df.is_empty()
-                and _required_cache_cols(required_streams).issubset(set(cached_df.columns))
-            ):
-                return cached_df.filter(pl.col("ts_event").is_between(req_lo_ns, req_hi_ns))
+                sliced := _slice_valid_cache_df(cached_df, required_streams, req_lo_ns, req_hi_ns)
+            ) is not None:
+                return sliced
             return fresh
         if self._cache_dir is not None:
             merged = write_symbol_bar_cache(
@@ -1144,16 +1157,10 @@ class OxArchive(BaseAdapter):
         except AdapterError:
             if not ctx.auto_discovered:
                 raise
-            if (
-                cached_df is not None
-                and not cached_df.is_empty()
-                and _required_cache_cols(ctx.load_streams).issubset(cached_df.columns)
-            ):
-                return (
-                    cached_df.filter(pl.col("ts_event").is_between(req_lo_ns, req_hi_ns)),
-                    rest_interval,
-                )
-            return None, rest_interval
+            return (
+                _slice_valid_cache_df(cached_df, ctx.load_streams, req_lo_ns, req_hi_ns),
+                rest_interval,
+            )
         else:
             return df, rest_interval
 

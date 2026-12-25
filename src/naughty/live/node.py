@@ -743,12 +743,7 @@ def _run_node(
                 f"got {target_mode!r}. Paper publishing emits base-asset contract quantities "
                 "from portfolio.net_position()."
             )
-    if max_seconds is not None and (
-        isinstance(max_seconds, bool)
-        or not math.isfinite(float(max_seconds))
-        or float(max_seconds) <= 0.0
-    ):
-        raise ValueError(f"max_seconds must be a positive finite float, got {max_seconds!r}")
+    require_finite_secs(max_seconds, "max_seconds", allow_none=True)
     if warmup_bars is not None and (isinstance(warmup_bars, bool) or int(warmup_bars) <= 0):
         raise ValueError(f"warmup_bars must be a positive integer or None, got {warmup_bars!r}")
     if reconciliation_lookback_mins is not None and (
@@ -1090,15 +1085,17 @@ def _run_node(
         eff_stale_recovery = True if stale_stream_recovery is None else bool(stale_stream_recovery)
         data_cfg_kwargs: dict[str, Any] = {
             "stale_stream_recovery_enabled": eff_stale_recovery,
+            **{
+                k: v
+                for k, v in (
+                    ("api_key", api_key),
+                    ("api_secret", api_secret),
+                    ("api_passphrase", api_passphrase),
+                    ("max_retries", max_retries),
+                )
+                if v is not None
+            },
         }
-        if api_key is not None:
-            data_cfg_kwargs["api_key"] = api_key
-        if api_secret is not None:
-            data_cfg_kwargs["api_secret"] = api_secret
-        if api_passphrase is not None:
-            data_cfg_kwargs["api_passphrase"] = api_passphrase
-        if max_retries is not None:
-            data_cfg_kwargs["max_retries"] = max_retries
         data_cfg = live_venue.build_data_client_config(**data_cfg_kwargs)
         builder.add_data_client(
             venue_name,
@@ -1116,21 +1113,20 @@ def _run_node(
         else:
             exec_cfg_kwargs: dict[str, Any] = {
                 "symbols": tuple(inst_map[s] for s in traded_syms),
+                **{
+                    k: v
+                    for k, v in (
+                        ("private_key", private_key),
+                        ("account_address", eff_account_address),
+                        ("vault_address", eff_vault_address),
+                        ("max_retries", max_retries),
+                        ("api_key", api_key),
+                        ("api_secret", api_secret),
+                        ("api_passphrase", api_passphrase),
+                    )
+                    if v is not None
+                },
             }
-            if private_key is not None:
-                exec_cfg_kwargs["private_key"] = private_key
-            if eff_account_address is not None:
-                exec_cfg_kwargs["account_address"] = eff_account_address
-            if eff_vault_address is not None:
-                exec_cfg_kwargs["vault_address"] = eff_vault_address
-            if max_retries is not None:
-                exec_cfg_kwargs["max_retries"] = max_retries
-            if api_key is not None:
-                exec_cfg_kwargs["api_key"] = api_key
-            if api_secret is not None:
-                exec_cfg_kwargs["api_secret"] = api_secret
-            if api_passphrase is not None:
-                exec_cfg_kwargs["api_passphrase"] = api_passphrase
             builder.add_exec_client(
                 venue_name,
                 live_venue.build_exec_client_factory(),
@@ -1217,19 +1213,11 @@ def _run_node(
         eff_universe_refresh_secs: float | None
         if universe_refresh_secs is None:
             eff_universe_refresh_secs = 300.0 if used_dynamic_discovery else None
-        elif isinstance(universe_refresh_secs, bool) or not math.isfinite(
-            float(universe_refresh_secs)
-        ):
-            raise ValueError(
-                f"universe_refresh_secs must be a non-negative finite float or None, "
-                f"got {universe_refresh_secs!r}"
-            )
-        elif float(universe_refresh_secs) < 0.0:
-            raise ValueError(f"universe_refresh_secs must be >= 0, got {universe_refresh_secs!r}")
-        elif float(universe_refresh_secs) == 0.0:
-            eff_universe_refresh_secs = None
         else:
-            eff_universe_refresh_secs = float(universe_refresh_secs)
+            parsed_refresh = require_finite_secs(
+                universe_refresh_secs, "universe_refresh_secs", allow_zero=True
+            )
+            eff_universe_refresh_secs = None if parsed_refresh == 0.0 else parsed_refresh
 
         raw_cfg_ts_close = getattr(data_cfg, "bars_timestamp_on_close", None)
         bars_ts_on_close = (

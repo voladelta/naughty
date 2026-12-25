@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import polars as pl
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -28,6 +29,7 @@ from naughty.funding import (
 from naughty.live import LEDGER_FILENAME, LiveLedger, LiveLedgerReader
 from naughty.portfolio import (
     BarSnapshot,
+    CausalBarRollup,
     CompositePortfolioModel,
     EwmaVolTargetAllocator,
     EwmaVolTargetConfig,
@@ -866,3 +868,53 @@ def test_prop_ewma_vol_target_allocator_bounds_causality_and_vol_target(
             max(0.0, (sa * va) ** 2 + (sb * vb) ** 2 + 2.0 * rho * sa * va * sb * vb)
         )
         _assert_close(port_vol, target_vol, rel=1e-7, abs_tol=1e-9)
+
+
+def test_funding_settlement_record_from_dict_validates_strictly() -> None:
+    """FundingSettlementRecord.from_dict rejects bad keys, non-bool flags, and non-finite floats."""
+    rec = FundingSettlementRecord(
+        seq=1,
+        ts_event=_T0_NS,
+        symbol="BTC",
+        rate=0.0001,
+        signed_qty=2.0,
+        mark_price=50_000.0,
+        cashflow=-10.0,
+        attributed_via_snapshot=False,
+    )
+    valid = dict(rec.to_dict())
+    assert FundingSettlementRecord.from_dict(valid) == rec
+
+    with pytest.raises(ValueError, match="fields"):
+        FundingSettlementRecord.from_dict({**valid, "extra": 1})
+    with pytest.raises(ValueError, match="fields"):
+        FundingSettlementRecord.from_dict({k: v for k, v in valid.items() if k != "cashflow"})
+    with pytest.raises(TypeError, match="symbol"):
+        FundingSettlementRecord.from_dict({**valid, "symbol": 123})
+    with pytest.raises(TypeError, match="attributed_via_snapshot"):
+        FundingSettlementRecord.from_dict({**valid, "attributed_via_snapshot": "false"})
+    with pytest.raises(ValueError, match="Non-finite"):
+        FundingSettlementRecord.from_dict({**valid, "cashflow": float("nan")})
+    with pytest.raises(ValueError, match="Non-finite"):
+        FundingSettlementRecord.from_dict({**valid, "rate": float("inf")})
+
+
+def test_rollup_merge_accumulators_replaces_stale_flushed_placeholder() -> None:
+    """merge_accumulators must merge an active accumulator even after a prior flush left a slot."""
+    rollup_src = CausalBarRollup("1h")
+    rollup_dst = CausalBarRollup("1h")
+
+    # Flush a complete first hour in rollup_dst so BTC retains a flushed placeholder (bucket_id=-1).
+    bar1 = BarSnapshot(100.0, 102.0, 99.0, 101.0, 10.0)
+    flushed = rollup_dst.ingest_all(_T0_NS + HOUR_NS, {"BTC": bar1}, {})
+    assert len(flushed) == 1
+
+    # Accumulate a partial bar in the second hour in rollup_src.
+    bar2 = BarSnapshot(101.0, 105.0, 100.0, 104.0, 7.0)
+    assert rollup_src.ingest_all(_T0_NS + HOUR_NS + 30 * MIN_NS, {"BTC": bar2}, {}) == []
+    saved_accs = rollup_src.save_state()["accumulators"]
+
+    rollup_dst.merge_accumulators(saved_accs)
+    emitted = rollup_dst.ingest_all(_T0_NS + 2 * HOUR_NS, {}, {})
+    assert len(emitted) == 1
+    assert emitted[0][1]["BTC"] == bar2

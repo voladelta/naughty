@@ -1590,6 +1590,8 @@ def test_streaming_readiness_survives_missing_values_until_reset() -> None:
         adx.update(value, value, value)
         for evaluator in indicators:
             assert evaluator.initialized is ready
+            if math.isnan(value):
+                assert math.isnan(evaluator.value)
     for evaluator in indicators:
         evaluator.reset()
         assert not evaluator.initialized

@@ -944,20 +944,25 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         client: httpx.Client | None = None,
     ) -> dict[str, dict[str, float]]:
         """Poll Hyperliquid ``/info`` ``metaAndAssetCtxs`` for real-time ``oi`` & ``premium``."""
-        wanted_by_coin: dict[str, str] = {}
+        wanted_by_coin: dict[str, list[str]] = {}
         dexes: set[str | None] = set()
         for sym in symbols:
             coin = canonical_hl_coin(sym)
-            wanted_by_coin[coin] = sym
+            if sym not in (bucket := wanted_by_coin.setdefault(coin, [])):
+                bucket.append(sym)
             dexes.add(self._coin_dex(coin))
 
         out: dict[str, dict[str, float]] = {}
         with self._resolve_http(timeout=timeout, client=client, transport=transport) as http:
             for dex in dexes:
                 for info, ctx in self._iter_dex_ctxs(http, dex, timeout=timeout):
+                    if bool(info.get("isDelisted", False)):
+                        continue
                     name = str(info.get("name", ""))
-                    if name in wanted_by_coin:
-                        out[wanted_by_coin[name]] = parse_asset_ctx_entry(ctx)
+                    if (orig_syms := wanted_by_coin.get(name)) is not None:
+                        parsed = parse_asset_ctx_entry(ctx)
+                        for sym in orig_syms:
+                            out[sym] = dict(parsed)
         return out
 
     def discover_universe(

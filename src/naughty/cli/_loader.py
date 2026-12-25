@@ -198,6 +198,14 @@ def _instantiate_strategy_obj(obj: Any, attr_name: str, params: Mapping[str, Any
     )
 
 
+def _discover_module_templates(
+    module: ModuleType,
+) -> tuple[dict[str, Any], list[tuple[str, _StrategyTemplate]]]:
+    pub = {k: v for k, v in vars(module).items() if not k.startswith("_")}
+    templates = [(k, v) for k, v in pub.items() if isinstance(v, StrategyTemplate)]
+    return pub, templates
+
+
 def _discover_strategy_in_module(
     module: ModuleType,
     attr_name: str | None,
@@ -212,8 +220,7 @@ def _discover_strategy_in_module(
             )
         return attr_name, _instantiate_strategy_obj(getattr(module, attr_name), attr_name, params)
 
-    pub = {k: v for k, v in vars(module).items() if not k.startswith("_")}
-    templates = [(k, v) for k, v in pub.items() if isinstance(v, StrategyTemplate)]
+    pub, templates = _discover_module_templates(module)
 
     if params:
         if len(templates) == 1:
@@ -400,8 +407,7 @@ def _discover_template_in_module(
             )
         return attr_name, obj
 
-    pub = {k: v for k, v in vars(module).items() if not k.startswith("_")}
-    templates = [(k, v) for k, v in pub.items() if isinstance(v, StrategyTemplate)]
+    _, templates = _discover_module_templates(module)
     if len(templates) == 1:
         return templates[0]
     if len(templates) > 1:

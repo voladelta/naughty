@@ -108,16 +108,13 @@ class RiskLimits:
     @property
     def has_any_limit(self) -> bool:
         """Return ``True`` if at least one numeric risk gate is configured."""
-        return any(
-            getattr(self, f) is not None
-            for f in (
-                "max_drawdown_pct",
-                "max_daily_loss_pct",
-                "max_daily_loss_usd",
-                "max_order_notional_usd",
-                "max_gross_leverage",
-                "max_consecutive_rejections",
-            )
+        return (
+            self.max_drawdown_pct is not None
+            or self.max_daily_loss_pct is not None
+            or self.max_daily_loss_usd is not None
+            or self.max_order_notional_usd is not None
+            or self.max_gross_leverage is not None
+            or self.max_consecutive_rejections is not None
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -404,7 +401,9 @@ class RiskGuard:
         self.blocked_orders = _parse_opt_int(data.get("blocked_orders")) or 0
         raw_trip = data.get("trip_record")
         self.trip_record = (
-            RiskTripRecord.from_dict(raw_trip) if isinstance(raw_trip, Mapping) else None
+            RiskTripRecord.from_dict(raw_trip)
+            if (self.state is RiskBreakerState.TRIPPED and isinstance(raw_trip, Mapping))
+            else None
         )
 
 

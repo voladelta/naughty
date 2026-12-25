@@ -279,11 +279,15 @@ def _format_ns_utc_iso(ts_ns: int) -> str:
     return f"{base_iso[:-6]}.{sub_ns:09d}{base_iso[-6:]}"
 
 
-def _format_adapter_bound(value: TimeBound | None) -> str | None:
+def _format_adapter_bound(
+    value: TimeBound | None,
+    *,
+    bound: Literal["start", "end"] = "start",
+) -> str | None:
     """Format a validated ``TimeBound`` as a canonical UTC ISO-8601 string for adapters."""
     if value is None:
         return None
-    parsed = _parse_bound_token(value, bound="start")
+    parsed = _parse_bound_token(value, bound=bound)
     if isinstance(parsed, tuple):
         dt_utc, frac = parsed
         if frac is not None and len(frac) > 6:
@@ -1708,14 +1712,11 @@ def _ingest_user_data(
         )
         return cat_series, cat_insts, cat_precs, {}, avail
     if isinstance(data, AdapterDataBundle):
-        bundle_refs = reference_symbols | frozenset(
-            validate_symbol(s) for s in data.reference_symbols
-        )
         bundle_series, avail = _ingest_mapping_data(
             data.bars,
             timeframe=timeframe,
             bar_timestamps=bar_timestamps,
-            reference_symbols=bundle_refs,
+            reference_symbols=reference_symbols,
             start_ns=start_ns,
             end_ns=end_ns,
             keep_syms=keep_syms,
@@ -1849,12 +1850,9 @@ def _complete_timeframes(
             if tf not in sym_tfs:
                 # Always aggregate from the finest supplied series. A previously
                 # synthesized timeframe can straddle this target's boundaries.
+                target_tf_ns = parse_timeframe_ns(tf)
                 src_tf = min(
-                    (
-                        k
-                        for k in series_by_sym[alias]
-                        if parse_timeframe_ns(k) <= parse_timeframe_ns(tf)
-                    ),
+                    (k for k in series_by_sym[alias] if parse_timeframe_ns(k) <= target_tf_ns),
                     key=parse_timeframe_ns,
                     default=timeframe,
                 )
@@ -2060,15 +2058,15 @@ def _prepare_dataset(
                 else f"start={start!r}, end={end!r}"
             )
             pinned_empty = next((alias for alias in empty_tradable if alias in pinned_syms), None)
-            if pinned_empty is not None:
+            if (
+                pinned_empty is not None
+                or not allow_unpinned_prune
+                or len(empty_tradable) >= len(tradable_aliases)
+            ):
+                bad_sym = pinned_empty if pinned_empty is not None else empty_tradable[0]
                 raise CompilationError(
                     f"Time window [{window_desc}] left zero base-timeframe "
-                    f"({timeframe!r}) bars for tradable symbol {pinned_empty!r}."
-                )
-            if not allow_unpinned_prune or len(empty_tradable) >= len(tradable_aliases):
-                raise CompilationError(
-                    f"Time window [{window_desc}] left zero base-timeframe "
-                    f"({timeframe!r}) bars for tradable symbol {empty_tradable[0]!r}."
+                    f"({timeframe!r}) bars for tradable symbol {bad_sym!r}."
                 )
             for drop_sym in empty_tradable:
                 series_by_sym.pop(drop_sym, None)
@@ -2169,7 +2167,7 @@ def _prepare_execution_dataset(
             else (_format_ns_utc_iso(start_ns) if start_ns is not None else None)
         )
         adapter_end = (
-            _format_adapter_bound(end)
+            _format_adapter_bound(end, bound="end")
             if end is not None
             else (_format_ns_utc_iso(end_ns) if end_ns is not None else None)
         )

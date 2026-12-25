@@ -44,7 +44,7 @@ class BarrierContext:
 
 
 class BarrierFSM:
-    """Explicit ``match/case`` state machine coalescing coincident ``on_bar`` updates."""
+    """Explicit state machine coalescing coincident ``on_bar`` updates."""
 
     __slots__ = (
         "_base_expected",
@@ -201,6 +201,13 @@ class BarrierFSM:
         ctx.alert_name = None
         ctx.phase = BarrierPhase.FLUSHED
         return batch
+
+    def mark_flushed(self, ts_event: int, *, only_from_idle: bool = False) -> None:
+        """Record an externally flushed timestamp without buffering bars."""
+        ctx = self.ctx
+        ctx.last_flushed_ts_event = ts_event
+        if ts_event >= 0 and (not only_from_idle or ctx.phase is BarrierPhase.IDLE):
+            ctx.phase = BarrierPhase.FLUSHED
 
     def on_bar(
         self,

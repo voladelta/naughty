@@ -49,6 +49,7 @@ lazy from naughty.live.service import (
     resume_run,
     sanitize_run_name,
 )
+lazy from naughty.live.watchdog import require_finite_secs
 
 logger = logging.getLogger(__name__)
 
@@ -827,9 +828,17 @@ class OpsServer:
                         },
                     )
                     return
+                try:
+                    timeout_secs = require_finite_secs(body.get("timeout", 15.0), "timeout")
+                except ValueError as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "invalid_timeout", "detail": str(exc)},
+                    )
+                    return
                 fres = flatten_run(
                     run_dir,
-                    timeout=float(body.get("timeout", 15.0)),
+                    timeout=timeout_secs,
                     reason=reason,
                     systemd_dir=ops._cfg.systemd_dir,
                     command_runner=ops._cfg.command_runner,

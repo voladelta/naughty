@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from functools import lru_cache
-from typing import Any, Literal, NoReturn, Self, cast, overload
+from typing import Any, Literal, NamedTuple, NoReturn, Self, cast, overload
 lazy import importlib
 lazy import math
 lazy import sys
@@ -23,6 +23,18 @@ lazy from naughty.ta import BBandsOutput, MacdOutput
 
 type CrossDirection = Literal["above", "below"]
 type HoldConflictLiteral = Literal["exit", "enter"]
+
+
+class _SubtreeMeta(NamedTuple):
+    has_unbound: bool
+    has_cs: bool
+    has_tf: bool
+    referenced_symbols: frozenset[str]
+    required_streams: frozenset[str]
+
+
+_EMPTY_SUBTREE_META = _SubtreeMeta(False, False, False, frozenset(), frozenset())
+_CS_SUBTREE_META = _SubtreeMeta(False, True, False, frozenset(), frozenset())
 
 
 class ExprDType(StrEnum):
@@ -343,44 +355,44 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         """Return ``True`` if this node itself is a cross-sectional (``.cs``) operator."""
         return False
 
-    def _subtree_meta(self) -> tuple[bool, bool, bool, frozenset[str], frozenset[str]]:
-        """Cached ``(has_unbound, has_cs, has_tf, referenced_symbols, required_streams)``."""
-        meta = getattr(self, "_cached_meta", None)
+    def _subtree_meta(self) -> _SubtreeMeta:
+        """Cached subtree flags, symbol aliases, and auxiliary stream dependencies."""
+        meta: _SubtreeMeta | None = getattr(self, "_cached_meta", None)
         if meta is not None:
             return meta
         kids = self.children()
         if not kids:
-            meta = (False, self.is_cs_node(), False, frozenset(), frozenset())
+            meta = _CS_SUBTREE_META if self.is_cs_node() else _EMPTY_SUBTREE_META
         else:
-            meta = (
-                any(c.has_unbound_leaves() for c in kids),
-                self.is_cs_node() or any(c.has_cs_node() for c in kids),
-                any(c.has_tf_node() for c in kids),
-                frozenset().union(*(c.referenced_symbols() for c in kids)),
-                frozenset().union(*(c.required_streams() for c in kids)),
+            meta = _SubtreeMeta(
+                has_unbound=any(c.has_unbound_leaves() for c in kids),
+                has_cs=self.is_cs_node() or any(c.has_cs_node() for c in kids),
+                has_tf=any(c.has_tf_node() for c in kids),
+                referenced_symbols=frozenset().union(*(c.referenced_symbols() for c in kids)),
+                required_streams=frozenset().union(*(c.required_streams() for c in kids)),
             )
         object.__setattr__(self, "_cached_meta", meta)
         return meta
 
     def has_cs_node(self) -> bool:
         """Return ``True`` if this subtree contains any cross-sectional (``.cs``) operator."""
-        return self._subtree_meta()[1]
+        return self._subtree_meta().has_cs
 
     def has_unbound_leaves(self) -> bool:
         """Return ``True`` if this subtree contains at least one unbound leaf (e.g. ``close``)."""
-        return self._subtree_meta()[0]
+        return self._subtree_meta().has_unbound
 
     def referenced_symbols(self) -> frozenset[str]:
         """Return all explicit ``.on('SYM')`` / ``field['SYM']`` symbol aliases in this subtree."""
-        return self._subtree_meta()[3]
+        return self._subtree_meta().referenced_symbols
 
     def required_streams(self) -> frozenset[str]:
         """Return all non-OHLCV auxiliary stream names referenced in this subtree."""
-        return self._subtree_meta()[4]
+        return self._subtree_meta().required_streams
 
     def has_tf_node(self) -> bool:
         """Return ``True`` if this subtree contains any ``.tf(...)`` timeframe node."""
-        return self._subtree_meta()[2]
+        return self._subtree_meta().has_tf
 
     def rebind_symbol(self, symbol: str) -> Self:
         """Bind unbound leaf bar fields in this subtree to ``symbol``, preserving bound nodes."""

@@ -3,6 +3,7 @@
 import contextlib
 import os
 import sys
+from enum import StrEnum
 lazy import argparse
 lazy import json
 lazy import signal
@@ -12,7 +13,7 @@ lazy from collections.abc import Generator, Mapping, Sequence
 lazy from dataclasses import asdict
 lazy from datetime import UTC, datetime
 lazy from pathlib import Path
-lazy from typing import Any
+lazy from typing import Any, Literal
 
 from naughty.live._defaults import (
     DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
@@ -39,6 +40,7 @@ lazy from naughty.cli._common import (
     _style,
     _use_color,
     _validate_nonneg_int,
+    _validate_port,
     _validate_positive_float,
     _validate_positive_int,
 )
@@ -134,6 +136,12 @@ def _graceful_shutdown_guard() -> Generator[threading.Event]:
                 signal.signal(sig, prev)
 
 
+class _DryRunStatus(StrEnum):
+    OK = "ok"
+    UNBOUND = "unbound"
+    FAILED = "failed"
+
+
 def _dry_run_instruments(
     traded_symbols: Sequence[str],
     reference_symbols: Sequence[str],
@@ -220,12 +228,13 @@ def _cmd_run_dry(args: argparse.Namespace) -> int:
             _print_error(f"Dry-run parity check failed: {report.mismatches}")
             return 1
 
-    status = "ok" if traded else "unbound"
     if parity_payload is not None and not parity_payload["passed"]:
-        status = "failed"
+        status = _DryRunStatus.FAILED
+    else:
+        status = _DryRunStatus.OK if traded else _DryRunStatus.UNBOUND
     payload: dict[str, Any] = {
         "mode": "dry",
-        "status": status,
+        "status": status.value,
         "strategy": plan.strategy_name,
         "strategy_mode": plan.mode.value,
         "timeframe": timeframe,
@@ -241,15 +250,17 @@ def _cmd_run_dry(args: argparse.Namespace) -> int:
     if parity_payload is not None:
         payload["parity"] = parity_payload
 
-    rc = 1 if status == "failed" else 0
+    rc = 1 if status is _DryRunStatus.FAILED else 0
     if args.json:
         _print_json(payload)
         return rc
     if args.quiet:
         return rc
 
-    label = _style("Dry run OK:", f"{_ANSI_BOLD}{_ANSI_GREEN}") if traded else "Unbound inspection:"
-    print(f"{label} {plan.strategy_name}")
+    header = (
+        _style("Dry run OK:", f"{_ANSI_BOLD}{_ANSI_GREEN}") if traded else "Unbound inspection:"
+    )
+    print(f"{header} {plan.strategy_name}")
     for label, key, always in (
         ("mode", "strategy_mode", True),
         ("timeframe", "timeframe", True),
@@ -317,12 +328,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
     signal_port = 8765
     signal_disconnect_ms = 30_000
     if is_signal_feed:
-        if not (0 <= args.port <= 65_535):
-            raise CliError(
-                f"--port must be between 0 and 65535, got {args.port!r}.",
-                exit_code=2,
-            )
-        signal_port = int(args.port)
+        signal_port = _validate_port(args.port)
         signal_disconnect_ms = _validate_nonneg_int(
             args.disconnect_flatten_after_ms, "--disconnect-flatten-after-ms"
         )
@@ -498,7 +504,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
                 if equity_snapshot_interval_secs != DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS
                 else None
             ),
-            events_max_mb=(ev_mb if ev_mb is not None and ev_mb != default_events_mb else None),
+            events_max_mb=(ev_mb if ev_mb != default_events_mb else None),
             events_backups=(
                 events_backup_count if events_backup_count != DEFAULT_EVENTS_BACKUP_COUNT else None
             ),
@@ -697,7 +703,7 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_halt_or_resume(args: argparse.Namespace, *, action: str) -> int:
+def _cmd_halt_or_resume(args: argparse.Namespace, *, action: Literal["halt", "resume"]) -> int:
     state_dir = _resolve_run_dir_cli(
         args.target,
         hint="Pass a run name from `naughty run --name/--service` or a valid --state-dir path.",
@@ -745,9 +751,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
 
 def _cmd_ops_serve(args: argparse.Namespace) -> int:
     poll_secs = _validate_positive_float(args.poll_interval, "--poll-interval")
-    port = _validate_nonneg_int(args.port, "--port")
-    if port > 65_535:
-        raise CliError(f"--port must be in [0, 65535], got {port}.", exit_code=2)
+    port = _validate_port(args.port)
     cfg = ops_config_from_env(
         runs_dir=args.runs_dir,
         host=str(args.host),

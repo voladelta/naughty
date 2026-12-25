@@ -14,7 +14,7 @@ lazy from dataclasses import asdict
 lazy from datetime import UTC, datetime
 lazy from pathlib import Path
 
-from naughty.live.service import RunStatus
+from naughty.live.service import RunStatus, _parse_iso_ts_ns
 lazy from naughty.live.ledger import (
     LEDGER_FILENAME,
     FillRecord,
@@ -229,18 +229,6 @@ def _color_status(status: RunStatus, *, color: bool) -> str:
     return _paint(status.value.upper(), _STATUS_COLORS[status], color=color)
 
 
-def _parse_iso_to_ns(raw: str | None) -> int | None:
-    if not raw:
-        return None
-    try:
-        dt = datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-    delta = dt_utc - datetime(1970, 1, 1, tzinfo=UTC)
-    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
-
-
 # ---------------------------------------------------------------------------
 # Report Payload & Rendering
 # ---------------------------------------------------------------------------
@@ -277,7 +265,7 @@ def build_run_report(
     eff_now_ns = int(now_ns) if now_ns is not None else time.time_ns()
 
     manifest_stop_ns = (
-        _parse_iso_to_ns(inspection.manifest.stopped_at_utc)
+        _parse_iso_ts_ns(inspection.manifest.stopped_at_utc)
         if inspection.manifest is not None
         else None
     )
@@ -317,7 +305,7 @@ def build_run_report(
 
     started_ns: int | None = meta.started_at_ns if meta is not None else None
     if started_ns is None and inspection.manifest is not None:
-        started_ns = _parse_iso_to_ns(inspection.manifest.started_at_utc)
+        started_ns = _parse_iso_ts_ns(inspection.manifest.started_at_utc)
     end_ref_ns = (
         known_end_ns
         if known_end_ns is not None
@@ -684,8 +672,8 @@ def build_fleet_snapshot(
         )
         timeframe: str | None = manifest.timeframe if manifest and manifest.timeframe else None
         symbols: tuple[str, ...] = manifest.symbols if manifest else ()
-        started_at_ns = _parse_iso_to_ns(manifest.started_at_utc) if manifest else None
-        stopped_at_ns = _parse_iso_to_ns(manifest.stopped_at_utc) if manifest else None
+        started_at_ns = _parse_iso_ts_ns(manifest.started_at_utc) if manifest else None
+        stopped_at_ns = _parse_iso_ts_ns(manifest.stopped_at_utc) if manifest else None
 
         if manifest is None and has_ledger:
             with contextlib.suppress(Exception), LiveLedgerReader(db_path) as rdr:
@@ -892,7 +880,7 @@ def format_event_line(
     raw_ts = record.get("ts_utc")
     ts_str = "-"
     if isinstance(raw_ts, str) and raw_ts.strip():
-        ts_ns = _parse_iso_to_ns(raw_ts)
+        ts_ns = _parse_iso_ts_ns(raw_ts)
         ts_str = f"{_fmt_utc_ts(ts_ns)}Z" if ts_ns is not None else raw_ts.strip()
     event_name = str(record.get("event", "event"))
     lowered = event_name.lower()

@@ -31,6 +31,7 @@ lazy from naughty.cli._common import (
 lazy from naughty.cli._loader import (
     _build_strategy_target,
     _build_template_target,
+    _discover_module_templates,
     _discover_strategy_in_module,
     _discover_template_in_module,
     _extract_module_defaults,
@@ -425,12 +426,11 @@ def _load_validation_target(
         selected_template = _discover_template_in_module(module, attr_name)
     elif not params and attr_name is None:
         # Keep a lone template for grid optimization when no concrete strategy exists.
-        pub = {k: v for k, v in vars(module).items() if not k.startswith("_")}
+        pub, templates = _discover_module_templates(module)
         has_concrete = any(
             isinstance(getattr(module, name, None), Strategy)
             for name in _CONVENTIONAL_STRATEGY_NAMES
         ) or any(isinstance(v, Strategy) for v in pub.values())
-        templates = [(k, v) for k, v in pub.items() if isinstance(v, StrategyTemplate)]
         if not has_concrete and len(templates) == 1:
             selected_template = templates[0]
 

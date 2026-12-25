@@ -6,6 +6,7 @@ import builtins
 import dataclasses
 import math
 from collections.abc import Mapping
+from enum import Enum
 from typing import Any, Final, overload
 
 from naughty.expr.ast import Expr, ExprDType, ExprKey
@@ -142,9 +143,7 @@ class PolicyExpr:
         while stack:
             node = stack.pop()
             yield node
-            stack.extend(
-                arg for arg in reversed(node.args) if isinstance(arg, PolicyExpr)
-            )
+            stack.extend(arg for arg in reversed(node.args) if isinstance(arg, PolicyExpr))
 
 
 def _expr_canonical(expr: Expr[Any]) -> dict[str, Any]:
@@ -162,37 +161,47 @@ def _expr_canonical(expr: Expr[Any]) -> dict[str, Any]:
 
 
 def _canonical_arg(arg: Any) -> Any:
-    if isinstance(arg, PolicyExpr):
-        return canonical_policy_value(arg)
-    if isinstance(arg, Expr):
-        return _expr_canonical(arg)
-    if isinstance(arg, Mapping):
+    return _canonical_value(arg, unwrap_expr_key=False)
+
+
+def _canonical_value(value: Any, *, unwrap_expr_key: bool) -> Any:
+    if isinstance(value, PolicyExpr):
         return {
-            str(k): _canonical_arg(v)
-            for k, v in sorted(arg.items(), key=lambda kv: str(kv[0]))
+            "policy_op": value.op,
+            "dtype": value.dtype.value,
+            "args": [_canonical_value(a, unwrap_expr_key=False) for a in value.args],
         }
-    if isinstance(arg, (tuple, list)):
-        return [_canonical_arg(v) for v in arg]
-    if isinstance(arg, float):
-        if math.isnan(arg):
-            return "__NaN__"
-        if math.isinf(arg):
-            return "__Inf__" if arg > 0 else "__-Inf__"
-        return arg
-    if isinstance(arg, bool | int | str) or arg is None:
-        return arg
-    if hasattr(arg, "value"):
-        return str(arg.value)
-    if dataclasses.is_dataclass(arg) and not isinstance(arg, type):
+    if isinstance(value, Expr):
+        return _expr_canonical(value)
+    if unwrap_expr_key and isinstance(value, ExprKey):
+        return _canonical_value(value.expr, unwrap_expr_key=True)
+    if isinstance(value, Mapping):
         return {
-            "__type__": f"{type(arg).__module__}.{type(arg).__qualname__}",
+            str(k): _canonical_value(v, unwrap_expr_key=unwrap_expr_key)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(value, tuple | list):
+        return [_canonical_value(v, unwrap_expr_key=unwrap_expr_key) for v in value]
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "__NaN__"
+        if math.isinf(value):
+            return "__Inf__" if value > 0 else "__-Inf__"
+        return value
+    if isinstance(value, bool | int | str) or value is None:
+        return value
+    if isinstance(value, Enum):
+        return str(value.value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            "__type__": f"{type(value).__module__}.{type(value).__qualname__}",
             **{
-                f.name: _canonical_arg(getattr(arg, f.name))
-                for f in dataclasses.fields(arg)
+                f.name: _canonical_value(getattr(value, f.name), unwrap_expr_key=unwrap_expr_key)
+                for f in dataclasses.fields(value)
                 if f.compare
             },
         }
-    return f"{type(arg).__module__}.{type(arg).__qualname__}:{arg!r}"
+    return f"{type(value).__module__}.{type(value).__qualname__}:{value!r}"
 
 
 def _policy_key(node: PolicyExpr) -> Any:
@@ -258,15 +267,9 @@ def _require_bool(value: PolicyExpr, context: str) -> None:
 def _bin(op: str, left: Any, right: Any, dtype: ExprDType) -> PolicyExpr:
     a = _as_policy(left)
     b = _as_policy(right)
-    if op in ("add", "sub", "mul", "div"):
+    if op in ("add", "sub", "mul", "div", "lt", "le", "gt", "ge"):
         _require_numeric(a, op)
         _require_numeric(b, op)
-    elif op in ("lt", "le", "gt", "ge"):
-        if a.dtype is not b.dtype:
-            raise InvalidExprError(
-                f"Comparison {op} requires operands with matching dtype, "
-                f"got {a.dtype.value} and {b.dtype.value}."
-            )
     elif op in ("eq", "ne") and a.dtype is not b.dtype:
         raise InvalidExprError(
             f"Equality {op} requires operands with matching dtype, "
@@ -499,11 +502,7 @@ def collect_market_exprs(*exprs: PolicyExpr) -> tuple[Expr[Any], ...]:
 
 
 def collect_state_refs(*exprs: PolicyExpr) -> list[tuple[str, bool]]:
-    return [
-        (node.args[0], bool(node.args[1]))
-        for node in walk_exprs(*exprs)
-        if node.op == "state"
-    ]
+    return [(node.args[0], bool(node.args[1])) for node in walk_exprs(*exprs) if node.op == "state"]
 
 
 class PolicyEvalContext:
@@ -703,6 +702,9 @@ def evaluate(expr: PolicyExpr, env: PolicyEvalContext) -> float | bool:
             return bool(left) and bool(right)
         if op == "or":
             return bool(left) or bool(right)
+        if op in ("eq", "ne"):
+            equal = float(left) == float(right) if isinstance(left, float) else left == right
+            return equal if op == "eq" else not equal
         a = float(left)
         b = float(right)
         if op == "add":
@@ -719,55 +721,10 @@ def evaluate(expr: PolicyExpr, env: PolicyEvalContext) -> float | bool:
             return a <= b
         if op == "gt":
             return a > b
-        if op == "ge":
-            return a >= b
-        if op in ("eq", "ne"):
-            equal = a == b if isinstance(left, float) else left == right
-            return equal if op == "eq" else not equal
+        return a >= b
     raise InvalidExprError(f"Unsupported PolicyExpr operation {op!r}.")
 
 
 def canonical_policy_value(value: Any) -> Any:
     """Deterministic JSON-safe representation for checkpoint/plan fingerprinting."""
-    if isinstance(value, PolicyExpr):
-        return {
-            "policy_op": value.op,
-            "dtype": value.dtype.value,
-            "args": [_canonical_arg(a) for a in value.args],
-        }
-    if isinstance(value, Expr):
-        return _expr_canonical(value)
-    if isinstance(value, ExprKey):
-        return canonical_policy_value(value.expr)
-    if isinstance(value, tuple | list):
-        return [canonical_policy_value(v) for v in value]
-    if isinstance(value, Mapping):
-        return {
-            str(k): canonical_policy_value(v)
-            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
-        }
-    if isinstance(value, ExprDType):
-        return value.value
-    if isinstance(value, bool | int | str) or value is None:
-        return value
-    if isinstance(value, float):
-        if math.isnan(value):
-            return "__NaN__"
-        if math.isinf(value):
-            return "__Inf__" if value > 0 else "__-Inf__"
-        return value
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {
-            "__type__": f"{type(value).__module__}.{type(value).__qualname__}",
-            **{
-                f.name: canonical_policy_value(getattr(value, f.name))
-                for f in dataclasses.fields(value)
-                if f.compare
-            },
-        }
-    if isinstance(value, Mapping):
-        return {
-            str(k): canonical_policy_value(v)
-            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
-        }
-    return f"{type(value).__module__}.{type(value).__qualname__}:{value!r}"
+    return _canonical_value(value, unwrap_expr_key=True)

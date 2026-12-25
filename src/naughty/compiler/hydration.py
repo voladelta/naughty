@@ -17,7 +17,7 @@ lazy from naughty.compiler._primitives import (
     _bar_snapshot_from_row,
     _extract_sym_aux_frozen,
 )
-lazy from naughty.compiler.barrier import BarrierFSM, BarrierPhase
+lazy from naughty.compiler.barrier import BarrierFSM
 lazy from naughty.compiler.tape import (
     BarFreshness,
     CompiledSubTape,
@@ -460,10 +460,7 @@ def hydrate_frames(
         tape.sub_tapes[tf_idx].step(
             tape.fbuf, tape.bbuf, tape.ohlcv[tf_idx], tape.step_active[tf_idx]
         )
-        if (
-            tf_idx == tape.base_tf_idx
-            and (not loaded_from_state or ts_ev > loaded_last_flushed_ts)
-        ):
+        if tf_idx == tape.base_tf_idx and (not loaded_from_state or ts_ev > loaded_last_flushed_ts):
             if has_portfolio_model:
                 notify_model_cb(ts_ev)
             if policy_bar_cb is not None:
@@ -523,9 +520,7 @@ def hydrate_frames(
     if (not is_explicit_htf or barrier.ctx.last_flushed_ts_event < 0) and (
         max_tradable_ts > barrier.ctx.last_flushed_ts_event
     ):
-        barrier.ctx.last_flushed_ts_event = max_tradable_ts
-        if barrier.ctx.phase is BarrierPhase.IDLE:
-            barrier.ctx.phase = BarrierPhase.FLUSHED
+        barrier.mark_flushed(max_tradable_ts, only_from_idle=True)
 
     sync_timeframe_bridges(tape)
     if (

@@ -761,6 +761,15 @@ class _SpreadSlipFeeModel(FeeModel):
             else None
         )
 
+    def update_spread_context(
+        self,
+        spread_series_by_inst: Mapping[str, tuple[np.ndarray, np.ndarray]],
+        quote_tick_insts: frozenset[str],
+    ) -> None:
+        """Replace cached spread series and quote-tick instrument overrides after data reload."""
+        self._spread_series = dict(spread_series_by_inst)
+        self._quote_tick_insts = quote_tick_insts
+
     def _lookup_spread(self, iid_str: str, ts_ns: int) -> float:
         val = _asof_lookup(self._spread_series.get(iid_str), ts_ns)
         return val if isinstance(val, float) and val > 0.0 else 0.0

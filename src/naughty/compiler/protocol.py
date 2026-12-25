@@ -47,21 +47,26 @@ class LiveStrategyProtocol(Protocol):
     def on_save(self) -> dict[str, bytes]: ...
 
     def naughty_set_aux(
-        self, symbol: str, field: str, value: float, *, ts_event: int | None = None
+        self,
+        symbol: str,
+        values: Mapping[str, float],
+        *,
+        timeframe: str | None = None,
+        ts_event: int | None = None,
     ) -> None: ...
 
     def naughty_update_reference_bar(
         self,
         symbol: str,
         *,
-        ts_event: int,
-        open_px: float,
-        high_px: float,
-        low_px: float,
-        close_px: float,
-        volume: float,
+        open: float,  # noqa: A002 - matches NaughtyStrategy public OHLCV keyword argument
+        high: float,
+        low: float,
+        close: float,
+        volume: float = 0.0,
+        ts_event: int | None = None,
         timeframe: str | None = None,
-    ) -> None: ...
+    ) -> bool: ...
 
     def naughty_notify_capital_flow(
         self, amount: float, *, equity_before: float | None = None
@@ -71,10 +76,11 @@ class LiveStrategyProtocol(Protocol):
 
     def naughty_add_symbols(
         self,
-        instruments: Mapping[str, Any],
+        new_instruments: Mapping[str, Any],
         *,
-        subscribe: bool = False,
-    ) -> list[str]: ...
+        subscribe: bool = True,
+        request_warmup: bool = True,
+    ) -> tuple[str, ...]: ...
 
     def naughty_halt(self, reason: str = "manual_halt") -> dict[str, Any]: ...
 

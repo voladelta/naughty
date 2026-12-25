@@ -3,7 +3,7 @@
 import logging
 import math
 from enum import StrEnum
-from typing import Any
+from typing import Any, NamedTuple
 lazy from collections.abc import Mapping, Sequence
 lazy from decimal import Decimal
 lazy from operator import attrgetter
@@ -138,6 +138,21 @@ def _build_funding_series_by_venue(
             mark_price=marks,
         )
     return funding_series_by_venue
+
+
+class _NautilusStats(NamedTuple):
+    pnls: dict[str, Any]
+    returns: dict[str, Any]
+    general: dict[str, Any]
+    returns_ts: np.ndarray
+    returns_vals: np.ndarray
+
+
+class _StrategyTelemetry(NamedTuple):
+    equity_arrays: tuple[np.ndarray, np.ndarray] | None
+    equity_points: list[tuple[int, float]]
+    watched_columns: dict[str, list[Any]] | None
+    raw_diagnostics: dict[str, int]
 
 
 class _SessionPhase(StrEnum):
@@ -395,8 +410,7 @@ class _ReusableBacktestSession:
             if all_bars:
                 engine.add_data(all_bars, validate=False, sort=False)
             engine.add_data(all_ticks, validate=False, sort=True)
-            for f_mod in self._funding_modules:
-                f_mod.set_bar_timestamps(None)
+            self._sync_funding_bar_timestamps(None)
             return
 
         if all_bars:
@@ -408,17 +422,20 @@ class _ReusableBacktestSession:
                 for bar_s in tf_map.values()
                 if len(bar_s) > 0
             ]
-            if all_bar_ts_parts:
-                sorted_bar_ts = (
+            sorted_bar_ts = (
+                None
+                if not all_bar_ts_parts
+                else (
                     all_bar_ts_parts[0]
                     if len(all_bar_ts_parts) == 1
                     else np.unique(np.concatenate(all_bar_ts_parts))
                 )
-                for f_mod in self._funding_modules:
-                    f_mod.set_bar_timestamps(sorted_bar_ts)
-            else:
-                for f_mod in self._funding_modules:
-                    f_mod.set_bar_timestamps(None)
+            )
+            self._sync_funding_bar_timestamps(sorted_bar_ts)
+
+    def _sync_funding_bar_timestamps(self, bar_timestamps: np.ndarray | None) -> None:
+        for f_mod in self._funding_modules:
+            f_mod.set_bar_timestamps(bar_timestamps)
 
     def reload_dataset(
         self,
@@ -480,8 +497,7 @@ class _ReusableBacktestSession:
             self._resolved_fee_model, _SpreadSlipFeeModel
         ):
             spread_series, quote_tick_insts = _collect_spread_context(dataset)
-            self._resolved_fee_model._spread_series = spread_series
-            self._resolved_fee_model._quote_tick_insts = quote_tick_insts
+            self._resolved_fee_model.update_spread_context(spread_series, quote_tick_insts)
 
         if self._funding_modules_by_venue:
             for venue, f_mod in self._funding_modules_by_venue.items():
@@ -558,16 +574,16 @@ class _ReusableBacktestSession:
         total_eq[-1] = final_equity
         return list(zip(merged_ts.tolist(), total_eq.tolist(), strict=True))
 
-    def _extract_nautilus_stats(
-        self,
-    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], np.ndarray, np.ndarray]:
+    def _extract_nautilus_stats(self) -> _NautilusStats:
         n_stats_pnls: dict[str, Any] = {}
         n_stats_returns: dict[str, Any] = {}
         n_stats_general: dict[str, Any] = {}
         n_ret_ts = np.empty(0, dtype=np.int64)
         n_ret_vals = np.empty(0, dtype=np.float64)
         if not self._run_analysis:
-            return n_stats_pnls, n_stats_returns, n_stats_general, n_ret_ts, n_ret_vals
+            return _NautilusStats(
+                n_stats_pnls, n_stats_returns, n_stats_general, n_ret_ts, n_ret_vals
+            )
         try:
             nt_res = self._engine.get_result()
             if isinstance(raw_pnls := getattr(nt_res, "stats_pnls", None), Mapping):
@@ -587,7 +603,7 @@ class _ReusableBacktestSession:
                 n_ret_vals = np.asarray([float(v) for _, v in sorted_rets], dtype=np.float64)
         except Exception as exc:
             logger.warning("Failed to extract native Nautilus PortfolioAnalyzer stats: %s", exc)
-        return n_stats_pnls, n_stats_returns, n_stats_general, n_ret_ts, n_ret_vals
+        return _NautilusStats(n_stats_pnls, n_stats_returns, n_stats_general, n_ret_ts, n_ret_vals)
 
     def _extract_strategy_telemetry(
         self,
@@ -595,13 +611,7 @@ class _ReusableBacktestSession:
         *,
         final_equity: float,
         positions: Sequence[Any],
-    ) -> tuple[
-        tuple[np.ndarray, np.ndarray] | None,
-        list[tuple[int, float]],
-        dict[str, list[Any]] | None,
-        list[dict[str, Any]],
-        dict[str, int],
-    ]:
+    ) -> _StrategyTelemetry:
         equity_arrays: tuple[np.ndarray, np.ndarray] | None = None
         equity_points: list[tuple[int, float]] = []
         compiled = (
@@ -644,12 +654,10 @@ class _ReusableBacktestSession:
 
         raw_cols = compiled.naughty_watched_columns() if compiled is not None else None
         watched_columns: dict[str, list[Any]] | None = dict(raw_cols) if raw_cols else None
-        watched_records: list[dict[str, Any]] = []
-
         raw_diagnostics: dict[str, int] = (
             dict(compiled.naughty_diagnostics()) if compiled is not None else {}
         )
-        return equity_arrays, equity_points, watched_columns, watched_records, raw_diagnostics
+        return _StrategyTelemetry(equity_arrays, equity_points, watched_columns, raw_diagnostics)
 
     def run_strategy(
         self,
@@ -697,22 +705,10 @@ class _ReusableBacktestSession:
     ) -> BacktestResult:
         engine = self._engine
         final_equity = self._compute_final_equity()
-        (
-            n_stats_pnls,
-            n_stats_returns,
-            n_stats_general,
-            n_ret_ts,
-            n_ret_vals,
-        ) = self._extract_nautilus_stats()
+        n_stats = self._extract_nautilus_stats()
         total_funding_pnl = sum(mod.total_funding_pnl for mod in self._funding_modules)
         positions = [*engine.cache.position_snapshots(), *engine.cache.positions()]
-        (
-            equity_arrays,
-            equity_points,
-            watched_columns,
-            watched_records,
-            raw_diagnostics,
-        ) = self._extract_strategy_telemetry(
+        telemetry = self._extract_strategy_telemetry(
             nautilus_strategy, final_equity=final_equity, positions=positions
         )
         orders = list(engine.cache.orders())
@@ -723,19 +719,19 @@ class _ReusableBacktestSession:
             timeframe=self._dataset.timeframe,
             initial_capital=self._init_cap,
             final_equity=final_equity,
-            equity_points=equity_points,
+            equity_points=telemetry.equity_points,
             positions=positions,
             orders=orders,
-            watched_records=watched_records,
-            raw_diagnostics=raw_diagnostics,
-            nautilus_stats_pnls=n_stats_pnls,
-            nautilus_stats_returns=n_stats_returns,
-            nautilus_stats_general=n_stats_general,
-            nautilus_returns_ts=n_ret_ts,
-            nautilus_returns_vals=n_ret_vals,
+            watched_records=[],
+            raw_diagnostics=telemetry.raw_diagnostics,
+            nautilus_stats_pnls=n_stats.pnls,
+            nautilus_stats_returns=n_stats.returns,
+            nautilus_stats_general=n_stats.general,
+            nautilus_returns_ts=n_stats.returns_ts,
+            nautilus_returns_vals=n_stats.returns_vals,
             total_funding_pnl=total_funding_pnl,
-            equity_arrays=equity_arrays,
-            watched_columns=watched_columns,
+            equity_arrays=telemetry.equity_arrays,
+            watched_columns=telemetry.watched_columns,
             asset_class=self._dataset.venue_spec.asset_class,
         )
 

@@ -21,7 +21,7 @@ lazy from naughty.compiler._primitives import (
     _next_flatten_ts_ns,
     _parse_opt_int,
 )
-lazy from naughty.compiler.barrier import BarrierFSM, BarrierPhase
+lazy from naughty.compiler.barrier import BarrierFSM
 lazy from naughty.compiler.hydration import sync_timeframe_bridges
 lazy from naughty.compiler.invariants import (
     check_mode_a_lifecycle_invariant,
@@ -521,9 +521,7 @@ def load_strategy_state(
         raise CheckpointCompatibilityError(f"Invalid checkpoint lifecycle: {exc}") from exc
 
     # --- 2. All validations passed -> apply state restore ---
-    barrier.ctx.last_flushed_ts_event = last_ts
-    if last_ts >= 0:
-        barrier.ctx.phase = BarrierPhase.FLUSHED
+    barrier.mark_flushed(last_ts)
 
     for field_name, target_arr, cast_fn in array_specs:
         _load_2d_array(
@@ -603,7 +601,7 @@ def reconcile_open_state(
             ):
                 rebalancer.reset_to_idle()
         changed_stops = False
-        for leg in ctx.legs:
+        for leg_idx, leg in enumerate(ctx.legs):
             if leg.stop_close_order_id is not None and not cache.is_order_open(
                 leg.stop_close_order_id
             ):
@@ -612,11 +610,7 @@ def reconcile_open_state(
             if leg.resting_stop_order_id is not None and not cache.is_order_open(
                 leg.resting_stop_order_id
             ):
-                leg.resting_stop_order_id = None
-                leg.resting_stop_px = math.nan
-                leg.resting_stop_qty = 0.0
-                leg.resting_stop_side = 0
-                changed_stops = True
+                rebalancer.clear_resting_stop(leg_idx)
         if changed_stops:
             rebalancer.rebuild_stop_index()
         check_mode_b_rebalancer_invariant(ctx)

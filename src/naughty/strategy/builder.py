@@ -902,9 +902,7 @@ class Strategy:
                     raise InvalidExprError(
                         "Policy market leaves cannot contain cross-sectional operations."
                     )
-            policy_market_slots = tuple(
-                builder.intern_root(expr) for expr in policy_market_exprs
-            )
+            policy_market_slots = tuple(builder.intern_root(expr) for expr in policy_market_exprs)
 
         ref_symbols = builder.referenced_symbols
         required_streams = builder.required_streams
@@ -1050,10 +1048,6 @@ class Strategy:
                 "Mode A (.long/.short) or Mode B (.weights)."
             )
         if has_policy:
-            if self.long_limit_levels:
-                raise InvalidExprError(
-                    "Policy mode cannot be combined with .long_limit_ladder()."
-                )
             return StrategyMode.MODE_POLICY
         if not has_mode_a and not has_mode_b:
             raise InvalidExprError(

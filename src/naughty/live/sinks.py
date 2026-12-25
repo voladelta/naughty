@@ -1,7 +1,6 @@
 """Unified live event model, fan-out ``EventBus``, and non-blocking coalescing ``WebhookSink``."""
 
 import logging
-import math
 import os
 import queue
 import threading
@@ -14,6 +13,8 @@ lazy from collections.abc import Callable, Mapping
 lazy from datetime import UTC, datetime
 
 lazy import httpx
+
+from naughty.live.watchdog import require_finite_secs
 
 logger = logging.getLogger(__name__)
 
@@ -259,17 +260,6 @@ class EventBus:
                 self._sink.close()
 
 
-def _require_finite_float(val: float, name: str, *, positive: bool = False) -> float:
-    if (
-        isinstance(val, bool)
-        or not math.isfinite(float(val))
-        or (val <= 0.0 if positive else val < 0.0)
-    ):
-        kind = "positive" if positive else "non-negative"
-        raise ValueError(f"{name} must be a {kind} finite float, got {val!r}.")
-    return float(val)
-
-
 def _detect_webhook_mode(
     url: str, mode: WebhookModeLiteral
 ) -> Literal["json", "telegram", "discord"]:
@@ -392,9 +382,11 @@ class WebhookSink:
             raise ValueError("Telegram webhook mode requires a non-empty chat_id.")
         self._chat_id = str(chat_id).strip() if chat_id is not None else None
         self._headers = dict(headers) if headers else {}
-        self._cooldown_secs = _require_finite_float(cooldown_secs, "cooldown_secs")
-        self._timeout_secs = _require_finite_float(timeout_secs, "timeout_secs", positive=True)
-        self._drain_timeout_secs = _require_finite_float(drain_timeout_secs, "drain_timeout_secs")
+        self._cooldown_secs = require_finite_secs(cooldown_secs, "cooldown_secs", allow_zero=True)
+        self._timeout_secs = require_finite_secs(timeout_secs, "timeout_secs")
+        self._drain_timeout_secs = require_finite_secs(
+            drain_timeout_secs, "drain_timeout_secs", allow_zero=True
+        )
         self._min_rank = SEVERITY_RANK[parse_severity(min_severity)]
         self._sender = sender
         self._mono_fn = _mono_fn or time.monotonic

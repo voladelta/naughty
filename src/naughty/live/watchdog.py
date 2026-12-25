@@ -4,7 +4,7 @@ import math
 import os
 import socket
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any, Final, Literal, overload
 
 from naughty.expr import NaughtyError, parse_timeframe_ns, parse_wall_duration_ns
 from naughty.live._defaults import DEFAULT_WATCHDOG_SECS
@@ -35,6 +35,26 @@ class StaleFeedError(NaughtyError, RuntimeError):
         self.elapsed_secs = float(elapsed_secs)
         self.timeout_secs = float(timeout_secs)
         self.result = result
+
+
+@overload
+def require_finite_secs(
+    value: Any,
+    name: str,
+    *,
+    allow_zero: bool = False,
+    allow_none: Literal[False] = False,
+) -> float: ...
+
+
+@overload
+def require_finite_secs(
+    value: Any,
+    name: str,
+    *,
+    allow_zero: bool = False,
+    allow_none: Literal[True],
+) -> float | None: ...
 
 
 def require_finite_secs(

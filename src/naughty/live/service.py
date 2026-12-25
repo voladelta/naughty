@@ -11,7 +11,6 @@ from typing import Any, Final, Literal
 lazy import collections
 lazy import contextlib
 lazy import json
-lazy import math
 lazy import signal
 lazy import subprocess
 lazy import threading
@@ -136,7 +135,7 @@ class RunManifest:
         raw_syms = data.get("symbols")
         symbols = (
             tuple(str(s) for s in raw_syms)
-            if isinstance(raw_syms, Sequence) and not isinstance(raw_syms, str)
+            if isinstance(raw_syms, Sequence) and not isinstance(raw_syms, str | bytes | bytearray)
             else ()
         )
         raw_pid = data.get("pid")
@@ -177,6 +176,11 @@ class RunInspection:
     halted: bool = False
     risk_tripped: bool = False
     halt_reason: str | None = None
+
+    @property
+    def is_active(self) -> bool:
+        """Whether the run currently has an active systemd unit or holds its state lock."""
+        return (self.unit_name is not None and self.unit_active) or self.lock_held
 
 
 @dataclass(frozen=True, slots=True)
@@ -969,8 +973,7 @@ def stop_run(
     strictly preserving ``state_dir`` (``ledger.db``, ``events.jsonl``, ``run.json``) so
     ``naughty report`` continues working.
     """
-    if isinstance(timeout, bool) or not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
-        raise ValueError(f"timeout must be a positive finite float, got {timeout!r}.")
+    timeout_secs = require_finite_secs(timeout, "timeout")
 
     runner = command_runner or default_command_runner
     inspection = inspect_run_status(
@@ -984,9 +987,8 @@ def stop_run(
     unit_path = inspection.unit_path
     stopped_via = "already_stopped"
 
-    is_active = (unit_name is not None and inspection.unit_active) or inspection.lock_held
     flatten_written = False
-    if flatten and is_active:
+    if flatten and inspection.is_active:
         write_flatten_request(resolved_dir, reason=flatten_reason)
         flatten_written = True
 
@@ -1010,7 +1012,7 @@ def stop_run(
             except ProcessLookupError:
                 stopped_via = "already_stopped"
             else:
-                if _wait_for_process_exit(resolved_dir, live_pid, float(timeout)):
+                if _wait_for_process_exit(resolved_dir, live_pid, timeout_secs):
                     stopped_via = "sigterm"
                 elif force:
                     sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
@@ -1080,11 +1082,8 @@ def _control_run(
         command_runner=command_runner or default_command_runner,
     )
     resolved_dir = inspection.state_dir
-    is_active = (
-        inspection.unit_name is not None and inspection.unit_active
-    ) or inspection.lock_held
     req_path: Path | None = None
-    if not require_active or is_active:
+    if not require_active or inspection.is_active:
         writer = write_halt_request if action == "halt" else write_resume_request
         req_path = writer(resolved_dir, reason=reason)
     return HaltResult(
@@ -1151,8 +1150,7 @@ def flatten_run(
     If the run is not currently active, does not leave a stale request file behind and reports
     any open positions still recorded in ``ledger.db``.
     """
-    if isinstance(timeout, bool) or not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
-        raise ValueError(f"timeout must be a positive finite float, got {timeout!r}.")
+    timeout_secs = require_finite_secs(timeout, "timeout")
 
     runner = command_runner or default_command_runner
     inspection = inspect_run_status(
@@ -1161,10 +1159,7 @@ def flatten_run(
         command_runner=runner,
     )
     resolved_dir = inspection.state_dir
-    is_active = (inspection.unit_name is not None and inspection.unit_active) or (
-        inspection.lock_held
-    )
-    if not is_active:
+    if not inspection.is_active:
         return FlattenResult(
             name=inspection.name,
             state_dir=resolved_dir,
@@ -1182,7 +1177,7 @@ def flatten_run(
 
     stop_res = stop_run(
         resolved_dir,
-        timeout=timeout,
+        timeout=timeout_secs,
         force=force,
         clean=clean,
         flatten=True,

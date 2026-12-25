@@ -349,10 +349,6 @@ class StreamingRollingStats:
         self.window = checked_win
         self.log = _require_param_bool(log, "log", "StreamingRollingStats")
         self.ddof = checked_ddof
-        self._ring = None
-        self._scratch = None
-        self._dq_idx = None
-        self._var = None
         self._value = _nan
         self._initialized = False
         self.update, self._reset_op = self._build_op_handlers(norm_op)
@@ -376,7 +372,6 @@ class StreamingRollingStats:
         match op:
             case StreamingStatOp.RET:
                 ring = RingBuffer(win)
-                self._ring = ring
 
                 def _update_ret(x: float) -> float:
                     if not _isfinite(x):
@@ -391,7 +386,6 @@ class StreamingRollingStats:
 
             case StreamingStatOp.RET_VOL:
                 sv = _StreamingVariance(win, win - ddof)
-                self._var = sv
                 prev_px = _nan
 
                 def _update_ret_vol(x: float) -> float:
@@ -428,7 +422,6 @@ class StreamingRollingStats:
 
             case StreamingStatOp.STD:
                 sv = _StreamingVariance(win, win - ddof)
-                self._var = sv
 
                 def _update_std(x: float) -> float:
                     if not _isfinite(x):
@@ -440,7 +433,6 @@ class StreamingRollingStats:
 
             case StreamingStatOp.ZSCORE:
                 sv = _StreamingVariance(win, win - ddof)
-                self._var = sv
 
                 def _update_zscore(x: float) -> float:
                     if not _isfinite(x):
@@ -455,7 +447,6 @@ class StreamingRollingStats:
             case StreamingStatOp.MIN | StreamingStatOp.MAX:
                 is_max = op is StreamingStatOp.MAX
                 dq_i: deque[int] = deque()
-                self._dq_idx = dq_i
                 dq_v: deque[float] = deque()
                 step = 0
 
@@ -490,7 +481,6 @@ class StreamingRollingStats:
 
             case StreamingStatOp.MEDIAN:
                 ring = RingBuffer(win)
-                self._ring = ring
                 mid = win >> 1
                 odd_win = bool(win & 1)
                 if win <= _MEDIAN_BISECT_MAX_WINDOW:
@@ -516,7 +506,6 @@ class StreamingRollingStats:
                     return _update_median_bisect, _reset_median_bisect
 
                 scratch = np.empty(win, dtype=np.float64)
-                self._scratch = scratch
 
                 def _update_median_partition(x: float) -> float:
                     if not _isfinite(x):
@@ -779,6 +768,7 @@ class StreamingAdx:
     def update(self, high_px: float, low_px: float, close_px: float) -> float:
         """Ingest one OHLC bar (NaN-gated) and return Wilder ADX (``NaN`` during warmup)."""
         if not (_isfinite(high_px) and _isfinite(low_px) and _isfinite(close_px)):
+            self._value = _nan
             return _nan
 
         dm = self._dm

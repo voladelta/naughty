@@ -219,6 +219,21 @@ class InstrumentFundingSeries:
 
 
 type FundingSeriesInput = InstrumentFundingSeries | tuple[np.ndarray, np.ndarray, np.ndarray]
+type FundingSeriesMap = (
+    Mapping[InstrumentId, FundingSeriesInput]
+    | Mapping[str, FundingSeriesInput]
+    | Mapping[InstrumentId | str, FundingSeriesInput]
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _InstrumentMeta:
+    """Cached settlement metadata for a single instrument."""
+
+    multiplier: float
+    is_inverse: bool
+    currency: Currency
+    symbol: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,11 +260,7 @@ type _FundingSchedule = tuple[tuple[int, dict[InstrumentId, tuple[float, float]]
 
 
 def _build_funding_schedule(
-    series_by_instrument: (
-        Mapping[InstrumentId, FundingSeriesInput]
-        | Mapping[str, FundingSeriesInput]
-        | Mapping[InstrumentId | str, FundingSeriesInput]
-    ),
+    series_by_instrument: FundingSeriesMap,
 ) -> tuple[_FundingSchedule, bool]:
     """Build a compact, timestamp-grouped funding schedule filtering out NaN/zero rates."""
     needs_bar_fallback = False
@@ -311,11 +322,7 @@ class PerpFundingModule(SimulationModule):
 
     def __init__(
         self,
-        series_by_instrument: (
-            Mapping[InstrumentId, FundingSeriesInput]
-            | Mapping[str, FundingSeriesInput]
-            | Mapping[InstrumentId | str, FundingSeriesInput]
-        ),
+        series_by_instrument: FundingSeriesMap,
         *,
         settlement_currency: Currency | str = "USDC",
         settle_on_carried_position: bool = True,
@@ -339,7 +346,7 @@ class PerpFundingModule(SimulationModule):
         self._sync_next_thresholds()
         self._carried_qty: dict[InstrumentId, float] = {}
         self._last_bar_close: dict[InstrumentId, float] = {}
-        self._inst_meta: dict[InstrumentId, tuple[float, bool, Currency, str]] = {}
+        self._inst_meta: dict[InstrumentId, _InstrumentMeta] = {}
         self._settlement: _ReadyToSettle | _AwaitingAcknowledgement = _ReadyToSettle()
         self._total_funding_pnl: float = 0.0
         self._funding_by_instrument: dict[str, float] = {}
@@ -450,7 +457,7 @@ class PerpFundingModule(SimulationModule):
         self,
         iid: InstrumentId,
         context: SimulationModuleContext,
-    ) -> tuple[float, bool, Currency, str]:
+    ) -> _InstrumentMeta:
         meta = self._inst_meta.get(iid)
         if meta is not None:
             return meta
@@ -468,8 +475,8 @@ class PerpFundingModule(SimulationModule):
                 inst, "quote_currency", None
             )
             ccy = raw_ccy if isinstance(raw_ccy, Currency) else default_ccy
-            self._inst_meta[inst_id] = (mult, is_inv, ccy, str(inst_id))
-        return self._inst_meta.get(iid, (1.0, False, default_ccy, str(iid)))
+            self._inst_meta[inst_id] = _InstrumentMeta(mult, is_inv, ccy, str(inst_id))
+        return self._inst_meta.get(iid) or _InstrumentMeta(1.0, False, default_ccy, str(iid))
 
     @staticmethod
     def _snapshot_open_positions(context: SimulationModuleContext) -> dict[InstrumentId, float]:
@@ -535,15 +542,20 @@ class PerpFundingModule(SimulationModule):
                     mark_px = self._last_bar_close.get(iid, math.nan)
                 if not (isfinite(mark_px) and mark_px > 0.0):
                     continue
-                mult, is_inv, ccy, iid_str = self._resolve_inst_meta(iid, _context)
+                meta = self._resolve_inst_meta(iid, _context)
                 cashflow = _compute_funding_cashflow(
-                    sq, mark_px, rate, multiplier=mult, is_inverse=is_inv
+                    sq,
+                    mark_px,
+                    rate,
+                    multiplier=meta.multiplier,
+                    is_inverse=meta.is_inverse,
                 )
                 if not isfinite(cashflow) or cashflow == 0.0:
                     continue
+                ccy = meta.currency
                 ccy_totals[ccy] = ccy_totals.get(ccy, 0.0) + cashflow
                 inst_map = ccy_inst_deltas.setdefault(ccy, {})
-                inst_map[iid_str] = inst_map.get(iid_str, 0.0) + cashflow
+                inst_map[meta.symbol] = inst_map.get(meta.symbol, 0.0) + cashflow
                 ccy_counts[ccy] = ccy_counts.get(ccy, 0) + 1
 
         self._schedule_idx = idx
@@ -696,15 +708,23 @@ class FundingSettlementRecord:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> FundingSettlementRecord:
+        if data.keys() != FundingSettlementRecordDict.__required_keys__:
+            raise ValueError("Invalid funding settlement record fields.")
+        raw_symbol = data["symbol"]
+        if not isinstance(raw_symbol, str):
+            raise TypeError(f"Expected string for symbol, got {raw_symbol!r}.")
+        raw_attr = data["attributed_via_snapshot"]
+        if not isinstance(raw_attr, bool):
+            raise TypeError(f"Expected bool for attributed_via_snapshot, got {raw_attr!r}.")
         return cls(
             seq=_coerce_num(data["seq"], int, "seq"),
             ts_event=_coerce_num(data["ts_event"], int, "ts_event"),
-            symbol=str(data["symbol"]),
-            rate=_coerce_num(data["rate"], float, "rate"),
-            signed_qty=_coerce_num(data["signed_qty"], float, "signed_qty"),
-            mark_price=_coerce_num(data["mark_price"], float, "mark_price"),
-            cashflow=_coerce_num(data["cashflow"], float, "cashflow"),
-            attributed_via_snapshot=bool(data["attributed_via_snapshot"]),
+            symbol=raw_symbol,
+            rate=_coerce_finite_float(data["rate"], "rate"),
+            signed_qty=_coerce_finite_float(data["signed_qty"], "signed_qty"),
+            mark_price=_coerce_finite_float(data["mark_price"], "mark_price"),
+            cashflow=_coerce_finite_float(data["cashflow"], "cashflow"),
+            attributed_via_snapshot=raw_attr,
         )
 
 
@@ -788,9 +808,7 @@ class FundingLedgerSnapshot:
         settled = frozendict(
             (str(sym), _coerce_num(ts, int, "settled_ts")) for sym, ts in raw_settled.items()
         )
-        cum_f = _coerce_num(data["cumulative_funding"], float, "cumulative_funding")
-        if not math.isfinite(cum_f):
-            raise ValueError(f"Non-finite cumulative_funding in ledger state: {cum_f!r}.")
+        cum_f = _coerce_finite_float(data["cumulative_funding"], "cumulative_funding")
         return cls(
             phase=phase,
             watermark_ns=_coerce_num(data["watermark_ns"], int, "watermark_ns"),
@@ -810,6 +828,13 @@ def _coerce_num[T: (int, float)](raw: object, typ: type[T], field_name: str) -> 
         label = "integer" if typ is int else "float"
         raise TypeError(f"Expected {label} for {field_name}, got {raw!r}.")
     return typ(raw)
+
+
+def _coerce_finite_float(raw: object, field_name: str) -> float:
+    val = _coerce_num(raw, float, field_name)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite {field_name} in ledger state: {val!r}.")
+    return val
 
 
 def _has_nonzero_qty(qty_map: Mapping[str, float]) -> bool:
@@ -874,11 +899,17 @@ def _handle_rebalance_cutoff(
         for sym, qty in clean_quantities.items()
         if state.settled_ts_by_symbol.get(sym, -1) < cutoff_ns
     )
-    filtered_existing = list(state.pending_snapshots)
-    if unsettled:
-        filtered_existing.append(PendingPositionSnapshot(cutoff_ns=cutoff_ns, quantities=unsettled))
-    filtered_existing.sort(key=lambda s: s.cutoff_ns)
-    new_snaps = tuple(filtered_existing)
+    if not unsettled:
+        return state, None
+    new_snaps = tuple(
+        sorted(
+            (
+                *state.pending_snapshots,
+                PendingPositionSnapshot(cutoff_ns=cutoff_ns, quantities=unsettled),
+            ),
+            key=lambda s: s.cutoff_ns,
+        )
+    )
     return (
         replace(
             state,

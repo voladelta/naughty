@@ -124,9 +124,7 @@ def resolve_ffill_limit(ffill_limit: FfillLimitInput, timeframe: str) -> int | N
     if ffill_limit is None:
         return None
     if isinstance(ffill_limit, int) and not isinstance(ffill_limit, bool):
-        if ffill_limit < 0:
-            raise InvalidExprError(f"ffill_limit must be >= 0, got {ffill_limit!r}.")
-        return ffill_limit
+        return require_int_ge(ffill_limit, "ffill_limit", 0)
     if isinstance(ffill_limit, str):
         step_ns = parse_timeframe_ns(timeframe)
         try:

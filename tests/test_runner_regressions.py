@@ -4,6 +4,7 @@ import numpy as np
 import polars as pl
 import pytest
 
+from naughty.adapters.base import AdapterDataBundle
 from naughty.expr import InvalidExprError
 from naughty.runner.data import (
     BarArraySeries,
@@ -11,6 +12,7 @@ from naughty.runner.data import (
     InstrumentId,
     _complete_timeframes,
     _extract_timestamps_ns,
+    _prepare_dataset,
     _validate_or_normalize_bar_series,
     resample_closed_bars,
 )
@@ -20,6 +22,7 @@ from naughty.runner.results import (
     _summarize_drawdown_episodes,
 )
 from naughty.runner.tearsheet import _compute_benchmark_stats, detect_drawdown_episodes
+from naughty.runner.venues import resolve_venue_spec
 
 
 @pytest.mark.parametrize(("end", "expected"), [(101.0, math.expm1(700.0)), (0.0, -1.0)])
@@ -159,3 +162,40 @@ def test_drawdowns_preserve_long_spans_and_ignore_gaps():
     assert closed.duration_days == days
     assert closed.trough_ts == ts[0]
     assert ongoing.recovery_ts is None
+
+
+def test_adapter_bundle_overlap_does_not_bypass_base_timeframe_check():
+    ts_1h = [1_700_000_000_000_000_000 + i * 3_600_000_000_000 for i in range(4)]
+    ts_4h = [1_700_000_000_000_000_000 + i * 4 * 3_600_000_000_000 for i in range(2)]
+    btc_1h = pl.DataFrame(
+        {
+            "ts_event": ts_1h,
+            "open": [100.0] * 4,
+            "high": [101.0] * 4,
+            "low": [99.0] * 4,
+            "close": [100.5] * 4,
+            "volume": [10.0] * 4,
+        }
+    )
+    eth_4h = pl.DataFrame(
+        {
+            "ts_event": ts_4h,
+            "open": [200.0] * 2,
+            "high": [201.0] * 2,
+            "low": [199.0] * 2,
+            "close": [200.5] * 2,
+            "volume": [10.0] * 2,
+        }
+    )
+    bundle = AdapterDataBundle(
+        bars={"BTC": {"1h": btc_1h}, "ETH": {"4h": eth_4h}},
+        tradeable_symbols=("BTC", "ETH"),
+        reference_symbols=("ETH",),
+    )
+    with pytest.raises(CompilationError, match=r"ETH.*1h|1h.*ETH"):
+        _prepare_dataset(
+            bundle,
+            timeframe="1h",
+            required_timeframes=(),
+            venue_spec=resolve_venue_spec("BINANCE"),
+        )

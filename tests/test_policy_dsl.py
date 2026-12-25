@@ -15,7 +15,7 @@ from conftest import HOUR_NS, T0_NS
 from naughty.compiler.policy import PolicyStrategy
 from naughty.expr import ExprDType, close
 from naughty.policy.expr import PolicyEvalContext, evaluate, state_ref
-from naughty.policy.specs import StateVar, trailing_extrema
+from naughty.policy.specs import ActionSpec, LadderSpec, SlotSpec, StateVar, trailing_extrema
 from naughty.strategy import StrategyMode
 
 
@@ -80,9 +80,7 @@ def test_policy_inspect_warmup_market_slots_and_fingerprint() -> None:
     assert inspected.policy_spec is plan
     assert len(inspected.policy_market_slots) == len(p.iter_market_exprs(plan))
 
-    compiled = strat.compile(
-        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
-    )
+    compiled = strat.compile(timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"})
     fp1 = compiled.naughty_plan_fingerprint()
 
     plan2 = p.order_plan(
@@ -105,9 +103,12 @@ def test_policy_inspect_warmup_market_slots_and_fingerprint() -> None:
             ),
         ],
     )
-    fp2 = nt.Strategy("policy_inspect").policy(plan2).compile(
-        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
-    ).naughty_plan_fingerprint()
+    fp2 = (
+        nt.Strategy("policy_inspect")
+        .policy(plan2)
+        .compile(timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"})
+        .naughty_plan_fingerprint()
+    )
     assert fp1 != fp2
 
 
@@ -134,9 +135,7 @@ def test_policy_validation_rejects_invalid_combinations() -> None:
     with pytest.raises(nt.InvalidExprError, match="bar-native"):
         nt.Strategy("bad").policy(plan).resolution("tick").inspect("1h", symbol="BTC")
     with pytest.raises(nt.InvalidExprError, match="non-reduce-only"):
-        p.Slot.limit_or_market(
-            "short", side="sell", when=p.pos.is_flat, price=100.0, qty=1.0
-        )
+        p.Slot.limit_or_market("short", side="sell", when=p.pos.is_flat, price=100.0, qty=1.0)
     with pytest.raises(nt.InvalidExprError, match="previous-state"):
         StateVar(
             "bad",
@@ -305,8 +304,10 @@ def test_policy_checkpoint_state_roundtrip() -> None:
             )
         ],
     )
-    compiled = nt.Strategy("policy_ckpt").policy(plan).compile(
-        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
+    compiled = (
+        nt.Strategy("policy_ckpt")
+        .policy(plan)
+        .compile(timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"})
     )
     assert isinstance(compiled, PolicyStrategy)
     compiled._policy_initialized = True
@@ -319,8 +320,10 @@ def test_policy_checkpoint_state_roundtrip() -> None:
     compiled._policy_values["tr.max_since_open"] = 110.0
     compiled._policy_values["tr.min_since_max"] = 105.0
     blob = compiled.naughty_policy_save_state()
-    clone = nt.Strategy("policy_ckpt").policy(plan).compile(
-        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
+    clone = (
+        nt.Strategy("policy_ckpt")
+        .policy(plan)
+        .compile(timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"})
     )
     assert isinstance(clone, PolicyStrategy)
     clone.naughty_policy_load_state(blob)
@@ -374,12 +377,8 @@ def test_policy_resting_limit_entry_and_base_checkpoint_roundtrip() -> None:
     assert float(trades["avg_px_open"][0]) == pytest.approx(99.0)
     assert float(trades["realized_pnl"][0]) > 0.0
 
-    compiled = strat.compile(
-        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
-    )
-    clone = strat.compile(
-        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
-    )
+    compiled = strat.compile(timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"})
+    clone = strat.compile(timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"})
     assert isinstance(compiled, PolicyStrategy)
     assert isinstance(clone, PolicyStrategy)
     compiled._policy_values["tr.max_since_open"] = 111.0
@@ -427,9 +426,7 @@ def test_policy_resting_buy_and_reduce_only_exit_coexist_and_flatten_invalidates
 
         def on_order_filled(self, event: Any, *, strategy: Any) -> None:
             del strategy
-            self.fills.append(
-                (bool(event.is_buy), float(event.last_px.as_double()))
-            )
+            self.fills.append((bool(event.is_buy), float(event.last_px.as_double())))
 
         def on_position_opened(self, *args: Any, **kwargs: Any) -> None:
             del args, kwargs
@@ -568,22 +565,22 @@ def test_policy_fingerprint_distinguishes_swapped_market_leaves() -> None:
         return nt.Strategy("fp").policy(
             p.order_plan(
                 slots=[
-                    p.Slot.limit_or_market(
-                        "s0", side="buy", when=p.pos.is_flat, price=a, qty=1.0
-                    ),
-                    p.Slot.limit_or_market(
-                        "s1", side="buy", when=p.pos.is_flat, price=b, qty=1.0
-                    ),
+                    p.Slot.limit_or_market("s0", side="buy", when=p.pos.is_flat, price=a, qty=1.0),
+                    p.Slot.limit_or_market("s1", side="buy", when=p.pos.is_flat, price=b, qty=1.0),
                 ]
             )
         )
 
-    fp1 = make(e_a, e_b).compile(
-        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
-    ).naughty_plan_fingerprint()
-    fp2 = make(e_b, e_a).compile(
-        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
-    ).naughty_plan_fingerprint()
+    fp1 = (
+        make(e_a, e_b)
+        .compile(timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"})
+        .naughty_plan_fingerprint()
+    )
+    fp2 = (
+        make(e_b, e_a)
+        .compile(timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"})
+        .naughty_plan_fingerprint()
+    )
     assert fp1 != fp2
 
 
@@ -595,9 +592,7 @@ def test_policy_expr_and_spec_structural_equality_and_fill_scope() -> None:
     env = PolicyEvalContext()
     assert evaluate(p.fill.is_sell, env) is False
     with pytest.raises(nt.InvalidExprError, match="fill facts are only valid"):
-        p.Slot.limit_or_market(
-            "bad", side="buy", when=p.fill.is_buy, price=100.0, qty=1.0
-        )
+        p.Slot.limit_or_market("bad", side="buy", when=p.fill.is_buy, price=100.0, qty=1.0)
     with pytest.raises(nt.InvalidExprError, match="only block later-priority"):
         p.order_plan(
             slots=[
@@ -618,13 +613,13 @@ def test_policy_checkpoint_restore_rebinds_instrument_even_when_initialized() ->
     p = nt.policy
     plan = p.order_plan(
         slots=[
-            p.Slot.limit_or_market(
-                "entry", side="buy", when=p.pos.is_flat, price=100.0, qty=1.0
-            )
+            p.Slot.limit_or_market("entry", side="buy", when=p.pos.is_flat, price=100.0, qty=1.0)
         ]
     )
-    compiled = nt.Strategy("policy_rebind").policy(plan).compile(
-        timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}
+    compiled = (
+        nt.Strategy("policy_rebind")
+        .policy(plan)
+        .compile(timeframe="1h", instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"})
     )
     fake_inst = types.SimpleNamespace(price_increment=0.01, min_notional=10.0)
 
@@ -708,3 +703,46 @@ def test_policy_moving_limit_replaces_after_cancel_ack() -> None:
         observer=obs,
     )
     assert obs.fills == [(True, 92.0)]
+
+
+def test_policy_bool_ordering_and_spec_type_guards() -> None:
+    p = nt.policy
+    with pytest.raises(nt.InvalidExprError, match="requires float operands"):
+        _ = p.pos.is_flat < p.pos.is_long
+    with pytest.raises(nt.InvalidExprError, match="requires float operands"):
+        _ = p.pos.is_flat >= p.literal(True)
+
+    # Equality on bool PolicyExpr still evaluates without coercing bools to float.
+    env = _bar_env({}, high=10.0, low=9.0, close_px=9.5)
+    assert evaluate(p.pos.is_flat == p.literal(True), env) is True
+    assert evaluate(p.pos.is_flat != p.literal(False), env) is True
+
+    # Direct spec construction rejects non-PolicyExpr fields with InvalidExprError.
+    not_expr: Any = True
+    not_expr_f: Any = 1.0
+    not_expr_stop: Any = False
+    with pytest.raises(nt.InvalidExprError, match=r"Slot\.when must be bool"):
+        SlotSpec(
+            name="bad",
+            side="buy",
+            when=not_expr,
+            price=p.literal(1.0),
+            qty=p.literal(1.0),
+        )
+    with pytest.raises(nt.InvalidExprError, match=r"Action\.when must be bool"):
+        ActionSpec(
+            name="bad",
+            side="buy",
+            when=p.literal(True),
+            qty=not_expr_f,
+        )
+    with pytest.raises(nt.InvalidExprError, match=r"Ladder\.stop_when entries"):
+        LadderSpec(
+            name="bad",
+            side="buy",
+            max_levels=1,
+            when=p.literal(True),
+            stop_when=(not_expr_stop,),
+            price=(p.literal(1.0),),
+            qty=(p.literal(1.0),),
+        )
