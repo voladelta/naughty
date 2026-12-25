@@ -289,8 +289,8 @@ def features(
     if leader is not None and leader in cols:
         leader_idx = cols.index(leader)
     else:
-        warm_end = min(42, adv.shape[0])
-        warm_adv = np.nanmean(adv[:warm_end], axis=0) if warm_end > 0 else np.zeros(len(cols))
+        warm_end = min(42, usd.shape[0])
+        warm_adv = np.nanmean(usd[:warm_end], axis=0) if warm_end > 0 else np.zeros(len(cols))
         warm_adv = np.where(np.isfinite(warm_adv), warm_adv, -np.inf)
         leader_idx = int(np.argmax(warm_adv))
     leader_ret = r[:, leader_idx]
