@@ -116,6 +116,15 @@ Compare the proposed source of return, information set and holding horizon with 
 
 At comparable ex ante risk, does the gain survive matching market exposure or accounting for the incumbent's returns? On positively drifting assets, test against an exposure-matched passive benchmark—such as average net exposure times asset return, long/short leg attribution or regression alpha after market beta—so disguised long bias cannot clear raw-Sharpe gates as timing skill. Do not discard a weaker standalone signal if combining it with the incumbent improves the portfolio under the user's objective, and note that a correlated refinement can still earn its place through lower turnover, better execution or smaller tail losses. For portfolios, assess marginal risk contribution and incremental net benefit.
 
+### Scale-invariant feature construction & structural parsimony
+
+To discover mechanisms that generalize across assets and regimes instead of overfitting one sample:
+
+- **Two-stage dimensionless scaling:** First divide raw magnitudes by a contemporaneous same-instrument scale (`flow_notional / bar_traded_notional`, `top_participant_notional / total_flow_notional`, `return / (local_vol * sqrt(h))`). Then divide positive intensity or microstructure-cost ratios (`spread_bps`, `slippage_bps`) by their own strictly lagged long-window (`>=20-30x` horizon) RMS or median. Reject raw currency caps, raw participant counts, raw bps cutoffs and contract-margin-tier bands.
+- **Zero-inflated & clamped denominator floors:** On sparse series (`>40%` zeros), floor rolling `std`/`RMS`/`MAD` denominators at a long-window non-zero event scale (or trade multi-bar differences) so quiet windows cannot collapse the denominator. On protocol-clamped or pegged rates, subtract cross-instrument reference rates or floor `std` above clamp jitter before z-scoring.
+- **Monotone one-sided gates & clock-phase invariance:** Require one-sided thresholds with `±15-20%` neighbor stability; reject two-sided raw interior bands `(a, b]`. Verify coarse-clock signals across sub-bar hourly phase offsets or condition on intrabar event recency (`t_event / T_bar >= 0.5`).
+- **Single-mechanism purity & self-excluded references:** Never bolt an unrelated `else` fallback rule onto flat bars of a sparse catalyst to raise single-instrument Sharpe. When residualizing asset `i` against a reference leader basket `L`, compute over `L \ {i}` so evaluating on a leader never collapses to `r_i - beta * r_i = 0`.
+
 ## What is the next trial worth?
 
 Weigh **expected information gain** against the remaining budget. Which plausible result would change the decision? Favor inexpensive tests that separate competing explanations. A decisive rejection can save more trials than a small Sharpe gain.

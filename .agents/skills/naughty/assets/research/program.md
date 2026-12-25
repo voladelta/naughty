@@ -66,9 +66,9 @@ history is insufficient, extend the frozen snapshot and rerun all comparisons.
 
 ## Reference data and point-in-time portfolios
 
-Keep `"symbol": "HYPE"` and add `"reference_symbols": ["BTC"]` to use
+Keep `"symbol": "ASSET_A"` and add `"reference_symbols": ["BTC"]` to use
 `nt.close["BTC"]` as a data-only input. To actually trade the hedge, replace
-`symbol` with `"symbols": ["HYPE", "BTC"]`, remove BTC from `reference_symbols`
+`symbol` with `"symbols": ["ASSET_A", "BTC"]`, remove BTC from `reference_symbols`
 and use Mode B weights. The two lists must be disjoint. A baseline can ignore a
 declared reference, so all trials can share identical snapshots.
 
@@ -544,6 +544,7 @@ protocol. Set explicit stress criteria in `gates.json` too.
 
 - Supply each required knowledge clock on all rows including warmup, references and holdout. The evaluator checks these columns and `action_known_ns` whenever present. Use exact Int64 UTC nanoseconds for the latest publication, vintage, membership or corporate action used. Revision time must be at least publication time. Each clock must be at or before bar availability. Audit missing constituents, delistings, true vendor vintages, transformations and publication latency independently. A timestamp alone cannot prove provenance.
 - The two optional execution models rerun the strategy at the original start and fees with seed 42. `no_touch` sets the engine's probability of filling on a limit touch to zero. `partial` uses its LimitOrderPartialFillModel. Check whether the relevant orders were actually affected. Neither model estimates queue depth or latency. Start windows share one end date. `sample_diversity` reports one disjoint sample and the fraction of repeated bar observations. Fee and execution scenarios never add independent windows.
+- Require structural parsimony before promotion: one causal mechanism per candidate (never pad inactive bars with an unrelated fallback rule to smooth Sharpe), monotone one-sided thresholds on dimensionless scale-normalized features (reject raw currency, count, or bps cutoffs and two-sided raw interior bands unless backed by a pre-committed boundary and neighbor plateau), and positive risk-adjusted survival across `±15%` simultaneous parameter perturbations.
 - The optional one-dimensional grid compares the finalist to its immediate neighbors using the statistical objective in native units. Audit that revisions actually differ only by the declared parameter. A boundary winner, missing neighbor or duplicate revision leaves the test pending. The largest observed drop must be at most `max_drop`. Without a grid, supply independent perturbation evidence in the human review.
 - Holdout constraints use the same inclusive point limits as development. The global trade minimum also applies. Freeze separate power, uncertainty and relative benchmark tests in the mandate and document the results in the unseen evidence review.
 
