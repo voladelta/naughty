@@ -3,8 +3,8 @@
 Start with the [offline backtest](../README.md#run-an-offline-backtest)
 or [create a project](./1.1-getting-started-and-cli.md).
 For an existing strategy, inspect the [plan](./3.3-strategy-plan-and-static-inspection.md),
-check [input data](../src/naughty/_templates/skill/naughty/references/data-integrity.md)
-and review [execution diagnostics](../src/naughty/_templates/skill/naughty/references/diagnostics.md).
+check [input data](../.agents/skills/naughty/references/data-integrity.md)
+and review [execution diagnostics](../.agents/skills/naughty/references/diagnostics.md).
 Contributors can find the implementation in the [package map](./1.2-package-layout-and-public-api.md).
 
 ## Contents

@@ -376,7 +376,6 @@ def _build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  `naughty init my-quant-project`\n"
-            "  `naughty init --skill-only`\n"
             "  `naughty backtest strategies/ema_cross.py`\n"
             "  `naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21`\n"
             "  `naughty backtest strategies/ema_cross.py --validate`\n"
@@ -402,9 +401,9 @@ def _build_parser() -> argparse.ArgumentParser:
     init_p = _add_subparser(
         subparsers,
         "init",
-        help_text="Scaffold a `uv`-managed naughty project with agent skill and starter strategy.",
+        help_text="Scaffold a `uv`-managed naughty project with a starter strategy.",
         description=(
-            "Create a ready-to-run `uv` project with `AGENTS.md`, `.agents/skills/naughty/`, "
+            "Create a ready-to-run `uv` project with `AGENTS.md`, "
             "`README.md`, and a classical EMA crossover starter in `strategies/ema_cross.py`."
         ),
         epilog=(
@@ -412,7 +411,6 @@ def _build_parser() -> argparse.ArgumentParser:
             "  `naughty init my-bot`\n"
             "  `naughty init`                 # prompts for folder name in interactive terminals\n"
             "  `naughty init . --force`       # initialize inside the current directory\n"
-            "  `naughty init --skill-only`    # refresh `.agents/skills/naughty/` in place\n"
         ),
         handler=_cmd_init,
     )
@@ -424,14 +422,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Allow initializing into a non-empty directory and overwriting template files.",
-    )
-    init_p.add_argument(
-        "--skill-only",
-        action="store_true",
-        help=(
-            "Refresh only `.agents/skills/naughty/` (default folder: `.`). Overwrites bundled "
-            "files including results.tsv without --force. Back up local changes first."
-        ),
     )
     init_p.add_argument(
         "--no-input",

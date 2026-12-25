@@ -6,13 +6,11 @@ import io
 import json
 import re
 import runpy
-import shutil
 import subprocess
 import sys
 import threading
 import time
 import tomllib
-import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -21,7 +19,6 @@ import pytest
 import naughty as nt
 from conftest import HOUR_NS, make_fill_kwargs, start_ledger_session, upsert_open_position
 from naughty import cli
-from naughty.cli._init_cmd import _walk_traversable
 from naughty.live import (
     EVENTS_FILENAME,
     LEDGER_FILENAME,
@@ -169,16 +166,15 @@ def starter_project(tmp_path_factory: TempPathFactory) -> tuple[Path, Path]:
     return project_dir, project_dir / "strategies" / "ema_cross.py"
 
 
-def test_repo_skill_points_to_packaged_skill() -> None:
+def test_repo_skill_lives_outside_package_templates() -> None:
     repo_skill = _REPO_ROOT / ".agents/skills/naughty"
-    bundled_skill = _REPO_ROOT / "src/naughty/_templates/skill/naughty"
-    assert repo_skill.is_symlink()
-    assert repo_skill.samefile(bundled_skill)
+    assert repo_skill.is_dir() and not repo_skill.is_symlink()
     assert (repo_skill / "SKILL.md").is_file()
+    assert not (_REPO_ROOT / "src/naughty/_templates/skill").exists()
 
 
-def test_skill_local_links_and_doc_paths(starter_project: tuple[Path, Path]) -> None:
-    """Resolve relative assets in a fresh scaffold and named manuals in the checkout."""
+def test_skill_local_links_and_doc_paths() -> None:
+    """Resolve relative assets in the repository skill and named manuals in the checkout."""
 
     def _slugs(md_path: Path) -> set[str]:
         out: set[str] = set()
@@ -191,7 +187,7 @@ def test_skill_local_links_and_doc_paths(starter_project: tuple[Path, Path]) -> 
             out.add(re.sub(r"\s+", "-", slug.strip()))
         return out
 
-    root = starter_project[0] / ".agents/skills/naughty"
+    root = _REPO_ROOT / ".agents/skills/naughty"
     for page in root.rglob("*.md"):
         content = page.read_text(encoding="utf-8")
         for href in re.findall(r"\]\(([^)]+)\)", content):
@@ -207,7 +203,7 @@ def test_skill_local_links_and_doc_paths(starter_project: tuple[Path, Path]) -> 
 
 
 def test_skill_incoming_documentation_links() -> None:
-    skill = _REPO_ROOT / "src/naughty/_templates/skill/naughty"
+    skill = _REPO_ROOT / ".agents/skills/naughty"
     for page in [_REPO_ROOT / "README.md", *(_REPO_ROOT / "docs").rglob("*.md")]:
         for href in re.findall(r"\]\(([^)]+)\)", page.read_text(encoding="utf-8")):
             if href.startswith(("http://", "https://", "mailto:", "#")):
@@ -215,7 +211,7 @@ def test_skill_incoming_documentation_links() -> None:
             path_part, _, fragment = href.partition("#")
             target = (page.parent / path_part).resolve()
             assert target.is_relative_to(_REPO_ROOT) and target.exists(), (page, href)
-            if "src/naughty/_templates/skill/naughty/" in href:
+            if ".agents/skills/naughty/" in href:
                 assert target.is_relative_to(skill), (page, href)
             if line_match := re.fullmatch(r"L(\d+)(?:-L(\d+))?", fragment):
                 start = int(line_match.group(1))
@@ -289,7 +285,7 @@ def test_startup_lazy_import_hygiene(code: str, forbidden: tuple[str, ...]) -> N
     assert proc.returncode == 0, f"{code} failed: {proc.stderr}"
 
 
-def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
+def test_cli_init_scaffolds_project_force_and_tty_guards(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
     capsys: CaptureFixture[str],
@@ -307,17 +303,9 @@ def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
         "AGENTS.md",
         "README.md",
         "strategies/ema_cross.py",
-        ".agents/skills/naughty/SKILL.md",
-        ".agents/skills/naughty/references/trader-to-quant.md",
-        ".agents/skills/naughty/references/dsl-and-streams.md",
-        ".agents/skills/naughty/references/strategy-authoring.md",
-        ".agents/skills/naughty/references/validation.md",
-        ".agents/skills/naughty/references/live-and-cli.md",
-        ".agents/skills/naughty/examples/minimal_offline.py",
-        ".agents/skills/naughty/scripts/audit_data.py",
-        ".agents/skills/naughty/assets/research/evaluate.py",
     ):
         assert (target / rel).is_file(), f"Missing scaffolded file: {rel}"
+    assert not (target / ".agents").exists()
 
     pyproject = tomllib.loads((target / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["name"] == "my-quant-bot"
@@ -345,140 +333,58 @@ def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
     assert cli.main(["init"]) == 2
     assert "Missing target folder" in capsys.readouterr().err
 
-    # --skill-only updates .agents/skills/naughty in place without clobbering existing files
-    skill_dir = tmp_path / "existing_repo"
-    skill_dir.mkdir()
-    monkeypatch.chdir(skill_dir)
-    custom_readme = skill_dir / "README.md"
-    custom_readme.write_text("# Keep me intact\n", encoding="utf-8")
-    assert cli.main(["init", "--skill-only"]) == 0
-    assert "Updated" in capsys.readouterr().out
-    assert (skill_dir / ".agents" / "skills" / "naughty" / "SKILL.md").is_file()
-    assert (
-        skill_dir / ".agents" / "skills" / "naughty" / "references" / "dsl-and-streams.md"
-    ).is_file()
-    assert custom_readme.read_text(encoding="utf-8") == "# Keep me intact\n"
-    assert not (skill_dir / "pyproject.toml").exists()
-
-    # --skill-only with explicit directory argument.
-    explicit_skill_dir = tmp_path / "explicit_skill"
-    assert cli.main(["init", "--skill-only", str(explicit_skill_dir)]) == 0
-    assert (explicit_skill_dir / ".agents" / "skills" / "naughty" / "SKILL.md").is_file()
-
     # Non-directory target path is rejected cleanly.
     conflict_file = tmp_path / "not_a_dir"
     conflict_file.write_text("file", encoding="utf-8")
     assert cli.main(["init", str(conflict_file)]) == 1
     assert "not a directory" in capsys.readouterr().err
 
-    # Exercise copied campaign scripts as well as the starter strategy.
-    shutil.copytree(target / ".agents/skills/naughty/assets/research", target / "research/demo")
+    # Lint the scaffolded starter project.
     ruff_proc = subprocess.run(
         ["ruff", "check", "."], cwd=target, capture_output=True, text=True, check=False
     )
     assert ruff_proc.returncode == 0, ruff_proc.stdout + ruff_proc.stderr
 
-    # _walk_traversable skips __pycache__, .pyc, .pyo, and .DS_Store.
-    fake_src = tmp_path / "fake_skill"
-    (fake_src / "__pycache__").mkdir(parents=True)
-    (fake_src / "__pycache__" / "mod.cpython-315.pyc").write_bytes(b"x")
-    (fake_src / "a.pyc").write_bytes(b"x")
-    (fake_src / "b.pyo").write_bytes(b"x")
-    (fake_src / ".DS_Store").write_bytes(b"x")
-    (fake_src / "SKILL.md").write_text("# ok\n", encoding="utf-8")
-    walked = [p.name for p, _ in _walk_traversable(fake_src, tmp_path / "dest")]
-    assert walked == ["SKILL.md"]
-
 
 @pytest.mark.parametrize("link_directory", [True, False])
-def test_cli_refresh_respects_project_boundary(
+def test_cli_init_force_respects_project_boundary(
     tmp_path: Path, capsys: CaptureFixture[str], link_directory: bool
 ) -> None:
     project = tmp_path / "project"
-    skill = project / ".agents/skills/naughty"
+    project.mkdir()
     shared = tmp_path / "shared"
     shared.mkdir()
-    original = shared / "SKILL.md"
-    original.write_text("shared skill")
+    original = shared / "ema_cross.py"
+    original.write_text("shared strategy")
     if link_directory:
-        skill.parent.mkdir(parents=True)
-        skill.symlink_to(shared, target_is_directory=True)
+        (project / "strategies").symlink_to(shared, target_is_directory=True)
     else:
-        skill.mkdir(parents=True)
-        (skill / "SKILL.md").symlink_to(original)
-    assert cli.main(["init", "--skill-only", str(project)]) == 1
+        (project / "AGENTS.md").symlink_to(original)
+    assert cli.main(["init", str(project), "--force"]) == 1
     assert "outside the project" in capsys.readouterr().err
-    assert original.read_text() == "shared skill"
-    assert not (skill / "assets").exists()
+    assert original.read_text() == "shared strategy"
 
 
-def test_cli_init_skill_only_conflicts_stale_json_and_zip_walk(
+def test_cli_init_force_rejects_file_and_dir_conflicts(
     tmp_path: Path,
     capsys: CaptureFixture[str],
 ) -> None:
-    # File where .agents/skills/naughty directory belongs raises CliError (no traceback).
+    # File where strategies directory belongs raises CliError (no traceback).
     file_conflict = tmp_path / "file_conflict"
-    (file_conflict / ".agents" / "skills").mkdir(parents=True)
-    (file_conflict / ".agents" / "skills" / "naughty").write_text("not a dir", encoding="utf-8")
-    assert cli.main(["init", "--skill-only", str(file_conflict)]) == 1
+    file_conflict.mkdir()
+    (file_conflict / "strategies").write_text("not a dir", encoding="utf-8")
+    assert cli.main(["init", str(file_conflict), "--force"]) == 1
     err = capsys.readouterr().err
     assert "not a directory" in err
     assert "FileExistsError" not in err
 
-    # Directory where a bundled skill file belongs raises CliError (no traceback).
+    # Directory where AGENTS.md file belongs raises CliError (no traceback).
     dir_conflict = tmp_path / "dir_conflict"
-    (dir_conflict / ".agents" / "skills" / "naughty" / "SKILL.md").mkdir(parents=True)
-    assert cli.main(["init", "--skill-only", str(dir_conflict)]) == 1
+    (dir_conflict / "AGENTS.md").mkdir(parents=True)
+    assert cli.main(["init", str(dir_conflict), "--force"]) == 1
     err = capsys.readouterr().err
     assert "is a directory" in err
     assert "IsADirectoryError" not in err
-
-    # Refresh overwrites local edits, reports stale/unbundled files, and omits project_name in JSON.
-    repo_dir = tmp_path / "refresh_repo"
-    assert cli.main(["init", "--skill-only", str(repo_dir), "--quiet"]) == 0
-    results_tsv = (
-        repo_dir / ".agents" / "skills" / "naughty" / "assets" / "research" / "results.tsv"
-    )
-    results_tsv.write_text("LOCAL_CAMPAIGN_DATA\n", encoding="utf-8")
-    stale_file = repo_dir / ".agents" / "skills" / "naughty" / "references" / "old-removed.md"
-    stale_file.write_text("obsolete\n", encoding="utf-8")
-
-    payload = _run_json(capsys, ["init", "--skill-only", str(repo_dir), "--json"])
-    assert payload["action"] == "skill_only"
-    assert "project_name" not in payload
-    assert payload["stale_files"] == [".agents/skills/naughty/references/old-removed.md"]
-    assert "LOCAL_CAMPAIGN_DATA" not in results_tsv.read_text(encoding="utf-8")
-    assert stale_file.is_file()
-
-    # Human mode prints stale-file notice and --force no-op note on stderr.
-    assert cli.main(["init", "--skill-only", str(repo_dir), "--force"]) == 0
-    captured = capsys.readouterr()
-    assert "Updated" in captured.out
-    assert "--force has no effect" in captured.err
-    assert "stale/unbundled file(s)" in captured.err
-    assert ".agents/skills/naughty/references/old-removed.md" in captured.err
-
-    # Bundled skill loaded via zipfile.Path matches importlib.resources / repo files byte-for-byte.
-    bundled_root = _REPO_ROOT / "src" / "naughty" / "_templates" / "skill" / "naughty"
-    archive_path = tmp_path / "bundled_skill.whl"
-    with zipfile.ZipFile(archive_path, "w") as zf:
-        for file_path in sorted(bundled_root.rglob("*")):
-            if file_path.is_file() and "__pycache__" not in file_path.parts:
-                rel = file_path.relative_to(bundled_root).as_posix()
-                zf.writestr(f"naughty/_templates/skill/naughty/{rel}", file_path.read_bytes())
-
-    zroot = zipfile.Path(archive_path, "naughty/_templates/skill/naughty/")
-    zip_files = {
-        p.relative_to(tmp_path / "dest").as_posix(): data
-        for p, data in _walk_traversable(zroot, tmp_path / "dest")
-    }
-    res_root = importlib.resources.files("naughty._templates").joinpath("skill", "naughty")
-    res_files = {
-        p.relative_to(tmp_path / "dest").as_posix(): data
-        for p, data in _walk_traversable(res_root, tmp_path / "dest")
-    }
-    assert zip_files
-    assert zip_files == res_files
 
 
 def test_cli_backtest_data_formats_params_duration_and_direct_script(
@@ -1923,32 +1829,24 @@ def test_cli_venue_universe_refresh_and_multivenue_secret_guards(
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory"])
-def test_refresh_preserves_unrelated_file(tmp_path, kind):
-    skill = tmp_path / ".agents/skills/naughty"
-    skill.mkdir(parents=True)
+def test_init_force_preserves_unrelated_file(tmp_path, kind):
     journal = tmp_path / "journal"
     journal.write_text("my journal")
-    dest = skill / "SKILL.md"
+    dest = tmp_path / "AGENTS.md"
     if kind == "symlink":
         dest.symlink_to(journal)
     elif kind == "hardlink":
         dest.hardlink_to(journal)
     else:
-        (skill / "assets").symlink_to(tmp_path)
-    assert cli.main(["init", "--skill-only", str(tmp_path)]) == 1
+        (tmp_path / "strategies").symlink_to(tmp_path)
+    assert cli.main(["init", str(tmp_path), "--force"]) == 1
     assert journal.read_text() == "my journal"
-    assert not (skill / "examples").exists()
-    assert not (tmp_path / "research").exists()
 
 
-def test_scaffold_name_and_missing_skill(tmp_path, monkeypatch, capsys):
+def test_scaffold_name_and_missing_template(tmp_path, monkeypatch, capsys):
     project = tmp_path / "naughty"
     assert cli.main(["init", str(project)]) == 0
     assert tomllib.loads((project / "pyproject.toml").read_text())["project"]["name"] != "naughty"
-    damaged = tmp_path / "templates/skill/naughty"
-    damaged.mkdir(parents=True)
-    (damaged / "other.md").touch()
     monkeypatch.setattr(importlib.resources, "files", lambda package: tmp_path / "templates")
-    assert cli.main(["init", "--skill-only", str(project)]) == 1
+    assert cli.main(["init", str(tmp_path / "broken")]) == 1
     assert "missing" in capsys.readouterr().err
-    assert not (project / ".agents/skills/naughty/other.md").exists()

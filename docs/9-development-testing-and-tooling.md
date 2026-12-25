@@ -20,7 +20,7 @@ uv run pytest
 | Public API or import behavior | [Package map](1.2-package-layout-and-public-api.md) and `uv run pytest tests/test_behavior_cli.py` |
 | Engine, adapters or accounting | [Test suite guide](9.2-test-suite-organization.md) for fixtures and regression suites |
 | README or manual links | `uv run pytest tests/test_behavior_cli.py -k 'documentation_links or license'` |
-| Project scaffold, skill or campaign scripts | [Bundle maintenance](9.3-agent-skill-and-project-templates.md) and an installation from the built wheel |
+| Project scaffold, skill or campaign scripts | [Skill and templates](9.3-agent-skill-and-project-templates.md) and an installation from the built wheel |
 | Packaging or dependencies | [Build and static analysis](9.1-build-dependencies-and-static-analysis.md) |
 
 When changing a public contract, update examples and tests together. The

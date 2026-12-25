@@ -2,12 +2,6 @@
 
 This workspace is a `uv`-managed Python 3.15 quantitative trading project built with [`naughty`](https://github.com/voladelta/naughty) on NautilusTrader v2.
 
-## Required Skill Runbook
-
-Before writing, refactoring, backtesting, sweeping, or deploying any strategy in this project, **read the bundled skill**:
-
-- `.agents/skills/naughty/SKILL.md` — workflow, non-negotiable guardrails, and router to `.agents/skills/naughty/references/` and upstream `docs/` (in the `naughty` repo, not bundled locally).
-
 ## Workspace Layout
 
 - `strategies/` — declarative `nt.Strategy` modules (start from `strategies/ema_cross.py`).
@@ -36,6 +30,4 @@ uv run naughty run dry strategies/ema_cross.py --symbol BTC
 uv run ruff check . && uv run ty check
 ```
 
-## Skill maintenance
-
-After upgrading Naughty, preserve local customizations before refreshing the bundled files with `uv run naughty init --skill-only`. Refresh overwrites every bundled file under `.agents/skills/naughty/` (including `assets/research/` templates) and leaves unrelated or obsolete files in place with a notice. Keep campaign work outside the skill directory.
+The `naughty` agent skill is maintained separately from the Python package.

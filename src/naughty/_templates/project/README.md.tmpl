@@ -56,21 +56,12 @@ uv run naughty run live strategies/ema_cross.py --symbol BTC --timeframe 1m --co
 
 ## Working with a Coding Agent
 
-This project includes `AGENTS.md` and the full `naughty` skill under `.agents/skills/naughty/`.
+This project includes `AGENTS.md`. The `naughty` agent skill is maintained separately from the package.
 Open this folder in your coding agent and try prompts like:
 
 - *"Add an ATR-based volatility filter and a parameter sweep to `strategies/ema_cross.py`."*
 - *"Create a Hyperliquid perp funding + OI mean-reversion strategy in `strategies/` and dry-run it."*
 - *"Run `nt.verify_parity` on my strategy before launching a 5-minute paper session."*
-
-After upgrading `naughty`, save customizations and campaign work outside
-`.agents/skills/naughty/`. Refresh overwrites bundled files, including
-`assets/research/results.tsv`, without `--force`. Check the stale-file list before
-removing obsolete files. To refresh the skill, run
-
-```bash
-uv run naughty init --skill-only
-```
 
 ## Disclaimer
 

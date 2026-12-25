@@ -20,7 +20,7 @@ Read canonical docs and CLI help for full flags, ledger schema, systemd units, a
 
 Check `naughty <cmd> --help`. Some ops handlers accept output flags without honoring them. `ops schema` and `ops sql` can print even with `-q`. `ops serve` ignores both `-q` and `--json`.
 
-- **Scaffold & refresh:** Before `naughty init --skill-only`, preserve customizations and campaigns outside `.agents/skills/naughty/`. Refresh overwrites every bundled path, including `assets/research/results.tsv`, without `--force`. Review the stale-file notice and remove obsolete files only after verifying they are unused.
+- **Scaffold:** `naughty init` scaffolds project templates (`pyproject.toml`, `AGENTS.md`, `README.md`, and `strategies/ema_cross.py`); the agent skill under `.agents/skills/naughty/` is maintained separately from the package.
 - **Research:** `naughty backtest`, `naughty sweep`, `naughty validate`.
 - **Dry runs.** `naughty run dry` imports and inspects the strategy, then compiles when bound. Set module `TIMEFRAME` or pass the same `--timeframe` explicitly throughout. With neither, dry runs default to 1h and paper/live runs to 1m. The dry-run engine sends no live orders. Module code and data loaders can have side effects.
 - **Execution:** `naughty run paper`, `naughty run signal-feed`, `naughty run live --confirm-live`.

@@ -221,7 +221,7 @@ other flags and fails the injected-lag check. Frozen monthly coverage was
 the oracle. CI guards both bootstrap series against losses over five hits
 and checks the oracle against a two-point absolute shortfall.
 
-For campaign use, see the [frozen calibration policy](../src/naughty/_templates/skill/naughty/assets/research/program.md).
+For campaign use, see the [frozen calibration policy](../.agents/skills/naughty/assets/research/program.md).
 It simulates the prespecified zero-log-growth null with 1% marginal log
 standard deviation, uses the campaign bootstrap seed on every path and
 checks the minimum bound across required lengths at the corrected tail.

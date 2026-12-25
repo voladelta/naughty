@@ -10,7 +10,7 @@ Look-ahead bias fails at AST construction; missing streams and resolution gaps f
 
 ## Why `naughty`
 
-- **Built for agents, not notebook copy-paste:** `naughty init` ships `AGENTS.md` and a bundled agent `SKILL.md` runbook, while every CLI command speaks `--json` so agents drive `backtest`, `sweep`, `validate`, `run`, `report`, `halt`, and `flatten` directly ([Agent Skill & Templates](./docs/9.3-agent-skill-and-project-templates.md)).
+- **Built for agents, not notebook copy-paste:** `naughty init` scaffolds `AGENTS.md` and a starter strategy, while every CLI command speaks `--json` so agents drive `backtest`, `sweep`, `validate`, `run`, `report`, `halt`, and `flatten` directly ([Agent Skill & Templates](./docs/9.3-agent-skill-and-project-templates.md)).
 - **One strictly causal AST, idea to execution:** immutable `Expr` DAGs lock out look-ahead by construction and compile straight to native NautilusTrader v2 (`Rust/PyO3`), covering discrete Mode A entries/brackets, continuous Mode B portfolio weights and [Mode C fill-aware position policies](./docs/3.5-position-policy-dsl.md) ([Core Concepts](./docs/1.3-core-concepts-causality-mode-a-vs-mode-b.md)).
 - **Compile-time data checks, pluggable venues:** attach Hyperliquid (Perps + HIP-3), Binance (Vision klines, funding, 5m OI metrics, `BinanceSymbolFilter` + Nautilus), 0xArchive microstructure streams, or data-only TradFi feeds with `.use(...)`; `strat.inspect()` catches missing streams and resolution gaps before loading data ([Data Adapters](./docs/5-data-adapters.md)).
 - **Survivorship-free PIT universes & cross-sectional alpha:** split Stage-1 Point-in-Time selection (`nt.Universe`, seasoning, hysteresis, mid-cycle delisting flattens, 0-ULP coarse pruning) from Stage-2 cross-sectional weights (`.cs.*`, `.cs.long_short`, `.cs.neutralize`) ([PIT Universe & Portfolios](./docs/3.2-pit-universe-and-portfolio-models.md)).
@@ -40,7 +40,7 @@ prerelease = "allow"
 ## CLI Quickstart
 
 ```bash
-# Scaffold a ready-to-run quant project (includes AGENTS.md, agent skill, and starter strategy)
+# Scaffold a ready-to-run quant project (includes AGENTS.md and starter strategy)
 naughty init my-quant-project
 cd my-quant-project && uv sync
 
@@ -249,7 +249,7 @@ Full architecture and API reference lives in [`docs/`](./docs/README.md):
 | [9. Development & Tooling](./docs/9-development-testing-and-tooling.md) | Build, static analysis, test suite organization, agent skill & templates |
 | [10. Glossary](./docs/10-glossary.md) | Definitions and module index |
 
-- Agent Skill Runbook: [`.agents/skills/naughty/SKILL.md`](./src/naughty/_templates/skill/naughty/SKILL.md)
+- Agent Skill Runbook: [`.agents/skills/naughty/SKILL.md`](./.agents/skills/naughty/SKILL.md)
 
 ## Before 1.0
 
