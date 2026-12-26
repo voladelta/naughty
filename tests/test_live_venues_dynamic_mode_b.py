@@ -701,8 +701,6 @@ class _SimHarness:
             def __init__(self) -> None:
                 self.venue_meta_list = None
                 self.open_inst_ids: set[Any] = set()
-                self.step_equity_ts = -1
-                self.step_equity_val = 0.0
 
             def invalidate_step_equity(self) -> None:
                 pass

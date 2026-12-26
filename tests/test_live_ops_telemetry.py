@@ -987,6 +987,7 @@ def test_ops_server_flatten_rejects_invalid_timeout(tmp_path: Path, bad_timeout:
             allow_control=True,
         )
         with OpsServer(cfg) as srv:
+            assert srv.server_address is not None
             host, port = srv.server_address
             with httpx.Client(base_url=f"http://{host}:{port}", timeout=5.0) as client:
                 res = client.post(

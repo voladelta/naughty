@@ -674,17 +674,19 @@ def normalize_ohlcv_frame(
             else:
                 order = order[lo:hi]
 
-    def _extract_ordered_col(col_name: str, *, fill_nan: bool = False) -> np.ndarray:
-        col_s = df.get_column(col_name).cast(pl.Float64)
-        if fill_nan:
-            col_s = col_s.fill_null(math.nan)
-        arr = col_s.to_numpy()
-        return np.ascontiguousarray(arr if order is None else arr[order], dtype=np.float64)
+    # Polars exports null floats as NaN. Avoid a separate fill_null query per
+    # auxiliary column, and take zero-copy views of existing contiguous Float64s.
+    # Keep the original frame's window and permutation identical for all columns.
+    def _values(name: str) -> np.ndarray:
+        column = df.get_column(name)
+        if column.dtype != pl.Float64:
+            column = column.cast(pl.Float64)
+        arr = column.to_numpy()
+        return arr if order is None else arr[order]
 
-    ohlcv = {col: _extract_ordered_col(lower_map[col]) for col in _REQUIRED_OHLCV}
+    ohlcv = {col: _values(lower_map[col]) for col in _REQUIRED_OHLCV}
     _validate_ohlcv_arrays(ohlcv)
-    aux_cols = {raw_col: _extract_ordered_col(raw_col, fill_nan=True) for raw_col in aux_col_names}
-    return _make_bar_series(ts, ohlcv, aux_cols)
+    return _make_bar_series(ts, ohlcv, {name: _values(name) for name in aux_col_names})
 
 
 def _align_reference_series_asof(
@@ -906,6 +908,10 @@ def _quantize_ohlcv(
     )
 
 
+_BAR_BUILD_CHUNK_SIZE: Final[int] = 8192
+_BAR_REUSE_SAMPLE_LEN: Final[int] = 64
+
+
 def _build_bars_from_series(
     series: BarArraySeries,
     *,
@@ -916,52 +922,78 @@ def _build_bars_from_series(
     bar_type = make_bar_type(instrument.id, timeframe)
     hi_arr, lo_arr = _bar_extremes(series)
 
-    ts_list = series.ts_event.tolist()
-    o_list = series.open.tolist()
-    h_list = hi_arr.tolist()
-    l_list = lo_arr.tolist()
-    c_list = series.close.tolist()
-    v_list = series.volume.tolist()
-
     use_direct_ctor, p_prec, s_prec = _bar_precision(instrument)
+    _Bar, _Price, _Qty = Bar, Price, Quantity
+    n = len(series)
+    bars: list[Bar] = []
+    # Bound temporary boxed scalars on long histories. Reuse immutable native
+    # values for consecutive closes/opens and flat candles on decimal tick grids.
+    for start in range(0, n, _BAR_BUILD_CHUNK_SIZE):
+        window = slice(start, start + _BAR_BUILD_CHUNK_SIZE)
+        rows = zip(
+            series.ts_event[window].tolist(),
+            series.open[window].tolist(),
+            hi_arr[window].tolist(),
+            lo_arr[window].tolist(),
+            series.close[window].tolist(),
+            series.volume[window].tolist(),
+            strict=True,
+        )
+        if not use_direct_ctor:
+            make_px, make_qty = instrument.make_price, instrument.make_qty
+            bars.extend(
+                [
+                    _Bar(
+                        bar_type,
+                        make_px(o),
+                        make_px(h),
+                        make_px(lo),
+                        make_px(c),
+                        make_qty(v),
+                        t,
+                        t,
+                    )
+                    for t, o, h, lo, c, v in rows
+                ]
+            )
+            continue
 
-    _Bar = Bar
-    if use_direct_ctor:
-        _Price = Price
-        _Qty = Quantity
-        bars = [
-            _Bar(
-                bar_type,
-                _Price(o_val, p_prec),
-                _Price(h_val, p_prec),
-                _Price(l_val, p_prec),
-                _Price(c_val, p_prec),
-                _Qty(v_val, s_prec),
-                ts_i,
-                ts_i,
+        # On gapped feeds with varying volume, a plain constructor loop is
+        # cheaper than checking each field for possible reuse. The sample only
+        # selects a loop; every reused value below is still checked for equality.
+        sample = min(start + _BAR_REUSE_SAMPLE_LEN + 1, n)
+        if sample > start + 1 and not (
+            np.any(series.open[start + 1 : sample] == series.close[start : sample - 1])
+            or np.any(series.volume[start + 1 : sample] == series.volume[start : sample - 1])
+        ):
+            bars.extend(
+                [
+                    _Bar(
+                        bar_type,
+                        _Price(o, p_prec),
+                        _Price(h, p_prec),
+                        _Price(lo, p_prec),
+                        _Price(c, p_prec),
+                        _Qty(v, s_prec),
+                        t,
+                        t,
+                    )
+                    for t, o, h, lo, c, v in rows
+                ]
             )
-            for ts_i, o_val, h_val, l_val, c_val, v_val in zip(
-                ts_list, o_list, h_list, l_list, c_list, v_list, strict=True
-            )
-        ]
-    else:
-        make_px = instrument.make_price
-        make_qty = instrument.make_qty
-        bars = [
-            _Bar(
-                bar_type,
-                make_px(o_val),
-                make_px(h_val),
-                make_px(l_val),
-                make_px(c_val),
-                make_qty(v_val),
-                ts_i,
-                ts_i,
-            )
-            for ts_i, o_val, h_val, l_val, c_val, v_val in zip(
-                ts_list, o_list, h_list, l_list, c_list, v_list, strict=True
-            )
-        ]
+            continue
+
+        last_close = last_volume = math.nan
+        close_px = qty = None
+        for t, o, h, lo, c, v in rows:
+            open_px = close_px if close_px is not None and o == last_close else _Price(o, p_prec)
+            close_px = open_px if c == o else _Price(c, p_prec)
+            high_px = open_px if h == o else close_px if h == c else _Price(h, p_prec)
+            low_px = open_px if lo == o else close_px if lo == c else _Price(lo, p_prec)
+            if qty is None or v != last_volume:
+                qty = _Qty(v, s_prec)
+            bars.append(_Bar(bar_type, open_px, high_px, low_px, close_px, qty, t, t))
+            last_close, last_volume = c, v
     return bars, hi_arr, lo_arr, use_direct_ctor, p_prec, s_prec
 
 

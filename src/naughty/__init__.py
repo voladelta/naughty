@@ -74,6 +74,7 @@ lazy from naughty.runner import (
     TieredFeeModel,
     VenueSpec,
     run,
+    run_many,
     sweep,
 )
 lazy from naughty.strategy import (
@@ -148,7 +149,7 @@ def __getattr__(name: str) -> object:
         try:
             ver: str = _pkg_version("naughty")
         except PackageNotFoundError:
-            ver = "0.19.4"
+            ver = "0.20.0"
         globals()["__version__"] = ver
         return ver
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -244,6 +245,7 @@ __all__ = [
     "portfolio",
     "premium",
     "run",
+    "run_many",
     "sell_vol",
     "session_range",
     "signal_feed",

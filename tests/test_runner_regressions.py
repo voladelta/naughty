@@ -189,8 +189,8 @@ def test_adapter_bundle_overlap_does_not_bypass_base_timeframe_check():
     )
     bundle = AdapterDataBundle(
         bars={"BTC": {"1h": btc_1h}, "ETH": {"4h": eth_4h}},
-        tradeable_symbols=("BTC", "ETH"),
-        reference_symbols=("ETH",),
+        tradeable_symbols=frozenset(("BTC", "ETH")),
+        reference_symbols=frozenset(("ETH",)),
     )
     with pytest.raises(CompilationError, match=r"ETH.*1h|1h.*ETH"):
         _prepare_dataset(

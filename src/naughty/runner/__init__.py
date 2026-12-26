@@ -19,7 +19,7 @@ lazy from naughty.runner.data import (
 )
 lazy from naughty.runner.results import BacktestResult, CandidateRecord, ReturnLedger, SweepResult
 lazy from naughty.runner.session import execute_nautilus_backtest
-lazy from naughty.runner.sweep import run, shutdown_sweep_pool, sweep
+lazy from naughty.runner.sweep import run, run_many, shutdown_sweep_pool, sweep
 lazy from naughty.runner.tearsheet import TearsheetFormat, TearsheetTheme
 lazy from naughty.runner.venues import (
     PRESET_VENUES,
@@ -78,6 +78,7 @@ __all__ = [
     "resample_closed_bars",
     "resolve_venue_spec",
     "run",
+    "run_many",
     "series_to_nautilus_bars",
     "shutdown_sweep_pool",
     "sweep",

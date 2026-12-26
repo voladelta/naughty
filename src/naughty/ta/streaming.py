@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final
 lazy from collections import deque
-lazy from collections.abc import Callable, Mapping
+lazy from collections.abc import Callable, Mapping, Sequence
 lazy from fractions import Fraction
 
 lazy import numpy as np
@@ -838,7 +838,6 @@ class StreamingUdf:
     _pos: int = field(init=False, repr=False, compare=False, default=0)
     _count: int = field(init=False, repr=False, compare=False, default=0)
     _kwargs: dict[str, Any] = field(init=False, repr=False, compare=False)
-    _has_kwargs: bool = field(init=False, repr=False, compare=False)
     _valid_count: int = field(init=False, repr=False, compare=False, default=0)
     _value: float = field(init=False, repr=False, compare=False, default=math.nan)
 
@@ -885,7 +884,6 @@ class StreamingUdf:
         self._pos = 0
         self._count = 0
         self._kwargs = dict(params_tup)
-        self._has_kwargs = bool(self._kwargs)
         self._valid_count = 0
         self._value = math.nan
 
@@ -915,19 +913,6 @@ class StreamingUdf:
     def value(self) -> float:
         return self._value
 
-    def _advance_cursors(self) -> tuple[int, int, int]:
-        win = self.window
-        nxt = self._pos + 1
-        pos = 0 if nxt == win else nxt
-        self._pos = pos
-        cnt = self._count
-        if cnt < win:
-            cnt += 1
-            self._count = cnt
-        vc = self._valid_count + 1
-        self._valid_count = vc
-        return pos, cnt, vc
-
     def update(self, *values: float) -> float:
         """Ingest one synchronized tuple of input values (NaN-gated) and evaluate ``fn``."""
         n_in = self.num_inputs
@@ -935,53 +920,106 @@ class StreamingUdf:
             raise InvalidExprError(f"StreamingUdf expected {n_in} input values, got {len(values)}.")
 
         win = self.window
+        pos = self._pos
         if n_in == 1:
             v0 = values[0]
             if not _isfinite(v0):
                 self._value = _nan
                 return _nan
-            pos = self._pos
             mb0 = self._mbufs[0]
-            mb0[pos] = v0
-            mb0[pos + win] = v0
-            pos, cnt, vc = self._advance_cursors()
-            if vc < self.warmup:
+            mb0[pos] = mb0[pos + win] = v0
+        elif n_in == 2:
+            v0, v1 = values
+            if not (_isfinite(v0) and _isfinite(v1)):
                 self._value = _nan
                 return _nan
+            mb0, mb1 = self._mbufs
+            mb0[pos] = mb0[pos + win] = v0
+            mb1[pos] = mb1[pos + win] = v1
+        else:
+            for v in values:
+                if not _isfinite(v):
+                    self._value = _nan
+                    return _nan
+            for mb, val in zip(self._mbufs, values, strict=True):
+                mb[pos] = mb[pos + win] = val
+
+        pos += 1
+        if pos == win:
+            pos = 0
+        self._pos = pos
+        cnt = self._count
+        if cnt < win:
+            cnt += 1
+            self._count = cnt
+        vc = self._valid_count + 1
+        self._valid_count = vc
+        if vc < self.warmup:
+            self._value = _nan
+            return _nan
+
+        if n_in == 1:
             if cnt < win:
                 view0 = self._ro_mbufs[0][:cnt]
             elif self._full_views is not None:
                 view0 = self._full_views[pos][0]
             else:
                 view0 = self._ro_mbufs[0][pos : pos + win]
-            raw = float(self.fn(view0, **self._kwargs) if self._has_kwargs else self.fn(view0))
-            self._value = raw if _isfinite(raw) else _nan
-            return self._value
-
-        for v in values:
-            if not _isfinite(v):
-                self._value = _nan
-                return _nan
-
-        pos = self._pos
-        for mb, val in zip(self._mbufs, values, strict=True):
-            mb[pos] = val
-            mb[pos + win] = val
-        pos, cnt, vc = self._advance_cursors()
-        if vc < self.warmup:
-            self._value = _nan
-            return _nan
-
-        if cnt < win:
-            views = tuple(rv[:cnt] for rv in self._ro_mbufs)
-        elif self._full_views is not None:
-            views = self._full_views[pos]
+            raw = float(self.fn(view0, **self._kwargs) if self._kwargs else self.fn(view0))
         else:
-            views = tuple(rv[pos : pos + win] for rv in self._ro_mbufs)
-
-        raw = float(self.fn(*views, **self._kwargs) if self._has_kwargs else self.fn(*views))
+            if cnt < win:
+                views = tuple(rv[:cnt] for rv in self._ro_mbufs)
+            elif self._full_views is not None:
+                views = self._full_views[pos]
+            else:
+                views = tuple(rv[pos : pos + win] for rv in self._ro_mbufs)
+            raw = float(self.fn(*views, **self._kwargs) if self._kwargs else self.fn(*views))
         self._value = raw if _isfinite(raw) else _nan
         return self._value
+
+    def fill_single_lane(self, times: Sequence[int], values: list[float], out: list[float]) -> None:
+        """Precompute one input lane, exposing only the rolling causal window to the UDF."""
+        if self.num_inputs != 1:
+            raise InvalidExprError(
+                f"fill_single_lane requires a 1-input StreamingUdf, got {self.num_inputs} inputs."
+            )
+        # Use the scalar path through warmup, including partial windows. After that,
+        # retain ring pointers locally and commit the final state once for hydration.
+        rows = zip(times, values, strict=True)
+        win = self.window
+        steady = max(win, self.warmup)
+        for t, val in rows:
+            out[t] = self.update(val)
+            if self._valid_count >= steady:
+                break
+        else:
+            return
+
+        buf = self._mbufs[0]
+        ro = self._ro_mbufs[0]
+        full = self._full_views
+        pos = self._pos
+        valid = self._valid_count
+        result = self._value
+        fn, kwargs = self.fn, self._kwargs
+        try:
+            for t, val in rows:
+                if _isfinite(val):
+                    buf[pos] = buf[pos + win] = val
+                    pos += 1
+                    if pos == win:
+                        pos = 0
+                    valid += 1
+                    view = full[pos][0] if full is not None else ro[pos : pos + win]
+                    raw = float(fn(view, **kwargs) if kwargs else fn(view))
+                    result = raw if _isfinite(raw) else _nan
+                else:
+                    result = _nan
+                out[t] = result
+        finally:
+            self._pos = pos
+            self._valid_count = valid
+            self._value = result
 
     def save_state(self) -> dict[str, Any]:
         """Serialize ring buffers, valid counter, and last output into JSON-safe state."""

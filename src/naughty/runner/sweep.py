@@ -305,6 +305,30 @@ def _run_items_on_session(
     ]
 
 
+def _run_items_in_local_session(
+    cfg: _SweepSharedConfig,
+    indexed_items: Sequence[_SweepIndexedItem],
+    *,
+    run_analysis: bool,
+) -> list[tuple[int, BacktestResult]]:
+    """Run items on a single scoped ``_ReusableBacktestSession`` and dispose it on exit."""
+    cse_cache: dict[Any, Any] = {}
+    session = _ReusableBacktestSession(
+        dataset=cfg.dataset,
+        capital=cfg.capital,
+        fill_model=cfg.fill_model,
+        fee_model=cfg.fee_model,
+        settle_funding=cfg.settle_funding,
+        cse_cache=cse_cache,
+        run_analysis=run_analysis,
+    )
+    try:
+        return _run_items_on_session(session, cfg, indexed_items)
+    finally:
+        cse_cache.clear()
+        session.dispose()
+
+
 def _run_sweep_worker_chunk(
     args: tuple[_SweepSharedConfig, list[_SweepIndexedItem]],
 ) -> list[tuple[int, BacktestResult]]:
@@ -315,21 +339,49 @@ def _run_sweep_worker_chunk(
     across separate ``sweep()`` calls even when worker processes are pooled.
     """
     cfg, indexed_items = args
-    cse_cache: dict[Any, Any] = {}
-    session = _ReusableBacktestSession(
-        dataset=cfg.dataset,
-        capital=cfg.capital,
-        fill_model=cfg.fill_model,
-        fee_model=cfg.fee_model,
-        settle_funding=cfg.settle_funding,
-        cse_cache=cse_cache,
-        run_analysis=False,
+    return _run_items_in_local_session(cfg, indexed_items, run_analysis=False)
+
+
+def _build_shared_config(
+    prepared: _PreparedGrid,
+    *,
+    capital: float,
+    missing_bar: MissingBarPolicy,
+    ffill_limit: FfillLimitInput,
+    stale_position: StalePositionPolicy,
+    sync_grace_ms: int,
+    rebalance_timeout_ms: int,
+    fill_model: Any | None,
+    fee_model: FeeModel | None,
+    settle_funding: bool,
+) -> _SweepSharedConfig:
+    return _SweepSharedConfig(
+        dataset=prepared.dataset,
+        capital=capital,
+        missing_bar=missing_bar,
+        ffill_limit=resolve_ffill_limit(ffill_limit, prepared.dataset.timeframe),
+        stale_position=stale_position,
+        sync_grace_ms=sync_grace_ms,
+        rebalance_timeout_ms=rebalance_timeout_ms,
+        fill_model=fill_model,
+        fee_model=fee_model,
+        settle_funding=settle_funding,
+        ref_tuple=prepared.ref_tuple,
     )
-    try:
-        return _run_items_on_session(session, cfg, indexed_items)
-    finally:
-        cse_cache.clear()
-        session.dispose()
+
+
+def _assert_compatible_batch_plan(plan: StrategyPlan, reference: StrategyPlan) -> None:
+    if (
+        plan.timeframes != reference.timeframes
+        or plan.referenced_symbols != reference.referenced_symbols
+        or plan.reference_symbols != reference.reference_symbols
+        or plan.tradable_symbols != reference.tradable_symbols
+        or plan.universe_spec.cse_key() != reference.universe_spec.cse_key()
+    ):
+        raise InvalidExprError(
+            "run_many() requires the same timeframes, symbol bindings and universe "
+            "for every strategy. Run incompatible strategies separately."
+        )
 
 
 def _is_picklable(obj: Any) -> bool:
@@ -373,7 +425,7 @@ def _validate_exec_args(
 
 
 def _prepare_grid_and_dataset[**P](
-    strategy_or_template: Strategy | StrategyTemplate[P],
+    strategy_or_template: Strategy | StrategyTemplate[P] | Sequence[Strategy],
     *,
     data: DataInput | None,
     timeframe: str,
@@ -391,6 +443,7 @@ def _prepare_grid_and_dataset[**P](
     missing_bar: MissingBarPolicy = "ffill",
     ffill_limit: FfillLimitInput = None,
     enable_stage1_pruning: bool = False,
+    require_compatible_plans: bool = False,
 ) -> _PreparedGrid | None:
     if isinstance(strategy_or_template, Strategy):
         grid: list[tuple[dict[str, Any], Strategy]] = [({}, strategy_or_template)]
@@ -402,6 +455,12 @@ def _prepare_grid_and_dataset[**P](
             raise InvalidExprError(
                 f"Template {strategy_or_template.name!r} expanded to an empty parameter grid."
             )
+    elif (
+        isinstance(strategy_or_template, Sequence)
+        and not isinstance(strategy_or_template, str | bytes)
+        and strategy_or_template
+    ):
+        grid = [({}, strategy) for strategy in strategy_or_template]
     else:
         raise InvalidExprError(
             "Expected a Strategy or @strategy StrategyTemplate, "
@@ -425,6 +484,8 @@ def _prepare_grid_and_dataset[**P](
         grid_plans.append(plan)
         if first_plan is None:
             first_plan = plan
+        elif require_compatible_plans:
+            _assert_compatible_batch_plan(plan, first_plan)
         union_tfs.update(dict.fromkeys(plan.timeframes))
         union_syms.update(plan.referenced_symbols)
         union_streams.update(plan.required_streams)
@@ -692,6 +753,84 @@ def run(
     )
 
 
+def run_many(
+    strategies: Sequence[Strategy],
+    *,
+    data: DataInput,
+    timeframe: str,
+    instruments: InstrumentsInput | None = None,
+    symbol: str | None = None,
+    symbols: Sequence[str] | None = None,
+    start: TimeBound | None = None,
+    end: TimeBound | None = None,
+    duration: WallDurationInput | None = None,
+    missing_bar: MissingBarPolicy = "ffill",
+    ffill_limit: FfillLimitInput = None,
+    stale_position: StalePositionPolicy = "flatten",
+    capital: float = 100_000.0,
+    venue: str | VenueSpec | None = None,
+    fees: Fees | None = None,
+    fee_model: FeeModel | None = None,
+    settle_funding: bool = True,
+    sync_grace_ms: int = 250,
+    rebalance_timeout_ms: int = 5_000,
+    bar_timestamps: BarTimestampAlignment = "close",
+    fill_model: Any | None = None,
+) -> list[BacktestResult]:
+    """Run concrete strategies in order on one explicit dataset and reset between runs.
+
+    Like a single-worker sweep, the batch shares the engine, immutable input bars and
+    precomputed common expressions. Each strategy is compiled afresh. Adapter-backed
+    loading is excluded so the input snapshot cannot depend on the first strategy.
+    """
+    batch = tuple(strategies)
+    if not batch:
+        return []
+    if any(not isinstance(strategy, Strategy) for strategy in batch):  # ty: ignore[redundant-condition-strict]
+        raise InvalidExprError("run_many() expects concrete Strategy instances.")
+    if data is None or any(strategy.adapters for strategy in batch):
+        raise InvalidExprError("run_many() requires explicit data and strategies without adapters.")
+    validated_capital, _ = _validate_exec_args(
+        capital, timeframe, bar_timestamps, start, end, duration, 1, fee_model
+    )
+    prepared = _prepare_grid_and_dataset(
+        batch,
+        data=data,
+        timeframe=timeframe,
+        where=None,
+        instruments=instruments,
+        symbol=symbol,
+        symbols=symbols,
+        start=start,
+        end=end,
+        duration=duration,
+        venue=venue,
+        fees=fees,
+        bar_timestamps=bar_timestamps,
+        missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
+        enable_stage1_pruning=True,
+        require_compatible_plans=True,
+    )
+    assert prepared is not None
+
+    cfg = _build_shared_config(
+        prepared,
+        capital=validated_capital,
+        missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
+        stale_position=stale_position,
+        sync_grace_ms=sync_grace_ms,
+        rebalance_timeout_ms=rebalance_timeout_ms,
+        fill_model=fill_model,
+        fee_model=fee_model,
+        settle_funding=settle_funding,
+    )
+    return [
+        result for _, result in _run_items_in_local_session(cfg, prepared.items, run_analysis=True)
+    ]
+
+
 def sweep[**P](
     template: StrategyTemplate[P],
     *,
@@ -749,18 +888,17 @@ def sweep[**P](
     if prepared is None:
         return SweepResult(template_name=template.name, results=())
 
-    cfg = _SweepSharedConfig(
-        dataset=prepared.dataset,
+    cfg = _build_shared_config(
+        prepared,
         capital=validated_capital,
         missing_bar=missing_bar,
-        ffill_limit=resolve_ffill_limit(ffill_limit, prepared.dataset.timeframe),
+        ffill_limit=ffill_limit,
         stale_position=stale_position,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
         fill_model=fill_model,
         fee_model=fee_model,
         settle_funding=settle_funding,
-        ref_tuple=prepared.ref_tuple,
     )
     results = _run_prepared_items(cfg, prepared.items, max_workers=workers, context="Sweep")
     return SweepResult(template_name=template.name, results=tuple(results))
@@ -768,6 +906,7 @@ def sweep[**P](
 
 __all__ = [
     "run",
+    "run_many",
     "shutdown_sweep_pool",
     "sweep",
 ]

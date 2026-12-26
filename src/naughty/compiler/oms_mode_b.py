@@ -55,6 +55,7 @@ lazy from naughty.strategy import (
     StopRef,
     Strategy,
     StrategyPlan,
+    WeightsSpec,
 )
 
 
@@ -89,6 +90,9 @@ class _ModeBHost(_OmsHostBase, Protocol):
     ) -> None: ...
 
 
+_SMALL_PORTFOLIO_MASK_CUTOFF: int = 24
+
+
 class LegDisposition(IntEnum):
     """Mutually exclusive per-leg disposition for a Mode B rebalance step."""
 
@@ -107,6 +111,7 @@ class _ModeBScratch:
     raw_weights: np.ndarray
     eff_weights: np.ndarray
     disposition: np.ndarray
+    rebalance_mask: np.ndarray
 
     @classmethod
     def allocate(cls, num_tradable: int) -> _ModeBScratch:
@@ -117,6 +122,7 @@ class _ModeBScratch:
             raw_weights=np.zeros(num_tradable, dtype=np.float64),
             eff_weights=np.zeros(num_tradable, dtype=np.float64),
             disposition=np.zeros(num_tradable, dtype=np.int8),
+            rebalance_mask=np.empty(num_tradable, dtype=np.bool_),
         )
 
 
@@ -1251,32 +1257,64 @@ class _ModeBExecutor:
         return True
 
     @staticmethod
-    def _compute_rebalance_mask(w_spec: Any, sc: _ModeBScratch) -> np.ndarray:
-        """Compute boolean leg mask eligible to rebalance under the configured ``DriftMode``."""
-        deltas = np.abs(sc.eff_weights - sc.actual_weights)
-        active_leg = sc.disposition != LegDisposition.SKIP
-        force_flat = sc.disposition == LegDisposition.FORCE_FLATTEN
-        if w_spec.always_close_zero:
-            zero_close_mask = (
-                active_leg
-                & (np.abs(sc.eff_weights) <= _QTY_EPS)
-                & (np.abs(sc.signed_qtys) > _QTY_EPS)
-            )
-            force_mask = force_flat | zero_close_mask
-        else:
-            force_mask = force_flat
-        leg_thresh = np.maximum(w_spec.drift, w_spec.rel_drift * np.abs(sc.eff_weights))
-        leg_exceeded = active_leg & (deltas >= leg_thresh) & (deltas > _QTY_EPS)
-
+    def _compute_rebalance_mask(w_spec: WeightsSpec, sc: _ModeBScratch) -> np.ndarray:
+        """Select eligible legs. The returned scratch mask is valid until the next step."""
         dm = w_spec.drift_mode
+        drift, relative = w_spec.drift, w_spec.rel_drift
+        mask = sc.rebalance_mask
+
+        # For small portfolios NumPy dispatch costs more than the arithmetic. Unbox
+        # the float64 arrays in bulk and evaluate both thresholds in a single pass.
+        # L1 stays vectorized to preserve NumPy's exact reduction order at ties.
+        if mask.size <= _SMALL_PORTFOLIO_MASK_CUTOFF and dm is not DriftMode.BASKET_L1:
+            skip = int(LegDisposition.SKIP)
+            flatten = int(LegDisposition.FORCE_FLATTEN)
+            actual = sc.actual_weights.tolist()
+            target = sc.eff_weights.tolist()
+            for i, code in enumerate(sc.disposition.tolist()):
+                if code == skip:
+                    mask[i] = False
+                    continue
+                weight = abs(target[i])
+                delta = abs(target[i] - actual[i])
+                if delta > _QTY_EPS and delta >= drift and delta >= relative * weight:
+                    if dm is DriftMode.BASKET_MAX:
+                        np.not_equal(sc.disposition, skip, out=mask)
+                        return mask
+                    mask[i] = True
+                else:
+                    mask[i] = code == flatten or (
+                        w_spec.always_close_zero
+                        and weight <= _QTY_EPS
+                        and abs(float(sc.signed_qtys[i])) > _QTY_EPS
+                    )
+            return mask
+
+        active = sc.disposition != LegDisposition.SKIP
+        deltas = np.abs(sc.eff_weights - sc.actual_weights)
+        weights = np.abs(sc.eff_weights)
+        if dm is DriftMode.BASKET_L1:
+            l1_d = float(deltas[active].sum())
+            l1_tgt = float(weights[active].sum())
+            if l1_d > _QTY_EPS and l1_d >= max(drift, relative * l1_tgt):
+                return active
+        else:
+            np.greater(deltas, _QTY_EPS, out=mask)
+            if drift > _QTY_EPS:
+                mask &= deltas >= drift
+            mask &= deltas >= relative * weights
+            mask &= active
+            if dm is DriftMode.BASKET_MAX and mask.any():
+                return active
+
+        # A forced exit alone does not trigger a whole-basket rebalance.
+        force = sc.disposition == LegDisposition.FORCE_FLATTEN
+        if w_spec.always_close_zero:
+            force |= active & (weights <= _QTY_EPS) & (np.abs(sc.signed_qtys) > _QTY_EPS)
         if dm is DriftMode.PER_LEG:
-            return force_mask | leg_exceeded
-        if dm is DriftMode.BASKET_MAX:
-            return active_leg if bool(np.any(leg_exceeded)) else force_mask
-        l1_d = float(deltas[active_leg].sum())
-        l1_tgt = float(np.abs(sc.eff_weights[active_leg]).sum())
-        l1_thresh = max(w_spec.drift, w_spec.rel_drift * l1_tgt)
-        return active_leg if (l1_d >= l1_thresh and l1_d > _QTY_EPS) else force_mask
+            mask |= force
+            return mask
+        return force
 
     def evaluate(self, ts_event: int, *, precomp: PrecomputedTapeState, is_live: bool) -> None:
         self._last_precomp = precomp
@@ -1314,7 +1352,6 @@ class _ModeBExecutor:
             portfolio=self._host.portfolio,
             cache=self._host.cache,
             is_live=is_live,
-            cache_ts_event=ts_event,
             tape=self._tape,
             precomp=precomp,
         )
@@ -1445,7 +1482,7 @@ class _ModeBExecutor:
         # DriftMode filter
         rebal_mask = self._compute_rebalance_mask(w_spec, sc)
 
-        if not bool(np.any(rebal_mask)):
+        if not rebal_mask.any():
             return
 
         can_open = self._host.naughty_can_open_positions()

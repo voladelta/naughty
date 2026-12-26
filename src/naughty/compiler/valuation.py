@@ -1,7 +1,7 @@
 """Portfolio mark-to-market valuation, runtime instrument/venue caches, and context building."""
 
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any
@@ -47,6 +47,14 @@ class _FlatCashWarmup(Enum):
     AWAITING_SECOND_BALANCE = auto()
 
 
+class _StepMarkPhase(StrEnum):
+    """Explicit lifecycle for dispatch-local backtest MTM equity reuse."""
+
+    INACTIVE = "inactive"
+    EMPTY = "empty"
+    CACHED = "cached"
+
+
 class _PortfolioValuation:
     """Manages cached instrument/venue metadata, open-position tracking, and MTM equity."""
 
@@ -55,6 +63,8 @@ class _PortfolioValuation:
         "_flat_cash",
         "_inst_map",
         "_isolate_positions",
+        "_step_mark_phase",
+        "_step_mark_val",
         "_strategy_id",
         "_tradable_inst_id_set",
         "_tradable_inst_ids",
@@ -64,8 +74,6 @@ class _PortfolioValuation:
         "inst_meta_by_idx",
         "net_capital_flows",
         "open_inst_ids",
-        "step_equity_ts",
-        "step_equity_val",
         "strategy_funding_pnl",
         "strategy_realized_pnl",
         "venue_meta_list",
@@ -98,8 +106,8 @@ class _PortfolioValuation:
         self.venue_meta_list: list[_VenueEquityMeta] | None = None
         self.open_inst_ids: set[InstrumentId] = set()
         self._flat_cash: _FlatCashWarmup | float = _FlatCashWarmup.AWAITING_FIRST_BALANCE
-        self.step_equity_ts: int = -1
-        self.step_equity_val: float = _NAN
+        self._step_mark_phase: _StepMarkPhase = _StepMarkPhase.INACTIVE
+        self._step_mark_val: float = _NAN
         self.strategy_realized_pnl: float = 0.0
         self.strategy_funding_pnl: float = 0.0
         self.net_capital_flows: float = 0.0
@@ -116,8 +124,9 @@ class _PortfolioValuation:
         self.inst_meta_by_idx[:] = [None] * len(self.inst_meta_by_idx)
         self.venue_meta_list = None
         self.open_inst_ids.clear()
+        self.end_step_mark()
         self.invalidate_equity()
-        self.step_equity_val = _NAN
+        self._step_mark_val = _NAN
         self.strategy_realized_pnl = 0.0
         self.strategy_funding_pnl = 0.0
         self.net_capital_flows = 0.0
@@ -152,11 +161,20 @@ class _PortfolioValuation:
                 setattr(self, attr, float(raw))
         self.invalidate_equity()
 
+    def begin_step_mark(self) -> None:
+        """Open a dispatch-local MTM equity cache for one synchronous backtest step."""
+        self._step_mark_phase = _StepMarkPhase.EMPTY
+
+    def end_step_mark(self) -> None:
+        """Close the dispatch-local MTM equity cache so marks never leak across dispatches."""
+        self._step_mark_phase = _StepMarkPhase.INACTIVE
+
     def invalidate_step_equity(self) -> None:
-        self.step_equity_ts = -1
+        if self._step_mark_phase is _StepMarkPhase.CACHED:
+            self._step_mark_phase = _StepMarkPhase.EMPTY
 
     def invalidate_equity(self) -> None:
-        self.step_equity_ts = -1
+        self.invalidate_step_equity()
         self._flat_cash = _FlatCashWarmup.AWAITING_FIRST_BALANCE
 
     @property
@@ -384,11 +402,16 @@ class _PortfolioValuation:
         portfolio: Any,
         cache: Any,
         is_live: bool,
-        cache_ts_event: int = -1,
         allow_flat_cache: bool = False,
         tape: CompiledTape | None = None,
         precomp: PrecomputedTapeState | None = None,
     ) -> float:
+        # Sizing and risk checks can read equity repeatedly during a synchronous
+        # backtest step. Never reuse this mark outside the dispatch that produced it.
+        use_step_mark = not is_live and self._step_mark_phase is not _StepMarkPhase.INACTIVE
+        if use_step_mark and self._step_mark_phase is _StepMarkPhase.CACHED:
+            return self._step_mark_val
+
         if self._allocated_capital is not None:
             strat_upnl = self.compute_strategy_unrealized_pnl(
                 portfolio=portfolio, cache=cache, tape=tape, precomp=precomp
@@ -400,24 +423,13 @@ class _PortfolioValuation:
                 + self.strategy_funding_pnl
                 + self.net_capital_flows
             )
-            if cache_ts_event >= 0:
-                self.step_equity_ts = cache_ts_event
-                self.step_equity_val = total_eq
-            return total_eq
-
-        if self._isolate_positions and is_live:
+        elif self._isolate_positions and is_live:
             cash = self.compute_account_cash_balance(portfolio=portfolio, cache=cache)
             strat_upnl = self.compute_strategy_unrealized_pnl(
                 portfolio=portfolio, cache=cache, tape=tape, precomp=precomp
             )
             total_eq = cash + strat_upnl
-            if cache_ts_event >= 0:
-                self.step_equity_ts = cache_ts_event
-                self.step_equity_val = total_eq
-            return total_eq
-
-        vmetas = self.venue_meta_list
-        if vmetas is not None:
+        elif (vmetas := self.venue_meta_list) is not None:
             has_open = bool(self.open_inst_ids)
             cache_flat = allow_flat_cache and not has_open and not is_live
             if cache_flat and (cash := self.cached_flat_cash) is not None:
@@ -456,9 +468,9 @@ class _PortfolioValuation:
                     is_cash=bool(account.is_cash_account()),
                 )
 
-        if cache_ts_event >= 0:
-            self.step_equity_ts = cache_ts_event
-            self.step_equity_val = total_eq
+        if use_step_mark:
+            self._step_mark_val = total_eq
+            self._step_mark_phase = _StepMarkPhase.CACHED
         return total_eq
 
     def current_gross_notional(

@@ -14,6 +14,7 @@ from naughty.expr.errors import InvalidExprError
 
 _FLOAT: Final = ExprDType.FLOAT
 _BOOL: Final = ExprDType.BOOL
+_POLICY_QTY_EPS: Final[float] = 1e-12
 
 
 def _coerce_dtype(value: Any, context: str) -> ExprDType:
@@ -597,7 +598,7 @@ def evaluate(expr: PolicyExpr, env: PolicyEvalContext) -> float | bool:
         if field == "is_long":
             return env.qty > 0.0
         if field == "is_flat":
-            return abs(env.qty) <= 1e-12
+            return abs(env.qty) <= _POLICY_QTY_EPS
     if op == "wallet":
         field = args[0]
         net = env.wallet_realized - env.wallet_fees + env.wallet_funding

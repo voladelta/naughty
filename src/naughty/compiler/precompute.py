@@ -74,6 +74,7 @@ lazy from naughty.ta import (
     RetExpr,
     RollingOp,
     RollingStatExpr,
+    StreamingUdf,
     UdfExpr,
 )
 
@@ -1191,7 +1192,9 @@ def _eval_streaming_batch(
         ev_upd = ev.update
         out_l = [_NAN] * t_tf
         ts, cols = _lane_time_iter(in_arrs, idx, l_act, all_act)
-        if n_in == 1:
+        if n_in == 1 and isinstance(ev, StreamingUdf):
+            ev.fill_single_lane(ts, cols[0], out_l)
+        elif n_in == 1:
             for t, v0 in zip(ts, cols[0], strict=True):
                 out_l[t] = ev_upd(v0)
         else:

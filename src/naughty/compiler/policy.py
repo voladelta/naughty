@@ -12,7 +12,7 @@ import logging
 import math
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from nautilus_trader.model import ClientOrderId, OrderSide, OrderType, TimeInForce
 
@@ -20,7 +20,8 @@ from naughty.compiler._primitives import _QTY_EPS, _build_inst_meta, _quantize_q
 from naughty.compiler.persistence import CheckpointCompatibilityError
 from naughty.compiler.strategy import NaughtyStrategy, NaughtyStrategyConfig
 from naughty.expr import CompilationError, ExprDType
-from naughty.policy.expr import PolicyEvalContext, evaluate
+from naughty.policy._bound import Evaluator, bind
+from naughty.policy.expr import PolicyEvalContext
 from naughty.policy.specs import (
     _LATE_FILL_CLOSE,
     ActionSpec,
@@ -116,6 +117,83 @@ class _ActionIntent:
     ref_price: float = 0.0
 
 
+@dataclass(frozen=True, slots=True)
+class _BoundAction:
+    spec: ActionSpec
+    when: Evaluator
+    qty: Evaluator
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundSlot:
+    spec: SlotSpec
+    when: Evaluator
+    price: Evaluator
+    qty: Evaluator
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundLadderLevel:
+    slot_name: str
+    stop_when: Evaluator
+    price: Evaluator
+    qty: Evaluator
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundLadder:
+    spec: LadderSpec
+    when: Evaluator
+    levels: tuple[_BoundLadderLevel, ...]
+
+
+def _bind_plan_slots(
+    spec: OrderPlan,
+) -> tuple[
+    tuple[_BoundAction, ...],
+    tuple[_BoundSlot | _BoundLadder, ...],
+    tuple[frozenset[str], ...],
+]:
+    actions: list[_BoundAction] = []
+    limits: list[_BoundSlot | _BoundLadder] = []
+    ladders: list[frozenset[str]] = []
+    for item in spec.slots:
+        if isinstance(item, ActionSpec):
+            actions.append(_BoundAction(spec=item, when=bind(item.when), qty=bind(item.qty)))
+        elif isinstance(item, SlotSpec):
+            limits.append(
+                _BoundSlot(
+                    spec=item,
+                    when=bind(item.when),
+                    price=bind(item.price),
+                    qty=bind(item.qty),
+                )
+            )
+        elif isinstance(item, LadderSpec):
+            slot_names = item.slot_names()
+            ladders.append(frozenset(slot_names))
+            limits.append(
+                _BoundLadder(
+                    spec=item,
+                    when=bind(item.when),
+                    levels=tuple(
+                        _BoundLadderLevel(
+                            slot_name=slot_name,
+                            stop_when=bind(stop_expr),
+                            price=bind(price_expr),
+                            qty=bind(qty_expr),
+                        )
+                        for slot_name, stop_expr, price_expr, qty_expr in zip(
+                            slot_names, item.stop_when, item.price, item.qty, strict=True
+                        )
+                    ),
+                )
+            )
+        else:
+            raise CompilationError(f"Unsupported policy slot spec {type(item).__name__!r}.")
+    return tuple(actions), tuple(limits), tuple(ladders)
+
+
 class PolicyStrategy(NaughtyStrategy):
     """Executes an immutable ``OrderPlan`` with explicit state and slot reconciliation."""
 
@@ -138,12 +216,22 @@ class PolicyStrategy(NaughtyStrategy):
         self._policy_values: dict[str, float | bool] = {
             v.name: v.init for v in self._policy_state_vars
         }
-        self._policy_market_exprs = iter_market_exprs(spec)
-        self._policy_market_keys = tuple(e.cse_key() for e in self._policy_market_exprs)
-        if len(self._policy_market_keys) != len(plan.policy_market_slots):
+        self._policy_on_bar: tuple[tuple[StateVar, Evaluator], ...] = tuple(
+            (v, bind(v.on_bar)) for v in spec.state if v.on_bar is not None
+        )
+        self._policy_on_fill: tuple[tuple[StateVar, Evaluator], ...] = tuple(
+            (v, bind(v.on_fill)) for v in spec.state if v.on_fill is not None
+        )
+        self._policy_actions, self._policy_limits, self._policy_ladders = _bind_plan_slots(spec)
+        market_keys = tuple(e.cse_key() for e in iter_market_exprs(spec))
+        if len(market_keys) != len(plan.policy_market_slots):
             raise CompilationError(
                 "Policy market-slot compilation mismatch between policy spec and StrategyPlan."
             )
+        self._policy_market_reads = tuple(
+            (key, sid, plan.slots[sid].dtype is _BOOL_DT)
+            for key, sid in zip(market_keys, plan.policy_market_slots, strict=True)
+        )
         self._policy_iid = self._tradable_inst_ids[0]
         self._policy_symbol = self._tradable_symbols[0]
         sym_idx = self._tape.sym_to_idx.get(self._policy_symbol)
@@ -174,11 +262,8 @@ class PolicyStrategy(NaughtyStrategy):
         self._policy_deferred: dict[str, int] = {}
         self._policy_failures: dict[str, int] = {}
         self._policy_retry_after: dict[str, int] = {}
-        self._policy_ladders = tuple(
-            frozenset(item.slot_names()) for item in spec.slots if isinstance(item, LadderSpec)
-        )
         self._policy_action_blocks: dict[str, tuple[str, ...]] = {
-            item.name: item.blocks for item in spec.slots if isinstance(item, ActionSpec)
+            bound.spec.name: bound.spec.blocks for bound in self._policy_actions
         }
         self._policy_bar_ts_ns = int(self._tape.sub_tapes[self._tape.base_tf_idx].tf_ns)
         self._policy_warmup: list[
@@ -645,9 +730,8 @@ class PolicyStrategy(NaughtyStrategy):
 
     def _market_values(self) -> dict[Any, float | bool]:
         vals: dict[Any, float | bool] = {}
-        for key, sid in zip(self._policy_market_keys, self._plan.policy_market_slots, strict=True):
-            slot = self._plan.slots[sid]
-            if slot.dtype is _BOOL_DT:
+        for key, sid, is_bool in self._policy_market_reads:
+            if is_bool:
                 vals[key] = bool(self._precomp.read_bool(self._tape, sid, self._policy_sym_idx))
             else:
                 vals[key] = float(self._precomp.read_float(self._tape, sid, self._policy_sym_idx))
@@ -752,24 +836,22 @@ class PolicyStrategy(NaughtyStrategy):
             or bar_open_ts >= self._policy_last_fill_ts,
         )
 
-    def _apply_state(self, event: str, env: PolicyEvalContext) -> None:
-        snapshot = dict(self._policy_values)
-        env.state = snapshot
+    def _apply_state(self, event: Literal["bar", "fill"], env: PolicyEvalContext) -> None:
+        # All readers see pre-event values. Publish only after every rule succeeds.
+        env.state = self._policy_values
+        rules = self._policy_on_bar if event == "bar" else self._policy_on_fill
+        if not rules:
+            return
         updates: dict[str, float | bool] = {}
-        for var in self._policy_state_vars:
-            expr = var.on_bar if event == "bar" else var.on_fill
-            if expr is None:
-                continue
-            value = evaluate(expr, env)
+        for var, read in rules:
+            value = read(env)
             if var.dtype is _BOOL_DT:
                 updates[var.name] = bool(value)
             elif math.isfinite(value):
                 # An indicator can still be warming up. Preserve the prior finite
                 # value so that every checkpoint the runtime writes can reload.
                 updates[var.name] = float(value)
-        for name, value in updates.items():
-            self._policy_values[name] = value
-        env.state = self._policy_values
+        self._policy_values.update(updates)
 
     @property
     def _policy_warmup_callback(self) -> Callable[[int], None] | None:
@@ -826,10 +908,8 @@ class PolicyStrategy(NaughtyStrategy):
         return value
 
     def _effective_min_notional(self, slot_min: float | None = None) -> float:
-        vals = [self._policy_min_notional, self._policy_plan.min_notional]
-        if slot_min is not None:
-            vals.append(float(slot_min))
-        return max(0.0, *vals)
+        base = max(0.0, self._policy_min_notional, self._policy_plan.min_notional)
+        return base if slot_min is None else max(base, float(slot_min))
 
     def _passes_min(self, qty: float, price: float, slot_min: float | None) -> bool:
         if not (math.isfinite(qty) and math.isfinite(price)) or qty <= 0.0 or price <= 0.0:
@@ -848,7 +928,6 @@ class PolicyStrategy(NaughtyStrategy):
         include_actions: bool = True,
         deferred_only: bool = False,
     ) -> tuple[dict[str, _RestingIntent], dict[str, _ActionIntent]]:
-        plan = self._policy_plan
         blocked = self._policy_last_blocked.copy()
 
         def eligible(slot: str) -> bool:
@@ -867,14 +946,15 @@ class PolicyStrategy(NaughtyStrategy):
             and env.bar_close_ts <= self._policy_last_flatten_ts
         )
         if include_actions:
-            for item in plan.slots:
-                if not isinstance(item, ActionSpec) or not eligible(item.name):
+            for bound_action in self._policy_actions:
+                item = bound_action.spec
+                if not eligible(item.name):
                     continue
                 if entry_blocked and not item.reduce_only:
                     continue
-                if item.name in blocked or not bool(evaluate(item.when, env)):
+                if item.name in blocked or not bool(bound_action.when(env)):
                     continue
-                qty_raw = float(evaluate(item.qty, env))
+                qty_raw = float(bound_action.qty(env))
                 if item.reduce_only and item.side == "sell":
                     qty_raw = min(qty_raw, self._policy_qty)
                 qty = self._quantize_qty(qty_raw)
@@ -893,72 +973,71 @@ class PolicyStrategy(NaughtyStrategy):
                 blocked.update(item.blocks)
 
         resting: dict[str, _RestingIntent] = {}
-        for item in plan.slots:
-            if isinstance(item, ActionSpec):
-                continue
-            if isinstance(item, SlotSpec):
-                if entry_blocked and not item.reduce_only:
+        for bound_limit in self._policy_limits:
+            if isinstance(bound_limit, _BoundSlot):
+                slot_spec = bound_limit.spec
+                if entry_blocked and not slot_spec.reduce_only:
                     continue
-                if item.name in blocked or not bool(evaluate(item.when, env)):
+                if slot_spec.name in blocked or not bool(bound_limit.when(env)):
                     continue
-                price = self._quantize_price(float(evaluate(item.price, env)))
-                qty_raw = float(evaluate(item.qty, env))
-                if item.reduce_only and item.side == "sell":
+                price = self._quantize_price(float(bound_limit.price(env)))
+                qty_raw = float(bound_limit.qty(env))
+                if slot_spec.reduce_only and slot_spec.side == "sell":
                     qty_raw = min(qty_raw, self._policy_qty)
                 qty = self._quantize_qty(qty_raw)
                 if price is None or qty is None:
                     continue
-                if not self._passes_min(qty, price, item.min_notional):
+                if not self._passes_min(qty, price, slot_spec.min_notional):
                     continue
-                if self._is_crossed(item.side, price, close):
-                    if include_actions and eligible(item.name):
-                        actions[item.name] = _ActionIntent(
-                            item.name,
-                            item.side,
+                if self._is_crossed(slot_spec.side, price, close):
+                    if include_actions and eligible(slot_spec.name):
+                        actions[slot_spec.name] = _ActionIntent(
+                            slot_spec.name,
+                            slot_spec.side,
                             qty,
-                            item.reduce_only,
+                            slot_spec.reduce_only,
                             price,
                         )
                 else:
-                    resting[item.name] = _RestingIntent(
-                        item.name, item.side, price, qty, item.reduce_only
+                    resting[slot_spec.name] = _RestingIntent(
+                        slot_spec.name, slot_spec.side, price, qty, slot_spec.reduce_only
                     )
                 continue
-            # LadderSpec
-            if entry_blocked and not item.reduce_only:
+
+            ladder_spec = bound_limit.spec
+            if entry_blocked and not ladder_spec.reduce_only:
                 continue
-            if item.name in blocked or not bool(evaluate(item.when, env)):
+            if ladder_spec.name in blocked or not bool(bound_limit.when(env)):
                 continue
             proj_qty = self._policy_qty
             proj_notional = self._policy_qty * self._policy_avg_px
             proj_avg = self._policy_avg_px if proj_qty > _QTY_EPS else 0.0
-            for level in range(item.max_levels):
-                slot_name = item.slot_names()[level]
-                if slot_name in blocked:
+            for level in bound_limit.levels:
+                if level.slot_name in blocked:
                     continue
                 env.projected_qty = proj_qty
                 env.projected_entry_notional = proj_notional
                 env.projected_avg = proj_avg
                 env.projected_price = 0.0
-                if bool(evaluate(item.stop_when[level], env)):
+                if bool(level.stop_when(env)):
                     break
-                price = self._quantize_price(float(evaluate(item.price[level], env)))
+                price = self._quantize_price(float(level.price(env)))
                 if price is None:
                     break
                 env.projected_price = price
-                qty_raw = float(evaluate(item.qty[level], env))
-                if item.reduce_only and item.side == "sell":
+                qty_raw = float(level.qty(env))
+                if ladder_spec.reduce_only and ladder_spec.side == "sell":
                     qty_raw = min(qty_raw, proj_qty)
                 qty = self._quantize_qty(qty_raw)
-                if qty is None or not self._passes_min(qty, price, item.min_notional):
+                if qty is None or not self._passes_min(qty, price, ladder_spec.min_notional):
                     break
                 # Ladder levels remain explicit limit orders at the projected price;
                 # they are not converted into market actions when the projected price is
                 # crossed. That preserves the intended limit-price execution semantics.
-                resting[slot_name] = _RestingIntent(
-                    slot_name, item.side, price, qty, item.reduce_only
+                resting[level.slot_name] = _RestingIntent(
+                    level.slot_name, ladder_spec.side, price, qty, ladder_spec.reduce_only
                 )
-                if item.side == "buy":
+                if ladder_spec.side == "buy":
                     proj_qty += qty
                     proj_notional += qty * price
                     proj_avg = proj_notional / proj_qty if proj_qty > _QTY_EPS else 0.0
@@ -978,6 +1057,8 @@ class PolicyStrategy(NaughtyStrategy):
 
     # ----------------------------------------------------------- reconciler
     def _active_for_slot(self, slot: str) -> _PolicyOrder | None:
+        if not self._policy_active:
+            return None
         for order in self._policy_active.values():
             if order.slot == slot:
                 return order
@@ -1007,6 +1088,8 @@ class PolicyStrategy(NaughtyStrategy):
 
     def _cancel_reduce_only_for_increase(self) -> bool:
         """Cancel working reduce-only limits before an increase; return True if any remain."""
+        if not self._policy_active:
+            return False
         for order in list(self._policy_active.values()):
             if order.reduce_only and order.kind == "limit" and not order.pending_cancel:
                 self._request_cancel(order)
@@ -1231,6 +1314,8 @@ class PolicyStrategy(NaughtyStrategy):
             if increased:
                 return
 
+        if not resting:
+            return
         conflicts: set[str] = set()
         for order in self._policy_active.values():
             desired = resting.get(order.slot)
@@ -1255,6 +1340,9 @@ class PolicyStrategy(NaughtyStrategy):
         bar_ts: int,
         suppress_increases: bool = False,
     ) -> None:
+        if not (resting or actions or self._policy_active):
+            self._policy_pending_reconcile = False
+            return
         self._policy_reconcile_phase = _PolicyReconcilePhase.ACTIVE
         try:
             self._policy_pending_reconcile = False
@@ -1315,7 +1403,7 @@ class PolicyStrategy(NaughtyStrategy):
         if self._halt_reason == _LATE_FILL_HALT_REASON and self._policy_qty > _QTY_EPS:
             self._close_late_fill(ts_event, c)
             return
-        env = self._prepare_base_env(o=o, h=h, low=low, c=c, ts_event=ts_event)
+        # _apply_state publishes into env.state without changing the bar or market tape.
         resting, actions = self._evaluate_plan(env, include_actions=True)
         self._execute_reconcile(resting, actions, bar_ts=ts_event)
         if self._policy_pending_reconcile:

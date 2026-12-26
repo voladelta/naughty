@@ -1649,38 +1649,38 @@ class NaughtyStrategy(NautilusStrategy):
         if self._watch_items:
             self._record_watched(ts_event)
 
-        if allow_orders:
-            if self._risk_guard is not None:
-                pre_eq = val.compute_portfolio_equity(
-                    portfolio=self.portfolio,
-                    cache=self.cache,
-                    is_live=self._barrier.is_live,
-                    cache_ts_event=ts_event,
-                    tape=self._tape,
-                    precomp=precomp,
-                )
-                self.naughty_evaluate_risk_equity(pre_eq, ts_event)
-            if self._plan.mode is StrategyMode.MODE_A:
-                self._mode_a.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
-            elif self._plan.mode is StrategyMode.MODE_B:
-                self._mode_b.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
+        # Limit MTM equity reuse strictly to one synchronous backtest step.
+        if not self._barrier.is_live:
+            val.begin_step_mark()
+        try:
+            if allow_orders:
+                if self._risk_guard is not None:
+                    pre_eq = val.compute_portfolio_equity(
+                        portfolio=self.portfolio,
+                        cache=self.cache,
+                        is_live=self._barrier.is_live,
+                        tape=self._tape,
+                        precomp=precomp,
+                    )
+                    self.naughty_evaluate_risk_equity(pre_eq, ts_event)
+                if self._plan.mode is StrategyMode.MODE_A:
+                    self._mode_a.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
+                elif self._plan.mode is StrategyMode.MODE_B:
+                    self._mode_b.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
 
-        if self._plan.mode is StrategyMode.MODE_POLICY:
-            self.naughty_policy_step(ts_event, allow_orders=allow_orders)
+            if self._plan.mode is StrategyMode.MODE_POLICY:
+                self.naughty_policy_step(ts_event, allow_orders=allow_orders)
 
-        eq = (
-            val.step_equity_val
-            if val.step_equity_ts == ts_event
-            else val.compute_portfolio_equity(
+            eq = val.compute_portfolio_equity(
                 portfolio=self.portfolio,
                 cache=self.cache,
                 is_live=self._barrier.is_live,
-                cache_ts_event=ts_event,
                 allow_flat_cache=True,
                 tape=self._tape,
                 precomp=precomp,
             )
-        )
+        finally:
+            val.end_step_mark()
         if allow_orders and self._risk_guard is not None:
             self.naughty_evaluate_risk_equity(eq, ts_event)
         self._equity_ts.append(ts_event)
