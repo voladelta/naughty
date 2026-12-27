@@ -152,7 +152,7 @@ def __getattr__(name: str) -> object:
         try:
             ver: str = _pkg_version("naughty")
         except PackageNotFoundError:
-            ver = "0.26.0"
+            ver = "0.26.1"
         globals()["__version__"] = ver
         return ver
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

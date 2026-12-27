@@ -2395,6 +2395,32 @@ def test_mode_a_stray_flatten_blocks_concurrent_entry_and_retries_after_reject()
     assert ex.net_pos[btc.id] == Decimal(0)
 
 
+def test_mode_a_unsettled_stray_flatten_counts_toward_max_slots_across_reload() -> None:
+    """An unsettled partial entry or stray flatten holds its max_slots seat across bars/reloads."""
+    spec, insts = _make_mode_a_profile(4)  # BTC + ETH, max_slots=1, rank_by=close
+    ex, strat = _build_sim_strategy(spec, insts)
+
+    ex.push_bar(strat, 1, [(insts["BTCUSDT"], 88.0), (insts["ETHUSDT"], 102.0)])
+    eth_entry = ex.open_cids()[0]
+    ex.deliver_fill(strat, eth_entry, fraction=0.25)
+
+    # Bar 2 triggers ETH exit while entry order is still open (pending cancel)
+    ex.push_bar(strat, 2, [(insts["BTCUSDT"], 88.0), (insts["ETHUSDT"], 88.0)])
+    eth_exit = next(c for c in ex.open_cids() if c != eth_entry)
+    ex.deliver_fill(strat, eth_exit, fraction=1.0)
+
+    # Race-fill remaining ETH entry -> submits stray flatten; BTC must NOT steal the slot
+    ex.deliver_fill(strat, eth_entry, fraction=1.0)
+    before_bar3 = len(ex.submitted_log)
+    ex.push_bar(strat, 3, [(insts["BTCUSDT"], 88.0), (insts["ETHUSDT"], 88.0)])
+    assert len(ex.submitted_log) == before_bar3
+
+    reloaded = ex.reload(spec, insts, strat)
+    occupied = sum(1 for lfsm in reloaded.lifecycle_fsms if lfsm.occupies_slot)
+    check_mode_a_slot_cap(occupied_count=occupied, max_slots=1)
+    assert occupied == 1
+
+
 def test_mode_b_sync_cancel_races_in_timeout_and_emergency_stop() -> None:
     """Synchronous cancel callbacks in Mode B timeout & emergency stop never corrupt Phase 2."""
     btc, eth = make_linear_perp("BTCUSDT"), make_linear_perp("ETHUSDT")

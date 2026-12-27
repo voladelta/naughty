@@ -345,6 +345,16 @@ class _ModeAExecutor:
             bool(self._stray_flatten_cids) and idx in self._stray_flatten_cids.values()
         )
 
+    def _has_unsettled_entry_or_stray(self, idx: int) -> bool:
+        return (
+            self._has_pending_stray_flatten(idx)
+            or (
+                bool(self._canceling_partial_entries)
+                and idx in self._canceling_partial_entries.values()
+            )
+            or (bool(self._canceling_oco_siblings) and idx in self._canceling_oco_siblings.values())
+        )
+
     def _check_lifecycle(
         self, lfsm: LifecycleFSM, prev_state: LifecycleState | None = None
     ) -> None:
@@ -1310,7 +1320,7 @@ class _ModeAExecutor:
         id_strs = self._tradable_inst_id_strs
         rank_slot = plan.rank_by_slot
         for idx in eligible_flat_indices:
-            if self._has_pending_stray_flatten(idx):
+            if self._has_unsettled_entry_or_stray(idx):
                 continue
             lf_ctx = lifecycles[idx].ctx
             if lf_ctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
@@ -1345,7 +1355,15 @@ class _ModeAExecutor:
             candidates.sort(key=lambda item: (item[0], item[1]))
 
         max_slots = size_spec.max_slots
-        occupied = sum(1 for lf in lifecycles if lf.occupies_slot) if max_slots is not None else 0
+        occupied = (
+            sum(
+                1
+                for i, lf in enumerate(lifecycles)
+                if lf.occupies_slot or self._has_unsettled_entry_or_stray(i)
+            )
+            if max_slots is not None
+            else 0
+        )
         pre_occupied = occupied
         pending_step_notional = 0.0
         step_submitted_idxs: set[int] = set()
@@ -2068,7 +2086,7 @@ class _ModeAExecutor:
         skip_resting_idxs: set[int] | None = None,
     ) -> float:
         lfsm = self._lifecycles[idx]
-        if self._has_pending_stray_flatten(idx) or not self._host.naughty_can_open_positions():
+        if self._has_unsettled_entry_or_stray(idx) or not self._host.naughty_can_open_positions():
             return 0.0
         if lfsm.ctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
             return 0.0
@@ -2174,7 +2192,7 @@ class _ModeAExecutor:
         skip_resting_idxs: set[int] | None = None,
     ) -> float:
         lfsm = self._lifecycles[idx]
-        if self._has_pending_stray_flatten(idx) or not self._host.naughty_can_open_positions():
+        if self._has_unsettled_entry_or_stray(idx) or not self._host.naughty_can_open_positions():
             return 0.0
         if lfsm.ctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
             return 0.0
