@@ -20,6 +20,7 @@ lazy from dataclasses import asdict, replace
 lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
+from naughty.live._defaults import DEFAULT_START_TIMEOUT_SECS
 from naughty.live.watchdog import DEFAULT_WATCHDOG_SECS, require_finite_secs
 lazy from naughty.adapters._http import atomic_write_file
 lazy from naughty.compiler.risk import RiskLimits, RiskOnTrip
@@ -783,7 +784,7 @@ def render_systemd_unit(
 ) -> str:
     """Render a systemd ``--user`` unit file (never embedding private keys inline).
 
-    Defaults to ``Type=notify`` + ``WatchdogSec=60s``; ``watchdog_sec=None`` uses ``Type=simple``.
+    Defaults to ``Type=notify`` + ``WatchdogSec=180s``; ``watchdog_sec=None`` uses ``Type=simple``.
     """
     eff_watchdog = require_finite_secs(watchdog_sec, "watchdog_sec", allow_none=True)
 
@@ -796,6 +797,7 @@ def render_systemd_unit(
         "",
         "[Service]",
         "Type=notify" if eff_watchdog is not None else "Type=simple",
+        "NotifyAccess=all",
         f"WorkingDirectory={_quote_systemd_arg(str(working_dir.resolve()), escape_dollar=False)}",
         "Environment=PYTHONUNBUFFERED=1",
     ]
@@ -805,7 +807,7 @@ def render_systemd_unit(
     lines.append(f"ExecStart={exec_start}")
     if eff_watchdog is not None:
         wd_fmt = f"{int(eff_watchdog)}s" if eff_watchdog.is_integer() else f"{eff_watchdog:g}s"
-        lines.extend(("TimeoutStartSec=300", f"WatchdogSec={wd_fmt}"))
+        lines.extend((f"TimeoutStartSec={DEFAULT_START_TIMEOUT_SECS}", f"WatchdogSec={wd_fmt}"))
     lines.extend(
         [
             "Restart=on-failure",

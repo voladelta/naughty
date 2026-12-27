@@ -733,6 +733,28 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         """Upstream Nautilus Binance WS klines stamp ``ts_event`` at kline close time."""
         return True
 
+    @property
+    def supports_bar_trade_flow(self) -> bool:
+        """Whether native kline streams emit ``BinanceBar`` with taker-buy and quote volume."""
+        return self.market in (BinanceMarket.USDM, BinanceMarket.COINM)
+
+    def _resolve_instrument_provider(
+        self,
+        instrument_provider: BinanceInstrumentProviderConfig | None,
+        instrument_ids: Sequence[Any] | None,
+    ) -> BinanceInstrumentProviderConfig | None:
+        if instrument_provider is not None:
+            return instrument_provider
+        if not instrument_ids:
+            return None
+        load_ids = list(
+            dict.fromkeys(
+                str(iid) if "." in str(iid) else self.resolve_instrument_id(str(iid))
+                for iid in instrument_ids
+            )
+        )
+        return BinanceInstrumentProviderConfig(load_all=False, load_ids=load_ids)
+
     def capabilities(self) -> AdapterCapabilities:
         streams = BINANCE_KLINE_STREAMS
         if self.include_funding:
@@ -794,12 +816,14 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         base_url_http: str | None = None,
         base_url_ws: str | None = None,
         instrument_provider: BinanceInstrumentProviderConfig | None = None,
+        instrument_ids: Sequence[Any] | None = None,
         max_retries: int | None = None,
         use_usdm_raw_trades: bool = False,
         **ignored: Any,
     ) -> BinanceDataClientConfig:
         """Build Nautilus v2 ``BinanceDataClientConfig`` for live/paper feeds."""
         del ignored
+        eff_provider = self._resolve_instrument_provider(instrument_provider, instrument_ids)
         return self.build_nautilus_configs(
             environment=self._environment if environment is None else environment,
             account_id=self._account_id,
@@ -809,7 +833,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             spot_market_data_mode=spot_market_data_mode,
             base_url_http=base_url_http,
             base_url_ws=base_url_ws,
-            instrument_provider=instrument_provider,
+            instrument_provider=eff_provider,
             max_retries=max_retries,
             use_usdm_raw_trades=use_usdm_raw_trades,
         ).data
@@ -848,6 +872,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         use_ws_trading: bool = True,
         default_taker_fee: float | None = None,
         instrument_provider: BinanceInstrumentProviderConfig | None = None,
+        instrument_ids: Sequence[Any] | None = None,
         max_retries: int | None = None,
         futures_leverages: Mapping[str, int] | None = None,
         futures_margin_types: Mapping[str, BinanceMarginType] | None = None,
@@ -856,6 +881,10 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
     ) -> BinanceExecutionClientConfig:
         """Build Nautilus v2 ``BinanceExecutionClientConfig`` for live execution on BINANCE."""
         del ignored
+        eff_provider = self._resolve_instrument_provider(
+            instrument_provider,
+            instrument_ids if instrument_ids is not None else symbols,
+        )
         eff_leverages = (
             futures_leverages if futures_leverages is not None else self._futures_leverages
         )
@@ -879,7 +908,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             base_url_ws_trading=base_url_ws_trading,
             use_ws_trading=use_ws_trading,
             default_taker_fee=default_taker_fee,
-            instrument_provider=instrument_provider,
+            instrument_provider=eff_provider,
             max_retries=max_retries,
             futures_leverages=eff_leverages,
             futures_margin_types=eff_margin_types,

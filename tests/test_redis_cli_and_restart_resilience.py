@@ -228,7 +228,9 @@ def test_service_exec_start_redis_flags_and_secret_guard(tmp_path: Path) -> None
         exec_start=exec_start,
         working_dir=tmp_path,
     )
-    assert "TimeoutStartSec=300" in unit
+    assert "NotifyAccess=all" in unit
+    assert "TimeoutStartSec=600" in unit
+    assert "WatchdogSec=180s" in unit
 
     with pytest.raises(ServiceError, match="REDIS_PASSWORD"):
         render_systemd_unit(

@@ -3,6 +3,7 @@
 import math
 import os
 import socket
+import threading
 from enum import StrEnum
 from typing import Any, Final, Literal, overload
 
@@ -253,8 +254,79 @@ class SystemdNotifier:
     def notify_status(self, status: str) -> bool:
         return self._emit(status=status)
 
+    def notify_extend_timeout(self, usec: int, *, status: str | None = None) -> bool:
+        if isinstance(usec, bool) or int(usec) <= 0:
+            raise ValueError(f"usec must be a positive integer, got {usec!r}.")
+        return self._emit(f"EXTEND_TIMEOUT_USEC={int(usec)}", status=status)
+
     def notify_stopping(self, *, status: str | None = None) -> bool:
         return self._emit("STOPPING=1", status=status)
+
+
+class _KeepaliveState(StrEnum):
+    IDLE = "idle"
+    RUNNING = "running"
+    STOPPED = "stopped"
+
+
+class StartupKeepalive:
+    """Background ``EXTEND_TIMEOUT_USEC`` heartbeat during warmup and WS connect."""
+
+    __slots__ = (
+        "_extend_usec",
+        "_interval_secs",
+        "_notifier",
+        "_state",
+        "_status",
+        "_stop",
+        "_thread",
+    )
+
+    def __init__(
+        self,
+        notifier: SystemdNotifier,
+        *,
+        status: str = "Starting...",
+        interval_secs: float = 30.0,
+        extend_secs: float = 180.0,
+    ) -> None:
+        self._notifier = notifier
+        self._status = status
+        self._interval_secs = max(1.0, float(interval_secs))
+        self._extend_usec = max(1_000_000, round(float(extend_secs) * 1_000_000))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._state = _KeepaliveState.IDLE
+
+    def start(self) -> None:
+        if self._state is not _KeepaliveState.IDLE or not self._notifier.enabled:
+            return
+        self._state = _KeepaliveState.RUNNING
+        self._notifier.notify_extend_timeout(self._extend_usec, status=self._status)
+        self._thread = threading.Thread(
+            target=self._run,
+            name="naughty-systemd-startup-keepalive",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def set_status(self, status: str) -> None:
+        self._status = status
+        if self._notifier.enabled and self._state is not _KeepaliveState.STOPPED:
+            self._notifier.notify_extend_timeout(self._extend_usec, status=status)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval_secs):
+            self._notifier.notify_extend_timeout(self._extend_usec, status=self._status)
+
+    def stop(self) -> None:
+        if self._state is _KeepaliveState.STOPPED:
+            return
+        self._state = _KeepaliveState.STOPPED
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
 
 
 class LivenessState(StrEnum):
@@ -368,6 +440,7 @@ __all__ = [
     "LivenessState",
     "StaleFeedError",
     "StaleFeedTimeoutInput",
+    "StartupKeepalive",
     "SystemdNotifier",
     "require_finite_secs",
     "resolve_equity_snapshot_interval_secs",

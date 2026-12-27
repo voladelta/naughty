@@ -9,6 +9,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, TypedDict
 lazy import contextlib
+lazy import gc
 lazy import math
 lazy import threading
 lazy import time
@@ -96,6 +97,7 @@ lazy from naughty.live.watchdog import (
     EquitySnapshotIntervalInput,
     StaleFeedError,
     StaleFeedTimeoutInput,
+    StartupKeepalive,
     SystemdNotifier,
     require_finite_secs,
     resolve_equity_snapshot_interval_secs,
@@ -891,6 +893,7 @@ def _run_node(
     base_tf_ns = parse_timeframe_ns(timeframe)
     has_htf_bars = any(parse_timeframe_ns(tf) != base_tf_ns for tf in plan.timeframes)
     supports_live_mark_prices = venue_supports_live_mark_prices(live_venue)
+    supports_bar_trade_flow = bool(getattr(live_venue, "supports_bar_trade_flow", False))
     eff_settle_funding = bool(settle_funding) and supports_live_mark_prices
     sub_plan = build_live_subscription_plan(
         plan.required_streams,
@@ -903,6 +906,7 @@ def _run_node(
         has_htf_bars=has_htf_bars,
         supports_asset_ctxs=supports_asset_ctxs,
         supports_sub_minute_synthesis=supports_sub_min,
+        supports_bar_trade_flow=supports_bar_trade_flow,
         live_mtm=supports_live_mark_prices,
     )
     if (
@@ -938,8 +942,9 @@ def _run_node(
         has_continuous_feed=has_continuous_feed,
     )
     notifier = SystemdNotifier()
-    if notifier.enabled:
-        notifier.notify_status(f"Starting {strategy.name} ({timeframe})...")
+    startup_keepalive = StartupKeepalive(
+        notifier, status=f"Starting {strategy.name} ({timeframe})..."
+    )
 
     state_path = (state_root / "state.json") if state_root is not None else None
     strategy_state_path = (state_root / "strategy_state.json") if state_root is not None else None
@@ -947,6 +952,8 @@ def _run_node(
     ledger_path: Path | None = None
 
     with contextlib.ExitStack() as stack:
+        startup_keepalive.start()
+        stack.callback(startup_keepalive.stop)
         ledger: LiveLedger | None = None
         eff_run_name = run_name or (state_root.name if state_root is not None else strategy.name)
         eff_manifest_mode = "signal-feed" if signal_feed is not None else mode
@@ -1101,10 +1108,13 @@ def _run_node(
                         sub_minute_bar_types[sym] = bt
                     continue
             native_bar_types.append(bt)
-        compiled.naughty_set_subscribed_bar_types(tuple(native_bar_types))
+        compiled.naughty_set_subscribed_bar_types(
+            tuple(native_bar_types),
+            bridge_forwarded=sub_plan.bar_trade_flow,
+        )
 
-        if hydrate_warmup and notifier.enabled:
-            notifier.notify_status(f"Hydrating warmup for {strategy.name}...")
+        if hydrate_warmup:
+            startup_keepalive.set_status(f"Hydrating warmup for {strategy.name}...")
         warmup_bars_loaded, seeded_aux, seeded_prices = _hydrate_live_warmup(
             compiled,
             plan=plan,
@@ -1120,6 +1130,9 @@ def _run_node(
             event_logger=event_logger,
             stop_event=stop_event,
         )
+        if hydrate_warmup:
+            gc.collect()
+        startup_keepalive.set_status(f"Connecting {venue_name} for {strategy.name}...")
 
         live_node_cls = getattr(sys.modules.get("naughty.live"), "LiveNode", LiveNode)
         builder = live_node_cls.builder(
@@ -1128,8 +1141,17 @@ def _run_node(
             Environment.SANDBOX if mode == "paper" else Environment.LIVE,
         )
         eff_stale_recovery = True if stale_stream_recovery is None else bool(stale_stream_recovery)
+        venue_name_upper = venue_name.upper()
+        venue_inst_ids = tuple(
+            dict.fromkeys(
+                iid
+                for iid in inst_map.values()
+                if str(iid).rsplit(".", 1)[-1].upper() == venue_name_upper
+            )
+        ) or tuple(inst_map[s] for s in traded_syms)
         data_cfg_kwargs: dict[str, Any] = {
             "stale_stream_recovery_enabled": eff_stale_recovery,
+            "instrument_ids": venue_inst_ids,
             **{
                 k: v
                 for k, v in (
@@ -1317,6 +1339,7 @@ def _run_node(
             on_disconnect=on_disconnect,
             state_root=state_root,
             bars_timestamp_on_close=bars_ts_on_close,
+            on_ready_callback=startup_keepalive.stop,
         )
         bridge.last_aux.update(seeded_aux)
         bridge.last_prices.update(seeded_prices)

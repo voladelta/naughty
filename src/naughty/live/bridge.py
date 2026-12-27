@@ -18,6 +18,7 @@ lazy from pathlib import Path
 from nautilus_trader.adapters.hyperliquid import HyperliquidAllDexsAssetCtxs
 from nautilus_trader.common import DataActor
 from nautilus_trader.model import DataType
+lazy from nautilus_trader.adapters.binance import BinanceBar
 lazy from nautilus_trader.adapters.hyperliquid import (
     HYPERLIQUID_CLIENT_ID,
     HyperliquidOpenInterest,
@@ -156,12 +157,40 @@ def _bind_custom_aux_pollers(
 _ALL_DEXS_ASSET_CTXS_DATA_TYPE: Final[DataType] = DataType(HyperliquidAllDexsAssetCtxs.__name__)
 
 
+def _binance_bar_data_type(bar_type: BarType) -> DataType:
+    bt_str = str(bar_type)
+    return DataType(
+        BinanceBar.__name__,
+        metadata={"bar_type": bt_str, "instrument_id": str(bar_type.instrument_id)},
+        identifier=bt_str,
+    )
+
+
+def _item_venue_key(item: Any) -> Any:
+    inst_id = getattr(item, "instrument_id", item)
+    return getattr(inst_id, "venue", None)
+
+
+def _subscribe_items(subscribe_fn: Callable[[Any], None], items: Sequence[Any]) -> None:
+    if not items:
+        return
+    if len(items) == 1:
+        subscribe_fn(items[0])
+        return
+    by_venue: dict[Any, list[Any]] = {}
+    for item in items:
+        by_venue.setdefault(_item_venue_key(item), []).append(item)
+    for group in by_venue.values():
+        subscribe_fn(group[0] if len(group) == 1 else group)
+
+
 @dataclass(frozen=True, slots=True)
 class LiveSubscriptionPlan:
     """Explicit capability-driven subscription mask for ``_LiveAuxBridgeActor``."""
 
     quotes: bool = False
     trades: bool = False
+    bar_trade_flow: bool = False
     mark_prices: bool = False
     index_prices: bool = False
     funding_rates: bool = True
@@ -207,6 +236,7 @@ def build_live_subscription_plan(
     has_htf_bars: bool = False,
     supports_asset_ctxs: bool = True,
     supports_sub_minute_synthesis: bool = True,
+    supports_bar_trade_flow: bool = False,
     live_mtm: bool = False,
 ) -> LiveSubscriptionPlan:
     """Derive the minimal set of live subscriptions from static strategy capabilities."""
@@ -217,13 +247,20 @@ def build_live_subscription_plan(
         and is_sub_minute_timeframe(timeframe)
     )
     needs_trade_flow = bool(required_streams & _TRADE_STREAMS)
+    # Venues whose closed kline streams carry exchange-authoritative taker-buy & quote volume
+    # (e.g. Binance Futures BinanceBar) satisfy bar-level trade-flow streams directly from klines
+    # without opening high-volume per-symbol @aggTrade streams.
+    use_bar_trade_flow = bool(supports_bar_trade_flow and needs_trade_flow and not is_tick)
     # Sub-minute trade-bar synthesis already computes coin-unit buy_vol/sell_vol and exact USD
     # quote_vol for the base timeframe, so avoid opening a duplicate native trades WS unless tick
     # resolution or HTF bars require native trade-flow aggregation.
-    subscribe_trades = is_tick or (needs_trade_flow and (not synth_sub_min or has_htf_bars))
+    subscribe_trades = is_tick or (
+        needs_trade_flow and not use_bar_trade_flow and (not synth_sub_min or has_htf_bars)
+    )
     return LiveSubscriptionPlan(
         quotes=is_tick or bool(required_streams & _QUOTE_STREAMS),
         trades=subscribe_trades,
+        bar_trade_flow=use_bar_trade_flow,
         mark_prices=bool(required_streams & _MARK_PRICE_STREAMS)
         or bool(settle_funding)
         or bool(live_mtm),
@@ -493,6 +530,8 @@ class _LiveAuxBridgeActor(DataActor):
         self._liq_stream: OxArchiveLiveLiquidationStream | None = None
         self._sub_minute_bar_types: dict[str, BarType] = {}
         self._sub_minute_bar_type_set: frozenset[BarType] = frozenset()
+        self._bar_flow_bar_type_set: frozenset[BarType] = frozenset()
+        self._on_ready_callback: Callable[[], None] | None = None
         self._trade_bar_stream: HyperliquidLiveTradeBarStream | None = None
         self._trade_bar_timer_name: str | None = None
         self._control_timer_name: str | None = None
@@ -556,6 +595,7 @@ class _LiveAuxBridgeActor(DataActor):
         on_disconnect: Literal["restart", "flatten_and_halt"] = "restart",
         state_root: Path | None = None,
         bars_timestamp_on_close: bool | None = None,
+        on_ready_callback: Callable[[], None] | None = None,
     ) -> None:
         if self._bridge_state not in (
             _BridgeState.UNCONFIGURED,
@@ -670,6 +710,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._max_seconds_alert_name = None
         self._sub_minute_bar_types = dict(sub_minute_bar_types) if sub_minute_bar_types else {}
         self._sub_minute_bar_type_set = frozenset(self._sub_minute_bar_types.values())
+        self._on_ready_callback = on_ready_callback
         self._trade_bar_stream = None
         self._trade_bar_timer_name = None
         self._trade_bar_stream_factory = trade_bar_stream_factory
@@ -727,6 +768,9 @@ class _LiveAuxBridgeActor(DataActor):
                 supports_sub_minute_synthesis=bool(
                     getattr(venue_obj, "supports_sub_minute_synthesis", False)
                 ),
+                supports_bar_trade_flow=bool(
+                    getattr(venue_obj, "supports_bar_trade_flow", False)
+                ),
                 live_mtm=ledger is not None and supports_live_marks,
             )
         else:
@@ -736,6 +780,9 @@ class _LiveAuxBridgeActor(DataActor):
                 poll_custom_aux=bool(self._custom_aux_pollers),
                 synthesize_sub_minute_bars=is_sub_minute_timeframe(timeframe),
             )
+        self._bar_flow_bar_type_set = (
+            frozenset(self._subscribe_bar_types) if self._sub_plan.bar_trade_flow else frozenset()
+        )
         self._bridge_state = _BridgeState.CONFIGURED
 
     def _log_sampled(self, count: int, event: str, **fields: Any) -> None:
@@ -1186,11 +1233,13 @@ class _LiveAuxBridgeActor(DataActor):
 
         canon_fn = getattr(venue, "canonical_symbol", canonical_hl_coin)
         inst_subs = self._instrument_subscribers()
+        added_iids: list[InstrumentId] = []
         new_bts: list[BarType] = []
         compiled_bts = set(getattr(self._compiled, "_subscribe_bar_types", ()))
         added_ts = self._resolve_dispatch_ts_ns(None)
         for sym in added:
             iid = new_inst_map[sym]
+            added_iids.append(iid)
             self._symbol_by_inst_id[iid] = sym
             self._symbol_by_inst_id_str[str(iid)] = sym
             self._coin_to_symbol[sym] = sym
@@ -1199,21 +1248,28 @@ class _LiveAuxBridgeActor(DataActor):
             with contextlib.suppress(RuntimeError, AttributeError):
                 if self.cache.instrument(iid) is None:
                     self.request_instrument(iid)
-                for subscribe_fn in inst_subs:
-                    subscribe_fn(iid)
             new_bts.extend(
                 bt
                 for bt in compiled_bts
                 if bt.instrument_id == iid and bt not in self._subscribe_bar_types
             )
+        if added_iids:
+            for subscribe_fn in inst_subs:
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    _subscribe_items(subscribe_fn, added_iids)
 
         self._traded_symbols = (*self._traded_symbols, *added)
         if new_bts:
             self._subscribe_bar_types = (*self._subscribe_bar_types, *new_bts)
+            if self._sub_plan.bar_trade_flow:
+                self._bar_flow_bar_type_set = self._bar_flow_bar_type_set | frozenset(new_bts)
             self._sync_bar_type_to_tf()
-            for bt in new_bts:
-                with contextlib.suppress(RuntimeError, AttributeError):
-                    self.subscribe_bars(bt)
+            with contextlib.suppress(RuntimeError, AttributeError):
+                _subscribe_items(self.subscribe_bars, new_bts)
+            if self._sub_plan.bar_trade_flow:
+                for bt in new_bts:
+                    with contextlib.suppress(RuntimeError, AttributeError):
+                        self.subscribe_data(_binance_bar_data_type(bt))
 
         self._logger.log(
             "universe_symbols_added",
@@ -1440,16 +1496,20 @@ class _LiveAuxBridgeActor(DataActor):
         )
         self._audit_startup_account_state(self._started_ts_ns)
         inst_subs = self._instrument_subscribers()
+        present_iids: list[InstrumentId] = []
         for inst_id in self._symbol_by_inst_id:
             if self.cache.instrument(inst_id) is None:
                 self._logger.log("instrument_missing", instrument_id=str(inst_id))
                 continue
-            for subscribe_fn in inst_subs:
-                subscribe_fn(inst_id)
+            present_iids.append(inst_id)
+        for subscribe_fn in inst_subs:
+            _subscribe_items(subscribe_fn, present_iids)
         if self._sub_plan.asset_ctxs_ws and getattr(self._live_venue, "supports_asset_ctxs", False):
             self.subscribe_data(_ALL_DEXS_ASSET_CTXS_DATA_TYPE, client_id=HYPERLIQUID_CLIENT_ID)
-        for bt in self._subscribe_bar_types:
-            self.subscribe_bars(bt)
+        _subscribe_items(self.subscribe_bars, self._subscribe_bar_types)
+        if self._sub_plan.bar_trade_flow:
+            for bt in self._subscribe_bar_types:
+                self.subscribe_data(_binance_bar_data_type(bt))
 
     def on_start(self) -> None:
         if self._bridge_state is not _BridgeState.CONFIGURED:
@@ -1536,6 +1596,8 @@ class _LiveAuxBridgeActor(DataActor):
                         self._trade_bar_timer_name = timer_name
             if isinstance(self._bridge_state, _Stopping):
                 return
+            if self._on_ready_callback is not None:
+                self._on_ready_callback()
             self._liveness.start(
                 time.monotonic(),
                 status=f"Running {self._strategy_name} ({self._timeframe})",
@@ -1693,10 +1755,13 @@ class _LiveAuxBridgeActor(DataActor):
             self._stop_callback()
 
     def on_data(self, data: Any) -> None:
-        """Handle native Rust HL WS custom data (``AllDexsAssetCtxs`` / ``OpenInterest``)."""
+        """Handle native Rust venue custom data (``BinanceBar`` and HL asset contexts / OI)."""
         if self._poll_queue.has_pending():
             self._drain_poll_queue()
         payload = data.data if isinstance(data, CustomData) else data
+        if isinstance(payload, BinanceBar):
+            self._on_binance_bar(payload)
+            return
         if isinstance(payload, HyperliquidOpenInterest):
             sym = self._symbol_by_inst_id.get(
                 payload.instrument_id
@@ -2054,7 +2119,44 @@ class _LiveAuxBridgeActor(DataActor):
                 self._sync_ledger_mtm(ts_ns, record_snapshot=True, force_snapshot=True)
             self._checkpoint_state(reason="funding_settlement")
 
+    def _on_binance_bar(self, bbar: Any) -> None:
+        """Extract taker-buy/quote flow from ``BinanceBar`` and forward the bar to strategy."""
+        bar_type = getattr(bbar, "bar_type", None)
+        if bar_type is None or bar_type not in self._bar_flow_bar_type_set:
+            return
+        if self._symbol_by_inst_id.get(bar_type.instrument_id) is None:
+            return
+        vol = float(bbar.volume.as_double())
+        buy_vol = max(0.0, float(bbar.taker_buy_base_volume))
+        sell_vol = max(0.0, vol - buy_vol)
+        quote_vol = max(0.0, float(bbar.quote_volume))
+        core_bar = Bar(
+            bar_type,
+            bbar.open,
+            bbar.high,
+            bbar.low,
+            bbar.close,
+            bbar.volume,
+            int(bbar.ts_event),
+            int(bbar.ts_init),
+        )
+        self._handle_bar(
+            core_bar,
+            bar_flow={"buy_vol": buy_vol, "sell_vol": sell_vol, "quote_vol": quote_vol},
+        )
+        if self._compiled is not None:
+            self._compiled.on_bar(core_bar)
+
     def on_bar(self, bar: Any) -> None:
+        bar_type = getattr(bar, "bar_type", None)
+        if bar_type is not None and bar_type in self._bar_flow_bar_type_set:
+            # Core Bar arrives immediately before paired BinanceBar custom data; wait for
+            # _on_binance_bar so flow aux is injected before bridge/strategy dispatch.
+            self._mark_feed_active()
+            return
+        self._handle_bar(bar)
+
+    def _handle_bar(self, bar: Any, *, bar_flow: dict[str, float] | None = None) -> None:
         self._drain_poll_queue()
         self._drain_liquidation_stream()
         self.bars_received += 1
@@ -2068,7 +2170,14 @@ class _LiveAuxBridgeActor(DataActor):
         if (bar_tf := self._bar_type_to_tf.get(bar_type)) is not None and bar_tf != self._timeframe:
             htf_ns = self._htf_tf_ns_map.get(bar_tf, self._tf_ns)
             htf_ts = self._normalize_bar_ts(bar, raw_ts=raw_bar_ts, tf_ns=htf_ns)
-            self._handle_htf_bar(sym, bar, bar_tf=bar_tf, bar_ts=htf_ts, bar_tf_ns=htf_ns)
+            self._handle_htf_bar(
+                sym,
+                bar,
+                bar_tf=bar_tf,
+                bar_ts=htf_ts,
+                bar_tf_ns=htf_ns,
+                bar_flow=bar_flow,
+            )
             return
         bar_ts = (
             raw_bar_ts
@@ -2109,7 +2218,9 @@ class _LiveAuxBridgeActor(DataActor):
 
         bucket_ts = bar_ts if is_synth_bar else _ceil_grid_ts_ns(bar_ts, self._tf_ns)
         base_tf = self._bar_type_to_tf.get(bar_type, self._timeframe)
-        if self._sub_plan.trades and not is_synth_bar:
+        if bar_flow is not None:
+            self._emit_aux(sym, bar_flow, timeframe=base_tf, ts_event=bar_ts)
+        elif self._sub_plan.trades and not is_synth_bar:
             b_buy, b_sell, bucket_qv = self._flow_buckets.get(sym, {}).get(
                 bucket_ts, (0.0, 0.0, 0.0)
             )
@@ -2142,11 +2253,20 @@ class _LiveAuxBridgeActor(DataActor):
             self._last_bar_mtm_flushed_ts_ns = max(self._last_bar_mtm_flushed_ts_ns, bar_ts)
 
     def _handle_htf_bar(
-        self, sym: str, bar: Any, *, bar_tf: str, bar_ts: int, bar_tf_ns: int
+        self,
+        sym: str,
+        bar: Any,
+        *,
+        bar_tf: str,
+        bar_ts: int,
+        bar_tf_ns: int,
+        bar_flow: dict[str, float] | None = None,
     ) -> None:
         self._update_last_price_from_bar(sym, bar, ts_event=bar_ts)
         bucket_ts = _ceil_grid_ts_ns(bar_ts, bar_tf_ns)
-        if self._sub_plan.trades:
+        if bar_flow is not None:
+            self._dispatch_aux(sym, bar_flow, timeframe=bar_tf, ts_event=bar_ts)
+        elif self._sub_plan.trades:
             b_buy, b_sell, bucket_qv = self._htf_flow_buckets.get((sym, bar_tf), {}).get(
                 bucket_ts, (0.0, 0.0, 0.0)
             )

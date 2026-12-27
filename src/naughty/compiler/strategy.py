@@ -337,6 +337,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._bar_type_to_feed: dict[BarType, tuple[int, int]] = {}
         self._feed_to_bar_type: dict[tuple[int, int], BarType] = {}
         self._subscribe_bar_types: list[BarType] = []
+        self._bridge_forwarded_bars: bool = False
         self._pre_hydrated_bar_types: set[BarType] = set()
         self._last_ref_bar_ts: dict[tuple[int, int], int] = {}
         self._normalize_bar_ts: bool = False
@@ -1154,10 +1155,20 @@ class NaughtyStrategy(NautilusStrategy):
         if self._precomp.active:
             self._precomp.disable()
 
-    def naughty_set_subscribed_bar_types(self, bar_types: Sequence[BarType]) -> None:
-        """Restrict live bar subscriptions and ``BarrierFSM`` expected feeds to ``bar_types``."""
+    def naughty_set_subscribed_bar_types(
+        self,
+        bar_types: Sequence[BarType],
+        *,
+        bridge_forwarded: bool = False,
+    ) -> None:
+        """Restrict live bar subscriptions and ``BarrierFSM`` expected feeds to ``bar_types``.
+
+        When ``bridge_forwarded=True``, ``_LiveAuxBridgeActor`` owns the bar subscription and
+        forwards each bar into ``on_bar`` after injecting venue-native bar flow.
+        """
         filtered = list(bar_types)
         self._subscribe_bar_types = filtered
+        self._bridge_forwarded_bars = bool(bridge_forwarded)
         by_tf: list[set[int]] = [set() for _ in self._tape.sub_tapes]
         for bt in filtered:
             feed = self._bar_type_to_feed.get(bt)
@@ -1346,8 +1357,9 @@ class NaughtyStrategy(NautilusStrategy):
                 if request_warmup and was_live and bt not in self._pre_hydrated_bar_types:
                     with contextlib.suppress(RuntimeError, AttributeError):
                         self._request_live_warmup_bars(bt)
+            if not self._bridge_forwarded_bars and added_bar_types:
                 with contextlib.suppress(RuntimeError, AttributeError):
-                    self.subscribe_bars(bt)
+                    self._subscribe_bar_types_batched(added_bar_types)
 
         return tuple(added)
 
@@ -1786,14 +1798,27 @@ class NaughtyStrategy(NautilusStrategy):
             # Strategy invoked outside a registered Trader (e.g. direct on_start unit tests)
             self._valuation.venue_meta_list = None
         self._reconcile_open_state()
-        for bt in self._subscribe_bar_types:
-            if self._runtime_phase is not _RuntimePhase.STARTING:
-                return
-            if is_live and bt not in self._pre_hydrated_bar_types:
-                self._request_live_warmup_bars(bt)
-            self.subscribe_bars(bt)
+        if is_live:
+            for bt in self._subscribe_bar_types:
+                if self._runtime_phase is not _RuntimePhase.STARTING:
+                    return
+                if bt not in self._pre_hydrated_bar_types:
+                    self._request_live_warmup_bars(bt)
+        if (
+            self._runtime_phase is _RuntimePhase.STARTING
+            and not self._bridge_forwarded_bars
+            and self._subscribe_bar_types
+        ):
+            self._subscribe_bar_types_batched(self._subscribe_bar_types)
         if self._runtime_phase is _RuntimePhase.STARTING:
             self._runtime_phase = _RuntimePhase.RUNNING
+
+    def _subscribe_bar_types_batched(self, bar_types: Sequence[BarType]) -> None:
+        by_venue: dict[Any, list[BarType]] = {}
+        for bt in bar_types:
+            by_venue.setdefault(bt.instrument_id.venue, []).append(bt)
+        for group in by_venue.values():
+            self.subscribe_bars(group[0] if len(group) == 1 else group)
 
     def on_historical_bars(self, bars: Sequence[Bar]) -> None:
         ingest_historical_warmup_bars(

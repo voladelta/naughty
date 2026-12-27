@@ -244,7 +244,8 @@ def test_render_systemd_unit_watchdog_and_fallback(tmp_path: Path) -> None:
         working_dir=tmp_path,
     )
     assert "Type=notify" in unit_default
-    assert "TimeoutStartSec=300" in unit_default
+    assert "NotifyAccess=all" in unit_default
+    assert "TimeoutStartSec=600" in unit_default
     assert f"WatchdogSec={DEFAULT_WATCHDOG_SECS}s" in unit_default
     assert "Restart=on-failure" in unit_default
 
@@ -257,6 +258,7 @@ def test_render_systemd_unit_watchdog_and_fallback(tmp_path: Path) -> None:
         watchdog_sec=45,
     )
     assert "Type=notify" in unit_custom
+    assert "NotifyAccess=all" in unit_custom
     assert "WatchdogSec=45s" in unit_custom
 
     unit_simple = render_systemd_unit(
@@ -268,6 +270,7 @@ def test_render_systemd_unit_watchdog_and_fallback(tmp_path: Path) -> None:
         watchdog_sec=None,
     )
     assert "Type=simple" in unit_simple
+    assert "NotifyAccess=all" in unit_simple
     assert "WatchdogSec=" not in unit_simple
     assert "TimeoutStartSec=" not in unit_simple
 
