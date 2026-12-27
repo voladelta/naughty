@@ -829,6 +829,71 @@ def test_hl_live_address_resolution_precedence_and_env_file(
     assert bare.resolve_live_addresses(account_address="   ", vault_address="") == (None, None)
 
 
+def test_hl_perp_dexes_scoping_and_validation() -> None:
+    pk = "0x" + "22" * 32
+
+    # hip3=False always scopes to default dex only ([]) and rejects builder-dex symbols/config.
+    std = hl.Hyperliquid(hip3=False, private_key=pk)
+    assert std.perp_dexes is None
+    assert std.build_live_exec_config().perp_dexes == []
+    assert std.build_live_exec_config(symbols=["BTC-USD-PERP.HYPERLIQUID"]).perp_dexes == []
+    with pytest.raises(ValueError, match="hip3=False"):
+        std.build_live_exec_config(symbols=["xyz:XYZ100-USD-PERP.HYPERLIQUID"])
+    with pytest.raises(ValueError, match="hip3=False"):
+        hl.Hyperliquid(hip3=False, perp_dexes=["xyz"], private_key=pk)
+    with pytest.raises(ValueError, match="hip3=False"):
+        std.build_live_exec_config(perp_dexes=["xyz"])
+    assert (
+        hl.Hyperliquid(hip3=False, perp_dexes=(), private_key=pk)
+        .build_live_exec_config()
+        .perp_dexes
+        == []
+    )
+
+    # hip3=True derives from traded symbols when provided, else falls back to self.dex.
+    hip3_default = hl.Hyperliquid(hip3=True, private_key=pk)
+    assert hip3_default.build_live_exec_config().perp_dexes == ["xyz"]
+    assert (
+        hip3_default.build_live_exec_config(symbols=["BTC-USD-PERP.HYPERLIQUID"]).perp_dexes == []
+    )
+    assert hip3_default.build_live_exec_config(symbols=["XYZ100"]).perp_dexes == ["xyz"]
+    assert hip3_default.build_live_exec_config(
+        symbols=[
+            "BTC-USD-PERP.HYPERLIQUID",
+            "xyz:XYZ100-USD-PERP.HYPERLIQUID",
+            "flx:NVDA-USD-PERP.HYPERLIQUID",
+            "xyz:TSLA-USD-PERP.HYPERLIQUID",
+        ]
+    ).perp_dexes == ["xyz", "flx"]
+
+    # hip3=True with dex="" leaves direct calls unscoped (None) unless symbols/perp_dexes given.
+    hip3_all = hl.Hyperliquid(hip3=True, dex="", private_key=pk)
+    assert hip3_all.build_live_exec_config().perp_dexes is None
+    assert hip3_all.build_live_exec_config(symbols=["flx:NVDA"]).perp_dexes == ["flx"]
+
+    # Explicit perp_dexes on constructor or call overrides auto-derivation and validates coverage.
+    scoped = hl.Hyperliquid(hip3=True, perp_dexes=[" xyz ", "flx", "xyz"], private_key=pk)
+    assert scoped.perp_dexes == ("xyz", "flx")
+    assert "perp_dexes=('xyz', 'flx')" in repr(scoped)
+    assert scoped.build_live_exec_config(symbols=["BTC"]).perp_dexes == ["xyz", "flx"]
+    assert scoped.build_live_exec_config(symbols=["flx:NVDA"]).perp_dexes == ["xyz", "flx"]
+    assert scoped.build_live_exec_config(perp_dexes=[]).perp_dexes == []
+    with pytest.raises(ValueError, match="excluded by perp_dexes"):
+        scoped.build_live_exec_config(symbols=["vntl:OPENAI-USD-PERP.HYPERLIQUID"])
+
+    # Reject bare strings, non-strings, blanks, colons, and malformed builder-dex symbols.
+    with pytest.raises(TypeError, match="bare string"):
+        hl.Hyperliquid(hip3=True, perp_dexes=cast("Any", "xyz"), private_key=pk)
+    with pytest.raises(TypeError, match="entries must be str"):
+        hl.Hyperliquid(hip3=True, perp_dexes=cast("Any", [123]), private_key=pk)
+    for bad in ([""], ["   "], ["xyz:"], ["a:b"]):
+        with pytest.raises(ValueError, match="Invalid Hyperliquid builder dex"):
+            hl.Hyperliquid(hip3=True, perp_dexes=bad, private_key=pk)
+    for bad_sym in (":XYZ100", "xyz:", "xyz:a:b"):
+        with pytest.raises(ValueError, match="Invalid Hyperliquid builder-dex symbol"):
+            hip3_default.build_live_exec_config(symbols=[bad_sym])
+
+
 def test_hl_universe_listing_cache_bulk_aux_and_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

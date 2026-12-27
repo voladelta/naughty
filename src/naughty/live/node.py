@@ -1302,9 +1302,11 @@ def _run_node(
             )
             stop_watcher.start()
 
+        run_exc: BaseException | None = None
         try:
             node.run()
         except Exception as exc:
+            run_exc = exc
             # Leave a crashed run detectable as STALE once the directory lock is released.
             manifest_cleanup.pop_all()
             event_logger.log(
@@ -1313,7 +1315,8 @@ def _run_node(
                 error_type=type(exc).__name__,
                 error=str(exc),
             )
-            raise
+        except BaseException as exc:
+            run_exc = exc
         finally:
             watcher_done.set()
             if stop_watcher is not None and stop_watcher.is_alive():
@@ -1329,7 +1332,22 @@ def _run_node(
                     save_strategy_state(strategy_state_path, compiled, funding_ledger)
                 except Exception as exc:
                     event_logger.log("checkpoint_warning", reason="shutdown", error=str(exc))
-            node.dispose()
+            try:
+                node.dispose()
+            except Exception as exc:
+                event_logger.log(
+                    "node_dispose_error",
+                    severity="error" if run_exc is not None else "critical",
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
+                if run_exc is not None:
+                    run_exc.add_note(f"LiveNode.dispose() also failed: {type(exc).__name__}: {exc}")
+                else:
+                    manifest_cleanup.pop_all()
+                    raise
+        if run_exc is not None:
+            raise run_exc
 
         final_traded_syms = bridge.traded_symbols
         rg = compiled.risk_guard

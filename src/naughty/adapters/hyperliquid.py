@@ -218,6 +218,45 @@ def canonical_hl_coin(symbol: str) -> str:
     return s.removesuffix("-USD-PERP")
 
 
+def _normalize_perp_dexes(perp_dexes: Sequence[str]) -> tuple[str, ...]:
+    """Validate and deduplicate Hyperliquid builder-dex names for ``perp_dexes``."""
+    if isinstance(perp_dexes, str | bytes):
+        raise TypeError("perp_dexes must be a sequence of dex names, not a bare string")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in perp_dexes:
+        if not isinstance(raw, str):
+            raise TypeError(f"perp_dexes entries must be str, got {type(raw).__name__}")
+        dex = raw.strip()
+        if not dex or ":" in dex:
+            raise ValueError(
+                f"Invalid Hyperliquid builder dex {raw!r}; "
+                "expected a non-empty dex name without ':'"
+            )
+        if dex not in seen:
+            seen.add(dex)
+            out.append(dex)
+    return tuple(out)
+
+
+def _extract_symbol_perp_dexes(symbols: Sequence[str], *, hip3: bool) -> tuple[str, ...]:
+    """Extract unique builder-dex prefixes (e.g. ``'xyz'``) from Hyperliquid symbols."""
+    dexes: list[str] = []
+    seen: set[str] = set()
+    for sym in symbols:
+        coin = canonical_hl_coin(resolve_hl_instrument_id(sym, hip3=hip3))
+        if ":" not in coin:
+            continue
+        parts = coin.split(":")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            raise ValueError(f"Invalid Hyperliquid builder-dex symbol {sym!r}")
+        prefix = parts[0].strip()
+        if prefix not in seen:
+            seen.add(prefix)
+            dexes.append(prefix)
+    return tuple(dexes)
+
+
 def _run_coro_sync[T](coro_factory: Callable[[], Coroutine[Any, Any, T]]) -> T:
     """Run a coroutine synchronously, safely falling back to a worker thread if a loop is active."""
     try:
@@ -505,6 +544,9 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             ``HLFeePreset`` enum, or an explicit ``nt.Fees(...)`` instance.
         dex: Optional HIP-3 dex prefix for ``metaAndAssetCtxs`` companion polling
             (defaults to ``"xyz"`` when ``hip3=True``, ``""`` when ``hip3=False``).
+        perp_dexes: Optional explicit allowlist of HIP-3 builder dex names for live
+            execution and reconciliation (``()`` restricts to the default dex only;
+            ``None`` derives scope automatically from ``hip3``, traded symbols, and ``dex``).
         symbols: Optional explicit symbol allowlist.
         private_key: Optional wallet private key (used ONLY in ``nt.live()``, never logged).
         account_address: Optional Hyperliquid account address (live execution).
@@ -525,6 +567,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         environment: HLEnvironmentLiteral = HLEnvironment.MAINNET,
         fee_preset: HLFeePresetLiteral | Fees = HLFeePreset.RETAIL_TT,
         dex: str | None = None,
+        perp_dexes: Sequence[str] | None = None,
         symbols: Sequence[str] | None = None,
         private_key: str | None = None,
         account_address: str | None = None,
@@ -538,6 +581,11 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         self.hip3 = bool(hip3)
         self.environment: HLEnvironment = _normalize_hl_environment(environment)
         self.dex = dex.strip() if dex is not None else ("xyz" if self.hip3 else "")
+        self.perp_dexes: tuple[str, ...] | None = (
+            _normalize_perp_dexes(perp_dexes) if perp_dexes is not None else None
+        )
+        if not self.hip3 and self.perp_dexes:
+            raise ValueError("Hyperliquid perp_dexes must be empty when hip3=False")
         self._private_key = private_key
         self._account_address = account_address
         self._vault_address = vault_address
@@ -563,9 +611,10 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         self._init_http_pool(timeout=20.0, transport=transport)
 
     def __repr__(self) -> str:
+        perp_dexes_part = f", perp_dexes={self.perp_dexes!r}" if self.perp_dexes is not None else ""
         return (
             f"Hyperliquid(hip3={self.hip3!r}, environment={self.environment.value!r}, "
-            f"fee_preset={self.fee_preset_name!r}, dex={self.dex!r})"
+            f"fee_preset={self.fee_preset_name!r}, dex={self.dex!r}{perp_dexes_part})"
         )
 
     @property
@@ -763,6 +812,37 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             account_type=AccountType.MARGIN,
         )
 
+    def _resolve_live_perp_dexes(
+        self,
+        *,
+        symbols: Sequence[str] | None,
+        perp_dexes: Sequence[str] | None,
+    ) -> list[str] | None:
+        sym_dexes = (
+            _extract_symbol_perp_dexes(symbols, hip3=self.hip3) if symbols is not None else ()
+        )
+        explicit = _normalize_perp_dexes(perp_dexes) if perp_dexes is not None else self.perp_dexes
+        if explicit is not None:
+            if not self.hip3 and explicit:
+                raise ValueError("Hyperliquid perp_dexes must be empty when hip3=False")
+            missing = [d for d in sym_dexes if d not in explicit]
+            if missing:
+                raise ValueError(
+                    f"Traded Hyperliquid symbol(s) require builder dex(es) {missing!r}, "
+                    f"which are excluded by perp_dexes={list(explicit)!r}"
+                )
+            return list(explicit)
+        if not self.hip3:
+            if sym_dexes:
+                raise ValueError(
+                    f"Traded Hyperliquid symbol(s) require builder dex(es) {list(sym_dexes)!r}, "
+                    "but hip3=False disables builder-dex execution"
+                )
+            return []
+        if symbols is not None:
+            return list(sym_dexes)
+        return list(_normalize_perp_dexes((self.dex,))) if self.dex else None
+
     def build_live_exec_config(
         self,
         *,
@@ -776,6 +856,8 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         include_builder_attribution: bool | None = None,
         scheduled_cancel_timeout_secs: int | None = None,
         proxy_url: str | None = None,
+        perp_dexes: Sequence[str] | None = None,
+        symbols: Sequence[str] | None = None,
         **_extra: Any,
     ) -> HyperliquidExecutionClientConfig:
         """Build Nautilus v2 native Rust ``HyperliquidExecutionClientConfig`` for live trading."""
@@ -793,6 +875,10 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             vault_address=vault_address,
         )
         product_types = [HyperliquidProductType.PERP] if not self.hip3 else None
+        resolved_perp_dexes = self._resolve_live_perp_dexes(
+            symbols=symbols,
+            perp_dexes=perp_dexes,
+        )
         return HyperliquidExecutionClientConfig(
             private_key=resolved_pk,
             account_address=resolved_account,
@@ -806,6 +892,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             include_builder_attribution=include_builder_attribution,
             scheduled_cancel_timeout_secs=scheduled_cancel_timeout_secs,
             product_types=product_types,
+            perp_dexes=resolved_perp_dexes,
         )
 
     @contextmanager

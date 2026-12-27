@@ -421,6 +421,7 @@ def _patch_live_node(
     monkeypatch: pytest.MonkeyPatch,
     *,
     on_run: Callable[[list[Any], list[Any], threading.Event], None] | None = None,
+    on_dispose: Callable[[], None] | None = None,
     builder_log: list[tuple[str, Any]] | None = None,
 ) -> tuple[list[Any], list[Any]]:
     """Replace ``naughty.live.LiveNode`` at the external Nautilus runtime boundary."""
@@ -432,7 +433,7 @@ def _patch_live_node(
         add_strategy=strategies.append,
         handle=lambda: SimpleNamespace(stop=stop_flag.set),
         run=lambda: on_run(actors, strategies, stop_flag) if on_run is not None else None,
-        dispose=lambda: None,
+        dispose=lambda: on_dispose() if on_dispose is not None else None,
     )
 
     class _FakeBuilder:
@@ -3792,3 +3793,117 @@ def test_paper_cache_must_match_ledger_before_start(tmp_path: Path) -> None:
                 quote_currency="USDC",
                 funding_ledger=None,
             )
+
+
+def test_live_hyperliquid_exec_config_perp_dexes_and_dispose_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """nt.live() scopes Hyperliquid perp_dexes and preserves root errors if dispose() fails."""
+    pk = "0x" + "55" * 32
+
+    # 1. nt.live() scopes HyperliquidExecutionClientConfig.perp_dexes to traded builder dexes.
+    for case_name, venue, syms, expected_dexes in (
+        ("std_btc", nt.Hyperliquid(hip3=False), ["BTC"], []),
+        ("hip3_btc", nt.Hyperliquid(hip3=True), ["BTC"], []),
+        ("hip3_xyz", nt.Hyperliquid(hip3=True), ["xyz:XYZ100"], ["xyz"]),
+        (
+            "hip3_multi",
+            nt.Hyperliquid(hip3=True),
+            ["BTC", "xyz:XYZ100", "flx:NVDA"],
+            ["xyz", "flx"],
+        ),
+        (
+            "explicit_allowlist",
+            nt.Hyperliquid(hip3=True, perp_dexes=("xyz", "flx")),
+            ["xyz:XYZ100"],
+            ["xyz", "flx"],
+        ),
+    ):
+        log: list[tuple[str, Any]] = []
+        _patch_live_node(monkeypatch, builder_log=log)
+        strat = nt.Strategy(f"hl_{case_name}").use(venue).weights(close * 0.0)
+        nt.live(
+            strat,
+            timeframe="1m",
+            symbols=syms,
+            private_key=pk,
+            confirm_live=True,
+            state_dir=tmp_path / case_name,
+        )
+        exec_calls = [args for name, (args, _kw) in log if name == "add_exec_client"]
+        assert len(exec_calls) == 1
+        assert exec_calls[0][2].perp_dexes == expected_dexes
+
+    # 2. Clean node.run() followed by node.dispose() failure surfaces the error & leaves STALE.
+    def _fail_dispose() -> None:
+        raise RuntimeError("catalog promotion failed")
+
+    _patch_live_node(monkeypatch, on_dispose=_fail_dispose)
+    base_strat = nt.Strategy("dispose_clean").use(nt.Hyperliquid(hip3=False)).weights(close * 0.0)
+    clean_dir = tmp_path / "dispose_after_clean"
+    with pytest.raises(RuntimeError, match="catalog promotion failed"):
+        nt.paper(
+            base_strat,
+            timeframe="1m",
+            symbol="BTC",
+            state_dir=clean_dir,
+            run_name="dispose_clean",
+        )
+    clean_events = [
+        json.loads(line)
+        for line in (clean_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    dispose_ev = [e for e in clean_events if e["event"] == "node_dispose_error"]
+    assert len(dispose_ev) == 1
+    assert dispose_ev[0]["severity"] == "critical"
+    clean_manifest = load_run_manifest(clean_dir)
+    assert clean_manifest is not None and clean_manifest.stopped_at_utc is None
+
+    # 3. Crashed node.run() + failed node.dispose() preserves the original run error (not masked).
+    def _fail_run(_actors: list[Any], _strats: list[Any], _stop: threading.Event) -> None:
+        raise RuntimeError("primary run crash")
+
+    _patch_live_node(monkeypatch, on_run=_fail_run, on_dispose=_fail_dispose)
+    crash_dir = tmp_path / "dispose_after_crash"
+    with pytest.raises(RuntimeError, match="primary run crash") as exc_info:
+        nt.paper(
+            base_strat,
+            timeframe="1m",
+            symbol="BTC",
+            state_dir=crash_dir,
+            run_name="dispose_crash",
+        )
+    assert any(
+        "catalog promotion failed" in note for note in getattr(exc_info.value, "__notes__", ())
+    )
+    crash_events = [
+        json.loads(line)
+        for line in (crash_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(e["event"] == "session_error" for e in crash_events)
+    assert any(
+        e["event"] == "node_dispose_error" and e["severity"] == "error" for e in crash_events
+    )
+    crash_manifest = load_run_manifest(crash_dir)
+    assert crash_manifest is not None and crash_manifest.stopped_at_utc is None
+
+    # 4. KeyboardInterrupt + failed node.dispose() preserves KeyboardInterrupt & marks stopped.
+    def _interrupt_run(_actors: list[Any], _strats: list[Any], _stop: threading.Event) -> None:
+        raise KeyboardInterrupt
+
+    _patch_live_node(monkeypatch, on_run=_interrupt_run, on_dispose=_fail_dispose)
+    kb_dir = tmp_path / "dispose_after_kb"
+    with pytest.raises(KeyboardInterrupt) as kb_info:
+        nt.paper(
+            base_strat,
+            timeframe="1m",
+            symbol="BTC",
+            state_dir=kb_dir,
+            run_name="dispose_kb",
+        )
+    assert any(
+        "catalog promotion failed" in note for note in getattr(kb_info.value, "__notes__", ())
+    )
+    kb_manifest = load_run_manifest(kb_dir)
+    assert kb_manifest is not None and kb_manifest.stopped_at_utc is not None
