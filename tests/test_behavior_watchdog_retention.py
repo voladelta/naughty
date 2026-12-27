@@ -244,7 +244,7 @@ def test_render_systemd_unit_watchdog_and_fallback(tmp_path: Path) -> None:
         working_dir=tmp_path,
     )
     assert "Type=notify" in unit_default
-    assert "TimeoutStartSec=180" in unit_default
+    assert "TimeoutStartSec=300" in unit_default
     assert f"WatchdogSec={DEFAULT_WATCHDOG_SECS}s" in unit_default
     assert "Restart=on-failure" in unit_default
 

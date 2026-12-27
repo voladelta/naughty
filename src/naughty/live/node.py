@@ -69,8 +69,10 @@ lazy from naughty.live.ledger import (
     DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS,
     DEFAULT_EQUITY_RAW_RETENTION_SECS,
     DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    LEDGER_FILENAME,
     LiveLedger,
     LiveLedgerObserver,
+    LiveLedgerReader,
 )
 lazy from naughty.live.service import (
     RUN_MANIFEST_FILENAME,
@@ -282,6 +284,28 @@ def _discover_venue_universe(
     )
 
 
+def _read_pinned_ledger_positions(
+    state_root: Path | None,
+    venue_suffix: str,
+) -> dict[str, str]:
+    """Return ``{symbol: instrument_id}`` for open positions stored in an existing ledger."""
+    if state_root is None:
+        return {}
+    db_path = state_root / LEDGER_FILENAME
+    if not db_path.is_file():
+        return {}
+    try:
+        with LiveLedgerReader(db_path) as reader:
+            return {
+                pos.symbol: pos.instrument_id
+                for pos in reader.positions()
+                if pos.symbol and pos.instrument_id.endswith(venue_suffix)
+            }
+    except Exception:
+        # Schema or corruption errors are surfaced when LiveLedger opens below.
+        return {}
+
+
 def _build_live_instrument_map(
     strategy: Strategy,
     live_venue: Any,
@@ -293,6 +317,7 @@ def _build_live_instrument_map(
     *,
     account_address: str | None = None,
     vault_address: str | None = None,
+    pinned_instruments: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, str], tuple[str, ...], tuple[str, ...]]:
     """Resolve traded venue instruments and optional non-tradeable reference symbols."""
     venue_name = str(getattr(live_venue, "venue_name", "HYPERLIQUID")).upper()
@@ -360,6 +385,10 @@ def _build_live_instrument_map(
             )
             for s in syms
         }
+        if pinned_instruments:
+            for sym, inst_id in pinned_instruments.items():
+                if sym not in resolved:
+                    resolved[sym] = inst_id
 
     traded_syms = tuple(s for s, iid in resolved.items() if iid.endswith(venue_suffix))
     ref_syms = tuple(s for s, iid in resolved.items() if not iid.endswith(venue_suffix))
@@ -417,10 +446,13 @@ def _hydrate_live_warmup(
     ox_adapter: OxArchive | None,
     tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...],
     event_logger: _JsonlEventLogger | EventBus,
+    stop_event: threading.Event | None = None,
 ) -> tuple[int, dict[str, dict[str, float]], dict[str, float]]:
     warmup_bars_loaded = 0
     seeded_aux: dict[str, dict[str, float]] = {}
     seeded_prices: dict[str, float] = {}
+    if stop_event is not None and stop_event.is_set():
+        return warmup_bars_loaded, seeded_aux, seeded_prices
     tf_ns = parse_timeframe_ns(timeframe)
     coarser_htfs = sorted(
         (
@@ -463,7 +495,11 @@ def _hydrate_live_warmup(
             (timeframe, base_lookback),
         ]
         for tf, lookback in schedule:
+            if stop_event is not None and stop_event.is_set():
+                return warmup_bars_loaded, seeded_aux, seeded_prices
             for w_ad in warmup_adapters:
+                if stop_event is not None and stop_event.is_set():
+                    return warmup_bars_loaded, seeded_aux, seeded_prices
                 _ingest_frames(
                     w_ad.hydrate_warmup_bulk(
                         traded_syms,
@@ -497,18 +533,18 @@ def _hydrate_live_warmup(
             (timeframe, base_mins, True),
         ]
         for tf, lookback_mins, allow_single in ox_schedule:
-            frames_ox = {
-                sym: wdf
-                for sym in traded_syms
-                if not (
-                    wdf := ox_adapter.hydrate_warmup(
-                        sym,
-                        lookback_minutes=lookback_mins,
-                        timeframe=tf,
-                        required_streams=req_streams,
-                    )
-                ).is_empty()
-            }
+            frames_ox: dict[str, Any] = {}
+            for sym in traded_syms:
+                if stop_event is not None and stop_event.is_set():
+                    return warmup_bars_loaded, seeded_aux, seeded_prices
+                wdf = ox_adapter.hydrate_warmup(
+                    sym,
+                    lookback_minutes=lookback_mins,
+                    timeframe=tf,
+                    required_streams=req_streams,
+                )
+                if not wdf.is_empty():
+                    frames_ox[sym] = wdf
             _ingest_frames(frames_ox, tf, allow_single=allow_single)
     elif hydrate_warmup:
         # Pure HL strategies without an external warmup adapter use native Strategy.request_bars.
@@ -521,6 +557,8 @@ def _hydrate_live_warmup(
 
     if ref_syms and tradfi_adapters:
         for tf_ad in tradfi_adapters:
+            if stop_event is not None and stop_event.is_set():
+                return warmup_bars_loaded, seeded_aux, seeded_prices
             try:
                 bundle = tf_ad.load_backtest(plan, timeframe=timeframe, symbols=ref_syms)
             except Exception as exc:
@@ -818,6 +856,12 @@ def _run_node(
     supports_sub_min = bool(getattr(live_venue, "supports_sub_minute_synthesis", False))
     eff_account_address = account_address.strip() or None if account_address else None
     eff_vault_address = vault_address.strip() or None if vault_address else None
+    state_root = Path(state_dir) if state_dir is not None else None
+    pinned_instruments = (
+        _read_pinned_ledger_positions(state_root, venue_suffix)
+        if instruments is None and symbol is None and not symbols
+        else None
+    )
 
     inst_map, traded_syms, ref_syms = _build_live_instrument_map(
         strategy,
@@ -829,6 +873,7 @@ def _run_node(
         timeframe=timeframe,
         account_address=eff_account_address,
         vault_address=eff_vault_address,
+        pinned_instruments=pinned_instruments,
     )
     if not traded_syms:
         raise CompilationError(
@@ -896,7 +941,6 @@ def _run_node(
     if notifier.enabled:
         notifier.notify_status(f"Starting {strategy.name} ({timeframe})...")
 
-    state_root = Path(state_dir) if state_dir is not None else None
     state_path = (state_root / "state.json") if state_root is not None else None
     strategy_state_path = (state_root / "strategy_state.json") if state_root is not None else None
     events_path = (state_root / EVENTS_FILENAME) if state_root is not None else None
@@ -1074,6 +1118,7 @@ def _run_node(
             ox_adapter=ox_adapter,
             tradfi_adapters=tradfi_adapters,
             event_logger=event_logger,
+            stop_event=stop_event,
         )
 
         live_node_cls = getattr(sys.modules.get("naughty.live"), "LiveNode", LiveNode)
@@ -1286,8 +1331,9 @@ def _run_node(
         stop_watcher: threading.Thread | None = None
         watcher_done = threading.Event()
         t0 = time.monotonic()
+        aborted_before_start = stop_event is not None and stop_event.is_set()
 
-        if stop_event is not None:
+        if stop_event is not None and not aborted_before_start:
 
             def _watch_stop_event() -> None:
                 while not watcher_done.is_set():
@@ -1304,7 +1350,8 @@ def _run_node(
 
         run_exc: BaseException | None = None
         try:
-            node.run()
+            if not aborted_before_start:
+                node.run()
         except Exception as exc:
             run_exc = exc
             # Leave a crashed run detectable as STALE once the directory lock is released.
@@ -1321,13 +1368,18 @@ def _run_node(
             watcher_done.set()
             if stop_watcher is not None and stop_watcher.is_alive():
                 stop_watcher.join(timeout=1.0)
-            bridge.shutdown(reason="stale_feed" if bridge.stale_feed_tripped else "shutdown")
+            if not aborted_before_start:
+                bridge.shutdown(reason="stale_feed" if bridge.stale_feed_tripped else "shutdown")
             if ledger is not None:
                 try:
                     ledger.record_session_stop(stopped_at_ns=time.time_ns())
                 except Exception as exc:
                     event_logger.log("ledger_stop_warning", error=str(exc))
-            if strategy_state_path is not None and bridge.paper_cache_verified:
+            if (
+                not aborted_before_start
+                and strategy_state_path is not None
+                and bridge.paper_cache_verified
+            ):
                 try:
                     save_strategy_state(strategy_state_path, compiled, funding_ledger)
                 except Exception as exc:

@@ -205,6 +205,34 @@ def _add_live_session_flags(
         "--trader-id", help=f"Custom Nautilus TraderId (default: `{default_trader_id}`)."
     )
     parser.add_argument(
+        "--redis-cache",
+        action="store_true",
+        help=(
+            "Persist execution state (account, open positions, working orders) in Redis so paper "
+            "and live sessions survive restarts (defaults to `127.0.0.1:6379` with no auth; "
+            "optional `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD` env vars)."
+        ),
+    )
+    parser.add_argument(
+        "--redis-host",
+        metavar="HOST",
+        help=(
+            "Redis cache host (implies `--redis-cache`; overrides `REDIS_HOST`, "
+            "default `127.0.0.1`)."
+        ),
+    )
+    parser.add_argument(
+        "--redis-port",
+        type=int,
+        metavar="PORT",
+        help="Redis cache port (implies `--redis-cache`; overrides `REDIS_PORT`, default `6379`).",
+    )
+    parser.add_argument(
+        "--redis-ssl",
+        action="store_true",
+        help="Enable TLS/SSL for the Redis execution cache (implies `--redis-cache`).",
+    )
+    parser.add_argument(
         "--universe-refresh-secs",
         type=float,
         metavar="SEC",

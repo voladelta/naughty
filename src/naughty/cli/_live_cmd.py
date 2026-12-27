@@ -15,6 +15,8 @@ lazy from datetime import UTC, datetime
 lazy from pathlib import Path
 lazy from typing import Any, Literal
 
+lazy from nautilus_trader.infrastructure import RedisCacheConfig
+
 from naughty.live._defaults import (
     DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
     DEFAULT_EVENTS_BACKUP_COUNT,
@@ -291,6 +293,26 @@ def _cmd_run_dry(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_redis_port(raw_port: int | None, *, read_env: bool) -> int | None:
+    if raw_port is not None:
+        port = _validate_port(raw_port, "--redis-port")
+        if port == 0:
+            raise CliError("--redis-port must be between 1 and 65535, got 0.", exit_code=2)
+        return port
+    if read_env and (env_port := os.environ.get("REDIS_PORT", "").strip()):
+        try:
+            parsed = int(env_port)
+        except ValueError as exc:
+            raise CliError(
+                f"Invalid REDIS_PORT {env_port!r}: expected an integer.", exit_code=2
+            ) from exc
+        port = _validate_port(parsed, "REDIS_PORT")
+        if port == 0:
+            raise CliError("REDIS_PORT must be between 1 and 65535, got 0.", exit_code=2)
+        return port
+    return 6379 if read_env else None
+
+
 def _cmd_run_session(args: argparse.Namespace) -> int:
     is_live = args.mode == "live"
     is_signal_feed = args.mode == "signal-feed"
@@ -447,6 +469,35 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
     except ValueError as exc:
         raise CliError(str(exc), exit_code=2) from exc
 
+    cli_redis_host: str | None = None
+    if args.redis_host is not None:
+        cli_redis_host = str(args.redis_host).strip()
+        if not cli_redis_host:
+            raise CliError("--redis-host must be a non-empty hostname or IP.", exit_code=2)
+    cli_redis_port = _resolve_redis_port(args.redis_port, read_env=False)
+    redis_ssl = bool(args.redis_ssl)
+    redis_enabled = bool(
+        args.redis_cache or cli_redis_host is not None or cli_redis_port is not None or redis_ssl
+    )
+
+    default_trader_id = (
+        "NAUGHTY-LIVE" if is_live else ("NAUGHTY-SIGNAL" if is_signal_feed else "NAUGHTY-PAPER")
+    )
+    if args.trader_id is not None:
+        eff_trader_id = str(args.trader_id).strip()
+        if not eff_trader_id:
+            raise CliError("--trader-id must be non-empty.", exit_code=2)
+    elif redis_enabled and (args.service or args.name is not None):
+        eff_trader_id = f"NAUGHTY-{run_name.upper()}"
+    else:
+        eff_trader_id = default_trader_id
+    if "-" not in eff_trader_id:
+        raise CliError(
+            f"Invalid --trader-id {eff_trader_id!r}: Nautilus TraderId must contain a hyphen '-'.",
+            hint="Use a hyphenated identifier such as `PAPER-001` or `AP-MASTER-BN`.",
+            exit_code=2,
+        )
+
     resolved_state_dir: Path | None
     if args.state_dir is not None:
         resolved_state_dir = Path(args.state_dir).expanduser().resolve()
@@ -495,7 +546,11 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             hydrate_warmup=bool(args.hydrate_warmup),
             warmup_minutes=warmup_minutes if args.warmup_minutes != 90 else None,
             warmup_bars=warmup_bars,
-            trader_id=args.trader_id,
+            trader_id=eff_trader_id if (args.trader_id is not None or redis_enabled) else None,
+            redis_cache=redis_enabled,
+            redis_host=cli_redis_host,
+            redis_port=cli_redis_port,
+            redis_ssl=redis_ssl,
             universe_refresh_secs=universe_refresh_secs,
             no_settle_funding=bool(args.no_settle_funding),
             stale_feed_timeout=stale_feed_spec if stale_feed_spec.lower() != "auto" else None,
@@ -572,6 +627,20 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
     webhook_url = getattr(args, "webhook", None)
     event_sink = WebhookSink(str(webhook_url)) if webhook_url else None
 
+    cache_database_config: RedisCacheConfig | None = None
+    if redis_enabled:
+        eff_redis_host = cli_redis_host or os.environ.get("REDIS_HOST", "").strip() or "127.0.0.1"
+        eff_redis_port = _resolve_redis_port(cli_redis_port, read_env=True)
+        eff_redis_username = os.environ.get("REDIS_USERNAME", "").strip() or None
+        eff_redis_password = os.environ.get("REDIS_PASSWORD") or None
+        cache_database_config = RedisCacheConfig(
+            host=eff_redis_host,
+            port=eff_redis_port,
+            username=eff_redis_username,
+            password=eff_redis_password,
+            ssl=redis_ssl,
+        )
+
     common_kwargs: dict[str, Any] = {
         "timeframe": timeframe,
         "venue": venue_name,
@@ -595,6 +664,8 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
         "events_max_bytes": events_max_bytes,
         "events_backup_count": events_backup_count,
     }
+    if cache_database_config is not None:
+        common_kwargs["cache_database_config"] = cache_database_config
     if resolved_state_dir is not None:
         common_kwargs["run_name"] = run_name
         common_kwargs["_manifest_target"] = _resolve_service_target_spec(args.target)
@@ -604,7 +675,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             live_res = nt.live(
                 loaded.strategy,
                 **common_kwargs,
-                trader_id=args.trader_id or "NAUGHTY-LIVE",
+                trader_id=eff_trader_id,
                 account_address=args.account_address,
                 vault_address=args.vault_address,
                 confirm_live=True,
@@ -627,7 +698,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
                 **common_kwargs,
                 capital=capital,
                 fee_model=loaded.fee_model,
-                trader_id=args.trader_id or "NAUGHTY-SIGNAL",
+                trader_id=eff_trader_id,
                 stop_event=stop_event,
             )
         else:
@@ -636,7 +707,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
                 **common_kwargs,
                 capital=capital,
                 fee_model=loaded.fee_model,
-                trader_id=args.trader_id or "NAUGHTY-PAPER",
+                trader_id=eff_trader_id,
                 stop_event=stop_event,
             )
 

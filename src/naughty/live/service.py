@@ -62,7 +62,10 @@ _FORBIDDEN_UNIT_SECRETS: Final[tuple[str, ...]] = (
     "NAUGHTY_WEBHOOK_URL",
     "NAUGHTY_TELEGRAM_BOT_TOKEN",
     "NAUGHTY_DISCORD_WEBHOOK_URL",
+    "REDIS_PASSWORD",
+    "NAUGHTY_REDIS_PASSWORD",
 )
+_ACTIVE_SYSTEMD_STATES: Final[frozenset[str]] = frozenset({"active", "activating", "reloading"})
 _FORBIDDEN_UNIT_SECRET_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:\b[A-Z][A-Z0-9_]*(?:_PRIVATE_KEY|_API_SECRET|_API_PASSPHRASE|_SECRET_KEY|_AUTH_TOKEN|_BOT_TOKEN|_OPS_TOKEN|_CONTROL_TOKEN|_WEBHOOK_URL)\b"
     r"|https?://(?:discord(?:app)?\.com/api/webhooks/|api\.telegram\.org/bot))"
@@ -505,8 +508,9 @@ def _query_systemd_unit_active(unit_name: str, command_runner: CommandRunner) ->
         res = command_runner(["systemctl", "--user", "is-active", unit_name])
     except ServiceError:
         return False
-    state = res.stdout.strip().lower()
-    return res.returncode == 0 and state in {"active", "activating", "reloading"}
+    # `systemctl is-active` returns exit code 3 for `activating` (e.g. Type=notify warmup or
+    # RestartSec backoff), so inspect the reported unit state directly.
+    return res.stdout.strip().lower() in _ACTIVE_SYSTEMD_STATES
 
 
 def inspect_run_status(
@@ -644,6 +648,10 @@ def build_service_exec_start(
     warmup_minutes: int | None = None,
     warmup_bars: int | None = None,
     trader_id: str | None = None,
+    redis_cache: bool = False,
+    redis_host: str | None = None,
+    redis_port: int | None = None,
+    redis_ssl: bool = False,
     universe_refresh_secs: float | None = None,
     no_settle_funding: bool = False,
     stale_feed_timeout: str | float | None = None,
@@ -698,6 +706,8 @@ def build_service_exec_start(
             ("--warmup-minutes", warmup_minutes),
             ("--warmup-bars", warmup_bars),
             ("--trader-id", trader_id),
+            ("--redis-host", redis_host),
+            ("--redis-port", redis_port),
             ("--universe-refresh-secs", universe_refresh_secs),
             ("--stale-feed-timeout", stale_feed_timeout),
             ("--equity-snapshot-interval", equity_snapshot_interval),
@@ -705,6 +715,10 @@ def build_service_exec_start(
             ("--events-backups", events_backups),
         )
     )
+    if redis_cache or redis_host is not None or redis_port is not None or redis_ssl:
+        cmd.append("--redis-cache")
+    if redis_ssl:
+        cmd.append("--redis-ssl")
     if no_settle_funding:
         cmd.append("--no-settle-funding")
     if flatten_on_stop:
@@ -791,7 +805,7 @@ def render_systemd_unit(
     lines.append(f"ExecStart={exec_start}")
     if eff_watchdog is not None:
         wd_fmt = f"{int(eff_watchdog)}s" if eff_watchdog.is_integer() else f"{eff_watchdog:g}s"
-        lines.extend(("TimeoutStartSec=180", f"WatchdogSec={wd_fmt}"))
+        lines.extend(("TimeoutStartSec=300", f"WatchdogSec={wd_fmt}"))
     lines.extend(
         [
             "Restart=on-failure",
@@ -900,9 +914,14 @@ def install_and_start_service(
                 hint="Verify the existing service and choose a distinct run name.",
             )
         status = runner(["systemctl", "--user", "is-active", unit_name])
-        if status.returncode == 0 or probe_state_lock(resolved_state)[0]:
+        unit_state = status.stdout.strip().lower()
+        if (
+            status.returncode == 0
+            or unit_state in _ACTIVE_SYSTEMD_STATES
+            or probe_state_lock(resolved_state)[0]
+        ):
             raise ServiceError(f"Refusing to reinstall a running service: {unit_name}")
-        if status.stdout.strip() not in {"inactive", "failed"}:
+        if unit_state not in {"inactive", "failed"}:
             raise ServiceError(f"Cannot verify that the service is stopped: {unit_name}")
     resolved_state.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(unit_path, unit_text)
