@@ -45,7 +45,8 @@ lazy from naughty.runner.sweep import (
     _SweepSharedConfig,
     _validate_exec_args,
 )
-lazy from naughty.runner.venues import AssetClass, Fees, VenueSpec
+from naughty.runner._types import AssetClass
+lazy from naughty.runner.venues import Fees, VenueSpec
 lazy from naughty.strategy import (
     InstrumentsInput,
     MissingBarPolicy,

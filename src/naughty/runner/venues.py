@@ -9,6 +9,7 @@ lazy from decimal import Decimal
 
 from nautilus_trader.execution import FeeModel
 from nautilus_trader.model import AccountType, BarAggregation, OmsType
+from naughty.runner._types import AssetClass
 lazy import numpy as np
 lazy from nautilus_trader.model import (
     AggregationSource,
@@ -172,14 +173,6 @@ class TieredFeeConfig:
             "max_spread_bps",
             _validate_bounded_float(self.max_spread_bps, "TieredFeeConfig", "max_spread_bps", 0.0),
         )
-
-
-class AssetClass(StrEnum):
-    """Instrument asset class used when synthesizing venue instruments."""
-
-    CRYPTO_PERP = "crypto_perp"
-    CRYPTO_SPOT = "crypto_spot"
-    EQUITY = "equity"
 
 
 @dataclass(frozen=True, slots=True)

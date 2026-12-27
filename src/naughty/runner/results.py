@@ -18,7 +18,7 @@ lazy import naughty as _nt
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner import tearsheet as _tearsheet
 lazy from naughty.runner.data import _DAY_NS
-lazy from naughty.runner.venues import AssetClass
+from naughty.runner._types import AssetClass
 lazy from naughty.validation import stats as _vstats
 lazy from naughty.validation.runner import WalkForwardResult
 

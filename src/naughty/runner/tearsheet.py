@@ -15,7 +15,7 @@ import polars as pl
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner.data import _DAY_NS
 lazy from naughty.runner.results import _compute_cagr, _drawdown_intervals, _step_returns
-lazy from naughty.runner.venues import AssetClass
+from naughty.runner._types import AssetClass
 lazy from naughty.validation import stats as _vstats
 
 if TYPE_CHECKING:
