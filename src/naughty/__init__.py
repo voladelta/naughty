@@ -115,10 +115,13 @@ lazy from naughty.ta import (
     weekday_mask,
 )
 lazy from naughty.validation import (
+    CostDragResult,
+    CostDragStatus,
     MCPTResult,
     StressResult,
     ValidationReport,
     WalkForwardResult,
+    cost_drag,
     mcpt,
     permute_bars,
     stress_test,
@@ -149,7 +152,7 @@ def __getattr__(name: str) -> object:
         try:
             ver: str = _pkg_version("naughty")
         except PackageNotFoundError:
-            ver = "0.25.0"
+            ver = "0.26.0"
         globals()["__version__"] = ver
         return ver
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -164,6 +167,8 @@ __all__ = [
     "Choice",
     "CompilationError",
     "CompositePortfolioModel",
+    "CostDragResult",
+    "CostDragStatus",
     "EwmaVolTargetAllocator",
     "EwmaVolTargetConfig",
     "Expr",
@@ -214,6 +219,7 @@ __all__ = [
     "buy_vol",
     "close",
     "cooldown",
+    "cost_drag",
     "cs",
     "force_cancels",
     "funding",

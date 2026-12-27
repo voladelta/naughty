@@ -3,12 +3,15 @@
 lazy from naughty.runner.results import CandidateRecord, ReturnLedger
 lazy from naughty.validation.permute import permute_bars
 lazy from naughty.validation.runner import (
+    CostDragResult,
+    CostDragStatus,
     MCPTMode,
     MCPTResult,
     StressPoint,
     StressResult,
     WalkForwardFold,
     WalkForwardResult,
+    cost_drag,
     mcpt,
     stress_test,
     walk_forward,
@@ -48,6 +51,8 @@ __all__ = [
     "BootstrapResult",
     "CSCVMetric",
     "CandidateRecord",
+    "CostDragResult",
+    "CostDragStatus",
     "DSRResult",
     "EffectiveTrialsBound",
     "EffectiveTrialsResult",
@@ -68,6 +73,7 @@ __all__ = [
     "WalkForwardFold",
     "WalkForwardResult",
     "block_bootstrap",
+    "cost_drag",
     "cscv_pbo",
     "deflated_sharpe_ratio",
     "dependence_block_length",

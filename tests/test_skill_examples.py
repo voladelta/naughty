@@ -170,3 +170,15 @@ def test_stateful_reserve_across_folds() -> None:
         assert sum(reduced.values()) == pytest.approx(0.9)
         assert strategy.target_weights(context(980, 0.35))["RISK"] == pytest.approx(0.45)
     assert restored.save_state() == model.save_state()
+
+
+def test_continuous_forecast_example() -> None:
+    demo = runpy.run_path(str(EXAMPLES / "continuous_forecast.py"), run_name="__main__")
+    plan = demo["plan"]
+    stress = demo["stress"]
+    drag = demo["drag"]
+    assert plan.traded_symbols == ("BTCUSDT",)
+    assert not plan.warnings
+    assert len(stress.points) == 4
+    assert float(stress.points[0].result.metrics["total_commissions"]) == 0.0
+    assert isinstance(drag, nt.CostDragResult)

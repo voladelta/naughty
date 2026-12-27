@@ -4,6 +4,7 @@ import itertools
 import logging
 import math
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from typing import Any, Final, Literal
 lazy from collections.abc import Callable, Sequence
 lazy from types import SimpleNamespace
@@ -35,7 +36,11 @@ lazy from naughty.runner.results import (
     _compute_return_metrics,
     _step_returns,
 )
-lazy from naughty.runner.session import _ReusableBacktestSession, execute_nautilus_backtest
+lazy from naughty.runner.session import (
+    _resolve_fee_model,
+    _ReusableBacktestSession,
+    execute_nautilus_backtest,
+)
 lazy from naughty.runner.sweep import (
     _dispatch_pool_chunks,
     _prepare_grid_and_dataset,
@@ -307,6 +312,183 @@ class WalkForwardResult:
         return _dataclass_to_dict(self)
 
 
+class CostDragStatus(StrEnum):
+    """Explicit classification for a paired pre-cost vs post-cost Sharpe comparison."""
+
+    PASS = "pass"
+    FLAG_HIGH_COST = "flag_high_cost"
+    NEGATIVE_DRAG = "negative_drag"
+    NO_GROSS_EDGE = "no_gross_edge"
+    INCONCLUSIVE = "inconclusive"
+
+
+@dataclass(frozen=True, slots=True)
+class CostDragResult:
+    """Paired pre-cost vs post-cost Sharpe drag diagnostic."""
+
+    strategy_name: str
+    status: CostDragStatus
+    gross_sharpe: float
+    net_sharpe: float
+    delta_sharpe: float
+    cost_share: float | None
+    max_cost_share: float
+    gross_commissions: float
+    net_commissions: float
+    gross_trade_count: int
+    net_trade_count: int
+    gross_turnover: float
+    net_turnover: float
+    gross_funding_pnl: float
+    net_funding_pnl: float
+    notes: tuple[str, ...] = ()
+
+    def summary(self) -> str:
+        share_str = f"{self.cost_share * 100.0:.1f}%" if self.cost_share is not None else "n/a"
+        rows: list[tuple[str, str]] = [
+            ("Status", self.status.value),
+            ("Gross Sharpe (0x)", f"{self.gross_sharpe:+.3f}"),
+            ("Net Sharpe (1x)", f"{self.net_sharpe:+.3f}"),
+            ("Delta Sharpe", f"{self.delta_sharpe:+.3f}"),
+            ("Cost Share", f"{share_str} (limit <= {self.max_cost_share * 100.0:.1f}%)"),
+            (
+                "Commissions (0x/1x)",
+                f"{self.gross_commissions:,.2f} / {self.net_commissions:,.2f}",
+            ),
+            ("Trades (0x/1x)", f"{self.gross_trade_count} / {self.net_trade_count}"),
+            ("Turnover (0x/1x)", f"{self.gross_turnover:.2f}x / {self.net_turnover:.2f}x"),
+        ]
+        if self.gross_funding_pnl != 0.0 or self.net_funding_pnl != 0.0:
+            rows.append(
+                (
+                    "Funding PnL (0x/1x)",
+                    f"{self.gross_funding_pnl:+,.2f} / {self.net_funding_pnl:+,.2f}",
+                )
+            )
+        rows.extend((f"Note {idx}", note) for idx, note in enumerate(self.notes, start=1))
+        return _format_kv_table(f"Cost Drag ({self.strategy_name})", rows)
+
+    def to_dict(self) -> dict[str, Any]:
+        return _dataclass_to_dict(self)
+
+
+def _evaluate_cost_drag(
+    gross: BacktestResult,
+    net: BacktestResult,
+    *,
+    max_cost_share: float = 1.0 / 3.0,
+    min_gross_sharpe: float = 1e-6,
+    quote_tick_spread_unscaled: bool = False,
+) -> CostDragResult:
+    if not isinstance(gross, BacktestResult) or not isinstance(net, BacktestResult):
+        raise InvalidExprError(
+            "cost_drag() expects BacktestResult instances for gross and net, "
+            f"got ({type(gross).__name__!r}, {type(net).__name__!r})."
+        )
+    if gross.timeframe != net.timeframe:
+        raise InvalidExprError(
+            "cost_drag() requires matching timeframes, "
+            f"got {gross.timeframe!r} vs {net.timeframe!r}."
+        )
+    if not math.isclose(gross.initial_capital, net.initial_capital, rel_tol=1e-9, abs_tol=1e-9):
+        raise InvalidExprError(
+            "cost_drag() requires matching initial_capital, "
+            f"got {gross.initial_capital} vs {net.initial_capital}."
+        )
+    max_share = _validate_finite_float(max_cost_share, "max_cost_share", gt=0.0)
+    min_gross = _validate_finite_float(min_gross_sharpe, "min_gross_sharpe", gt=0.0)
+
+    sr0 = float(gross.metrics.get("sharpe", float("nan")))
+    sr1 = float(net.metrics.get("sharpe", float("nan")))
+    delta_sr = sr0 - sr1
+    comm0 = float(gross.metrics.get("total_commissions", 0.0))
+    comm1 = float(net.metrics.get("total_commissions", 0.0))
+    trades0 = int(gross.metrics.get("trade_count", 0))
+    trades1 = int(net.metrics.get("trade_count", 0))
+    turn0 = float(gross.metrics.get("turnover", 0.0))
+    turn1 = float(net.metrics.get("turnover", 0.0))
+    fund0 = float(gross.metrics.get("total_funding_pnl", 0.0))
+    fund1 = float(net.metrics.get("total_funding_pnl", 0.0))
+
+    notes: list[str] = []
+    if quote_tick_spread_unscaled:
+        notes.append(
+            "Quote-tick spread is embedded in fill prices and not removed at 0x; "
+            "cost drag excludes quote-tick spread."
+        )
+    if abs(comm0) > 1e-9:
+        notes.append(f"Gross baseline still paid non-zero commissions ({comm0:,.2f}).")
+    if trades0 != trades1:
+        notes.append(
+            f"Trade count changed between gross and net ({trades0} vs {trades1}); "
+            "delta_sharpe includes path-dependent execution differences."
+        )
+
+    cost_share: float | None = None
+    if quote_tick_spread_unscaled or not (math.isfinite(sr0) and math.isfinite(sr1)):
+        status = CostDragStatus.INCONCLUSIVE
+    elif sr0 <= 0.0:
+        status = CostDragStatus.NO_GROSS_EDGE
+    elif sr0 < min_gross:
+        status = CostDragStatus.INCONCLUSIVE
+        notes.append(
+            f"Gross Sharpe ({sr0:+.6f}) is below min_gross_sharpe ({min_gross:g}); "
+            "ratio is unstable."
+        )
+    else:
+        cost_share = delta_sr / sr0
+        if delta_sr < 0.0:
+            status = CostDragStatus.NEGATIVE_DRAG
+            notes.append(
+                "Net Sharpe exceeded gross Sharpe (maker rebates or path shift); "
+                "re-check with maker=0."
+            )
+        elif cost_share > max_share:
+            status = CostDragStatus.FLAG_HIGH_COST
+        else:
+            status = CostDragStatus.PASS
+
+    return CostDragResult(
+        strategy_name=net.strategy_name,
+        status=status,
+        gross_sharpe=sr0,
+        net_sharpe=sr1,
+        delta_sharpe=delta_sr,
+        cost_share=cost_share,
+        max_cost_share=max_share,
+        gross_commissions=comm0,
+        net_commissions=comm1,
+        gross_trade_count=trades0,
+        net_trade_count=trades1,
+        gross_turnover=turn0,
+        net_turnover=turn1,
+        gross_funding_pnl=fund0,
+        net_funding_pnl=fund1,
+        notes=tuple(notes),
+    )
+
+
+def cost_drag(
+    gross: BacktestResult,
+    net: BacktestResult,
+    *,
+    max_cost_share: float = 1.0 / 3.0,
+    min_gross_sharpe: float = 1e-6,
+) -> CostDragResult:
+    """Compare matched pre-cost (0x) and post-cost (1x) ``BacktestResult`` Sharpe ratios.
+
+    Preserves signed drag (``delta_sharpe = gross_sharpe - net_sharpe``), refuses to treat
+    non-positive or near-zero gross Sharpe as passing, and works with any custom ``FeeModel``
+    via paired ``nt.run(..., fee_model=...)`` runs.
+    """
+    return _evaluate_cost_drag(
+        gross,
+        net,
+        max_cost_share=max_cost_share,
+        min_gross_sharpe=min_gross_sharpe,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class StressPoint:
     """Single cost-multiplier stress evaluation point."""
@@ -337,6 +519,29 @@ class StressResult:
     points: tuple[StressPoint, ...]
     breakeven_multiplier: float | None
     survives_2x: bool | None
+    quote_tick_spread_unscaled: bool = False
+
+    def cost_drag(
+        self,
+        *,
+        max_cost_share: float = 1.0 / 3.0,
+        min_gross_sharpe: float = 1e-6,
+    ) -> CostDragResult:
+        """Evaluate paired pre-cost (0x) vs baseline (1x) Sharpe drag without interpolation."""
+        p0 = next((p for p in self.points if abs(p.multiplier) <= 1e-9), None)
+        p1 = next((p for p in self.points if abs(p.multiplier - 1.0) <= 1e-9), None)
+        if p0 is None or p1 is None:
+            raise InvalidExprError(
+                "StressResult.cost_drag() requires exact 0.0 and 1.0 multiplier points; "
+                f"available multipliers: {[p.multiplier for p in self.points]}."
+            )
+        return _evaluate_cost_drag(
+            p0.result,
+            p1.result,
+            max_cost_share=max_cost_share,
+            min_gross_sharpe=min_gross_sharpe,
+            quote_tick_spread_unscaled=self.quote_tick_spread_unscaled,
+        )
 
     def to_polars(self) -> pl.DataFrame:
         schema: dict[str, Any] = {
@@ -373,6 +578,8 @@ class StressResult:
             ("Breakeven Mult", be_str),
             ("Survives >=2x", s2x_str),
         ]
+        if self.quote_tick_spread_unscaled:
+            rows.append(("Spread Scaling", "unscaled (quote ticks)"))
         rows.extend(
             (
                 f"{p.multiplier:g}x ({p.fees.taker * 1e4:.1f}bps taker)",
@@ -1166,11 +1373,9 @@ def _scale_fees(base_fees: Fees, multiplier: float) -> Fees:
     return Fees(
         maker=maker,
         taker=base_fees.taker * multiplier,
-        include_spread=base_fees.include_spread,
+        include_spread=bool(base_fees.include_spread and multiplier > 0.0),
         stop_slip_offset=base_fees.stop_slip_offset * multiplier,
-        max_spread_bps=(
-            base_fees.max_spread_bps * multiplier if base_fees.max_spread_bps is not None else None
-        ),
+        max_spread_bps=base_fees.max_spread_bps,
     )
 
 
@@ -1285,6 +1490,7 @@ def stress_test(
         ref_tuple=ref_tuple,
     )
     base_fees = base_dataset.venue_spec.fees
+    quote_tick_spread_unscaled = any(base_dataset.ticks_by_symbol.values())
 
     points: list[StressPoint] = []
     cse_cache: dict[Any, Any] = {}
@@ -1294,6 +1500,7 @@ def stress_test(
             scaled_ds = replace(
                 base_dataset, venue_spec=replace(base_dataset.venue_spec, fees=scaled_fees)
             )
+            scaled_fee_model = _resolve_fee_model(scaled_ds, None, spread_multiplier=m)
             res = execute_nautilus_backtest(
                 base_cfg.compile_item(item, dataset=scaled_ds),
                 dataset=scaled_ds,
@@ -1301,7 +1508,7 @@ def stress_test(
                 strategy_name=strategy.name,
                 params={},
                 fill_model=fill_model,
-                fee_model=None,
+                fee_model=scaled_fee_model,
                 settle_funding=settle_funding,
                 cse_cache=cse_cache,
             )
@@ -1327,10 +1534,13 @@ def stress_test(
         points=tuple(points),
         breakeven_multiplier=breakeven,
         survives_2x=survives_2x,
+        quote_tick_spread_unscaled=quote_tick_spread_unscaled,
     )
 
 
 __all__ = [
+    "CostDragResult",
+    "CostDragStatus",
     "MCPTMode",
     "MCPTResult",
     "MCPTSeedInput",
@@ -1338,6 +1548,7 @@ __all__ = [
     "StressResult",
     "WalkForwardFold",
     "WalkForwardResult",
+    "cost_drag",
     "mcpt",
     "stress_test",
     "walk_forward",

@@ -30,6 +30,22 @@ Read canonical docs for full AST specs, error types, and complete function signa
 - **`@nt.indicator(window=W, *, min_periods=None)`:** `1 <= min_periods <= window` (default `None` requires `valid_count >= window`) passes the available history up to `window` samples once warm. A nonfinite input tuple yields `NaN` without advancing the window or count. The decorator also accepts string parameter-name refs (e.g. `window="lookback", min_periods="period"`).
 - **`@nt.stateful_indicator`:** class must declare a `value` float attribute/field and implement `reset()`, `save_state() -> dict[str, Any]` and `load_state(state: Mapping[str, Any]) -> None`. `Expr[float]` inputs bind to `update(*args) -> float`; scalar config goes in named `__init__()` kwargs with no name overlap with `update()`.
 
+## Continuous Capped Forecasts
+
+Compose multi-speed continuous forecasts directly from pure expressions (no new AST nodes needed, preserving CSE and live parity):
+
+```python
+bar_vol = nt.ta.ret_vol(vol_lookback, log=True).clip(lower=vol_floor)
+raw = (nt.ta.ema(fast) - nt.ta.ema(slow)) / (nt.close * bar_vol)
+forecast = (raw * frozen_scalar).clip(-20.0, 20.0)
+combined = (w1 * f1 + w2 * f2) * frozen_fdm
+weight = (combined.clip(-20.0, 20.0) / 10.0) * (target_vol / (bar_vol * sqrt_ppy))
+```
+
+- **Frozen calibration:** Estimate per-speed scalars (`10 / mean(|raw|)`) and the bounded forecast diversification multiplier (FDM) on development data only, pooled across instruments, and freeze them as constants before validation. Full-sample scalars leak; expanding scalars depend on start date; EWMA scalars normalize away real regime shifts in signal strength (if using causal adaptive scaling, lag by 1 bar with an explicit `min_periods` floor). Count every speed set tried as a trial.
+- **Zero-volatility liquidation trap:** Unfloored `vol == 0` produces `NaN`, Mode B coerces `NaN` weights to `0.0`, and `always_close_zero=True` liquidates held positions even when `drift > 0`. Always apply a volatility floor and verify warmup.
+- See [continuous forecast](../examples/continuous_forecast.py) for a worked offline example with paired `stress_test` / `cost_drag` checks.
+
 ## Binding
 
 Subscript leaves with `close["BTC"]` and scope compound expressions with `.on("BTC")`. Apply `.tf(...)` once at or above the base timeframe. Use `.lag(n)` for past values with `n >= 1`. Check [custom indicator](../examples/custom_indicator.py) for a worked example.

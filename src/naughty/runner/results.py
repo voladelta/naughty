@@ -2200,6 +2200,14 @@ def _compute_metrics_and_frames(
     mean_eq = float(np.mean(eq_vals)) if eq_vals.size > 0 else initial_capital
     turnover = (total_notional / mean_eq) if mean_eq > 0.0 else 0.0
     fee_drag_pct = (total_commissions / initial_capital) if initial_capital > 0.0 else 0.0
+    ppy = _annualization_periods(tf_ns, asset_class)
+    ann_vol = float(ext_metrics["volatility"])
+    bar_years = (step_rets.size / ppy) if ppy > 0.0 else 0.0
+    commission_sr_drag = (
+        (total_commissions / mean_eq / bar_years) / ann_vol
+        if (mean_eq > 0.0 and bar_years > 0.0 and ann_vol > 1e-15)
+        else 0.0
+    )
 
     diagnostics: dict[str, int] = dict.fromkeys(_DEFAULT_DIAGNOSTIC_KEYS, 0) | {
         k: int(v) for k, v in raw_diagnostics.items()
@@ -2239,6 +2247,7 @@ def _compute_metrics_and_frames(
         "turnover": turnover,
         "total_commissions": total_commissions,
         "fee_drag_pct": fee_drag_pct,
+        "commission_sr_drag": commission_sr_drag,
         "stop_hit_rate": stop_hit_rate,
         "total_funding_pnl": float(total_funding_pnl),
         "skewness": skew,

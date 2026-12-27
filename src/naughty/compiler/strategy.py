@@ -1791,6 +1791,12 @@ class NaughtyStrategy(NautilusStrategy):
         self._barrier.set_live_mode(is_live)
         if is_live:
             self._precomp.disable()
+        elif (
+            self._portfolio_model is not None
+            and self._warmup_source is _WarmupSource.FRESH
+            and not self._pre_hydrated_bar_types
+        ):
+            self._portfolio_model.reset()
         try:
             self._valuation._strategy_id = self.strategy_id
             self._valuation.init_runtime_caches(cache=self.cache, portfolio=self.portfolio)

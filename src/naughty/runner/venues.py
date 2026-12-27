@@ -740,6 +740,7 @@ class _SpreadSlipFeeModel(FeeModel):
         spread_series_by_inst: Mapping[str, tuple[np.ndarray, np.ndarray]],
         quote_tick_insts: frozenset[str],
         max_spread_bps: float | None = None,
+        spread_multiplier: float = 1.0,
     ) -> None:
         super().__init__()
         self._maker = float(maker)
@@ -752,6 +753,9 @@ class _SpreadSlipFeeModel(FeeModel):
             _validate_bounded_float(max_spread_bps, "Fees", "max_spread_bps", 0.0)
             if max_spread_bps is not None
             else None
+        )
+        self._spread_multiplier = _validate_bounded_float(
+            spread_multiplier, "_SpreadSlipFeeModel", "spread_multiplier", 0.0
         )
 
     def update_spread_context(
@@ -780,12 +784,17 @@ class _SpreadSlipFeeModel(FeeModel):
         comm = qty_f * px_f * mult * rate
 
         iid_str = str(_instrument.id)
-        if self._include_spread and not is_maker and iid_str not in self._quote_tick_insts:
+        if (
+            self._include_spread
+            and not is_maker
+            and iid_str not in self._quote_tick_insts
+            and self._spread_multiplier > 0.0
+        ):
             sp = self._lookup_spread(iid_str, _order_ts_ns(_order))
             if sp > 0.0:
                 if self._max_spread_bps is not None and px_f > 0.0:
                     sp = min(sp, px_f * self._max_spread_bps * 1e-4)
-                comm += 0.5 * sp * qty_f * mult
+                comm += 0.5 * sp * self._spread_multiplier * qty_f * mult
 
         if self._stop_slip_offset > 0.0 and getattr(_order, "order_type", None) in (
             OrderType.STOP_MARKET,
@@ -808,6 +817,7 @@ class _SpreadSlipFeeModel(FeeModel):
                     "spread_series_by_inst": self._spread_series,
                     "quote_tick_insts": self._quote_tick_insts,
                     "max_spread_bps": self._max_spread_bps,
+                    "spread_multiplier": self._spread_multiplier,
                 },
             ),
         )

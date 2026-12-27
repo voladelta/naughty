@@ -6,7 +6,7 @@ import math
 import subprocess
 import sys
 from typing import Annotated, Any, cast
-lazy from collections.abc import Callable
+lazy from collections.abc import Callable, Mapping
 
 import numpy as np
 import polars as pl
@@ -1414,7 +1414,8 @@ def test_validation_dataclass_eq_repr_to_dict_and_field_order() -> None:
     [
         ("from naughty import permute_bars", ("nautilus_trader", "polars")),
         (
-            "from naughty import MCPTResult, WalkForwardResult, StressResult",
+            "from naughty import CostDragResult, CostDragStatus, MCPTResult, "
+            "WalkForwardResult, StressResult, cost_drag",
             ("nautilus_trader", "polars", "numpy"),
         ),
         ("from naughty.validation import MCPTResult", ("nautilus_trader", "polars", "numpy")),
@@ -1512,3 +1513,179 @@ def test_reusable_session_reload_dataset_bit_identical_parity() -> None:
         assert reused.final_equity == ref_r2.final_equity
         assert reused.metrics == ref_r2.metrics
         assert reused == ref_r2
+
+
+def test_portfolio_model_resets_cleanly_across_runs_and_stress_test() -> None:
+    """Stateful PortfolioModel and CompositePortfolioModel + allocator do not leak across runs."""
+    df_btc = _make_ohlcv_df(240, seed=101)
+    df_eth = _make_ohlcv_df(240, seed=202)
+    panel = {"BTC": df_btc, "ETH": df_eth}
+
+    class _TrendSleeve:
+        def __init__(self) -> None:
+            self.reset()
+
+        def reset(self) -> None:
+            self._closes: dict[str, list[float]] = {}
+
+        def on_bar(
+            self,
+            ts_event: int,
+            bars: Mapping[str, Any],
+            aux: Mapping[str, Mapping[str, float]],
+        ) -> None:
+            del ts_event, aux
+            for sym, bar in bars.items():
+                self._closes.setdefault(sym, []).append(float(bar.close))
+
+        def target_weights(self, ctx: Any) -> dict[str, float]:
+            out: dict[str, float] = {}
+            for sym in ctx.symbols:
+                hist = self._closes.get(sym, [])
+                if len(hist) >= 6:
+                    out[sym] = 0.4 if hist[-1] > float(np.mean(hist[-6:])) else -0.2
+            return out
+
+        def save_state(self) -> dict[str, Any]:
+            return {"closes": {k: list(v) for k, v in self._closes.items()}}
+
+        def load_state(self, state: Mapping[str, Any]) -> None:
+            self._closes = {k: list(v) for k, v in state["closes"].items()}
+
+    def _build_composite() -> nt.Strategy:
+        comp = nt.CompositePortfolioModel(
+            [nt.SleeveSpec("trend4h", _TrendSleeve(), timeframe="4h")],
+            base_timeframe="1h",
+            allocator=nt.EwmaVolTargetAllocator(
+                target_vol=0.15,
+                fast_halflife_days=3.0,
+                slow_halflife_days=6.0,
+                min_days=2,
+            ),
+        )
+        return nt.Strategy("comp_reset").weights(model=comp, every="4h", drift=0.02)
+
+    strat = _build_composite()
+    fees = nt.Fees(maker=0.0002, taker=0.0005)
+    run1 = nt.run(strat, data=panel, timeframe="1h", fees=fees)
+    run2 = nt.run(strat, data=panel, timeframe="1h", fees=fees)
+    fresh = nt.run(_build_composite(), data=panel, timeframe="1h", fees=fees)
+    assert run1.metrics["trade_count"] > 0
+    assert run2 == run1
+    assert fresh == run1
+
+    st = nt.stress_test(strat, data=panel, timeframe="1h", multipliers=(0.0, 1.0, 2.0), fees=fees)
+    for mult, pt in zip((0.0, 1.0, 2.0), st.points, strict=True):
+        expected = nt.run(
+            _build_composite(),
+            data=panel,
+            timeframe="1h",
+            fees=_scale_fees(fees, mult),
+        )
+        assert pt.result == expected
+
+
+def test_stress_test_scales_bar_spread_linearly_and_preserves_spread_signal() -> None:
+    """include_spread scales linearly as m * min(spread, cap) without mutating spread signal."""
+    base = _make_ohlcv_df(200, seed=55)
+    spread_col = base["close"].to_numpy() * 0.0020  # 20 bps raw spread
+    df = base.with_columns(pl.Series("spread", spread_col))
+    watched_strat = _EMA.watch(sp=nt.spread)
+
+    # Uncapped spread: 0x must charge exact 0 commissions; 2x must ~double 1x spread commissions.
+    uncapped = nt.stress_test(
+        watched_strat,
+        data=df,
+        timeframe="1h",
+        symbol="BTC",
+        multipliers=(0.0, 1.0, 2.0),
+        fees=nt.Fees(maker=0.0, taker=0.0, include_spread=True),
+    )
+    assert uncapped.quote_tick_spread_unscaled is False
+    c0, c1, c2 = (float(p.result.metrics["total_commissions"]) for p in uncapped.points)
+    assert c0 == 0.0
+    assert c1 > 0.0
+    assert c2 == pytest.approx(2.0 * c1, rel=0.05)
+    # Dataset spread signal is never mutated by stress multipliers.
+    np.testing.assert_allclose(
+        uncapped.points[0].result.watched()["sp"].to_numpy(),
+        uncapped.points[2].result.watched()["sp"].to_numpy(),
+        equal_nan=True,
+    )
+
+    # Capped spread (10 bps cap on 20 bps spread): 2x scales linearly (~2x, not quadratic ~4x).
+    capped = nt.stress_test(
+        _EMA,
+        data=df,
+        timeframe="1h",
+        symbol="BTC",
+        multipliers=(0.0, 1.0, 2.0),
+        fees=nt.Fees(maker=0.0, taker=0.0, include_spread=True, max_spread_bps=10.0),
+    )
+    cc0, cc1, cc2 = (float(p.result.metrics["total_commissions"]) for p in capped.points)
+    assert cc0 == 0.0
+    assert 0.0 < cc1 < c1
+    assert cc2 == pytest.approx(2.0 * cc1, rel=0.05)
+
+
+def test_cost_drag_classifications_commission_sr_drag_and_edge_cases(df_260: pl.DataFrame) -> None:
+    """Paired cost_drag covers all CostDragStatus outcomes, validation errors, and Layer-1 drag."""
+    st = _stress(df_260, multipliers=(0.0, 1.0, 2.0, 3.0), fees=nt.Fees(maker=0.0002, taker=0.0005))
+    r0 = st.points[0].result
+    r1 = st.points[1].result
+    assert r0.metrics["commission_sr_drag"] == 0.0
+    assert r1.metrics["commission_sr_drag"] > 0.0
+
+    drag = st.cost_drag()
+    assert drag == nt.cost_drag(r0, r1)
+    assert "Cost Drag" in drag.summary()
+    d = _assert_json_dict(drag)
+    assert d["status"] == drag.status.value
+
+    def _with_metrics(res: nt.BacktestResult, **updates: Any) -> nt.BacktestResult:
+        return dataclasses.replace(res, metrics={**res.metrics, **updates})
+
+    # PASS vs FLAG_HIGH_COST vs NEGATIVE_DRAG vs NO_GROSS_EDGE vs INCONCLUSIVE
+    res_pass = nt.cost_drag(_with_metrics(r0, sharpe=1.5), _with_metrics(r1, sharpe=1.2))
+    assert res_pass.status is nt.CostDragStatus.PASS
+    assert res_pass.cost_share == pytest.approx(0.2)
+
+    res_flag = nt.cost_drag(_with_metrics(r0, sharpe=1.5), _with_metrics(r1, sharpe=0.8))
+    assert res_flag.status is nt.CostDragStatus.FLAG_HIGH_COST
+    assert res_flag.cost_share == pytest.approx(0.7 / 1.5)
+
+    res_neg = nt.cost_drag(_with_metrics(r0, sharpe=1.2), _with_metrics(r1, sharpe=1.4))
+    assert res_neg.status is nt.CostDragStatus.NEGATIVE_DRAG
+    assert res_neg.delta_sharpe == pytest.approx(-0.2)
+    assert any("maker=0" in n for n in res_neg.notes)
+
+    res_no_edge = nt.cost_drag(_with_metrics(r0, sharpe=-0.3), _with_metrics(r1, sharpe=-0.5))
+    assert res_no_edge.status is nt.CostDragStatus.NO_GROSS_EDGE
+    assert res_no_edge.cost_share is None
+
+    res_tiny = nt.cost_drag(
+        _with_metrics(r0, sharpe=1e-8), _with_metrics(r1, sharpe=0.0), min_gross_sharpe=1e-4
+    )
+    assert res_tiny.status is nt.CostDragStatus.INCONCLUSIVE
+    assert res_tiny.cost_share is None
+
+    res_nan = nt.cost_drag(_with_metrics(r0, sharpe=float("nan")), _with_metrics(r1, sharpe=0.5))
+    assert res_nan.status is nt.CostDragStatus.INCONCLUSIVE
+
+    # Quote-tick spread unscaled marks StressResult.cost_drag() INCONCLUSIVE and surfaces in summary
+    st_qt = dataclasses.replace(st, quote_tick_spread_unscaled=True)
+    assert "unscaled (quote ticks)" in st_qt.summary()
+    drag_qt = st_qt.cost_drag()
+    assert drag_qt.status is nt.CostDragStatus.INCONCLUSIVE
+    assert any("Quote-tick spread" in n for n in drag_qt.notes)
+
+    # Missing exact 0.0 / 1.0 endpoints raise rather than interpolating
+    st_no_zero = dataclasses.replace(st, points=st.points[1:])
+    with pytest.raises(nt.InvalidExprError, match=r"exact 0\.0 and 1\.0"):
+        st_no_zero.cost_drag()
+
+    # Mismatched timeframe or initial_capital raises
+    with pytest.raises(nt.InvalidExprError, match="matching timeframes"):
+        nt.cost_drag(r0, dataclasses.replace(r1, timeframe="4h"))
+    with pytest.raises(nt.InvalidExprError, match="matching initial_capital"):
+        nt.cost_drag(r0, dataclasses.replace(r1, initial_capital=50_000.0))
