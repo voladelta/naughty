@@ -237,6 +237,41 @@ def _utc_iso(recorded_at_utc: str | None) -> str:
     )
 
 
+def _records_to_polars(records: Sequence[CandidateRecord]) -> pl.DataFrame:
+    non_empty = [rec for rec in records if rec.ts_event.size > 0]
+    if not non_empty:
+        return pl.DataFrame(schema=_RETURN_LEDGER_SCHEMA)
+    ne_counts = np.asarray([rec.ts_event.size for rec in non_empty], dtype=np.int64)
+    ne_counts_s = pl.Series(ne_counts)
+    cols: dict[str, Any] = {
+        name: (
+            pl.Series([getattr(rec, name) for rec in non_empty], dtype=pl.String)
+            .repeat_by(ne_counts_s)
+            .explode()
+            if dtype == pl.String
+            else np.repeat(
+                np.asarray(
+                    [getattr(rec, name) for rec in non_empty],
+                    dtype=np.int64 if dtype == pl.Int64 else np.float64,
+                ),
+                ne_counts,
+            )
+        )
+        for name, dtype in _CANDIDATE_META_SCHEMA
+    }
+    cols["ts_event"] = np.concatenate([rec.ts_event for rec in non_empty])
+    cols["net_return"] = np.concatenate([rec.net_returns for rec in non_empty])
+    return (
+        pl.DataFrame(cols)
+        .with_columns(
+            pl.from_epoch(pl.col("ts_event"), time_unit="ns")
+            .dt.replace_time_zone("UTC")
+            .alias("timestamp")
+        )
+        .select(list(_RETURN_LEDGER_SCHEMA))
+    )
+
+
 def _validate_ledger_path(path: str | Path) -> tuple[Path, str]:
     out = Path(path).expanduser()
     suffix = out.suffix.lower()
@@ -1391,39 +1426,7 @@ class ReturnLedger:
 
     def to_polars(self) -> pl.DataFrame:
         """Materialize timestamped net returns and provenance metadata for every candidate."""
-        non_empty = [rec for rec in self.records if rec.ts_event.size > 0]
-        if not non_empty:
-            return pl.DataFrame(schema=_RETURN_LEDGER_SCHEMA)
-
-        ne_counts = np.asarray([rec.ts_event.size for rec in non_empty], dtype=np.int64)
-        ne_counts_s = pl.Series(ne_counts)
-        cols: dict[str, Any] = {
-            name: (
-                pl.Series([getattr(rec, name) for rec in non_empty], dtype=pl.String)
-                .repeat_by(ne_counts_s)
-                .explode()
-                if dtype == pl.String
-                else np.repeat(
-                    np.asarray(
-                        [getattr(rec, name) for rec in non_empty],
-                        dtype=np.int64 if dtype == pl.Int64 else np.float64,
-                    ),
-                    ne_counts,
-                )
-            )
-            for name, dtype in _CANDIDATE_META_SCHEMA
-        }
-        cols["ts_event"] = np.concatenate([rec.ts_event for rec in non_empty])
-        cols["net_return"] = np.concatenate([rec.net_returns for rec in non_empty])
-        return (
-            pl.DataFrame(cols)
-            .with_columns(
-                pl.from_epoch(pl.col("ts_event"), time_unit="ns")
-                .dt.replace_time_zone("UTC")
-                .alias("timestamp")
-            )
-            .select(list(_RETURN_LEDGER_SCHEMA))
-        )
+        return _records_to_polars(self.records)
 
     def candidates_polars(self) -> pl.DataFrame:
         """Return a 1-row-per-candidate summary ledger table with parameters and provenance."""
@@ -1506,11 +1509,29 @@ class ReturnLedger:
             )
         return cls(records=tuple(records))
 
-    def save(self, path: str | Path) -> Path:
+    def save(self, path: str | Path, *, chunk_size: int = 64) -> Path:
         """Write the full timestamped return ledger to ``.parquet`` or ``.csv``."""
         out, suffix = _validate_ledger_path(path)
-        df = self.to_polars()
         out.parent.mkdir(parents=True, exist_ok=True)
+        non_empty = [rec for rec in self.records if rec.ts_event.size > 0]
+        if suffix == ".parquet" and len(non_empty) > chunk_size:
+            try:
+                import pyarrow.parquet as pq  # type: ignore[import-not-found]
+            except ModuleNotFoundError:
+                _records_to_polars(self.records).write_parquet(out)
+                return out
+            writer: pq.ParquetWriter | None = None
+            try:
+                for start in range(0, len(non_empty), chunk_size):
+                    tbl = _records_to_polars(non_empty[start : start + chunk_size]).to_arrow()
+                    if writer is None:
+                        writer = pq.ParquetWriter(out, tbl.schema)
+                    writer.write_table(tbl)
+            finally:
+                if writer is not None:
+                    writer.close()
+            return out
+        df = _records_to_polars(self.records)
         if suffix == ".parquet":
             df.write_parquet(out)
         else:
