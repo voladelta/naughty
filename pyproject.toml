@@ -1,6 +1,6 @@
 [project]
 name = "naughty"
-version = "0.21.0"
+version = "0.22.0"
 description = "Post-AGI quant library for agents. Hand over a trading idea: your agent tests it, kills the fake edge, and trades it live."
 readme = "README.md"
 license = "MIT"
@@ -26,7 +26,7 @@ classifiers = [
 ]
 dependencies = [
     "httpx>=0.28.1,<1.0",
-    "nautilus-trader>=2.0.0rc11",
+    "nautilus-trader>=2.0.0rc12",
     "numpy>=2.5.5",
     "polars>=2.2.0",
     "websockets>=15.0",
