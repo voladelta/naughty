@@ -11,6 +11,7 @@ Choose the test by what needs to vary. [Statistical tests](7.1-layer-1-statistic
 | Could the same search succeed on shuffled bars? | `nt.mcpt(template, ...)` |
 | Does the selection rule work on later periods? | `nt.walk_forward(template, ...)` |
 | How sensitive is one strategy to higher costs? | `nt.stress_test(strategy, ...)` |
+| How much Sharpe do execution costs consume? | `costs.cost_drag()`, `nt.cost_drag(gross, net)` |
 
 ## Evaluate a search
 

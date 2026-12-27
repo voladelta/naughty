@@ -20,6 +20,7 @@ lazy from naughty.expr import (
     parse_timeframe_ns,
     resolve_ffill_limit,
 )
+lazy from naughty.runner._types import AssetClass
 lazy from naughty.runner.data import (
     BarArraySeries,
     BarTimestampAlignment,
@@ -50,7 +51,6 @@ lazy from naughty.runner.sweep import (
     _SweepSharedConfig,
     _validate_exec_args,
 )
-from naughty.runner._types import AssetClass
 lazy from naughty.runner.venues import Fees, VenueSpec
 lazy from naughty.strategy import (
     InstrumentsInput,
@@ -372,14 +372,20 @@ class CostDragResult:
         return _dataclass_to_dict(self)
 
 
-def _evaluate_cost_drag(
+def cost_drag(
     gross: BacktestResult,
     net: BacktestResult,
     *,
     max_cost_share: float = 1.0 / 3.0,
     min_gross_sharpe: float = 1e-6,
-    quote_tick_spread_unscaled: bool = False,
+    spread_unscaled: bool = False,
 ) -> CostDragResult:
+    """Compare matched pre-cost (0x) and post-cost (1x) ``BacktestResult`` Sharpe ratios.
+
+    Preserves signed drag (``delta_sharpe = gross_sharpe - net_sharpe``), refuses to treat
+    non-positive or near-zero gross Sharpe as passing, and works with any custom ``FeeModel``
+    via paired ``nt.run(..., fee_model=...)`` runs.
+    """
     if not isinstance(gross, BacktestResult) or not isinstance(net, BacktestResult):
         raise InvalidExprError(
             "cost_drag() expects BacktestResult instances for gross and net, "
@@ -398,20 +404,15 @@ def _evaluate_cost_drag(
     max_share = _validate_finite_float(max_cost_share, "max_cost_share", gt=0.0)
     min_gross = _validate_finite_float(min_gross_sharpe, "min_gross_sharpe", gt=0.0)
 
-    sr0 = float(gross.metrics.get("sharpe", float("nan")))
-    sr1 = float(net.metrics.get("sharpe", float("nan")))
+    gm, nm = gross.metrics, net.metrics
+    sr0 = float(gm.get("sharpe", float("nan")))
+    sr1 = float(nm.get("sharpe", float("nan")))
     delta_sr = sr0 - sr1
-    comm0 = float(gross.metrics.get("total_commissions", 0.0))
-    comm1 = float(net.metrics.get("total_commissions", 0.0))
-    trades0 = int(gross.metrics.get("trade_count", 0))
-    trades1 = int(net.metrics.get("trade_count", 0))
-    turn0 = float(gross.metrics.get("turnover", 0.0))
-    turn1 = float(net.metrics.get("turnover", 0.0))
-    fund0 = float(gross.metrics.get("total_funding_pnl", 0.0))
-    fund1 = float(net.metrics.get("total_funding_pnl", 0.0))
+    comm0, comm1 = float(gm.get("total_commissions", 0.0)), float(nm.get("total_commissions", 0.0))
+    trades0, trades1 = int(gm.get("trade_count", 0)), int(nm.get("trade_count", 0))
 
     notes: list[str] = []
-    if quote_tick_spread_unscaled:
+    if spread_unscaled:
         notes.append(
             "Quote-tick spread is embedded in fill prices and not removed at 0x; "
             "cost drag excludes quote-tick spread."
@@ -425,7 +426,7 @@ def _evaluate_cost_drag(
         )
 
     cost_share: float | None = None
-    if quote_tick_spread_unscaled or not (math.isfinite(sr0) and math.isfinite(sr1)):
+    if spread_unscaled or not (math.isfinite(sr0) and math.isfinite(sr1)):
         status = CostDragStatus.INCONCLUSIVE
     elif sr0 <= 0.0:
         status = CostDragStatus.NO_GROSS_EDGE
@@ -460,32 +461,11 @@ def _evaluate_cost_drag(
         net_commissions=comm1,
         gross_trade_count=trades0,
         net_trade_count=trades1,
-        gross_turnover=turn0,
-        net_turnover=turn1,
-        gross_funding_pnl=fund0,
-        net_funding_pnl=fund1,
+        gross_turnover=float(gm.get("turnover", 0.0)),
+        net_turnover=float(nm.get("turnover", 0.0)),
+        gross_funding_pnl=float(gm.get("total_funding_pnl", 0.0)),
+        net_funding_pnl=float(nm.get("total_funding_pnl", 0.0)),
         notes=tuple(notes),
-    )
-
-
-def cost_drag(
-    gross: BacktestResult,
-    net: BacktestResult,
-    *,
-    max_cost_share: float = 1.0 / 3.0,
-    min_gross_sharpe: float = 1e-6,
-) -> CostDragResult:
-    """Compare matched pre-cost (0x) and post-cost (1x) ``BacktestResult`` Sharpe ratios.
-
-    Preserves signed drag (``delta_sharpe = gross_sharpe - net_sharpe``), refuses to treat
-    non-positive or near-zero gross Sharpe as passing, and works with any custom ``FeeModel``
-    via paired ``nt.run(..., fee_model=...)`` runs.
-    """
-    return _evaluate_cost_drag(
-        gross,
-        net,
-        max_cost_share=max_cost_share,
-        min_gross_sharpe=min_gross_sharpe,
     )
 
 
@@ -535,12 +515,12 @@ class StressResult:
                 "StressResult.cost_drag() requires exact 0.0 and 1.0 multiplier points; "
                 f"available multipliers: {[p.multiplier for p in self.points]}."
             )
-        return _evaluate_cost_drag(
+        return cost_drag(
             p0.result,
             p1.result,
             max_cost_share=max_cost_share,
             min_gross_sharpe=min_gross_sharpe,
-            quote_tick_spread_unscaled=self.quote_tick_spread_unscaled,
+            spread_unscaled=self.quote_tick_spread_unscaled,
         )
 
     def to_polars(self) -> pl.DataFrame:

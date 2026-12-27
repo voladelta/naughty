@@ -340,14 +340,10 @@ class _ModeAExecutor:
         self._canceling_oco_siblings[cid] = idx
         self._order_to_tradable_idx[cid] = idx
 
-    def _has_pending_stray_flatten(self, idx: int) -> bool:
-        return idx in self._stray_flatten_retry_idxs or (
-            bool(self._stray_flatten_cids) and idx in self._stray_flatten_cids.values()
-        )
-
     def _has_unsettled_entry_or_stray(self, idx: int) -> bool:
         return (
-            self._has_pending_stray_flatten(idx)
+            idx in self._stray_flatten_retry_idxs
+            or (bool(self._stray_flatten_cids) and idx in self._stray_flatten_cids.values())
             or (
                 bool(self._canceling_partial_entries)
                 and idx in self._canceling_partial_entries.values()
