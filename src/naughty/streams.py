@@ -1,18 +1,25 @@
 """Pluggable auxiliary stream registry, standard stream leaves, and adapter protocols."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from functools import cache
-from typing import Any, Final, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
 lazy import json
-lazy from collections.abc import Mapping, Sequence
+lazy from collections.abc import Mapping
 
 from nautilus_trader.model import DataType
-lazy import polars as pl
 lazy from nautilus_trader.model import register_custom_data_class
 
 from naughty.expr import StreamField, stream
-lazy from naughty.runner.venues import Fees, VenueSpec
-lazy from naughty.strategy import StrategyPlan
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import polars as pl
+
+    from naughty.runner.venues import Fees, VenueSpec
+    from naughty.strategy import StrategyPlan
 
 type ResolutionLiteral = Literal["bar", "tick"]
 type AuxAggLiteral = Literal["sum", "last", "mean"]

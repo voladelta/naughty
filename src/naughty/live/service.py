@@ -66,6 +66,14 @@ _FORBIDDEN_UNIT_SECRETS: Final[tuple[str, ...]] = (
     "REDIS_PASSWORD",
     "NAUGHTY_REDIS_PASSWORD",
 )
+DEFAULT_SERVICE_ENV: Final[tuple[str, ...]] = (
+    "PYTHONUNBUFFERED=1",
+    "MIMALLOC_PURGE_DELAY=0",
+    "MIMALLOC_ARENA_EAGER_COMMIT=0",
+    "MIMALLOC_PURGE_DECOMMITS=1",
+    "NAUTILUS_WORKER_THREADS=2",
+    "POLARS_MAX_THREADS=1",
+)
 _ACTIVE_SYSTEMD_STATES: Final[frozenset[str]] = frozenset({"active", "activating", "reloading"})
 _FORBIDDEN_UNIT_SECRET_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:\b[A-Z][A-Z0-9_]*(?:_PRIVATE_KEY|_API_SECRET|_API_PASSPHRASE|_SECRET_KEY|_AUTH_TOKEN|_BOT_TOKEN|_OPS_TOKEN|_CONTROL_TOKEN|_WEBHOOK_URL)\b"
@@ -799,7 +807,7 @@ def render_systemd_unit(
         "Type=notify" if eff_watchdog is not None else "Type=simple",
         "NotifyAccess=all",
         f"WorkingDirectory={_quote_systemd_arg(str(working_dir.resolve()), escape_dollar=False)}",
-        "Environment=PYTHONUNBUFFERED=1",
+        *(f"Environment={entry}" for entry in DEFAULT_SERVICE_ENV),
     ]
     if env_file is not None:
         env_quoted = _quote_systemd_arg(str(env_file.resolve()), escape_dollar=False)

@@ -1,5 +1,7 @@
 """Capability-driven 0xArchive historical & live-warmup adapter facade."""
 
+from __future__ import annotations
+
 import contextlib
 import logging
 import math

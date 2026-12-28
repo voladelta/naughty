@@ -1,5 +1,7 @@
 """Local Parquet cache discovery and session loading for 0xArchive."""
 
+from __future__ import annotations
+
 import math
 import os
 import re
@@ -780,9 +782,12 @@ class _ArchiveHeader:
     ts_col: str
 
 
+type _PolarsEnum = pl.Enum
+
+
 @dataclass(frozen=True, slots=True)
 class _ConsolidatedJoinCtx:
-    sym_enum: pl.Enum
+    sym_enum: _PolarsEnum
     allow_coins: Sequence[str] | None
     min_ts_i: int | None
     max_ts_i: int | None

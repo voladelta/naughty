@@ -115,6 +115,9 @@ lazy from naughty.strategy import (
 )
 lazy from naughty.streams import LiveAuxPollerProtocol, WarmupAdapterProtocol
 
+DEFAULT_LIVE_DATA_CAPACITY: Final[int] = 128
+DEFAULT_LIVE_BAR_CAPACITY: Final[int] = 128
+
 
 class _PaperKwargs(TypedDict, total=False, closed=True):
     timeframe: str
@@ -1141,6 +1144,21 @@ def _run_node(
             Environment.SANDBOX if mode == "paper" else Environment.LIVE,
         )
         eff_stale_recovery = True if stale_stream_recovery is None else bool(stale_stream_recovery)
+        used_dynamic_discovery = (
+            instruments is None
+            and symbol is None
+            and not symbols
+            and _strategy_uses_dynamic_universe(strategy, plan_probe=plan, timeframe=timeframe)
+        )
+        eff_universe_refresh_secs: float | None
+        if universe_refresh_secs is None:
+            eff_universe_refresh_secs = 300.0 if used_dynamic_discovery else None
+        else:
+            parsed_refresh = require_finite_secs(
+                universe_refresh_secs, "universe_refresh_secs", allow_zero=True
+            )
+            eff_universe_refresh_secs = None if parsed_refresh == 0.0 else parsed_refresh
+
         venue_name_upper = venue_name.upper()
         venue_inst_ids = tuple(
             dict.fromkeys(
@@ -1163,6 +1181,8 @@ def _run_node(
                 if v is not None
             },
         }
+        if venue_name_upper == "HYPERLIQUID" and eff_universe_refresh_secs is None:
+            data_cfg_kwargs["update_instruments_interval_mins"] = 0
         data_cfg = live_venue.build_data_client_config(**data_cfg_kwargs)
         builder.add_data_client(
             venue_name,
@@ -1209,15 +1229,23 @@ def _run_node(
             if cached_paper:
                 # The sandbox returns empty venue reports. Its cache is authoritative.
                 builder.with_reconciliation(False)
-                builder.with_cache_config(
-                    CacheConfig(
-                        use_trader_prefix=True,
-                        use_instance_id=False,
-                        flush_on_start=False,
-                        save_market_data=False,
-                        persist_account_events=True,
-                    )
-                )
+        cache_cfg = (
+            CacheConfig(
+                use_trader_prefix=True,
+                use_instance_id=False,
+                flush_on_start=False,
+                save_market_data=False,
+                persist_account_events=True,
+                data_capacity=DEFAULT_LIVE_DATA_CAPACITY,
+                bar_capacity=DEFAULT_LIVE_BAR_CAPACITY,
+            )
+            if cached_paper
+            else CacheConfig(
+                data_capacity=DEFAULT_LIVE_DATA_CAPACITY,
+                bar_capacity=DEFAULT_LIVE_BAR_CAPACITY,
+            )
+        )
+        builder.with_cache_config(cache_cfg)
         if data_engine_config is not None:
             builder.with_data_engine_config(data_engine_config)
         if exec_engine_config is not None:
@@ -1271,20 +1299,6 @@ def _run_node(
                 last_prices=bridge.last_prices,
                 on_bar_step=on_bar_step,
             )
-        used_dynamic_discovery = (
-            instruments is None
-            and symbol is None
-            and not symbols
-            and _strategy_uses_dynamic_universe(strategy, plan_probe=plan, timeframe=timeframe)
-        )
-        eff_universe_refresh_secs: float | None
-        if universe_refresh_secs is None:
-            eff_universe_refresh_secs = 300.0 if used_dynamic_discovery else None
-        else:
-            parsed_refresh = require_finite_secs(
-                universe_refresh_secs, "universe_refresh_secs", allow_zero=True
-            )
-            eff_universe_refresh_secs = None if parsed_refresh == 0.0 else parsed_refresh
 
         raw_cfg_ts_close = getattr(data_cfg, "bars_timestamp_on_close", None)
         bars_ts_on_close = (
