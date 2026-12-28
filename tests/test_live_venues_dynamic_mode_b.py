@@ -18,21 +18,28 @@ from nautilus_trader.adapters.okx import (
     OKXExecutionClientFactory,
 )
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
+from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
+from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import (
+    AccountType,
     AggregationSource,
     Bar,
     BarAggregation,
     BarSpecification,
     BarType,
     ClientOrderId,
+    CryptoPerpetual,
     Currency,
     InstrumentId,
     Money,
+    OmsType,
     OrderSide,
     OrderType,
     Price,
     PriceType,
     Quantity,
+    QuoteTick,
+    Symbol,
     Venue,
 )
 
@@ -687,7 +694,7 @@ class _SimHarness:
         self.orders: dict[Any, _SimOrder] = {}
         self.submitted: list[_SimOrder] = []
         self.canceled: list[Any] = []
-        self.quote: Any = None
+        self._quote: Any = None
         self.strategy_id = "TEST-001"
 
         self.compiled = strat_spec.compile(instruments={"BTC": self.iid}, timeframe="1h")
@@ -748,8 +755,8 @@ class _SimHarness:
     def is_order_pending_cancel_local(self, _cid: Any) -> bool:
         return False
 
-    def quote_tick(self, _iid: InstrumentId) -> Any:
-        return self.quote
+    def quote(self, _iid: InstrumentId) -> Any:
+        return self._quote
 
     def naughty_can_open_positions(self) -> bool:
         return True
@@ -947,3 +954,100 @@ def test_mode_b_resting_stop_market_placement_fill_cooldown_and_rebalance_cancel
     # Checkpoint roundtrip preserves resting_stop_order_id fields cleanly
     raw = leg_ctx.to_dict()
     assert raw["resting_stop_order_id"] is None
+
+
+def test_mode_b_passive_limit_reads_nautilus_cache_quote_and_fills_maker() -> None:
+    """Real Nautilus BacktestEngine regression for Mode B passive pricing via cache.quote()."""
+    strat = (
+        nt.Strategy("mb_cache_quote_maker")
+        .weights(
+            nt.when(nt.close > 0, 0.1).otherwise(0.1),
+            every="15m",
+            drift=0.02,
+            order=Order.limit_chase(
+                offset_bps=0.0,
+                chase_interval_secs=5.0,
+                max_chases=3,
+                post_only=True,
+                fallback_to_market=True,
+            ),
+        )
+        .resolution("tick")
+    )
+    iid = InstrumentId.from_str("ETH-USD-PERP.HYPERLIQUID")
+    plan = strat.inspect(timeframe="15m", instruments={"ETH": str(iid)})
+    compiled = strat.compile(instruments={"ETH": str(iid)}, timeframe="15m", _plan=plan)
+
+    eng = BacktestEngine(BacktestEngineConfig())
+    eng.add_venue(
+        venue=Venue("HYPERLIQUID"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money(100_000.0, Currency.from_str("USDC"))],
+        fee_model=MakerTakerFeeModel(Decimal("0.00015"), Decimal("0.00045")),
+        bar_execution=True,
+        trade_execution=True,
+    )
+    inst = CryptoPerpetual(
+        instrument_id=iid,
+        raw_symbol=Symbol("ETH"),
+        base_currency=Currency.from_str("ETH"),
+        quote_currency=Currency.from_str("USDC"),
+        settlement_currency=Currency.from_str("USDC"),
+        is_inverse=False,
+        price_precision=2,
+        size_precision=4,
+        price_increment=Price.from_str("0.01"),
+        size_increment=Quantity.from_str("0.0001"),
+        margin_init=Decimal("0.05"),
+        margin_maint=Decimal("0.025"),
+        ts_event=0,
+        ts_init=0,
+    )
+    eng.add_instrument(inst)
+    bt = BarType.from_str("ETH-USD-PERP.HYPERLIQUID-15-MINUTE-LAST-EXTERNAL")
+    t0 = 1_798_416_000_000_000_000
+    q1 = QuoteTick(
+        iid,
+        Price.from_str("1999.90"),
+        Price.from_str("2000.10"),
+        Quantity.from_str("100.0000"),
+        Quantity.from_str("100.0000"),
+        t0 - 1_000_000_000,
+        t0 - 1_000_000_000,
+    )
+    b1 = Bar(
+        bt,
+        Price.from_str("2000.00"),
+        Price.from_str("2001.00"),
+        Price.from_str("1999.00"),
+        Price.from_str("2000.00"),
+        Quantity.from_str("100.0000"),
+        t0,
+        t0,
+    )
+    q2 = QuoteTick(
+        iid,
+        Price.from_str("1999.80"),
+        Price.from_str("1999.90"),
+        Quantity.from_str("100.0000"),
+        Quantity.from_str("100.0000"),
+        t0 + 2_000_000_000,
+        t0 + 2_000_000_000,
+    )
+    eng.add_data([q1, b1, q2])
+    eng.add_strategy(compiled)
+    eng.run()
+
+    orders = eng.cache.orders()
+    assert len(orders) == 1
+    assert orders[0].order_type is OrderType.LIMIT
+    assert orders[0].is_post_only is True
+    assert float(orders[0].price.as_double()) == pytest.approx(1999.90)
+    assert float(orders[0].filled_qty.as_double()) == pytest.approx(5.0)
+    positions = eng.cache.positions()
+    assert len(positions) == 1
+    comm_val = float(positions[0].commissions()[0].as_double())
+    # Maker fee: 5.0 * 1999.90 * 0.00015 = $1.499925 (vs $4.50 taker)
+    assert comm_val == pytest.approx(5.0 * 1999.90 * 0.00015, rel=1e-4)
+

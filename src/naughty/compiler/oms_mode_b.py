@@ -395,7 +395,7 @@ class _ModeBExecutor:
         offset_bps: float,
     ) -> Any | None:
         base_px = mark_px
-        quote = self._host.cache.quote_tick(iid)
+        quote = self._host.cache.quote(iid)
         if quote is not None:
             q_px = (
                 float(quote.bid_price.as_double())
