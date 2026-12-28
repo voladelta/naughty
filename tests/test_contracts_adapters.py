@@ -977,21 +977,61 @@ def test_hl_universe_listing_cache_bulk_aux_and_loop(
             "BTC": 1_700_000_000_000
         }
 
-    class _FakeNautilusHttp:
-        def __init__(self, *_args: Any, **_kw: Any) -> None:
-            return
+    def _meta_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("type") == "allPerpMetas":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "universe": [
+                            {"name": "BTC"},
+                            {"name": "FTM", "isDelisted": True},
+                        ]
+                    },
+                    {
+                        "universe": [
+                            {"name": "xyz:XYZ100"},
+                            {"name": "xyz:DEAD", "isDelisted": True},
+                        ]
+                    },
+                ],
+            )
+        if body.get("type") == "meta" and body.get("dex") == "xyz":
+            return httpx.Response(
+                200,
+                json={
+                    "universe": [
+                        {"name": "xyz:XYZ100"},
+                        {"name": "xyz:DEAD", "isDelisted": True},
+                        {"name": "other:FOO"},
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "universe": [
+                    {"name": "BTC"},
+                    {"name": "FTM", "isDelisted": True},
+                    {"name": "xyz:XYZ100"},
+                ]
+            },
+        )
 
-        async def load_instrument_definitions(self, **_kw: Any) -> list[Any]:
-            await asyncio.sleep(0)
-            ids = ("BTC-USD-PERP.HYPERLIQUID", "xyz:XYZ100-USD-PERP.HYPERLIQUID")
-            return [SimpleNamespace(id=InstrumentId.from_str(raw_id)) for raw_id in ids]
-
-    monkeypatch.setattr(hl, "HyperliquidHttpClient", _FakeNautilusHttp)
+    meta_transport = httpx.MockTransport(_meta_handler)
 
     async def _inside_running_loop() -> list[str]:
-        return hl.Hyperliquid(hip3=False).fetch_perp_universe()
+        return hl.Hyperliquid(hip3=False, transport=meta_transport).fetch_perp_universe()
 
     assert asyncio.run(_inside_running_loop()) == ["BTC"]
+    assert hl.Hyperliquid(hip3=True, dex="xyz", transport=meta_transport).fetch_perp_universe() == [
+        "xyz:XYZ100"
+    ]
+    assert hl.Hyperliquid(hip3=True, dex="", transport=meta_transport).fetch_perp_universe() == [
+        "BTC",
+        "xyz:XYZ100",
+    ]
 
 
 def test_hl_trade_bar_aggregator_buckets_late_dup_and_flush() -> None:

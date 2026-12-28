@@ -13,15 +13,13 @@ Supports both standard Hyperliquid perps and HIP-3 perpetuals (e.g. ``xyz:XYZ100
 
 import math
 import time
-from collections.abc import Callable, Collection, Coroutine, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Literal
-lazy import asyncio
 lazy import json
-lazy from concurrent.futures import ThreadPoolExecutor
 
 from nautilus_trader.adapters.hyperliquid import (
     HYPERLIQUID,
@@ -31,7 +29,6 @@ from nautilus_trader.adapters.hyperliquid import (
     HyperliquidEnvironment,
     HyperliquidExecutionClientConfig,
     HyperliquidExecutionClientFactory,
-    HyperliquidHttpClient,
     HyperliquidProductType,
 )
 lazy import httpx
@@ -255,16 +252,6 @@ def _extract_symbol_perp_dexes(symbols: Sequence[str], *, hip3: bool) -> tuple[s
             seen.add(prefix)
             dexes.append(prefix)
     return tuple(dexes)
-
-
-def _run_coro_sync[T](coro_factory: Callable[[], Coroutine[Any, Any, T]]) -> T:
-    """Run a coroutine synchronously, safely falling back to a worker thread if a loop is active."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro_factory())
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(lambda: asyncio.run(coro_factory())).result()
 
 
 _POSITIVE_ONLY_CTX_STREAMS: Final[frozenset[str]] = frozenset(
@@ -1110,43 +1097,6 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             sleeper=self._sleeper,
         )
 
-    def _fetch_perp_universe_nautilus(
-        self,
-        *,
-        excluded: set[str],
-        timeout: float,
-    ) -> list[str]:
-        """Fetch active Hyperliquid perpetual symbols via native Rust ``HyperliquidHttpClient``."""
-        eff_timeout = max(1, round(timeout)) if (math.isfinite(timeout) and timeout > 0.0) else 6
-        nt_client = HyperliquidHttpClient(
-            environment=self.nautilus_environment,
-            timeout_secs=eff_timeout,
-        )
-
-        async def _load() -> list[Any]:
-            return list(
-                await nt_client.load_instrument_definitions(
-                    include_spot=False,
-                    include_perps=not (self.hip3 and bool(self.dex)),
-                    include_perps_hip3=self.hip3,
-                    include_outcomes=False,
-                )
-            )
-
-        instruments = _run_coro_sync(_load)
-        dex_prefix = f"{self.dex}:" if (self.hip3 and self.dex) else ""
-        return list(
-            dict.fromkeys(
-                coin
-                for inst in instruments
-                if (coin := canonical_hl_coin(str(inst.id)))
-                and coin not in excluded
-                and (not dex_prefix or coin.startswith(dex_prefix))
-                and (self.hip3 or ":" not in coin)
-                and (self._symbols is None or coin in self._symbols)
-            )
-        )
-
     def fetch_perp_universe(
         self,
         *,
@@ -1155,18 +1105,14 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         transport: httpx.BaseTransport | None = None,
         client: httpx.Client | None = None,
     ) -> list[str]:
-        """Discover active Hyperliquid perpetual symbols via Nautilus Rust HTTP client.
-
-        Delegates to ``HyperliquidHttpClient.load_instrument_definitions`` by default,
-        falling back to the injected ``httpx`` client/transport path when unit-test DI is used.
-        """
+        """Discover active (non-delisted) Hyperliquid perpetual symbols via ``/info`` metadata."""
         excluded = {str(s).strip() for s in exclude}
-        if client is None and transport is None and self._http_transport is None:
-            return self._fetch_perp_universe_nautilus(excluded=excluded, timeout=timeout)
-
-        payload: dict[str, Any] = {"type": "meta"}
-        if self.hip3 and self.dex:
-            payload["dex"] = self.dex
+        if self.hip3 and not self.dex:
+            payload: dict[str, Any] = {"type": "allPerpMetas"}
+        else:
+            payload = {"type": "meta"}
+            if self.hip3 and self.dex:
+                payload["dex"] = self.dex
         with self._resolve_http(timeout=timeout, client=client, transport=transport) as http:
             body = _post_hl_info(
                 http,
@@ -1176,18 +1122,35 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
                 policy=self._retry_policy,
                 sleeper=self._sleeper,
             )
-        universe = body.get("universe") if isinstance(body, Mapping) else []
-        if not isinstance(universe, list):
-            return []
-        return [
-            name
-            for entry in universe
-            if isinstance(entry, Mapping)
-            and not bool(entry.get("isDelisted", False))
-            and (name := str(entry.get("name", "")).strip())
-            and name not in excluded
-            and (self._symbols is None or name in self._symbols)
-        ]
+
+        if isinstance(body, Mapping):
+            raw_universe = body.get("universe")
+            entries: list[Any] = list(raw_universe) if isinstance(raw_universe, list) else []
+        elif isinstance(body, list):
+            entries = [
+                entry
+                for dex_meta in body
+                if isinstance(dex_meta, Mapping)
+                and isinstance(dex_uni := dex_meta.get("universe"), list)
+                for entry in dex_uni
+            ]
+        else:
+            entries = []
+
+        dex_prefix = f"{self.dex}:" if (self.hip3 and self.dex) else ""
+        return list(
+            dict.fromkeys(
+                name
+                for entry in entries
+                if isinstance(entry, Mapping)
+                and not bool(entry.get("isDelisted", False))
+                and (name := str(entry.get("name", "")).strip())
+                and name not in excluded
+                and (not dex_prefix or name.startswith(dex_prefix))
+                and (self.hip3 or ":" not in name)
+                and (self._symbols is None or name in self._symbols)
+            )
+        )
 
     def load_backtest(
         self,
