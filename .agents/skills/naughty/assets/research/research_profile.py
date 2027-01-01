@@ -1,7 +1,5 @@
 """Versioned research contract, evidence summaries, routing diagnostics, and fixtures."""
 
-from __future__ import annotations
-
 import ast
 import hashlib
 import json

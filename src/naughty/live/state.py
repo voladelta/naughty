@@ -443,7 +443,7 @@ class _JsonlEventLogger:
             self._bytes_written = self._path.stat().st_size
         except FileNotFoundError:
             self._bytes_written = 0
-        self._state = self._path.open("a", encoding="utf-8")
+        self._state = self._path.open("a")
         return self._state
 
     def _rotate_locked(self, fh: TextIO) -> None:

@@ -490,8 +490,8 @@ class _LiveAuxBridgeActor(DataActor):
         self._latest_mark_ts: dict[str, int] = {}
         self._dirty_marks: dict[str, float] = {}
         self._last_price_ts: dict[str, int] = {}
-        self._max_mtm_ts_ns: int = -1
-        self._last_bar_mtm_flushed_ts_ns: int = -1
+        self._max_mtm_ts_ns: int | None = None
+        self._last_bar_mtm_flushed_ts_ns: int | None = None
         self._capital_flow = _CapitalFlowTracker()
         self._equity_retention = _EquityRetention()
         self._last_equity_snapshot_ts_ns: int | None = None
@@ -503,10 +503,10 @@ class _LiveAuxBridgeActor(DataActor):
         self._max_seconds: float | None = None
         self._stop_callback: Callable[[], None] | None = None
         self._max_seconds_alert_name: str | None = None
-        self._last_cutoff_ts_ns: int = -1
-        self._last_bar_ts_seen: int = -1
-        self._last_checkpoint_ts_ns: int = -1
-        self._last_bar_step_emitted_ts: int = -1
+        self._last_cutoff_ts_ns: int | None = None
+        self._last_bar_ts_seen: int | None = None
+        self._last_checkpoint_ts_ns: int | None = None
+        self._last_bar_step_emitted_ts: int | None = None
         self._bar_step_seen_syms: set[str] = set()
         self._aux_poll_events: int = 0
         self._bridge_state: _BridgeState | _Stopping = _BridgeState.UNCONFIGURED
@@ -661,8 +661,8 @@ class _LiveAuxBridgeActor(DataActor):
         self._latest_mark_ts.clear()
         self._dirty_marks.clear()
         self._last_price_ts.clear()
-        self._max_mtm_ts_ns = -1
-        self._last_bar_mtm_flushed_ts_ns = -1
+        self._max_mtm_ts_ns = None
+        self._last_bar_mtm_flushed_ts_ns = None
         self._capital_flow.reset()
         snap_s = require_finite_secs(
             equity_snapshot_interval_secs,
@@ -768,9 +768,7 @@ class _LiveAuxBridgeActor(DataActor):
                 supports_sub_minute_synthesis=bool(
                     getattr(venue_obj, "supports_sub_minute_synthesis", False)
                 ),
-                supports_bar_trade_flow=bool(
-                    getattr(venue_obj, "supports_bar_trade_flow", False)
-                ),
+                supports_bar_trade_flow=bool(getattr(venue_obj, "supports_bar_trade_flow", False)),
                 live_mtm=ledger is not None and supports_live_marks,
             )
         else:
@@ -947,7 +945,8 @@ class _LiveAuxBridgeActor(DataActor):
         }
 
     def _advance_mtm_ts(self, ts_event: int) -> int:
-        eff_ts = max(int(ts_event), self._max_mtm_ts_ns)
+        ts_int = int(ts_event)
+        eff_ts = ts_int if self._max_mtm_ts_ns is None else max(ts_int, self._max_mtm_ts_ns)
         self._max_mtm_ts_ns = eff_ts
         return eff_ts
 
@@ -1870,7 +1869,10 @@ class _LiveAuxBridgeActor(DataActor):
         return buy_total, sell_total
 
     def _emit_bar_step(self, ts_event: int) -> None:
-        if self._on_bar_step is None or ts_event <= self._last_bar_step_emitted_ts:
+        if self._on_bar_step is None or (
+            self._last_bar_step_emitted_ts is not None
+            and ts_event <= self._last_bar_step_emitted_ts
+        ):
             return
         self._last_bar_step_emitted_ts = ts_event
         try:
@@ -2185,25 +2187,26 @@ class _LiveAuxBridgeActor(DataActor):
             else self._normalize_bar_ts(bar, raw_ts=raw_bar_ts, tf_ns=self._tf_ns)
         )
 
-        # Bridge runs before compiled: a newer base bar_ts means the previous timestamp's
-        # rebalance has finished -> checkpoint & emit bar_step before updating last_prices.
-        if 0 <= self._last_bar_ts_seen < bar_ts:
-            if self._last_bar_ts_seen > self._last_checkpoint_ts_ns:
-                if self._last_bar_mtm_flushed_ts_ns < self._last_bar_ts_seen:
-                    self._sync_ledger_mtm(self._last_bar_ts_seen, record_snapshot=True)
-                    self._last_bar_mtm_flushed_ts_ns = self._last_bar_ts_seen
+        if self._last_bar_ts_seen is not None and self._last_bar_ts_seen < bar_ts:
+            prev_ts = self._last_bar_ts_seen
+            if self._last_checkpoint_ts_ns is None or prev_ts > self._last_checkpoint_ts_ns:
+                if (
+                    self._last_bar_mtm_flushed_ts_ns is None
+                    or self._last_bar_mtm_flushed_ts_ns < prev_ts
+                ):
+                    self._sync_ledger_mtm(prev_ts, record_snapshot=True)
+                    self._last_bar_mtm_flushed_ts_ns = prev_ts
                 self._checkpoint_state(reason="bar_flush")
-                self._last_checkpoint_ts_ns = self._last_bar_ts_seen
-            self._emit_bar_step(self._last_bar_ts_seen)
+                self._last_checkpoint_ts_ns = prev_ts
+            self._emit_bar_step(prev_ts)
             self._bar_step_seen_syms.clear()
 
         self._update_last_price_from_bar(sym, bar, ts_event=bar_ts)
 
-        # Capture pre-rebalance open quantities on hourly :00 boundaries for delayed funding.
         if (
             self._funding_ledger is not None
             and bar_ts % _HOUR_NS == 0
-            and bar_ts > self._last_cutoff_ts_ns
+            and (self._last_cutoff_ts_ns is None or bar_ts > self._last_cutoff_ts_ns)
             and (pre_qty := self._current_open_quantities()) is not None
         ):
             if pre_qty:
@@ -2212,7 +2215,7 @@ class _LiveAuxBridgeActor(DataActor):
                 self._funding_ledger.advance_clock(bar_ts, pre_qty)
             self._last_cutoff_ts_ns = bar_ts
 
-        if bar_ts >= self._last_bar_ts_seen:
+        if self._last_bar_ts_seen is None or bar_ts >= self._last_bar_ts_seen:
             self._last_bar_ts_seen = bar_ts
             self._bar_step_seen_syms.add(sym)
 
@@ -2250,7 +2253,11 @@ class _LiveAuxBridgeActor(DataActor):
         ):
             self._emit_bar_step(bar_ts)
             self._sync_ledger_mtm(bar_ts, record_snapshot=True)
-            self._last_bar_mtm_flushed_ts_ns = max(self._last_bar_mtm_flushed_ts_ns, bar_ts)
+            self._last_bar_mtm_flushed_ts_ns = (
+                bar_ts
+                if self._last_bar_mtm_flushed_ts_ns is None
+                else max(self._last_bar_mtm_flushed_ts_ns, bar_ts)
+            )
 
     def _handle_htf_bar(
         self,
@@ -2345,11 +2352,13 @@ class _LiveAuxBridgeActor(DataActor):
                 )
         self._drain_poll_queue()
         self._drain_liquidation_stream()
-        if self._last_bar_ts_seen >= 0:
+        if self._last_bar_ts_seen is not None:
             self._emit_bar_step(self._last_bar_ts_seen)
-        shutdown_ts = max(self._last_bar_ts_seen, self._max_mtm_ts_ns)
+        ts_candidates = [
+            ts for ts in (self._last_bar_ts_seen, self._max_mtm_ts_ns) if ts is not None and ts > 0
+        ]
         self._sync_ledger_mtm(
-            shutdown_ts if shutdown_ts > 0 else time.time_ns(),
+            max(ts_candidates) if ts_candidates else time.time_ns(),
             record_snapshot=True,
             force_snapshot=True,
         )

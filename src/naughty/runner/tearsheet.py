@@ -12,10 +12,10 @@ lazy from collections.abc import Sequence
 import numpy as np
 import polars as pl
 
+from naughty.runner._types import AssetClass
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner.data import _DAY_NS
 lazy from naughty.runner.results import _compute_cagr, _drawdown_intervals, _step_returns
-from naughty.runner._types import AssetClass
 lazy from naughty.validation import stats as _vstats
 
 if TYPE_CHECKING:
@@ -33,14 +33,16 @@ _PLEX_FONTS_CSS: Final[str] = (
     "family=IBM+Plex+Mono:wght@400;500;600&"
     "family=IBM+Plex+Sans:wght@400;500;600&display=swap"
 )
-_EXT_TO_FORMAT: Final[dict[str, Literal["html", "markdown", "terminal"]]] = {
-    ".html": "html",
-    ".htm": "html",
-    ".md": "markdown",
-    ".markdown": "markdown",
-    ".txt": "terminal",
-    ".ansi": "terminal",
-}
+_EXT_TO_FORMAT: Final[frozendict[str, Literal["html", "markdown", "terminal"]]] = frozendict(
+    {
+        ".html": "html",
+        ".htm": "html",
+        ".md": "markdown",
+        ".markdown": "markdown",
+        ".txt": "terminal",
+        ".ansi": "terminal",
+    }
+)
 _MONTH_NAMES: Final[tuple[str, ...]] = (
     "Jan",
     "Feb",
@@ -71,7 +73,6 @@ _BRAILLE_BITS: Final[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]
     (0x08, 0x10, 0x20, 0x80),
 )
 _MAX_HTML_POINTS: Final[int] = 10_000
-_DAY_SECS: Final[float] = 86_400.0
 _DAY_NS_F: Final[float] = 86_400.0 * 1_000_000_000.0
 
 
@@ -2557,7 +2558,7 @@ def render_tearsheet(
         return content
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(content, encoding="utf-8")
+    out_path.write_text(content)
     return out_path
 
 

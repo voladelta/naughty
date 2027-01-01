@@ -8,17 +8,17 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple, overload
 lazy from pathlib import Path
 
 import numpy as np
 import polars as pl
 
+from naughty.runner._types import AssetClass
 lazy import naughty as _nt
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner import tearsheet as _tearsheet
 lazy from naughty.runner.data import _DAY_NS
-from naughty.runner._types import AssetClass
 lazy from naughty.validation import stats as _vstats
 lazy from naughty.validation.runner import WalkForwardResult
 
@@ -175,7 +175,7 @@ def _read_git_short_sha(start_dir: Path) -> str | None:
         dot_git = base / ".git"
         if dot_git.is_file():
             try:
-                first_line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+                first_line = dot_git.read_text().splitlines()[0].strip()
             except OSError, IndexError:
                 return None
             if not first_line.startswith("gitdir:"):
@@ -188,7 +188,7 @@ def _read_git_short_sha(start_dir: Path) -> str | None:
             continue
 
         try:
-            head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+            head = (git_dir / "HEAD").read_text().strip()
         except OSError:
             return None
         if not head:
@@ -200,7 +200,7 @@ def _read_git_short_sha(start_dir: Path) -> str | None:
         ref_file = git_dir / ref_rel
         if ref_file.is_file():
             try:
-                sha = ref_file.read_text(encoding="utf-8").strip()
+                sha = ref_file.read_text().strip()
             except OSError:
                 return None
             return sha[:7] if len(sha) >= 7 else None
@@ -208,7 +208,7 @@ def _read_git_short_sha(start_dir: Path) -> str | None:
         packed = git_dir / "packed-refs"
         if packed.is_file():
             try:
-                for line in packed.read_text(encoding="utf-8").splitlines():
+                for line in packed.read_text().splitlines():
                     stripped = line.strip()
                     if stripped and not stripped.startswith(("#", "^")):
                         parts = stripped.split(None, 1)
@@ -443,7 +443,7 @@ class BacktestResult:
     )
     _asset_class: AssetClass | None = field(default=None, repr=False)
 
-    __hash__ = None  # type: ignore[assignment]
+    __hash__: ClassVar[None] = None
 
     def __repr__(self) -> str:
         m = self.metrics
@@ -1119,7 +1119,7 @@ class CandidateRecord:
         repr=False,
     )
 
-    __hash__ = None  # type: ignore[assignment]
+    __hash__: ClassVar[None] = None
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CandidateRecord):
@@ -1216,7 +1216,7 @@ class ReturnLedger:
 
     records: tuple[CandidateRecord, ...] = ()
 
-    __hash__ = None  # type: ignore[assignment]
+    __hash__: ClassVar[None] = None
 
     def __len__(self) -> int:
         return len(self.records)
@@ -1515,21 +1515,10 @@ class ReturnLedger:
         out.parent.mkdir(parents=True, exist_ok=True)
         non_empty = [rec for rec in self.records if rec.ts_event.size > 0]
         if suffix == ".parquet" and len(non_empty) > chunk_size:
-            try:
-                import pyarrow.parquet as pq  # type: ignore[import-not-found]
-            except ModuleNotFoundError:
-                _records_to_polars(self.records).write_parquet(out)
-                return out
-            writer: pq.ParquetWriter | None = None
-            try:
-                for start in range(0, len(non_empty), chunk_size):
-                    tbl = _records_to_polars(non_empty[start : start + chunk_size]).to_arrow()
-                    if writer is None:
-                        writer = pq.ParquetWriter(out, tbl.schema)
-                    writer.write_table(tbl)
-            finally:
-                if writer is not None:
-                    writer.close()
+            pl.concat(
+                _records_to_polars(non_empty[start : start + chunk_size]).lazy()
+                for start in range(0, len(non_empty), chunk_size)
+            ).sink_parquet(out)
             return out
         df = _records_to_polars(self.records)
         if suffix == ".parquet":

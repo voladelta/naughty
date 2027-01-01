@@ -314,9 +314,9 @@ class _WarmupReplay:
 
     __slots__ = ("_bar_state", "_last_flushed_ts", "_phase", "_slots", "_tape")
 
-    def __init__(self, tape: CompiledTape, loaded_from_state: bool, last_flushed_ts: int) -> None:
-        self._last_flushed_ts = last_flushed_ts
-        if not loaded_from_state:
+    def __init__(self, tape: CompiledTape, checkpoint_last_flushed_ts: int | None) -> None:
+        self._last_flushed_ts = checkpoint_last_flushed_ts
+        if checkpoint_last_flushed_ts is None:
             self._phase = _ReplayPhase.FRESH
             return
         self._tape = tape
@@ -328,7 +328,11 @@ class _WarmupReplay:
             us_ex.reset(tape.fbuf, tape.bbuf)
 
     def advance(self, ts_event: int) -> None:
-        if self._phase is _ReplayPhase.REPLAYING and ts_event > self._last_flushed_ts:
+        if (
+            self._phase is _ReplayPhase.REPLAYING
+            and self._last_flushed_ts is not None
+            and ts_event > self._last_flushed_ts
+        ):
             self.finish()
 
     def finish(self) -> None:
@@ -347,8 +351,7 @@ def hydrate_frames(
     cross_sectional: bool,
     missing_bar: MissingBarPolicy,
     ffill_limit: int | None,
-    loaded_from_state: bool,
-    loaded_last_flushed_ts: int,
+    checkpoint_last_flushed_ts: int | None,
     live_aux_by_tf_sym: dict[tuple[int | None, int], dict[int, float]],
     last_ref_bar_ts: dict[tuple[int, int], int],
     feed_to_bar_type: dict[tuple[int, int], BarType],
@@ -362,7 +365,7 @@ def hydrate_frames(
 
     base_ns = parse_timeframe_ns(base_timeframe)
     is_explicit_htf = base_timeframe != tape.sub_tapes[tape.base_tf_idx].timeframe
-    if is_explicit_htf and cross_sectional and not loaded_from_state:
+    if is_explicit_htf and cross_sectional and checkpoint_last_flushed_ts is None:
         for sub in tape.sub_tapes:
             if sub.timeframe == base_timeframe and any(
                 (sub.tf_idx, s_i) in last_ref_bar_ts for s_i in sub.sym_indices
@@ -409,7 +412,11 @@ def hydrate_frames(
             ts_arr = series_tf.ts_event
             neg_tf_ns = -sub.tf_ns
             tf_idx = sub.tf_idx
-            prev_max_ts = -1 if loaded_from_state else last_ref_bar_ts.get((tf_idx, sym_idx), -1)
+            prev_max_ts = (
+                -1
+                if checkpoint_last_flushed_ts is not None
+                else last_ref_bar_ts.get((tf_idx, sym_idx), -1)
+            )
             events.extend(
                 _HydrationEvent(ts_v, neg_tf_ns, tf_idx, sym_idx, feed_idx, row_i)
                 for row_i in range(len(series_tf))
@@ -460,13 +467,15 @@ def hydrate_frames(
         tape.sub_tapes[tf_idx].step(
             tape.fbuf, tape.bbuf, tape.ohlcv[tf_idx], tape.step_active[tf_idx]
         )
-        if tf_idx == tape.base_tf_idx and (not loaded_from_state or ts_ev > loaded_last_flushed_ts):
+        if tf_idx == tape.base_tf_idx and (
+            checkpoint_last_flushed_ts is None or ts_ev > checkpoint_last_flushed_ts
+        ):
             if has_portfolio_model:
                 notify_model_cb(ts_ev)
             if policy_bar_cb is not None:
                 policy_bar_cb(ts_ev)
 
-    replay = _WarmupReplay(tape, loaded_from_state, loaded_last_flushed_ts)
+    replay = _WarmupReplay(tape, checkpoint_last_flushed_ts)
     try:
         if not cross_sectional:
             for ev in events:
@@ -525,7 +534,7 @@ def hydrate_frames(
     sync_timeframe_bridges(tape)
     if (
         is_explicit_htf
-        and not loaded_from_state
+        and checkpoint_last_flushed_ts is None
         and bool(np.any(tape.has_init_bar[tape.base_tf_idx]))
     ):
         _refresh_base_bridged_universe(tape, barrier.ctx.last_flushed_ts_event)
@@ -611,8 +620,7 @@ def ingest_historical_warmup_bars(
     last_ref_bar_ts: dict[tuple[int, int], int],
     aux_series: dict[tuple[int, int], _AuxStreamCursor],
     live_aux_by_tf_sym: dict[tuple[int | None, int], dict[int, float]],
-    loaded_from_state: bool,
-    loaded_last_flushed_ts: int,
+    checkpoint_last_flushed_ts: int | None,
     portfolio_model: PortfolioModel | None,
     bar_history: dict[str, deque[BarHistoryEntry]],
     model_history_window: int,
@@ -641,7 +649,7 @@ def ingest_historical_warmup_bars(
     def _flush_pending_model() -> None:
         nonlocal pending_model_ts
         if portfolio_model is not None and pending_model_ts is not None:
-            if not loaded_from_state or pending_model_ts > loaded_last_flushed_ts:
+            if checkpoint_last_flushed_ts is None or pending_model_ts > checkpoint_last_flushed_ts:
                 if model_history_window > 0:
                     for m_sym, m_snap in pending_model_bars.items():
                         bar_history[m_sym].append(
@@ -660,7 +668,7 @@ def ingest_historical_warmup_bars(
             pending_model_aux.clear()
             pending_model_ts = None
 
-    replay = _WarmupReplay(tape, loaded_from_state, loaded_last_flushed_ts)
+    replay = _WarmupReplay(tape, checkpoint_last_flushed_ts)
     try:
         for bar_ts, tf_idx, sym_idx, bar in resolved:
             last_ts = last_ref_bar_ts.get((tf_idx, sym_idx))
@@ -684,7 +692,7 @@ def ingest_historical_warmup_bars(
                 policy_bar_cb is not None
                 and tf_idx == tape.base_tf_idx
                 and sym_idx < tape.num_tradable
-                and (not loaded_from_state or bar_ts > loaded_last_flushed_ts)
+                and (checkpoint_last_flushed_ts is None or bar_ts > checkpoint_last_flushed_ts)
             ):
                 policy_bar_cb(bar_ts)
             if portfolio_model is not None and tf_idx == tape.base_tf_idx:

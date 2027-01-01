@@ -5,7 +5,7 @@ import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from statistics import NormalDist
-from typing import Any, Final, Literal
+from typing import Any, ClassVar, Final, Literal
 
 import numpy as np
 
@@ -542,7 +542,7 @@ class PBOResult:
     logits: np.ndarray = field(repr=False)
     tie_frequency: float = 0.0
 
-    __hash__ = None  # type: ignore[assignment]
+    __hash__: ClassVar[None] = None
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, PBOResult):
@@ -648,7 +648,7 @@ class RademacherResult:
         repr=False,
     )
 
-    __hash__ = None  # type: ignore[assignment]
+    __hash__: ClassVar[None] = None
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RademacherResult):

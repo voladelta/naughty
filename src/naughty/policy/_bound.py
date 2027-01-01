@@ -2,46 +2,51 @@
 
 import math
 import operator
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Final
 
 from naughty.policy.expr import _POLICY_QTY_EPS, PolicyEvalContext, _safe_div, evaluate
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from naughty.policy.expr import PolicyExpr
 
 type Evaluator = Callable[[PolicyEvalContext], float | bool]
 
 # Keep uncommon operators on the reference evaluator. Use fixed readers rather
 # than resolving arbitrary user-supplied AST fields as Python attributes.
-_READERS: dict[tuple[str, str], Evaluator] = {
-    ("pos", "is_flat"): lambda e: abs(e.qty) <= _POLICY_QTY_EPS,
-    ("pos", "is_long"): lambda e: e.qty > 0.0,
-    ("pos", "qty"): lambda e: e.qty,
-    ("pos", "avg_entry_px"): lambda e: e.avg_px,
-    ("pos", "entry_notional"): lambda e: e.entry_notional,
-    ("bar", "close"): lambda e: e.bar_close,
-    ("bar", "high"): lambda e: e.bar_high,
-    ("bar", "low"): lambda e: e.bar_low,
-    ("bar", "open"): lambda e: e.bar_open,
-    ("bar", "after_last_fill"): lambda e: e.after_last_fill,
-    ("projected", "qty"): lambda e: e.projected_qty,
-    ("projected", "avg_entry"): lambda e: e.projected_avg,
-    ("projected", "entry_notional"): lambda e: e.projected_entry_notional,
-    ("projected", "price"): lambda e: e.projected_price,
-}
+_READERS: Final[frozendict[tuple[str, str], Evaluator]] = frozendict(
+    {
+        ("pos", "is_flat"): lambda e: abs(e.qty) <= _POLICY_QTY_EPS,
+        ("pos", "is_long"): lambda e: e.qty > 0.0,
+        ("pos", "qty"): lambda e: e.qty,
+        ("pos", "avg_entry_px"): lambda e: e.avg_px,
+        ("pos", "entry_notional"): lambda e: e.entry_notional,
+        ("bar", "close"): lambda e: e.bar_close,
+        ("bar", "high"): lambda e: e.bar_high,
+        ("bar", "low"): lambda e: e.bar_low,
+        ("bar", "open"): lambda e: e.bar_open,
+        ("bar", "after_last_fill"): lambda e: e.after_last_fill,
+        ("projected", "qty"): lambda e: e.projected_qty,
+        ("projected", "avg_entry"): lambda e: e.projected_avg,
+        ("projected", "entry_notional"): lambda e: e.projected_entry_notional,
+        ("projected", "price"): lambda e: e.projected_price,
+    }
+)
 
-_NUMERIC: dict[str, Callable[[float, float], float | bool]] = {
-    "add": operator.add,
-    "sub": operator.sub,
-    "mul": operator.mul,
-    "div": _safe_div,
-    "gt": operator.gt,
-    "ge": operator.ge,
-    "lt": operator.lt,
-    "le": operator.le,
-}
+_NUMERIC: Final[frozendict[str, Callable[[float, float], float | bool]]] = frozendict[
+    str, Callable[[float, float], float | bool]
+](
+    {
+        "add": operator.add,
+        "sub": operator.sub,
+        "mul": operator.mul,
+        "div": _safe_div,
+        "gt": operator.gt,
+        "ge": operator.ge,
+        "lt": operator.lt,
+        "le": operator.le,
+    }
+)
 
 
 def bind(expr: PolicyExpr) -> Evaluator:

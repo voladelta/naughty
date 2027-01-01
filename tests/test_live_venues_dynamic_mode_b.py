@@ -1050,4 +1050,3 @@ def test_mode_b_passive_limit_reads_nautilus_cache_quote_and_fills_maker() -> No
     comm_val = float(positions[0].commissions()[0].as_double())
     # Maker fee: 5.0 * 1999.90 * 0.00015 = $1.499925 (vs $4.50 taker)
     assert comm_val == pytest.approx(5.0 * 1999.90 * 0.00015, rel=1e-4)
-

@@ -1,7 +1,5 @@
 """Exercise the universal v2 research protocol: contract, controls, screens, brief, fixture."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import runpy

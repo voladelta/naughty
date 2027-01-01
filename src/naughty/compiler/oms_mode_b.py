@@ -1176,10 +1176,9 @@ class _ModeBExecutor:
             return
         if (
             max_sb is None
-            and precomp.active
-            and precomp.row >= 0
+            and (prow := precomp.active_row) is not None
             and precomp.any_stale is not None
-            and not precomp.any_stale[precomp.row]
+            and not precomp.any_stale[prow]
         ):
             return
         open_ids = (
@@ -1365,13 +1364,12 @@ class _ModeBExecutor:
         has_open_track = self._valuation.venue_meta_list is not None
         open_ids = self._valuation.open_inst_ids
         inv_eq = 1.0 / equity
-        use_precomp = precomp.active and precomp.row >= 0
-        prow = precomp.row
-        close_lists = precomp.close_lists if use_precomp else ()
+        prow = precomp.active_row
+        close_lists = precomp.close_lists if prow is not None else ()
         raw_net_pos: list[Any] = [None] * num_legs
 
         for idx, iid in enumerate(self._tradable_inst_ids):
-            px = close_lists[idx][prow] if use_precomp else _NAN
+            px = close_lists[idx][prow] if prow is not None else _NAN
             if not (0.0 < px < _INF):
                 px = self._valuation.latest_mark_price(
                     idx, tape=self._tape, precomp=precomp, cache=self._host.cache
@@ -1404,8 +1402,10 @@ class _ModeBExecutor:
 
         uni_slot = plan.universe_where_slot
         w_slot = plan.weights_slot
-        uni_lists = precomp.blists[uni_slot] if (use_precomp and uni_slot is not None) else None
-        w_lists = precomp.flists[w_slot] if (use_precomp and w_slot is not None) else None
+        uni_lists = (
+            precomp.blists[uni_slot] if (prow is not None and uni_slot is not None) else None
+        )
+        w_lists = precomp.flists[w_slot] if (prow is not None and w_slot is not None) else None
         stale_cids = self._stale_flatten_cids
         for idx, sym in enumerate(self._tradable_symbols):
             if (pending_flat_cid := stale_cids.get(idx)) is not None:
@@ -1432,7 +1432,7 @@ class _ModeBExecutor:
                 continue
             if uni_slot is not None and not (
                 uni_lists[idx][prow]
-                if uni_lists is not None
+                if (prow is not None and uni_lists is not None)
                 else precomp.read_bool(self._tape, uni_slot, idx)
             ):
                 continue
@@ -1442,7 +1442,7 @@ class _ModeBExecutor:
                 assert w_slot is not None
                 val = (
                     w_lists[idx][prow]
-                    if w_lists is not None
+                    if (prow is not None and w_lists is not None)
                     else precomp.read_float(self._tape, w_slot, idx)
                 )
             sc.raw_weights[idx] = val if _isfinite(val) else 0.0
@@ -1639,9 +1639,8 @@ class _ModeBExecutor:
         )
         pending_batch_notional = 0.0
         policy = self._order_policy()
-        use_precomp = precomp.active and precomp.row >= 0
-        prow = precomp.row
-        close_lists = precomp.close_lists if use_precomp else ()
+        prow = precomp.active_row
+        close_lists = precomp.close_lists if prow is not None else ()
         p2_orders: list[tuple[int, float, Any]] = []
         p2_twap_tails: dict[ClientOrderId, list[Any]] = {}
         for leg_i, w_tgt in targets:
@@ -1652,7 +1651,7 @@ class _ModeBExecutor:
             ):
                 continue
             meta = self._valuation.get_inst_meta(leg_i, self._host.cache)
-            px = close_lists[leg_i][prow] if use_precomp else _NAN
+            px = close_lists[leg_i][prow] if prow is not None else _NAN
             if not (0.0 < px < _INF):
                 px = self._valuation.latest_mark_price(
                     leg_i, tape=self._tape, precomp=precomp, cache=self._host.cache
@@ -1733,10 +1732,9 @@ class _ModeBExecutor:
         _, base_active, _, _ = precomp.base_step_arrays(self._tape)
         sl_slot = self._plan.stop_loss_slot
         rebal_legs = self._rebalancer.ctx.legs
-        use_precomp = precomp.active and precomp.row >= 0
-        prow = precomp.row
-        close_lists = precomp.close_lists if use_precomp else ()
-        sl_lists = precomp.flists[sl_slot] if (use_precomp and sl_slot is not None) else None
+        prow = precomp.active_row
+        close_lists = precomp.close_lists if prow is not None else ()
+        sl_lists = precomp.flists[sl_slot] if (prow is not None and sl_slot is not None) else None
         is_pct = sl_spec.rule.kind is PriceRuleKind.PCT
         is_rebal_ref = sl_spec.ref is StopRef.REBALANCE_PX
         is_resting = sl_spec.resting
@@ -1755,7 +1753,7 @@ class _ModeBExecutor:
                 and self._host.cache.is_order_open(leg_ctx.resting_stop_order_id)
             ):
                 continue
-            close_px = close_lists[idx][prow] if use_precomp else _NAN
+            close_px = close_lists[idx][prow] if prow is not None else _NAN
             if not (0.0 < close_px < _INF):
                 close_px = self._valuation.latest_mark_price(
                     idx, tape=self._tape, precomp=precomp, cache=self._host.cache
@@ -1771,7 +1769,7 @@ class _ModeBExecutor:
 
             sl_val = (
                 sl_lists[idx][prow]
-                if sl_lists is not None
+                if (prow is not None and sl_lists is not None)
                 else precomp.read_float(self._tape, sl_slot, idx)
             )
             if not (0.0 < sl_val < _INF):

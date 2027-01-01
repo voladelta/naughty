@@ -13,6 +13,7 @@ Design invariants:
 
 import math
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, Final, Self
 lazy import contextlib
 lazy import csv
@@ -663,6 +664,11 @@ def _time_clause(
 # ---------------------------------------------------------------------------
 
 
+class _LedgerState(StrEnum):
+    OPEN = "open"
+    CLOSED = "closed"
+
+
 class LiveLedger:
     """Thread-safe SQLite WAL writer for live and paper trading sessions."""
 
@@ -670,7 +676,7 @@ class LiveLedger:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._closed = False
+        self._state = _LedgerState.OPEN
         self._conn: sqlite3.Connection = sqlite3.connect(
             str(self.path),
             timeout=_BUSY_TIMEOUT_MS / 1000.0,
@@ -697,13 +703,13 @@ class LiveLedger:
 
     @property
     def closed(self) -> bool:
-        return self._closed
+        return self._state is _LedgerState.CLOSED
 
     def close(self) -> None:
         with self._lock:
-            if self._closed:
+            if self._state is _LedgerState.CLOSED:
                 return
-            self._closed = True
+            self._state = _LedgerState.CLOSED
             self._conn.close()
 
     def __enter__(self) -> Self:
@@ -995,7 +1001,7 @@ class LiveLedger:
         refs_json = json.dumps(list(reference_symbols))
         cap = _as_double(initial_capital, 0.0)
         with self._lock:
-            if self._closed:
+            if self._state is _LedgerState.CLOSED:
                 return
             with self._conn:
                 self._conn.execute(
@@ -1055,7 +1061,7 @@ class LiveLedger:
             else None
         )
         with self._lock:
-            if self._closed:
+            if self._state is _LedgerState.CLOSED:
                 return
             with self._conn:
                 self._conn.execute(
@@ -1107,7 +1113,7 @@ class LiveLedger:
         ro_i = (1 if reduce_only else 0) if reduce_only is not None else None
         ctx_s = str(order_context) if order_context else None
         with self._lock:
-            if self._closed:
+            if self._state is _LedgerState.CLOSED:
                 return False
             with self._write_transaction():
                 cur = self._conn.execute(
@@ -1157,7 +1163,7 @@ class LiveLedger:
         """Persist one operational/risk/order/session ``LiveEvent`` and return its row id."""
         data_json = json.dumps(dict(event.fields), sort_keys=True, default=str)
         with self._lock:
-            if self._closed:
+            if self._state is _LedgerState.CLOSED:
                 return None
             with self._write_transaction():
                 cur = self._conn.execute(
@@ -1236,7 +1242,9 @@ class LiveLedger:
         mult_f = float(multiplier) if math.isfinite(float(multiplier)) and multiplier > 0.0 else 1.0
         mark_f = float(mark_px) if math.isfinite(float(mark_px)) and mark_px > 0.0 else avg_px_open
         with self._lock:
-            if self._closed or self._position_closed_locked(position_id, ts_opened):
+            if self._state is _LedgerState.CLOSED or self._position_closed_locked(
+                position_id, ts_opened
+            ):
                 return
             current = self._conn.execute(
                 "SELECT ts_opened, ts_updated, mark_px, ts_event FROM positions "
@@ -1333,7 +1341,7 @@ class LiveLedger:
             int(duration_ns) if duration_ns is not None else max(0, int(ts_closed) - int(ts_opened))
         )
         with self._lock:
-            if self._closed or self._position_closed_locked(
+            if self._state is _LedgerState.CLOSED or self._position_closed_locked(
                 position_id, ts_opened, ts_closed=ts_closed
             ):
                 return
@@ -1385,7 +1393,7 @@ class LiveLedger:
         if not marks:
             return 0
         with self._lock:
-            if self._closed:
+            if self._state is _LedgerState.CLOSED:
                 return 0
             rows = self._conn.execute(
                 "SELECT position_id, symbol, signed_qty, multiplier, avg_px_open FROM positions "
@@ -1431,7 +1439,7 @@ class LiveLedger:
     def record_funding(self, rec: FundingSettlementRecord) -> None:
         """Persist an hourly funding settlement record idempotently (keyed by ``seq``)."""
         with self._lock:
-            if self._closed:
+            if self._state is _LedgerState.CLOSED:
                 return
             with self._conn:
                 self._conn.execute(
@@ -1466,7 +1474,7 @@ class LiveLedger:
             return False
         ts_i = int(ts_event) if ts_event is not None else time.time_ns()
         with self._lock:
-            if self._closed:
+            if self._state is _LedgerState.CLOSED:
                 return False
             with self._conn:
                 cur = self._conn.execute(
@@ -1495,7 +1503,7 @@ class LiveLedger:
             return None
         ts_i = int(ts_event)
         with self._lock:
-            if self._closed:
+            if self._state is _LedgerState.CLOSED:
                 return None
             with self._conn:
                 cur = self._conn.execute(
@@ -1532,7 +1540,7 @@ class LiveLedger:
             return
         ts_i = int(ts_event)
         with self._lock:
-            if self._closed:
+            if self._state is _LedgerState.CLOSED:
                 return
             if (
                 unrealized_pnl is None
@@ -1609,7 +1617,11 @@ class LiveLedger:
     def current_pnl_totals(self) -> tuple[float, float, float, int]:
         """Return ``(realized_pnl, unrealized_pnl, funding_pnl, open_positions)``."""
         with self._lock:
-            return (0.0, 0.0, 0.0, 0) if self._closed else self._query_pnl_totals_locked()
+            return (
+                (0.0, 0.0, 0.0, 0)
+                if self._state is _LedgerState.CLOSED
+                else self._query_pnl_totals_locked()
+            )
 
     def compact_equity_snapshots(
         self,
@@ -1647,7 +1659,7 @@ class LiveLedger:
         max_age = int(max_age_ns) if max_age_ns is not None else None
 
         with self._lock:
-            if self._closed:
+            if self._state is _LedgerState.CLOSED:
                 return 0
             if now_ns is not None:
                 anchor_ns = int(now_ns)
@@ -1957,7 +1969,7 @@ class LiveLedgerReader:
         if not self.path.is_file():
             raise FileNotFoundError(f"Ledger database not found: {self.path}")
         self._conn = _connect_readonly(self.path)
-        self._closed = False
+        self._state = _LedgerState.OPEN
         try:
             _require_current_schema(self.schema_version)
         except Exception:
@@ -1965,8 +1977,8 @@ class LiveLedgerReader:
             raise
 
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
+        if self._state is _LedgerState.OPEN:
+            self._state = _LedgerState.CLOSED
             self._conn.close()
 
     def __enter__(self) -> Self:

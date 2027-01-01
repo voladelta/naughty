@@ -75,6 +75,7 @@ lazy from naughty.compiler.persistence import (
     reconcile_open_state,
     save_strategy_state,
 )
+lazy from naughty.compiler.policy import PolicyStrategy
 lazy from naughty.compiler.precompute import (
     PrecomputedTapeState,
     PrecomputePhase,
@@ -85,7 +86,7 @@ lazy from naughty.compiler.precompute import (
 lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
 lazy from naughty.compiler.risk import RiskGuard, RiskLimits, RiskOnTrip, RiskTripRecord
 lazy from naughty.compiler.tape import _compile_tape
-lazy from naughty.compiler.valuation import _PortfolioValuation
+lazy from naughty.compiler.valuation import _ModelBarCache, _PortfolioValuation
 lazy from naughty.expr import (
     CompilationError,
     ExprDType,
@@ -157,7 +158,11 @@ class _RuntimePhase(StrEnum):
 
 class _WarmupSource(StrEnum):
     FRESH = "fresh"
-    CHECKPOINT = "checkpoint"
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckpointWarmup:
+    last_flushed_ts: int
 
 
 class _RunPhase(StrEnum):
@@ -374,12 +379,9 @@ class NaughtyStrategy(NautilusStrategy):
             if self._model_history_window > 0
             else {}
         )
-        self._warmup_source = _WarmupSource.FRESH
-        self._loaded_last_flushed_ts = -1
+        self._warmup_source: _WarmupSource | _CheckpointWarmup = _WarmupSource.FRESH
         self._runtime_phase = _RuntimePhase.NEW
-        self._last_model_bar_ts: int = -1
-        self._last_model_bars: Mapping[str, BarSnapshot] = frozendict()
-        self._last_model_aux: Mapping[str, Mapping[str, float]] = frozendict()
+        self._last_model_cache: _ModelBarCache | None = None
         self._observer: StrategyLifecycleObserver | None = None
         self._risk_guard: RiskGuard | None = (
             RiskGuard(config.risk_limits) if config.risk_limits is not None else None
@@ -973,8 +975,7 @@ class NaughtyStrategy(NautilusStrategy):
         if not watch_items:
             return {}
         precomp = self._precomp
-        if precomp.active and precomp.row >= 0:
-            row = precomp.row
+        if (row := precomp.active_row) is not None:
             return {
                 name: src_cols[idx][row]
                 for (name, _, _), (_, src_cols) in zip(watch_items, precomp.watch_cols, strict=True)
@@ -1113,7 +1114,7 @@ class NaughtyStrategy(NautilusStrategy):
     ) -> bool:
         """Causally precompute pure ``CompiledTape`` signals over exact quantized backtest bars."""
         if (
-            self._warmup_source is _WarmupSource.CHECKPOINT
+            isinstance(self._warmup_source, _CheckpointWarmup)
             or self._pre_hydrated_bar_types
             or self._cfg.is_live is True
             or not quantized_ohlcv_by_sym_tf
@@ -1430,8 +1431,11 @@ class NaughtyStrategy(NautilusStrategy):
             cross_sectional=cross_sectional,
             missing_bar=self._missing_bar,
             ffill_limit=self._ffill_limit,
-            loaded_from_state=self._warmup_source is _WarmupSource.CHECKPOINT,
-            loaded_last_flushed_ts=self._loaded_last_flushed_ts,
+            checkpoint_last_flushed_ts=(
+                self._warmup_source.last_flushed_ts
+                if isinstance(self._warmup_source, _CheckpointWarmup)
+                else None
+            ),
             live_aux_by_tf_sym=self._live_aux_by_tf_sym,
             last_ref_bar_ts=self._last_ref_bar_ts,
             feed_to_bar_type=self._feed_to_bar_type,
@@ -1543,8 +1547,7 @@ class NaughtyStrategy(NautilusStrategy):
                 bar_history[sym].append(BarHistoryEntry(ts_event=ts_event, bar=snap, aux=aux_proxy))
 
         precomp = self._precomp
-        if precomp.active and precomp.row >= 0 and precomp.model_base_cols:
-            row = precomp.row
+        if (row := precomp.active_row) is not None and precomp.model_base_cols:
             row_has_aux = (
                 bool(precomp.model_aux_has_any[row]) if precomp.model_aux_has_any else False
             )
@@ -1584,9 +1587,7 @@ class NaughtyStrategy(NautilusStrategy):
 
         bars_frozen = frozendict(bars_snap)
         aux_frozen = frozendict(aux_snap)
-        self._last_model_bar_ts = ts_event
-        self._last_model_bars = bars_frozen
-        self._last_model_aux = aux_frozen
+        self._last_model_cache = _ModelBarCache(ts_event=ts_event, bars=bars_frozen, aux=aux_frozen)
         model.on_bar(ts_event, bars_frozen, aux_frozen)
 
     def naughty_build_portfolio_context(
@@ -1602,9 +1603,7 @@ class NaughtyStrategy(NautilusStrategy):
             tape=self._tape,
             precomp=self._precomp,
             equity=equity,
-            last_model_bar_ts=self._last_model_bar_ts,
-            last_model_bars=self._last_model_bars,
-            last_model_aux=self._last_model_aux,
+            model_bar_cache=self._last_model_cache,
             bar_history=self._bar_history,
             model_history_window=self._model_history_window,
             signed_qtys=signed_qtys,
@@ -1630,30 +1629,29 @@ class NaughtyStrategy(NautilusStrategy):
     def naughty_finalize_base_step(self, ts_event: int, *, allow_orders: bool) -> None:
         precomp = self._precomp
         val = self._valuation
-        # Ultra-fast flat no-signal path for precomputed Mode A (single- and multi-asset)
         if (
             allow_orders
             and self._risk_guard is None
             and self._run_phase is _RunPhase.ACTIVE
-            and precomp.active
             and self._plan.mode is StrategyMode.MODE_A
             and (flat_cash := val.cached_flat_cash) is not None
             and not val.open_inst_ids
+            and (row := precomp.active_row) is not None
+            and not precomp.any_flat_entry[row]
+            and self._mode_a.is_all_flat_ready()
         ):
-            row = precomp.row
-            if row >= 0 and not precomp.any_flat_entry[row] and self._mode_a.is_all_flat_ready():
-                if self._watch_items:
-                    cols = self._watched_cols
-                    ts_col = cols["ts_event"]
-                    sym_col = cols["symbol"]
-                    for sym_i, sym in enumerate(self._tradable_symbols):
-                        ts_col.append(ts_event)
-                        sym_col.append(sym)
-                        for dst_col, src_cols in precomp.watch_cols:
-                            dst_col.append(src_cols[sym_i][row])
-                self._equity_ts.append(ts_event)
-                self._equity_vals.append(flat_cash)
-                return
+            if self._watch_items:
+                cols = self._watched_cols
+                ts_col = cols["ts_event"]
+                sym_col = cols["symbol"]
+                for sym_i, sym in enumerate(self._tradable_symbols):
+                    ts_col.append(ts_event)
+                    sym_col.append(sym)
+                    for dst_col, src_cols in precomp.watch_cols:
+                        dst_col.append(src_cols[sym_i][row])
+            self._equity_ts.append(ts_event)
+            self._equity_vals.append(flat_cash)
+            return
 
         if self._portfolio_model is not None:
             self.naughty_notify_portfolio_bar(ts_event)
@@ -1743,7 +1741,7 @@ class NaughtyStrategy(NautilusStrategy):
             lifecycles=self._lifecycles,
             order_to_tradable_idx=self._order_to_tradable_idx,
             rebalancer=self._rebalancer,
-            loaded_from_state=self._warmup_source is _WarmupSource.CHECKPOINT,
+            loaded_from_state=isinstance(self._warmup_source, _CheckpointWarmup),
             cache=self.cache,
             portfolio=self.portfolio,
             clock=self.clock,
@@ -1835,8 +1833,11 @@ class NaughtyStrategy(NautilusStrategy):
             last_ref_bar_ts=self._last_ref_bar_ts,
             aux_series=self._aux_series,
             live_aux_by_tf_sym=self._live_aux_by_tf_sym,
-            loaded_from_state=self._warmup_source is _WarmupSource.CHECKPOINT,
-            loaded_last_flushed_ts=self._loaded_last_flushed_ts,
+            checkpoint_last_flushed_ts=(
+                self._warmup_source.last_flushed_ts
+                if isinstance(self._warmup_source, _CheckpointWarmup)
+                else None
+            ),
             portfolio_model=self._portfolio_model,
             bar_history=self._bar_history,
             model_history_window=self._model_history_window,
@@ -1852,6 +1853,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._runtime_phase = _RuntimePhase.STOPPED
         precomp = self._precomp
         if precomp.phase is PrecomputePhase.COLLECTING:
+            assert precomp.cur_ts is not None
             self._flush_precomp_ts(precomp.cur_ts, allow_orders=False)
         pending = self._barrier.flush_pending(self.clock)
         if pending is not None:
@@ -1902,11 +1904,8 @@ class NaughtyStrategy(NautilusStrategy):
         self._mode_b.next_flatten_ns = None
         self._runtime_phase = _RuntimePhase.NEW
         self._warmup_source = _WarmupSource.FRESH
-        self._loaded_last_flushed_ts = -1
         self._valuation.reset()
-        self._last_model_bar_ts = -1
-        self._last_model_bars = frozendict()
-        self._last_model_aux = frozendict()
+        self._last_model_cache = None
         self._precomp.reset_cursors()
         if self._plan.mode is StrategyMode.MODE_POLICY:
             self.naughty_policy_reset()
@@ -1952,13 +1951,12 @@ class NaughtyStrategy(NautilusStrategy):
         )
         if not loaded_ok:
             return
-        self._loaded_last_flushed_ts = last_ts
         self._mode_b.next_flatten_ns = mb_flat_ns
         self._run_phase = _RunPhase.HALTED if halted else _RunPhase.ACTIVE
         self._halt_reason = halt_reason if halted else None
         self._precomp.disable()
         self._valuation.invalidate_equity()
-        self._warmup_source = _WarmupSource.CHECKPOINT
+        self._warmup_source = _CheckpointWarmup(last_flushed_ts=last_ts)
 
     # --- Bar Ingestion & Barrier Dispatch ---
 
@@ -1987,16 +1985,17 @@ class NaughtyStrategy(NautilusStrategy):
             ts_event = int(bar.ts_event)
             bctx = self._barrier.ctx
             if bctx.phase is not BarrierPhase.COLLECTING:
-                # Flush any partially collected earlier timestamp before advancing or falling back
                 if phase is PrecomputePhase.COLLECTING:
-                    if ts_event == precomp.cur_ts:
+                    cur_ts = precomp.cur_ts
+                    assert cur_ts is not None
+                    if ts_event == cur_ts:
                         if precomp.collect_bar(ts_event):
                             self._flush_precomp_ts(ts_event, allow_orders=True)
                         return
-                    if ts_event < precomp.cur_ts:
+                    if ts_event < cur_ts:
                         self._barrier.late_bars += 1
                         return
-                    self._flush_precomp_ts(precomp.cur_ts, allow_orders=True)
+                    self._flush_precomp_ts(cur_ts, allow_orders=True)
 
                 if ts_event <= bctx.last_flushed_ts_event:
                     self._barrier.late_bars += 1
@@ -2092,8 +2091,7 @@ class NaughtyStrategy(NautilusStrategy):
         ts_col = cols["ts_event"]
         sym_col = cols["symbol"]
         precomp = self._precomp
-        if precomp.active and precomp.row >= 0:
-            row = precomp.row
+        if (row := precomp.active_row) is not None:
             w_cols = precomp.watch_cols
             for sym_i, sym in enumerate(self._tradable_symbols):
                 ts_col.append(ts_event)
@@ -2429,8 +2427,6 @@ def compile_strategy(
     if strategy.runtime_cls is not None:
         runtime_cls = strategy.runtime_cls
     elif plan.mode is StrategyMode.MODE_POLICY:
-        from naughty.compiler.policy import PolicyStrategy  # noqa: PLC0415
-
         runtime_cls = PolicyStrategy
     else:
         runtime_cls = NaughtyStrategy

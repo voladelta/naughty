@@ -1,7 +1,5 @@
 """Tests for the universal research benchmark fixtures and deterministic grader."""
 
-from __future__ import annotations
-
 import json
 import math
 import sqlite3

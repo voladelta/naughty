@@ -1,10 +1,10 @@
 """Tests for @stateful_indicator, arm_on_close, run(observer=...), and public runtime API."""
 
-from __future__ import annotations
-
 import json
 import math
 import pickle
+import subprocess
+import sys
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -508,3 +508,26 @@ def test_stateful_indicator_optional_update_default_and_lossless_state_encoding(
     assert math.isinf(decoded["ninf"]) and decoded["ninf"] < 0
     assert decoded["literal_str"] == "__naughty_nan__"
     assert decoded["escaped"] == {"__naughty_nonfinite__": "nan"}
+
+
+def test_streams_and_oxarchive_do_not_eagerly_import_polars() -> None:
+    """Importing live/adapter modules must not eagerly load Polars on Python 3.15."""
+    code = (
+        "import sys\n"
+        "import naughty\n"
+        "import naughty.streams\n"
+        "import naughty.live.node\n"
+        "import naughty.live.service\n"
+        "import naughty.adapters.hyperliquid\n"
+        "import naughty.adapters.oxarchive\n"
+        "import naughty.adapters.oxarchive.adapter\n"
+        "import naughty.adapters.oxarchive.cache\n"
+        "assert 'polars' not in sys.modules, 'polars was eagerly imported'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout

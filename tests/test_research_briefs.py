@@ -1,7 +1,5 @@
 """Regression checks for discovery isolation and current evidence in briefs."""
 
-from __future__ import annotations
-
 import json
 import runpy
 import shutil

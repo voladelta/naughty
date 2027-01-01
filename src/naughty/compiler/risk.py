@@ -181,7 +181,7 @@ class RiskGuard:
     def reset(self) -> None:
         self.state: RiskBreakerState = RiskBreakerState.ARMED
         self.high_water_mark: float = math.nan
-        self.daily_anchor_day: int = -1
+        self.daily_anchor_day: int | None = None
         self.daily_anchor_equity: float = math.nan
         self.last_equity: float = math.nan
         self.consecutive_rejections: int = 0
@@ -242,8 +242,10 @@ class RiskGuard:
         if eq > 0.0 and (not math.isfinite(self.high_water_mark) or eq > self.high_water_mark):
             self.high_water_mark = eq
 
-        day_ord = int(ts_event) // _DAY_NS if ts_event > 0 else -1
-        if day_ord >= 0 and day_ord > self.daily_anchor_day:
+        day_ord = int(ts_event) // _DAY_NS if ts_event > 0 else None
+        if day_ord is not None and (
+            self.daily_anchor_day is None or day_ord > self.daily_anchor_day
+        ):
             self.daily_anchor_day = day_ord
             self.daily_anchor_equity = eq
         elif not math.isfinite(self.daily_anchor_equity) and eq > 0.0:
@@ -374,7 +376,7 @@ class RiskGuard:
         return {
             "state": self.state.value,
             "high_water_mark": _encode_opt_float(self.high_water_mark),
-            "daily_anchor_day": int(self.daily_anchor_day),
+            "daily_anchor_day": -1 if self.daily_anchor_day is None else int(self.daily_anchor_day),
             "daily_anchor_equity": _encode_opt_float(self.daily_anchor_equity),
             "last_equity": _encode_opt_float(self.last_equity),
             "consecutive_rejections": int(self.consecutive_rejections),
@@ -394,7 +396,7 @@ class RiskGuard:
             self.state = RiskBreakerState.ARMED
         self.high_water_mark = _decode_opt_float(data.get("high_water_mark"))
         day = _parse_opt_int(data.get("daily_anchor_day"))
-        self.daily_anchor_day = day if day is not None else -1
+        self.daily_anchor_day = day if day is not None and day >= 0 else None
         self.daily_anchor_equity = _decode_opt_float(data.get("daily_anchor_equity"))
         self.last_equity = _decode_opt_float(data.get("last_equity"))
         self.consecutive_rejections = _parse_opt_int(data.get("consecutive_rejections")) or 0

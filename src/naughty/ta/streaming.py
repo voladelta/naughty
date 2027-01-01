@@ -317,10 +317,6 @@ class StreamingRollingStats:
     ddof: int = 1
     update: Callable[[float], float] = field(init=False, repr=False, compare=False)
     _reset_op: Callable[[], None] = field(init=False, repr=False, compare=False)
-    _ring: RingBuffer | None = field(init=False, repr=False, compare=False, default=None)
-    _scratch: np.ndarray | None = field(init=False, repr=False, compare=False, default=None)
-    _dq_idx: deque[int] | None = field(init=False, repr=False, compare=False, default=None)
-    _var: _StreamingVariance | None = field(init=False, repr=False, compare=False, default=None)
     _value: float = field(init=False, repr=False, compare=False, default=math.nan)
     _initialized: bool = field(init=False, repr=False, compare=False, default=False)
 

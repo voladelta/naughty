@@ -1,7 +1,5 @@
 """Deterministic evaluator fixtures. Distribute only researcher_view(bundle)."""
 
-from __future__ import annotations
-
 import math
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta

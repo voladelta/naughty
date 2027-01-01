@@ -1,7 +1,5 @@
 """Tests for CLI Redis execution cache flags and systemd/warmup restart resilience."""
 
-from __future__ import annotations
-
 import gc
 import shutil
 import socket

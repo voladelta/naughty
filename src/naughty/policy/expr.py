@@ -1,7 +1,5 @@
 """Pure, typed policy expression AST evaluated against engine facts and market tape slots."""
 
-from __future__ import annotations
-
 import builtins
 import dataclasses
 import math
@@ -393,7 +391,7 @@ def tick_size() -> PolicyExpr:
     return PolicyExpr("tick_size", (), _FLOAT)
 
 
-def _fact(op: str, field: str, dtypes: dict[str, ExprDType]) -> PolicyExpr:
+def _fact(op: str, field: str, dtypes: Mapping[str, ExprDType]) -> PolicyExpr:
     try:
         dtype = dtypes[field]
     except KeyError as exc:
@@ -401,43 +399,51 @@ def _fact(op: str, field: str, dtypes: dict[str, ExprDType]) -> PolicyExpr:
     return PolicyExpr(op, (field,), dtype)
 
 
-_POS_DTYPES: Final = {
-    "qty": _FLOAT,
-    "abs_qty": _FLOAT,
-    "avg_entry_px": _FLOAT,
-    "entry_notional": _FLOAT,
-    "is_long": _BOOL,
-    "is_flat": _BOOL,
-}
-_WALLET_DTYPES: Final = {
-    "initial": _FLOAT,
-    "realized": _FLOAT,
-    "fees": _FLOAT,
-    "funding": _FLOAT,
-    "net_realized": _FLOAT,
-    "balance": _FLOAT,
-    "equity": _FLOAT,
-}
-_BAR_DTYPES: Final = {
-    "open": _FLOAT,
-    "high": _FLOAT,
-    "low": _FLOAT,
-    "close": _FLOAT,
-    "after_last_fill": _BOOL,
-}
-_FILL_DTYPES: Final = {
-    "qty": _FLOAT,
-    "px": _FLOAT,
-    "is_buy": _BOOL,
-    "is_sell": _BOOL,
-    "commission": _FLOAT,
-}
+_POS_DTYPES: Final[frozendict[str, ExprDType]] = frozendict(
+    {
+        "qty": _FLOAT,
+        "abs_qty": _FLOAT,
+        "avg_entry_px": _FLOAT,
+        "entry_notional": _FLOAT,
+        "is_long": _BOOL,
+        "is_flat": _BOOL,
+    }
+)
+_WALLET_DTYPES: Final[frozendict[str, ExprDType]] = frozendict(
+    {
+        "initial": _FLOAT,
+        "realized": _FLOAT,
+        "fees": _FLOAT,
+        "funding": _FLOAT,
+        "net_realized": _FLOAT,
+        "balance": _FLOAT,
+        "equity": _FLOAT,
+    }
+)
+_BAR_DTYPES: Final[frozendict[str, ExprDType]] = frozendict(
+    {
+        "open": _FLOAT,
+        "high": _FLOAT,
+        "low": _FLOAT,
+        "close": _FLOAT,
+        "after_last_fill": _BOOL,
+    }
+)
+_FILL_DTYPES: Final[frozendict[str, ExprDType]] = frozendict(
+    {
+        "qty": _FLOAT,
+        "px": _FLOAT,
+        "is_buy": _BOOL,
+        "is_sell": _BOOL,
+        "commission": _FLOAT,
+    }
+)
 
 
 class _Namespace:
     __slots__ = ("_dtypes", "_op")
 
-    def __init__(self, op: str, dtypes: dict[str, ExprDType]) -> None:
+    def __init__(self, op: str, dtypes: Mapping[str, ExprDType]) -> None:
         self._op = op
         self._dtypes = dtypes
 

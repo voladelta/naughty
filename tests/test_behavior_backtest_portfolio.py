@@ -4,6 +4,7 @@ import gc
 import json
 import math
 import pickle
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -2157,3 +2158,52 @@ def test_pause_preserves_net_exit_only_after_hedge_removal(
     assert model.target_weights(ctx) == ({"BTC": expected} if expected else {})
     model.paused = False
     assert model.target_weights(ctx) == {"BTC": remaining}
+
+
+def test_session_plumbs_bar_execution_and_adaptive_ordering() -> None:
+    """Verify VenueSpec bar execution flags reach BacktestEngine.add_venue."""
+    base_venue = replace(PRESET_VENUES["BINANCE_PERP"], fees=Fees(maker=0.0, taker=0.0))
+
+    t0 = datetime(2024, 1, 1, tzinfo=UTC)
+    rows = [
+        (100.0, 100.0, 100.0, 100.0),
+        (96.0, 106.0, 94.0, 101.0),
+        (101.0, 101.0, 101.0, 101.0),
+    ]
+    bars = pl.DataFrame(
+        {
+            "timestamp": [t0 + timedelta(hours=i) for i in range(len(rows))],
+            "open": [r[0] for r in rows],
+            "high": [r[1] for r in rows],
+            "low": [r[2] for r in rows],
+            "close": [r[3] for r in rows],
+            "volume": [100.0] * len(rows),
+        }
+    )
+    strat = (
+        nt.Strategy("bar_exec_probe")
+        .long(enter=nt.close == 100.0)
+        .size(qty=10.0)
+        .stop_loss(offset=5.0)
+        .take_profit(offset=5.0)
+    )
+
+    res_default = nt.run(strat, data=bars, timeframe="1h", venue=base_venue)
+    res_adaptive = nt.run(
+        strat,
+        data=bars,
+        timeframe="1h",
+        venue=replace(base_venue, bar_adaptive_high_low_ordering=True),
+    )
+    res_no_bar_exec = nt.run(
+        strat,
+        data=bars,
+        timeframe="1h",
+        venue=replace(base_venue, bar_execution=False),
+    )
+
+    assert res_default.trades().height == 1
+    assert res_adaptive.trades().height == 1
+    assert float(res_default.metrics["total_return"]) > 0.0
+    assert float(res_adaptive.metrics["total_return"]) < 0.0
+    assert res_no_bar_exec.trades().height == 0

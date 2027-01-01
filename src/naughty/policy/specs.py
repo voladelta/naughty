@@ -1,7 +1,5 @@
 """Immutable specifications for Naughty's declarative position-policy DSL."""
 
-from __future__ import annotations
-
 import json
 import math
 from dataclasses import dataclass, field

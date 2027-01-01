@@ -1,7 +1,5 @@
 """Capability-driven 0xArchive historical & live-warmup adapter facade."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 import math
@@ -111,6 +109,9 @@ class _BacktestCandidates:
     auto_discovered: bool
 
 
+type _PlDataFrame = pl.DataFrame
+
+
 @dataclass(frozen=True, slots=True)
 class _BacktestLoadCtx:
     tf_clean: str
@@ -119,7 +120,7 @@ class _BacktestLoadCtx:
     load_streams: frozenset[str]
     use_1h_fast: bool
     auto_discovered: bool
-    consolidated_frames: Mapping[str, pl.DataFrame]
+    consolidated_frames: Mapping[str, _PlDataFrame]
     consolidated_catalog: Collection[str]
 
 

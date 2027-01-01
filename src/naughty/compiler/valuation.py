@@ -55,6 +55,15 @@ class _StepMarkPhase(StrEnum):
     CACHED = "cached"
 
 
+@dataclass(frozen=True, slots=True)
+class _ModelBarCache:
+    """Snapshot of the most recent model bar passed to ``PortfolioModel.on_bar``."""
+
+    ts_event: int
+    bars: Mapping[str, BarSnapshot]
+    aux: Mapping[str, Mapping[str, float]]
+
+
 class _PortfolioValuation:
     """Manages cached instrument/venue metadata, open-position tracking, and MTM equity."""
 
@@ -227,8 +236,7 @@ class _PortfolioValuation:
         precomp: PrecomputedTapeState,
         cache: Any,
     ) -> float:
-        if precomp.active and precomp.row >= 0:
-            row = precomp.row
+        if (row := precomp.active_row) is not None:
             px = precomp.close_lists[sym_idx][row]
             if _isfinite(px) and px > 0.0:
                 return px
@@ -530,9 +538,7 @@ class _PortfolioValuation:
         tape: CompiledTape,
         precomp: PrecomputedTapeState,
         equity: float,
-        last_model_bar_ts: int,
-        last_model_bars: Mapping[str, BarSnapshot],
-        last_model_aux: Mapping[str, Mapping[str, float]],
+        model_bar_cache: _ModelBarCache | None,
         bar_history: dict[str, deque[BarHistoryEntry]],
         model_history_window: int,
         signed_qtys: np.ndarray | None = None,
@@ -540,9 +546,9 @@ class _PortfolioValuation:
     ) -> PortfolioContext:
         ohlcv_base, base_active, base_ffilled, _ = precomp.base_step_arrays(tape)
 
-        reuse_snaps = last_model_bar_ts == ts_event
-        cached_bars = last_model_bars if reuse_snaps else None
-        cached_aux = last_model_aux if reuse_snaps else None
+        reuse_snaps = model_bar_cache is not None and model_bar_cache.ts_event == ts_event
+        cached_bars = model_bar_cache.bars if reuse_snaps else None
+        cached_aux = model_bar_cache.aux if reuse_snaps else None
         aux_cols = tape.aux_name_to_col
 
         close_map: dict[str, float] = {}

@@ -45,7 +45,7 @@ def main() -> None:
     parser.add_argument("file", type=Path)
     args = parser.parse_args()
     try:
-        report = diagnose(json.loads(args.file.read_text(encoding="utf-8")))
+        report = diagnose(json.loads(args.file.read_text()))
     except (TypeError, ValueError, OSError) as e:
         parser.error(str(e))
     print(json.dumps(report, indent=2))

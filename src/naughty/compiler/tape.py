@@ -1432,11 +1432,13 @@ class BarStateSnapshot:
 
 _UDF_FLOAT_KEY: Final[str] = "__naughty_nonfinite__"
 _UDF_ESCAPE_KEY: Final[str] = "__naughty_escaped__"
-_UDF_NONFINITE_DECODE: Final[dict[str, float]] = {
-    "nan": _NAN,
-    "inf": float("inf"),
-    "-inf": float("-inf"),
-}
+_UDF_NONFINITE_DECODE: Final[frozendict[str, float]] = frozendict(
+    {
+        "nan": _NAN,
+        "inf": float("inf"),
+        "-inf": float("-inf"),
+    }
+)
 
 
 def _encode_udf_value(val: Any) -> Any:

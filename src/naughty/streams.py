@@ -1,7 +1,5 @@
 """Pluggable auxiliary stream registry, standard stream leaves, and adapter protocols."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from functools import cache
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable

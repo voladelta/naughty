@@ -1,7 +1,5 @@
 """Versioned benchmark contract for domain-agnostic research evaluation."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from typing import Any
 

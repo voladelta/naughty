@@ -85,7 +85,7 @@ def _scaffold_project(
         src_node = project_src.joinpath(*src_rel.split("/"))
         if not src_node.is_file():
             raise CliError(f"Bundled template file is missing: {src_rel}", hint=reinstall_hint)
-        text = src_node.read_text(encoding="utf-8")
+        text = src_node.read_text()
         if should_render:
             for key, val in replacements.items():
                 text = text.replace(f"{{{{{key}}}}}", val)

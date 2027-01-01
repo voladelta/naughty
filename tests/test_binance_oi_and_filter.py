@@ -1,7 +1,5 @@
 """Tests for Binance Vision 5m Open Interest (metrics) loading and symbol/contract filtering."""
 
-from __future__ import annotations
-
 import io
 import math
 import zipfile

@@ -1192,8 +1192,7 @@ class _ModeAExecutor:
             return
         plan = self._plan
         uni_slot = plan.universe_where_slot
-        use_precomp = precomp.active and precomp.row >= 0
-        prow = precomp.row
+        prow = precomp.active_row
         lifecycles = self._lifecycles
         tape = self._tape
         _, base_active, _, base_stale = precomp.base_step_arrays(tape)
@@ -1202,7 +1201,7 @@ class _ModeAExecutor:
         has_dynamic_risk = self._has_dynamic_risk
         stray_retry = self._stray_flatten_retry_idxs
 
-        if use_precomp:
+        if prow is not None:
             blists = precomp.blists
             flat_entry_mask = precomp.flat_entry_mask
             le_lists = blists[plan.long_enter_slot] if plan.long_enter_slot is not None else None
@@ -1229,7 +1228,7 @@ class _ModeAExecutor:
             state = ctx.state
             # Lockouts and working orders must still advance on bars without signals.
             if (
-                use_precomp
+                prow is not None
                 and state is LifecycleState.FLAT_READY
                 and not flat_entry_mask[idx][prow]
             ):
@@ -1259,7 +1258,7 @@ class _ModeAExecutor:
                 eligible_flat_indices.append(idx)
                 continue
 
-            if use_precomp:
+            if prow is not None:
                 long_en = le_lists[idx][prow] if le_lists is not None else False
                 long_ex = lx_lists[idx][prow] if lx_lists is not None else False
                 short_en = se_lists[idx][prow] if se_lists is not None else False
@@ -1323,11 +1322,11 @@ class _ModeAExecutor:
                 continue
             if uni_slot is not None and not (
                 uni_lists[idx][prow]
-                if uni_lists is not None
+                if (prow is not None and uni_lists is not None)
                 else precomp.read_bool(tape, uni_slot, idx)
             ):
                 continue
-            if use_precomp:
+            if prow is not None:
                 long_en = le_lists[idx][prow] if le_lists is not None else False
                 short_en = se_lists[idx][prow] if se_lists is not None else False
             else:

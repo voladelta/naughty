@@ -1,7 +1,5 @@
 """Deterministic grading for the universal research benchmark."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import math

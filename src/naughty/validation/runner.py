@@ -5,7 +5,7 @@ import logging
 import math
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Any, Final, Literal
+from typing import Any, ClassVar, Final, Literal
 lazy from collections.abc import Callable, Sequence
 lazy from types import SimpleNamespace
 
@@ -153,7 +153,7 @@ class MCPTResult:
     selected_params: dict[str, Any]
     oos_start_ts: int | None = None
 
-    __hash__ = None  # type: ignore[assignment]
+    __hash__: ClassVar[None] = None
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, MCPTResult):
@@ -229,7 +229,7 @@ class WalkForwardResult:
         default_factory=lambda: np.empty(0, dtype=np.float64), repr=False
     )
 
-    __hash__ = None  # type: ignore[assignment]
+    __hash__: ClassVar[None] = None
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, WalkForwardResult):

@@ -1,7 +1,5 @@
 """Local Parquet cache discovery and session loading for 0xArchive."""
 
-from __future__ import annotations
-
 import math
 import os
 import re
@@ -775,9 +773,12 @@ def _parse_utc_bound_ns(raw: str | date | datetime, *, is_end: bool) -> int:
 _PACKED_KEY_MUL: Final[int] = 1 << 32
 
 
+type _PolarsDataType = pl.DataType
+
+
 @dataclass(frozen=True, slots=True)
 class _ArchiveHeader:
-    schema: dict[str, pl.DataType]
+    schema: dict[str, _PolarsDataType]
     sym_col: str
     ts_col: str
 

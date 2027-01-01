@@ -1,7 +1,5 @@
 """Exploratory four-hour cross-sectional forecasts (Polars + NumPy). Use development files only."""
 
-from __future__ import annotations
-
 import argparse
 from pathlib import Path
 
@@ -201,7 +199,9 @@ def _unstack_panel(frame: pl.DataFrame) -> dict[str, pl.DataFrame]:
     row_ts = frame["t"].dt.epoch("ns").to_numpy()
     r_idx = np.searchsorted(ts_ns, row_ts)
     coin_map = {c: i for i, c in enumerate(coins)}
-    c_idx = np.fromiter((coin_map[c] for c in frame["coin"].to_list()), dtype=np.int64, count=len(frame))
+    c_idx = np.fromiter(
+        (coin_map[c] for c in frame["coin"].to_list()), dtype=np.int64, count=len(frame)
+    )
     shape = (len(ts_ns), len(coins))
     data: dict[str, pl.DataFrame] = {}
     for col in frame.columns:
@@ -567,7 +567,9 @@ def diagnostics(
         common &= np.isfinite(_split(signal)[2])
     common &= common.sum(axis=1, keepdims=True) >= 12
 
-    month_strs = np.array(t.dt.strftime("%Y-%m").to_list()) if t is not None else np.array(["all"] * len(y))
+    month_strs = (
+        np.array(t.dt.strftime("%Y-%m").to_list()) if t is not None else np.array(["all"] * len(y))
+    )
     uniq_months = sorted(set(month_strs.tolist()))
 
     adjusted_cols: dict[str, object] = {"t": t} if t is not None else {}
@@ -661,18 +663,30 @@ def diagnostics(
                 "bars": len(valid_idx),
                 "first": str(t[int(valid_idx[0])]) if t is not None else str(valid_idx[0]),
                 "last": str(t[int(valid_idx[-1])]) if t is not None else str(valid_idx[-1]),
-                "adjusted_ic": float(np.nanmean(residual)) if np.isfinite(residual).any() else float("nan"),
+                "adjusted_ic": float(np.nanmean(residual))
+                if np.isfinite(residual).any()
+                else float("nan"),
                 "adjusted_low": rlo,
                 "adjusted_high": rhi,
-                "common_ic": float(np.nanmean(paired)) if np.isfinite(paired).any() else float("nan"),
+                "common_ic": float(np.nanmean(paired))
+                if np.isfinite(paired).any()
+                else float("nan"),
                 "common_bars": int(np.isfinite(paired).sum()),
-                "p95_peak_fraction_1m": float(np.quantile(pf_fin, 0.95)) if len(pf_fin) else float("nan"),
+                "p95_peak_fraction_1m": float(np.quantile(pf_fin, 0.95))
+                if len(pf_fin)
+                else float("nan"),
                 "funded_bars": len(carry_sub),
-                "funding_pnl_bps": float(carry_sub.mean() * 1e4) if len(carry_sub) else float("nan"),
-                "funded_net_bps": float(net_carry_sub.mean() * 1e4) if len(net_carry_sub) else float("nan"),
+                "funding_pnl_bps": float(carry_sub.mean() * 1e4)
+                if len(carry_sub)
+                else float("nan"),
+                "funded_net_bps": float(net_carry_sub.mean() * 1e4)
+                if len(net_carry_sub)
+                else float("nan"),
                 "gross_bps": float(gross[s0:s1].mean() * 1e4),
                 "turnover": float(turn[s0:s1].mean()),
-                "break_even_bps": float(gross[s0:s1].sum() * 1e4 / turn_sum) if turn_sum > 0 else float("nan"),
+                "break_even_bps": float(gross[s0:s1].sum() * 1e4 / turn_sum)
+                if turn_sum > 0
+                else float("nan"),
                 "net_bps": float(net[s0:s1].mean() * 1e4),
                 "coins": int(np.any(np.isfinite(xa), axis=0).sum()),
                 "mean_names": float(np.isfinite(xa[valid_idx]).sum(axis=1).mean()),
@@ -683,10 +697,18 @@ def diagnostics(
                 "months": cnt_m,
                 "liquid_ic": float(np.nanmean(ic(_wrap(t, cols, np.where(liquid, xa, np.nan)), y))),
                 "other_ic": float(np.nanmean(ic(_wrap(t, cols, np.where(~liquid, xa, np.nan)), y))),
-                "residual_ic": float(np.nanmean(partial(x, y, signals["reversal"]))) if name != "reversal" else float("nan"),
-                "positive_coin_fraction": float((per_coin_fin > 0).mean()) if len(per_coin_fin) else float("nan"),
-                "lobo_net_bps": float((np.nansum(per_coin_fin) - np.nanmax(per_coin_fin)) * 1e4) if len(per_coin_fin) >= 2 else float("nan"),
-                "spread_bps": float(np.nanmean(spread) * 1e4) if np.isfinite(spread).any() else float("nan"),
+                "residual_ic": float(np.nanmean(partial(x, y, signals["reversal"])))
+                if name != "reversal"
+                else float("nan"),
+                "positive_coin_fraction": float((per_coin_fin > 0).mean())
+                if len(per_coin_fin)
+                else float("nan"),
+                "lobo_net_bps": float((np.nansum(per_coin_fin) - np.nanmax(per_coin_fin)) * 1e4)
+                if len(per_coin_fin) >= 2
+                else float("nan"),
+                "spread_bps": float(np.nanmean(spread) * 1e4)
+                if np.isfinite(spread).any()
+                else float("nan"),
             }
         )
 
@@ -698,7 +720,9 @@ def diagnostics(
     pl.DataFrame(rows).write_csv(out / "factors.csv")
 
 
-def check_fixed(signals: dict[str, pl.DataFrame], y: pl.DataFrame, cost: float, out: Path, name: str) -> None:
+def check_fixed(
+    signals: dict[str, pl.DataFrame], y: pl.DataFrame, cost: float, out: Path, name: str
+) -> None:
     """Follow one frozen forecast on a new period without ranking alternatives."""
     if name not in signals:
         raise ValueError(f"Unknown fixed factor: {name}")
@@ -706,7 +730,11 @@ def check_fixed(signals: dict[str, pl.DataFrame], y: pl.DataFrame, cost: float, 
     market = _row_mean_nan(ya)
     paths_cols: dict[str, object] = {"t": t} if t is not None else {}
     paths_cols["equal_market"] = market
-    day_strs = np.array(t.dt.strftime("%Y-%m-%d").to_list()) if t is not None else np.array(["all"] * len(y))
+    day_strs = (
+        np.array(t.dt.strftime("%Y-%m-%d").to_list())
+        if t is not None
+        else np.array(["all"] * len(y))
+    )
     uniq_days, day_codes = np.unique(day_strs, return_inverse=True)
 
     rows = []
@@ -736,7 +764,9 @@ def check_fixed(signals: dict[str, pl.DataFrame], y: pl.DataFrame, cost: float, 
                 "lower_bps": float(1e4 * lo),
                 "upper_bps": float(1e4 * hi),
                 "market_beta": beta,
-                "intercept_bps": float(1e4 * np.nanmean(alpha)) if np.isfinite(alpha).any() else float("nan"),
+                "intercept_bps": float(1e4 * np.nanmean(alpha))
+                if np.isfinite(alpha).any()
+                else float("nan"),
                 "without_best_day_bps": float(1e4 * net[day_codes != best_day].mean()),
                 "positive_days": int(np.count_nonzero(daily > 0)),
                 "days": len(uniq_days),
@@ -766,7 +796,7 @@ def run(
     data = _unstack_panel(frame)
     t_all = data["px"]["t"]
     t_ns = t_all.dt.epoch("ns").to_numpy()
-    step_ns = int(round(step_hours * 3600 * 10**9))
+    step_ns = round(step_hours * 3600 * 10**9)
     if len(t_ns) > 1 and not np.all(np.diff(t_ns) == step_ns):
         raise ValueError(f"missing {step_hours:g}-hour buckets")
     pool_all, signals_all = features(data, size=pool_size, leader=leader, step_hours=step_hours)
@@ -796,12 +826,18 @@ def run(
     _, _, miss_arr = _split(missing)
     mr, mc = np.nonzero(miss_arr)
     pl.DataFrame(
-        {"t": t_idx.gather(mr.tolist()), "coin": [cols[j] for j in mc], "estimated": [True] * len(mr)}
+        {
+            "t": t_idx.gather(mr.tolist()),
+            "coin": [cols[j] for j in mc],
+            "estimated": [True] * len(mr),
+        }
     ).write_csv(out / "estimated_exits.csv")
     pool.write_csv(out / "universe.csv")
     _, _, usd_all = _split(data["usd"])
     raw_rank = _row_rank_first_desc(_roll_mean(usd_all, 42)[idx_mask])
-    _write_wide_csv(t_idx, cols, np.where(raw_rank <= target_pool, raw_rank, np.nan), out / "top72.csv")
+    _write_wide_csv(
+        t_idx, cols, np.where(raw_rank <= target_pool, raw_rank, np.nan), out / "top72.csv"
+    )
 
     if fixed:
         check_fixed(signals, y, bps / 10000.0, out, fixed)
@@ -818,7 +854,7 @@ def run(
         "t": t_idx.gather(rr.tolist()),
         "coin": [cols[j] for j in cc],
     }
-    for name, mat in zip(sig_names, sig_mats):
+    for name, mat in zip(sig_names, sig_mats, strict=True):
         feat_dict[name] = mat[rr, cc]
     pl.DataFrame(feat_dict).write_parquet(out / "features.parquet")
 
@@ -835,14 +871,16 @@ def run(
                 z = (xa_t - mu) / sd
             hi = np.isfinite(z) & np.isfinite(ya_t) & (z >= tail_z)
             lo = np.isfinite(z) & np.isfinite(ya_t) & (z <= -tail_z)
-            tail_rows.append({
-                "factor": name,
-                "tail_z": float(tail_z),
-                "hi_events": int(hi.sum()),
-                "hi_mean_bps": float(1e4 * np.nanmean(ya_t[hi])) if hi.any() else float("nan"),
-                "lo_events": int(lo.sum()),
-                "lo_mean_bps": float(1e4 * np.nanmean(ya_t[lo])) if lo.any() else float("nan"),
-            })
+            tail_rows.append(
+                {
+                    "factor": name,
+                    "tail_z": float(tail_z),
+                    "hi_events": int(hi.sum()),
+                    "hi_mean_bps": float(1e4 * np.nanmean(ya_t[hi])) if hi.any() else float("nan"),
+                    "lo_events": int(lo.sum()),
+                    "lo_mean_bps": float(1e4 * np.nanmean(ya_t[lo])) if lo.any() else float("nan"),
+                }
+            )
         pl.DataFrame(tail_rows).write_csv(out / "tail_events.csv")
 
 
@@ -854,11 +892,33 @@ if __name__ == "__main__":
     parser.add_argument("--bps", type=float, default=5)
     parser.add_argument("--fixed", help="only compare this single factor with momentum")
     parser.add_argument("--start", help="first scored UTC bucket start after warmup")
-    parser.add_argument("--leader", help="explicit leader symbol for leader_gap (default: highest warmup ADV)")
-    parser.add_argument("--step-hours", type=float, default=4.0, help="bar spacing in hours (default: 4)")
-    parser.add_argument("--pool-size", type=int, default=None, help="liquidity pool size (default: min(72, n_coins))")
-    parser.add_argument("--tail-z", type=float, default=None, help="optional cross-sectional tail z threshold")
+    parser.add_argument(
+        "--leader", help="explicit leader symbol for leader_gap (default: highest warmup ADV)"
+    )
+    parser.add_argument(
+        "--step-hours", type=float, default=4.0, help="bar spacing in hours (default: 4)"
+    )
+    parser.add_argument(
+        "--pool-size",
+        type=int,
+        default=None,
+        help="liquidity pool size (default: min(72, n_coins))",
+    )
+    parser.add_argument(
+        "--tail-z", type=float, default=None, help="optional cross-sectional tail z threshold"
+    )
     args = parser.parse_args()
     if not np.isfinite(args.bps) or args.bps < 0:
         parser.error("bps must be finite and nonnegative")
-    run(args.panel, args.extra, args.out, args.bps, args.fixed, args.start, leader=args.leader, step_hours=args.step_hours, pool_size=args.pool_size, tail_z=args.tail_z)
+    run(
+        args.panel,
+        args.extra,
+        args.out,
+        args.bps,
+        args.fixed,
+        args.start,
+        leader=args.leader,
+        step_hours=args.step_hours,
+        pool_size=args.pool_size,
+        tail_z=args.tail_z,
+    )

@@ -1355,7 +1355,7 @@ def _iter_matching_events(
 ) -> Iterator[tuple[str, dict[str, Any] | None]]:
     for path in paths:
         try:
-            fh = path.open("r", encoding="utf-8", errors="replace")
+            fh = path.open("r", errors="replace")
         except FileNotFoundError:
             continue
         with fh:

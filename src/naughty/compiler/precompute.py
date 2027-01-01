@@ -165,11 +165,11 @@ class PrecomputePhase(StrEnum):
 class PrecomputedTapeState:
     """Encapsulated Tier-1 precomputed backtest tape arrays, lookups, and barrier schedule."""
 
-    active: bool = False
+    phase: PrecomputePhase = PrecomputePhase.DISABLED
     base_ts_list: list[int] = field(default_factory=list)
     ts_to_row: dict[int, int] = field(default_factory=dict)
     cursor: int = 0
-    row: int = -1
+    row: int | None = None
     ohlcv_base: np.ndarray | None = None
     prev_close_base: np.ndarray | None = None
     active_base: np.ndarray | None = None
@@ -186,27 +186,22 @@ class PrecomputedTapeState:
     watch_cols: list[tuple[list[Any], tuple[list[Any], ...]]] = field(default_factory=list)
     model_base_cols: list[ModelBaseCol] = field(default_factory=list)
     model_aux_has_any: list[bool] = field(default_factory=list)
-    fast_barrier_ready: bool = False
     all_ts: list[int] = field(default_factory=list)
     expected_counts: list[int] = field(default_factory=list)
     flush_cursor: int = 0
-    cur_ts: int = -1
+    cur_ts: int | None = None
     cur_count: int = 0
     cur_expected: int = 0
     final_sync: PrecompFinalSync | None = None
-    # Saving may sync in any replay phase, including mid-collection.
     synced: bool = False
 
     @property
-    def phase(self) -> PrecomputePhase:
-        """Interpret the existing constructor fields at a single transition boundary."""
-        if not self.active:
-            if self.fast_barrier_ready:
-                raise RuntimeError("Cannot schedule a disabled tape.")
-            return PrecomputePhase.DISABLED
-        if not self.fast_barrier_ready:
-            return PrecomputePhase.STANDARD
-        return PrecomputePhase.COLLECTING if self.cur_count else PrecomputePhase.SCHEDULED
+    def active(self) -> bool:
+        return self.phase is not PrecomputePhase.DISABLED
+
+    @property
+    def active_row(self) -> int | None:
+        return self.row if self.phase is not PrecomputePhase.DISABLED else None
 
     def begin_timestamp(self, ts_event: int) -> None:
         if self.phase is not PrecomputePhase.SCHEDULED:
@@ -218,6 +213,7 @@ class PrecomputedTapeState:
         expected = self.expected_counts[cursor]
         if expected < 1:
             raise ValueError("A scheduled timestamp requires at least one bar.")
+        self.phase = PrecomputePhase.COLLECTING
         self.cur_ts = ts_event
         self.cur_expected = expected
         self.cur_count = 1
@@ -236,26 +232,29 @@ class PrecomputedTapeState:
         """Release a complete or partially collected timestamp before dispatching it."""
         if self.phase is not PrecomputePhase.COLLECTING:
             raise RuntimeError(f"Cannot finish a scheduled timestamp while {self.phase}.")
-        self.cur_ts = -1
+        self.phase = PrecomputePhase.SCHEDULED
+        self.cur_ts = None
         self.cur_count = 0
         self.cur_expected = 0
 
     def use_standard_barrier(self) -> None:
         if self.phase is PrecomputePhase.COLLECTING:
             self.finish_timestamp()
-        self.fast_barrier_ready = False
+        if self.phase is PrecomputePhase.SCHEDULED:
+            self.phase = PrecomputePhase.STANDARD
 
     def reset_cursors(self) -> None:
         if self.phase is PrecomputePhase.COLLECTING:
             self.finish_timestamp()
         self.cursor = 0
-        self.row = -1
+        self.row = None
         self.flush_cursor = 0
         self.synced = False
 
     def disable(self) -> None:
-        self.use_standard_barrier()
-        self.active = False
+        if self.phase is PrecomputePhase.COLLECTING:
+            self.finish_timestamp()
+        self.phase = PrecomputePhase.DISABLED
 
     def advance_row(self, ts_event: int) -> int | None:
         base_ts_list = self.base_ts_list
@@ -275,14 +274,14 @@ class PrecomputedTapeState:
     def read_bool(self, tape: CompiledTape, slot_id: int | None, sym_idx: int) -> bool:
         if slot_id is None:
             return False
-        if self.active and self.row >= 0:
+        if self.active and self.row is not None:
             return self.blists[slot_id][sym_idx][self.row]
         return bool(tape.bbuf[slot_id, sym_idx])
 
     def read_float(self, tape: CompiledTape, slot_id: int | None, sym_idx: int) -> float:
         if slot_id is None:
             return _NAN
-        if self.active and self.row >= 0:
+        if self.active and self.row is not None:
             return self.flists[slot_id][sym_idx][self.row]
         return float(tape.fbuf[slot_id, sym_idx])
 
@@ -290,7 +289,7 @@ class PrecomputedTapeState:
         self, tape: CompiledTape
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Return ``(ohlcv_base, active_base, ffilled_base, stale_base)`` for current base step."""
-        if self.active and self.row >= 0:
+        if self.active and self.row is not None:
             assert self.ohlcv_base is not None
             assert self.active_base is not None
             assert self.ffilled_base is not None
@@ -312,8 +311,8 @@ class PrecomputedTapeState:
 
     def base_missing_streak(self, tape: CompiledTape) -> np.ndarray:
         """Return 1D ``missing_streak`` array for the current base timeframe step."""
-        if self.active and self.row >= 0 and self.missing_streak_base is not None:
-            return self.missing_streak_base[self.row]
+        if (row := self.active_row) is not None and self.missing_streak_base is not None:
+            return self.missing_streak_base[row]
         return tape.missing_streak[tape.base_tf_idx]
 
 
@@ -2143,8 +2142,11 @@ def precompute_backtest_tape(
     fast_cnts = schedule.actual_arr if all_pos else schedule.actual_arr[pos_mask]
 
     base_ts_list = base_ts_grid.tolist()
+    fast_barrier_ready = (
+        schedule.all_strictly_mono and (not is_live) and all_pos and schedule.htf_all_aligned
+    )
     state = PrecomputedTapeState(
-        active=True,
+        phase=PrecomputePhase.SCHEDULED if fast_barrier_ready else PrecomputePhase.STANDARD,
         base_ts_list=base_ts_list,
         ts_to_row={ts: i for i, ts in enumerate(base_ts_list)},
         ohlcv_base=base_ohlcv_3d,
@@ -2163,9 +2165,6 @@ def precompute_backtest_tape(
         watch_cols=precomp_watch_cols,
         model_base_cols=model_base_cols,
         model_aux_has_any=model_aux_has_any,
-        fast_barrier_ready=(
-            schedule.all_strictly_mono and (not is_live) and all_pos and schedule.htf_all_aligned
-        ),
         all_ts=fast_ts.tolist(),
         expected_counts=fast_cnts.tolist(),
         final_sync=PrecompFinalSync(

@@ -9,7 +9,6 @@ lazy from decimal import Decimal
 
 from nautilus_trader.execution import FeeModel
 from nautilus_trader.model import AccountType, BarAggregation, OmsType
-from naughty.runner._types import AssetClass
 lazy import numpy as np
 lazy from nautilus_trader.model import (
     AggregationSource,
@@ -29,6 +28,7 @@ lazy from nautilus_trader.model import (
     Symbol,
 )
 
+from naughty.runner._types import AssetClass
 lazy from naughty.expr import CompilationError, InvalidExprError, parse_timeframe_spec
 
 type NautilusInstrument = CryptoPerpetual | CurrencyPair | Equity

@@ -38,6 +38,7 @@ lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
 lazy from naughty.compiler.risk import RiskGuard
 lazy from naughty.compiler.tape import CompiledTape
 lazy from naughty.compiler.valuation import _PortfolioValuation
+lazy from naughty.policy.expr import PolicyExpr, canonical_policy_value
 lazy from naughty.portfolio import PortfolioModel
 lazy from naughty.strategy import StrategyMode, StrategyPlan
 lazy from naughty.strategy.plan import _ROOT_SLOT_SPECS
@@ -51,8 +52,6 @@ class CheckpointCompatibilityError(NaughtyError, ValueError):
 
 def _canonicalize_for_hash(val: Any) -> Any:
     """Convert an arbitrary AST/spec field value into a deterministic JSON-serializable form."""
-    from naughty.policy.expr import PolicyExpr, canonical_policy_value  # noqa: PLC0415
-
     if isinstance(val, PolicyExpr):
         return canonical_policy_value(val)
     if val is None or isinstance(val, bool | int | str):
@@ -120,8 +119,6 @@ def _canonicalize_expr_shallow(expr: Expr[Any]) -> dict[str, Any]:
 
 def _canonicalize_spec_value(val: Any) -> Any:
     """Deterministically serialize Strategy rule metadata (non-Expr fields) for fingerprinting."""
-    from naughty.policy.expr import PolicyExpr, canonical_policy_value  # noqa: PLC0415
-
     if isinstance(val, PolicyExpr):
         return canonical_policy_value(val)
     if val is None or isinstance(val, bool | int | str):
